@@ -640,6 +640,42 @@ def _search_web_snippets(query: str, *, max_results: int = 5) -> list[dict[str, 
     return results
 
 
+def _vision_summarize_share(
+    provider: LLMProvider,
+    rec: dict[str, Any],
+    *,
+    focus: str = "",
+) -> tuple[str, int]:
+    """Run multimodal Vision summarization over a cached/parsed Xiaohongshu or Bilibili share record."""
+    parts: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                "请阅读以下分享帖子原文与附带的配图拼图，提取其中全部核心信息并输出结构化中文总结"
+                "（如有图里的文字、清单、水果/物品名称、架构图、步骤或结论，请务必看图读出来）。\n"
+                + (f"用户特别关注：{focus}\n" if focus else "")
+                + f"\n【原帖信息】\n{rec.get('text', '')}"
+            ),
+        }
+    ]
+    attached = 0
+    for img_str in (rec.get("image_paths") or ())[:3]:
+        p = Path(img_str)
+        if p.is_file():
+            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+            parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+            attached += 1
+
+    resp = provider.chat(
+        instructions="你是精准的多模态图文速读助手。忠实读出配图和正文里的真实要点，条理清晰、不编造，控制在 350 字以内。",
+        messages=[{"role": "user", "content": parts}],
+        tools=(),
+        timeout_s=45.0,
+    )
+    summary = resp.content.strip() or "未能提炼出图文摘要。"
+    return summary, attached
+
+
 def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if ctx.provider is None:
         return ToolResult(ok=False, display_text="模型后端未就绪。", error="no_provider")
@@ -647,8 +683,30 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     urls = extract_urls(raw)
     if not urls:
         return ToolResult(ok=False, display_text="用法：/摘要 <http/https链接>", llm_summary="未提供有效公网链接", error="missing_url")
+    url = urls[0]
     try:
-        text = summarize_url(ctx.provider, urls[0])
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        media_dir = ctx.config.media_dir if ctx.config is not None else None
+        rich_res: tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None = None
+        if media_dir is not None and any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
+            rich_res = parse_xiaohongshu_rich(url, media_dir)
+        elif media_dir is not None and any(d in host for d in ("bilibili.com", "b23.tv")):
+            rich_res = parse_bilibili_rich(url, media_dir)
+
+        if rich_res is not None:
+            meta_text, outbound_media, cache_rec = rich_res
+            save_last_share(ctx.db, ctx.scope.scope_id, cache_rec)
+            vision_summary, attached = _vision_summarize_share(ctx.provider, cache_rec)
+            combined = f"{meta_text}\n\n📝 图文内容解读（已读 {attached} 张拼图）：\n{vision_summary}" if attached else f"{meta_text}\n\n{vision_summary}"
+            return ToolResult(
+                ok=True,
+                data={"attached_sheets": attached, "platform": cache_rec.get("platform", "")},
+                display_text=combined,
+                llm_summary=combined,
+                outbound_media=outbound_media,
+            )
+
+        text = summarize_url(ctx.provider, url)
         return ToolResult(ok=True, display_text=text, llm_summary=text)
     except Exception as exc:
         msg = f"摘要失败：{exc}"
@@ -699,40 +757,46 @@ def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolRes
     if ctx.provider is None:
         return ToolResult(ok=False, display_text="模型后端未就绪。", error="no_provider")
     rec = load_last_share(ctx.db, ctx.scope.scope_id)
+    outbound_media: tuple[OutboundItem, ...] = ()
+    if not rec and ctx.scope.scope_type == "group" and ctx.config is not None:
+        # Fallback: scan recent ambient group messages for an un-cached Xiaohongshu/Bilibili link
+        with ctx.db.read() as conn:
+            rows = conn.execute(
+                "SELECT content FROM group_messages WHERE scope_id = ? AND is_bot = 0 ORDER BY id DESC LIMIT 30",
+                (ctx.scope.scope_id,),
+            ).fetchall()
+        for r in rows:
+            for u in extract_urls(str(r["content"] or "")):
+                host = (urllib.parse.urlparse(u).hostname or "").lower()
+                rich_res: tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None = None
+                try:
+                    if any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
+                        rich_res = parse_xiaohongshu_rich(u, ctx.config.media_dir)
+                    elif any(d in host for d in ("bilibili.com", "b23.tv")):
+                        rich_res = parse_bilibili_rich(u, ctx.config.media_dir)
+                except Exception:
+                    rich_res = None
+                if rich_res is not None:
+                    _, outbound_media, rec = rich_res
+                    save_last_share(ctx.db, ctx.scope.scope_id, rec)
+                    break
+            if rec:
+                break
     if not rec:
         msg = "当前会话最近没有缓存到小红书/B站分享卡片，请先转发链接或把链接发给我哦～"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="no_recent_share")
 
     focus = str(args.get("focus") or "").strip()
-    parts: list[dict[str, Any]] = [
-        {
-            "type": "text",
-            "text": (
-                f"请阅读以下分享帖子原文与附带的配图拼图，提取其中全部核心信息并输出结构化中文总结"
-                f"（如有架构图、步骤、参数或结论，请务必读出图里的关键文字）。\n"
-                + (f"用户特别关注：{focus}\n" if focus else "")
-                + f"\n【原帖信息】\n{rec.get('text', '')}"
-            ),
-        }
-    ]
-    attached = 0
-    for img_str in (rec.get("image_paths") or ())[:3]:
-        p = Path(img_str)
-        if p.is_file():
-            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-            parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-            attached += 1
-
-    resp = ctx.provider.chat(
-        instructions="你是精准的多模态图文速读助手。忠实读出配图和正文里的真实要点，条理清晰、不编造，控制在 350 字以内。",
-        messages=[{"role": "user", "content": parts}],
-        tools=(),
-        timeout_s=45.0,
-    )
-    summary = resp.content.strip() or "未能提炼出图文摘要。"
+    summary, attached = _vision_summarize_share(ctx.provider, rec, focus=focus)
     header = f"📝 图文深度总结（已读 {attached} 张拼图）\n" if attached else "📝 分享内容总结\n"
     text = header + summary
-    return ToolResult(ok=True, data={"attached_sheets": attached}, display_text=text, llm_summary=text)
+    return ToolResult(
+        ok=True,
+        data={"attached_sheets": attached},
+        display_text=text,
+        llm_summary=text,
+        outbound_media=outbound_media,
+    )
 
 
 def register_web_tools(registry: ToolRegistry) -> None:
