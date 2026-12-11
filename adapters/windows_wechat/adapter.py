@@ -617,7 +617,8 @@ def main() -> None:
         *,
         conv_id: str = TARGET,
         display_name: str = "",
-        allow_gui_capture: bool = True,
+        allow_photo_gui_capture: bool = True,
+        allow_sticker_gui_capture: bool = True,
     ) -> tuple[str, str, str, str]:
         """Return (fallback_text, media_kind, image_b64, image_mime)."""
         chat_label = display_name or db.get_nickname(conv_id) or conv_id
@@ -626,9 +627,9 @@ def main() -> None:
 
         if msg_type == "\u56fe\u7247":
             saved_path: Path | None = None
-            delays = (0.3, 0.8) if not allow_gui_capture else (0.3, 0.6, 1.0)
+            delays = (0.3,) if not allow_sticker_gui_capture else (0.3, 0.6)
             for delay in delays:
-                saved_path, err = _download_image_bounded(conv_id, local_id, shard, timeout_s=4.0)
+                saved_path, err = _download_image_bounded(conv_id, local_id, shard, timeout_s=3.5)
                 if saved_path is not None:
                     break
                 if err in ("timeout", "key_unavailable", "key_backoff"):
@@ -647,9 +648,10 @@ def main() -> None:
                     except OSError:
                         pass
 
-            # Fallback to bubble screenshot if image was wxgf/unreadable (DM only; avoid GUI steal in groups)
-            if allow_gui_capture:
+            # Fallback to rendered bubble capture when V2 AES key is unavailable (works for DM & group photos)
+            if allow_photo_gui_capture:
                 try:
+                    time.sleep(0.5)
                     with gui_lock:
                         cap_path = capture_inbound_emoji(get_gui(), chat_label)
                     if cap_path and cap_path.is_file():
@@ -661,10 +663,10 @@ def main() -> None:
                 except Exception as exc:
                     print("[inbound:img-cap-err]", local_id, repr(exc), flush=True)
 
-            return ("[图片]" if not allow_gui_capture else "[用户发送了一张图片，但本地未能提取图片文件]"), "image", "", ""
+            return ("[图片]" if not allow_sticker_gui_capture else "[用户发送了一张图片，但本地未能提取图片文件]"), "image", "", ""
 
         # Animated sticker (动画表情): in groups skip GUI capture so ambient stickers never steal gui_lock
-        if not allow_gui_capture:
+        if not allow_sticker_gui_capture:
             return "[表情包]", "sticker", "", ""
 
         # DM sticker: wait for WeChat to render & scroll to newest bubble
@@ -731,7 +733,8 @@ def main() -> None:
                             msg_type,
                             conv_id=conv_id,
                             display_name=g_name,
-                            allow_gui_capture=False,
+                            allow_photo_gui_capture=True,
+                            allow_sticker_gui_capture=False,
                         )
                     elif msg_type != "\u6587\u672c":
                         clean_text = parse_appmsg_xml(clean_text or raw_content)
