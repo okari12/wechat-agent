@@ -39,8 +39,8 @@
 ## 架构总览
 
 ```text
-Win10 WeChat PC (wechatauto)
-  └─ adapters/win10_wechat/adapter.py  ── HTTP(S) over Tailscale ──▶  wechat-agent-server (Linux/macOS VPS)
+Windows WeChat PC (wechatauto)
+  └─ adapters/windows_wechat/adapter.py  ── HTTP(S) over Tailscale ──▶  wechat-agent-server (Linux/macOS VPS)
                                                                         ├─ gateway/http_server.py (Auth + Outbox Long-Poll)
                                                                         ├─ core/session.py        (Scope/Actor, Dedup, Repeater, Gate)
                                                                         ├─ core/loop.py           (Native Tool Calling Loop + Trace)
@@ -83,9 +83,9 @@ wechat-agent-cli --scene group --group-name 测试群
 wechat-agent-server
 ```
 
-### 4. 连接 Win10 微信客户端
+### 4. 连接 Windows 微信客户端
 
-参见 [adapters/win10_wechat/README.md](adapters/win10_wechat/README.md)，配置 `WECHAT_BRIDGE_URL`、`WECHAT_AGENT_TOKEN`、`WECHAT_TARGET` 后启动 `adapter.py` 即可自动同步群列表并收发消息。
+参见 [adapters/windows_wechat/README.md](adapters/windows_wechat/README.md)，配置 `WECHAT_BRIDGE_URL`、`WECHAT_AGENT_TOKEN`、`WECHAT_TARGET` 后启动 `adapter.py` 即可自动同步群列表并收发消息。
 
 ### 5. 自定义人设
 

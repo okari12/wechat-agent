@@ -1345,7 +1345,7 @@ class SessionRuntime:
             self._outbound_cond.notify_all()
 
     def poll_next_outbound(self, wait_seconds: float = 20.0) -> dict[str, Any] | None:
-        """Long-poll and lease one pending outbound command (100% compatible with Win10 adapter.py)."""
+        """Long-poll and lease one pending outbound command (compatible with Windows WeChat adapter.py)."""
         deadline = time.monotonic() + max(0.0, float(wait_seconds))
         while True:
             cmd = self._lease_one_outbound()

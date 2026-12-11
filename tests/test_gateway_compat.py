@@ -1,4 +1,4 @@
-"""HTTP Gateway compatibility tests matching the Win10 `adapter.py` wire contract."""
+"""HTTP Gateway compatibility tests matching the Windows WeChat `adapter.py` wire contract."""
 
 from __future__ import annotations
 

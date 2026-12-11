@@ -1,4 +1,4 @@
-"""Thin HTTP Gateway compatible with existing Win10 `adapter.py` protocol.
+"""Thin HTTP Gateway compatible with the Windows WeChat `adapter.py` protocol.
 
 Endpoints:
 - GET  /health
@@ -228,7 +228,7 @@ def make_http_server(
                     timestamp=time.time(),
                 )
 
-                # Process asynchronously so HTTP POST returns immediately to Win10 adapter
+                # Process asynchronously so HTTP POST returns immediately to the Windows adapter
                 threading.Thread(
                     target=runtime.handle_event,
                     args=(event,),

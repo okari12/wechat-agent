@@ -1,4 +1,4 @@
-# Win10 WeChat Adapter (`adapter.py`)
+# Windows WeChat Adapter (`adapter.py`)
 
 Windows 10/11 desktop bridge client that connects WeChat PC (via `wechatauto`) to the `wechat-agent` HTTP gateway.
 
