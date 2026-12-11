@@ -564,6 +564,39 @@ def main() -> None:
                 gui_holder["gui"] = WeChatGUI()
             return gui_holder["gui"]
 
+    img_key_backoff_until = {"ts": 0.0}
+
+    def _download_image_bounded(conv_id: str, local_id: int, shard, timeout_s: float = 4.0) -> tuple[Path | None, str]:
+        """Run downloader.download_image with a hard timeout so missing AES keys never stall inbound_worker."""
+        if time.time() < img_key_backoff_until["ts"]:
+            return None, "key_backoff"
+        box: dict = {"path": None, "err": ""}
+
+        def _worker() -> None:
+            try:
+                out = downloader.download_image(conv_id, local_id, tier="best", shard=shard)
+                if out and Path(out).is_file():
+                    box["path"] = Path(out)
+            except Exception as exc:
+                box["err"] = repr(exc)
+
+        th = threading.Thread(target=_worker, name=f"img-dl-{local_id}", daemon=True)
+        th.start()
+        th.join(timeout=timeout_s)
+        if th.is_alive():
+            # wechatauto blocks up to 60-120s waiting for user to click a photo when AES key is absent
+            img_key_backoff_until["ts"] = time.time() + 180.0
+            print("[inbound:img-timeout]", local_id, f"exceeded {timeout_s}s (backing off 180s)", flush=True)
+            return None, "timeout"
+        err = box["err"]
+        if err and ("ImageKeyUnavailable" in err or "AES" in err):
+            img_key_backoff_until["ts"] = time.time() + 180.0
+            print("[inbound:img-key-missing]", local_id, err[:160], flush=True)
+            return None, "key_unavailable"
+        if err:
+            print("[inbound:img-retry]", local_id, err[:160], flush=True)
+        return box["path"], err
+
     def extract_image_payload(
         msg: dict,
         msg_type: str,
@@ -579,14 +612,13 @@ def main() -> None:
 
         if msg_type == "\u56fe\u7247":
             saved_path: Path | None = None
-            for delay in (0.3, 0.6, 0.9, 1.2, 1.5):
-                try:
-                    out = downloader.download_image(conv_id, local_id, tier="best", shard=shard)
-                    if out and Path(out).is_file():
-                        saved_path = Path(out)
-                        break
-                except Exception as exc:
-                    print("[inbound:img-retry]", local_id, repr(exc), flush=True)
+            delays = (0.3, 0.8) if not allow_gui_capture else (0.3, 0.6, 1.0)
+            for delay in delays:
+                saved_path, err = _download_image_bounded(conv_id, local_id, shard, timeout_s=4.0)
+                if saved_path is not None:
+                    break
+                if err in ("timeout", "key_unavailable", "key_backoff"):
+                    break
                 time.sleep(delay)
 
             if saved_path is not None:
@@ -615,7 +647,7 @@ def main() -> None:
                 except Exception as exc:
                     print("[inbound:img-cap-err]", local_id, repr(exc), flush=True)
 
-            return "[用户发送了一张图片，但本地未能提取图片文件]", "image", "", ""
+            return ("[图片]" if not allow_gui_capture else "[用户发送了一张图片，但本地未能提取图片文件]"), "image", "", ""
 
         # Animated sticker (动画表情): in groups skip GUI capture so ambient stickers never steal gui_lock
         if not allow_gui_capture:
