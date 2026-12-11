@@ -442,3 +442,73 @@ def test_group_cross_speaker_same_prompt_coalesce_and_dedup(tmp_path: Path) -> N
     )
     assert o4.reason == "agent_replied" and len(seen_inputs) == 2
     db.close()
+
+
+def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None:
+    from wechat_agent.types import MediaAttachment
+
+    personas_dir = tmp_path / "personas"
+    personas_dir.mkdir()
+    (personas_dir / "assistant.md").write_text("---\nname: 助手\n---\n你是助手。", encoding="utf-8")
+    img_path = tmp_path / "sample.jpg"
+    img_path.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=personas_dir,
+        admin_user_id="wxid_admin",
+        group_cooldown_s=0.0,
+        group_hourly_cap=0,
+    )
+    db = Database(cfg.db_path)
+    seen_contents: list[Any] = []
+
+    class _VisionCapProvider:
+        def chat(self, *, instructions: str, messages: Any, tools: Any = (), timeout_s: float = 40.0, session_key: str = "") -> LLMResponse:
+            seen_contents.append(messages[-1]["content"])
+            return LLMResponse(content=f"看到了第{len(seen_contents)}次！")
+
+    reg = ToolRegistry()
+    register_builtin_tools(reg, personas_dir=personas_dir, default_persona="assistant")
+    rt = SessionRuntime(config=cfg, db=db, provider=_VisionCapProvider(), registry=reg)
+    rt.sync_heartbeat(startup=True, self_nick="原神派蒙")
+    rt.set_group_enabled("grp@chatroom", True, display_name="测试群")
+
+    # 1. Alice posts an un-mentioned photo in the group -> ambient only, but cached for 60s
+    img_ev = rt.handle_event(
+        InboundEvent(
+            event_id="img-1",
+            conversation_id="grp@chatroom",
+            is_group=True,
+            sender_id="u_alice",
+            sender_name="Alice",
+            text="[用户发送了一张图片]",
+            mentioned=False,
+            media=(MediaAttachment(kind="image", mime="image/jpeg", local_path=str(img_path)),),
+        )
+    )
+    assert img_ev.ambient_only
+
+    # 2. Alice immediately follows up with @bot text (no media on this message) -> image auto-attached!
+    q1 = rt.handle_event(
+        InboundEvent("img-2", "grp@chatroom", True, "u_alice", "Alice", "@原神派蒙 这张图说的是谁", True)
+    )
+    assert q1.reason == "agent_replied"
+    assert isinstance(seen_contents[0], list)
+    assert any(p.get("type") == "image_url" for p in seen_contents[0])
+
+    # 3. Another member (Bob) also asks about the photo within 60s -> image auto-attached via hint regex!
+    q2 = rt.handle_event(
+        InboundEvent("img-3", "grp@chatroom", True, "u_bob", "Bob", "@原神派蒙 帮我认一下上面是谁", True)
+    )
+    assert q2.reason == "agent_replied"
+    assert isinstance(seen_contents[1], list)
+    assert any(p.get("type") == "image_url" for p in seen_contents[1])
+
+    # 4. Another member asking an unrelated question does NOT get the image attached
+    q3 = rt.handle_event(
+        InboundEvent("img-4", "grp@chatroom", True, "u_bob", "Bob", "@原神派蒙 明天下雨吗", True)
+    )
+    assert q3.reason == "agent_replied"
+    assert isinstance(seen_contents[2], str)
+    db.close()

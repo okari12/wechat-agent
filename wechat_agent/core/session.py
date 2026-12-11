@@ -40,12 +40,17 @@ from wechat_agent.storage.db import Database
 from wechat_agent.tools.games import get_active_soup
 from wechat_agent.tools.stickers import consume_pending_sticker_upload
 from wechat_agent.tools.web import build_auto_url_reply, extract_urls, save_last_share
-from wechat_agent.types import Actor, InboundEvent, OutboundItem, Scope
+from wechat_agent.types import Actor, InboundEvent, MediaAttachment, OutboundItem, Scope
 
 
 ACTIVE_DIALOG_WINDOW_S: float = 90.0
 SEMANTIC_SKIP_TOKEN: str = "[[SKIP]]"
 REPEATER_WAVE_GAP_S: float = 300.0
+RECENT_GROUP_IMAGE_WINDOW_S: float = 60.0
+SAME_SPEAKER_IMAGE_WINDOW_S: float = 30.0
+_IMAGE_REF_HINT_RE = re.compile(
+    r"(?:图|照片|截图|表情|画面|这张|那张|上面|刚才|这是谁|这谁|认一下|认认|帮我看|看看这|啥意思|什么意思|什么东西|什么梗|是谁)"
+)
 DEFAULT_REPEAT_BREAKERS: tuple[str, ...] = (
     "打断施法！",
     "复读机被我拍停啦～",
@@ -231,6 +236,8 @@ class SessionRuntime:
         self._recent_outbound: dict[str, deque[tuple[float, str]]] = {}
         # Per-scope recent triggered group prompts for cross-speaker same-prompt deduplication
         self._recent_group_prompts: dict[str, deque[tuple[float, str, str]]] = {}
+        # Per-scope recent group image attachments (bridges WeChat split "send image" -> "@bot ask" turns)
+        self._recent_group_images: dict[str, deque[tuple[float, str, str, MediaAttachment]]] = {}
         self._rng = random.Random()
         # Per-(scope_id, sender_id) burst coalescing buffers
         self._burst_cond = threading.Condition()
@@ -597,6 +604,69 @@ class SessionRuntime:
             )
             self._recent_group_prompts[scope_id] = kept
 
+    def _remember_group_media(
+        self,
+        *,
+        scope_id: str,
+        sender_id: str,
+        sender_name: str,
+        media: Sequence[MediaAttachment],
+        now: float,
+    ) -> None:
+        if not media:
+            return
+        with self._rate_lock:
+            ring = self._recent_group_images.setdefault(scope_id, deque(maxlen=4))
+            while ring and (now - ring[0][0]) > RECENT_GROUP_IMAGE_WINDOW_S:
+                ring.popleft()
+            for att in media:
+                if att.local_path and Path(att.local_path).is_file():
+                    ring.append((now, sender_id, sender_name, att))
+
+    def _pick_recent_group_images(
+        self,
+        *,
+        scope_id: str,
+        sender_id: str,
+        clean_text: str,
+    ) -> list[MediaAttachment]:
+        """Attach recently posted group image(s) when a follow-up @-message refers to them."""
+        now = time.time()
+        with self._rate_lock:
+            ring = self._recent_group_images.get(scope_id)
+            if not ring:
+                return []
+            while ring and (now - ring[0][0]) > RECENT_GROUP_IMAGE_WINDOW_S:
+                ring.popleft()
+            valid = [
+                entry for entry in ring if entry[3].local_path and Path(entry[3].local_path).is_file()
+            ]
+        if not valid:
+            return []
+
+        # Case A: Same speaker just posted image(s) within 30s and immediately followed up with text
+        same_speaker = [
+            entry for entry in valid if entry[1] == sender_id and (now - entry[0]) <= SAME_SPEAKER_IMAGE_WINDOW_S
+        ]
+        chosen = same_speaker[-2:] if same_speaker else []
+
+        # Case B: Any member posted an image within 60s and current question explicitly refers to it
+        if not chosen and _IMAGE_REF_HINT_RE.search(clean_text or ""):
+            chosen = [valid[-1]]
+
+        result: list[MediaAttachment] = []
+        for _, _, img_sender, att in chosen:
+            cap = att.caption or f"(来自 {img_sender} 刚刚发在群里的图片)"
+            result.append(
+                MediaAttachment(
+                    kind=att.kind,
+                    mime=att.mime,
+                    local_path=att.local_path,
+                    caption=cap,
+                )
+            )
+        return result
+
     def _enqueue_outbound_in_tx(
         self,
         conn: Any,
@@ -678,6 +748,14 @@ class SessionRuntime:
                     """,
                     (scope.scope_id, event.event_id, actor.user_id, actor.display_name, event.text, now),
                 )
+                if event.media:
+                    self._remember_group_media(
+                        scope_id=scope.scope_id,
+                        sender_id=actor.user_id,
+                        sender_name=actor.display_name,
+                        media=event.media,
+                        now=time.time(),
+                    )
 
             clean_text = self._strip_mention(event.text) if scope.scope_type == "group" else event.text.strip()
             matched = self.registry.match_command(clean_text)
@@ -1148,6 +1226,13 @@ class SessionRuntime:
                 )
 
             # Path B: AgentLoop turn (all natural-language messages — including soup guesses/end & other tools)
+            turn_media = list(coalesced_media)
+            if scope.scope_type == "group" and not turn_media:
+                turn_media = self._pick_recent_group_images(
+                    scope_id=scope.scope_id,
+                    sender_id=actor.user_id,
+                    clean_text=clean_text,
+                )
             clean_event = InboundEvent(
                 event_id=event.event_id,
                 conversation_id=event.conversation_id,
@@ -1157,7 +1242,7 @@ class SessionRuntime:
                 text=clean_text,
                 mentioned=coalesced_mentioned,
                 group_name=event.group_name,
-                media=tuple(coalesced_media),
+                media=tuple(turn_media),
                 timestamp=event.timestamp,
                 mentioned_user_ids=event.mentioned_user_ids,
             )

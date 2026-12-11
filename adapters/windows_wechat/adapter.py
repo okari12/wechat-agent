@@ -41,6 +41,7 @@ except Exception as _rhythm_exc:
 MUTEX_NAME = "Global\\WechatResonanceAdapter"
 LOCAL_DIR = Path(__file__).resolve().parent / ".local"
 JOURNAL_PATH = LOCAL_DIR / "delivered_commands.json"
+IMAGE_KEY_PATH = LOCAL_DIR / "image_key.txt"
 INBOUND_MEDIA_DIR = LOCAL_DIR / "inbound_media"
 STICKER_CACHE_DIR = LOCAL_DIR / "stickers_cache"
 JOURNAL_LIMIT = 2_000
@@ -545,7 +546,20 @@ def main() -> None:
     group_unnamed: dict[str, bool] = {}
     group_ui_title: dict[str, str] = {}
     inbound_queue: queue.Queue[dict] = queue.Queue()
-    downloader = MediaDownloader(db, save_dir=str(INBOUND_MEDIA_DIR))
+    saved_img_key = ""
+    try:
+        if IMAGE_KEY_PATH.is_file():
+            saved_img_key = IMAGE_KEY_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        saved_img_key = ""
+    downloader = MediaDownloader(
+        db,
+        save_dir=str(INBOUND_MEDIA_DIR),
+        image_key=(saved_img_key or None),
+        image_key_scan_timeout=3.0,
+    )
+    if saved_img_key:
+        print("[media] loaded persisted image_key", flush=True)
 
     def get_gui(refresh: bool = False) -> WeChatGUI:
         with gui_lock:
