@@ -1,0 +1,1213 @@
+import base64
+import ctypes
+import hashlib
+import html
+import io
+import json
+import os
+import queue
+import re
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+import winreg
+from pathlib import Path
+
+from PIL import Image
+from wechatauto import MediaDownloader, WeChatDB
+from wechatauto.db import Listener
+from wechatauto.guia import WeChatGUI
+from wechatauto.msgs.friend import FriendEmojiMessage
+
+try:
+    from wechatauto import rhythm as wx_rhythm
+
+    wx_rhythm.set_profile("fast")
+    wx_rhythm.configure(
+        gap=(0.6, 1.5),
+        burst=24,
+        window=60.0,
+        cooloff=(6.0, 12.0),
+    )
+    print("[rhythm] configured:", wx_rhythm.snapshot(), flush=True)
+except Exception as _rhythm_exc:
+    print("[rhythm] configure skipped:", repr(_rhythm_exc), flush=True)
+
+
+MUTEX_NAME = "Global\\WechatResonanceAdapter"
+LOCAL_DIR = Path(__file__).resolve().parent / ".local"
+JOURNAL_PATH = LOCAL_DIR / "delivered_commands.json"
+INBOUND_MEDIA_DIR = LOCAL_DIR / "inbound_media"
+STICKER_CACHE_DIR = LOCAL_DIR / "stickers_cache"
+JOURNAL_LIMIT = 2_000
+ACK_DELAYS = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 8.0)
+RECEIPT_RETRY_SECONDS = 3.0
+HEARTBEAT_INTERVAL_SECONDS = 15.0
+MAX_UPLOAD_IMAGE_SIDE = 1280
+
+# Caddy/OpenSSL can occasionally close an otherwise complete HTTPS response
+# without a TLS close_notify. Python 3.12 + OpenSSL 3 reports that as
+# SSLEOFError by default. Ignore only that shutdown framing defect; certificate
+# and hostname verification remain fully enabled.
+HTTP_SSL_CONTEXT = ssl.create_default_context()
+if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+    HTTP_SSL_CONTEXT.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
+
+
+def user_setting(name: str, default: str = "") -> str:
+    value = os.environ.get(name)
+    if value:
+        return value
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            value, _ = winreg.QueryValueEx(key, name)
+            return str(value)
+    except OSError:
+        return default
+
+
+def required_setting(name: str) -> str:
+    value = user_setting(name).strip()
+    if not value:
+        raise RuntimeError(f"{name} is not configured")
+    return value
+
+
+BRIDGE = required_setting("WECHAT_BRIDGE_URL").rstrip("/")
+TOKEN = required_setting("WECHAT_AGENT_TOKEN")
+TARGET = required_setting("WECHAT_TARGET")
+
+_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
+if ctypes.windll.kernel32.GetLastError() == 183:
+    print("[adapter] already running", flush=True)
+    sys.exit(0)
+
+
+def http_json(method: str, path: str, payload=None, timeout: int = 35):
+    data = None
+    headers = {
+        "Authorization": f"Bearer {TOKEN}",
+        "Accept": "application/json",
+    }
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = urllib.request.Request(
+        BRIDGE + path,
+        data=data,
+        headers=headers,
+        method=method,
+    )
+    with urllib.request.urlopen(request, timeout=timeout, context=HTTP_SSL_CONTEXT) as response:
+        raw = response.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+
+def retry_json(method: str, path: str, payload=None, timeout: int = 12, attempts: int = 5):
+    last_error = None
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(min(0.5 * (2 ** (attempt - 1)), 4.0))
+        try:
+            return http_json(method, path, payload, timeout)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_error = exc
+    if last_error:
+        raise last_error
+    raise RuntimeError("request_failed")
+
+
+def http_bytes(path: str, timeout: int = 25) -> bytes:
+    request = urllib.request.Request(
+        BRIDGE + path,
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        method="GET",
+    )
+    with urllib.request.urlopen(request, timeout=timeout, context=HTTP_SSL_CONTEXT) as response:
+        return response.read()
+
+
+def download_sticker_cached(media_url: str, media_file: str) -> Path:
+    STICKER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", media_file or "sticker.png")
+    if not safe_name or safe_name.startswith("."):
+        safe_name = "sticker.png"
+    target = STICKER_CACHE_DIR / safe_name
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    raw = http_bytes(media_url, timeout=25)
+    if not raw:
+        raise RuntimeError("empty_sticker_download")
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(target)
+    return target
+
+
+def prepare_upload_image(path: Path) -> tuple[str, str]:
+    with Image.open(path) as img:
+        img.load()
+        if max(img.size) > MAX_UPLOAD_IMAGE_SIDE:
+            img.thumbnail((MAX_UPLOAD_IMAGE_SIDE, MAX_UPLOAD_IMAGE_SIDE), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        has_alpha = "A" in img.getbands()
+        if has_alpha and max(img.size) <= 640:
+            img.save(buf, format="PNG", optimize=True)
+            mime = "image/png"
+        else:
+            if img.mode not in ("RGB", "L"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                if has_alpha:
+                    bg.paste(img, mask=img.getchannel("A"))
+                else:
+                    bg.paste(img.convert("RGB"))
+                img = bg
+            elif img.mode == "L":
+                img = img.convert("RGB")
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            mime = "image/jpeg"
+        return base64.b64encode(buf.getvalue()).decode("ascii"), mime
+
+
+class _EmojiCaptureRoot:
+    def __init__(self, gui: WeChatGUI, who: str):
+        self._gui = gui
+        self.who = who
+        self.nickname = who
+
+
+class _EmojiCaptureParent:
+    def __init__(self, gui: WeChatGUI, who: str):
+        self.root = _EmojiCaptureRoot(gui, who)
+        self.who = who
+
+
+def capture_inbound_emoji(gui: WeChatGUI, display_name: str) -> Path | None:
+    INBOUND_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    # Ensure viewport is scrolled to the very bottom before UIA lookup so we capture the newest sticker
+    try:
+        eng = gui._get_uia()
+        if eng is not None and eng.ensure_window():
+            if eng.current_chat() != display_name:
+                eng.open_chat(display_name)
+                time.sleep(0.4)
+            eng.scroll_message_list_to_bottom()
+            time.sleep(0.35)
+    except Exception:
+        pass
+    msg_obj = FriendEmojiMessage.__new__(FriendEmojiMessage)
+    msg_obj.parent = _EmojiCaptureParent(gui, display_name)
+    msg_obj.attr = "friend"
+    captured = msg_obj.capture(save_dir=str(INBOUND_MEDIA_DIR))
+    return Path(captured) if captured else None
+
+
+class DeliveryJournal:
+    """Durable sent-command journal plus positive-ACK outbox.
+
+    The old on-disk format was a JSON list of delivered command ids. The new
+    format keeps that dedupe history and, in the same atomic file replacement,
+    records which successful delivery receipts still need to reach Bridge.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._items: list[str] = []
+        self._set: set[str] = set()
+        self._pending: set[str] = set()
+        self._lock = threading.RLock()
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                # Backward-compatible migration from the v1 journal. Old
+                # commands are already historical, so do not replay all of
+                # their ACKs merely because the format changed.
+                items = [str(item) for item in raw if item]
+                pending: list[str] = []
+            elif isinstance(raw, dict):
+                items = [str(item) for item in raw.get("delivered", []) if item]
+                pending = [str(item) for item in raw.get("pendingReceipts", []) if item]
+            else:
+                items = []
+                pending = []
+
+            self._items = items[-JOURNAL_LIMIT:]
+            self._set = set(self._items)
+            self._pending = {item for item in pending if item in self._set}
+        except (OSError, ValueError, TypeError):
+            self._items = []
+            self._set = set()
+            self._pending = set()
+
+    def _persist_locked(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.path.with_suffix(".tmp")
+        temp.write_text(
+            json.dumps(
+                {
+                    "delivered": self._items,
+                    "pendingReceipts": sorted(self._pending),
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        temp.replace(self.path)
+
+    def contains(self, command_id: str) -> bool:
+        with self._lock:
+            return command_id in self._set
+
+    def remember(self, command_id: str) -> None:
+        """Atomically remember a successful send and queue its ACK."""
+        with self._lock:
+            if command_id not in self._set:
+                self._items.append(command_id)
+                self._set.add(command_id)
+
+            self._pending.add(command_id)
+            if len(self._items) > JOURNAL_LIMIT:
+                removed = self._items[:-JOURNAL_LIMIT]
+                self._items = self._items[-JOURNAL_LIMIT:]
+                live = set(self._items)
+                for item in removed:
+                    if item not in live:
+                        self._set.discard(item)
+                        self._pending.discard(item)
+
+            self._persist_locked()
+
+    def queue_receipt(self, command_id: str) -> None:
+        with self._lock:
+            if command_id not in self._set:
+                return
+            if command_id in self._pending:
+                return
+            self._pending.add(command_id)
+            self._persist_locked()
+
+    def mark_acknowledged(self, command_id: str) -> None:
+        with self._lock:
+            if command_id not in self._pending:
+                return
+            self._pending.discard(command_id)
+            self._persist_locked()
+
+    def pending_receipts(self) -> list[str]:
+        with self._lock:
+            return list(self._pending)
+
+
+journal = DeliveryJournal(JOURNAL_PATH)
+receipt_wake = threading.Event()
+
+
+def acknowledge_once(command_id: str) -> bool:
+    try:
+        result = http_json(
+            "POST",
+            "/wechat/agent/result",
+            {"commandId": command_id, "ok": True},
+            timeout=8,
+        )
+        if result.get("ok"):
+            print("[receipt:ack]", command_id, flush=True)
+            return True
+        print("[receipt:deferred]", command_id, repr(result), flush=True)
+    except Exception as exc:
+        print("[receipt:deferred]", command_id, repr(exc), flush=True)
+    return False
+
+
+def receipt_loop() -> None:
+    print(
+        "[receipt] outbox ready; pending=",
+        len(journal.pending_receipts()),
+        sep="",
+        flush=True,
+    )
+    while True:
+        pending = journal.pending_receipts()
+        for command_id in pending:
+            if acknowledge_once(command_id):
+                journal.mark_acknowledged(command_id)
+
+        receipt_wake.wait(RECEIPT_RETRY_SECONDS)
+        receipt_wake.clear()
+
+
+def queue_success_receipt(command_id: str) -> None:
+    journal.queue_receipt(command_id)
+    receipt_wake.set()
+
+
+def acknowledge(command_id: str, ok: bool, error: str = "") -> bool:
+    payload = {"commandId": command_id, "ok": ok}
+    if error:
+        payload["error"] = error[:1000]
+
+    last_error = None
+    for delay in ACK_DELAYS:
+        if delay:
+            time.sleep(delay)
+        try:
+            result = http_json("POST", "/wechat/agent/result", payload, timeout=12)
+            if result.get("ok"):
+                print("[ack]", command_id, "ok=" + str(ok), flush=True)
+                return True
+            last_error = RuntimeError(f"ack_rejected:{result!r}")
+        except Exception as exc:
+            last_error = exc
+            print("[ack:retry]", command_id, repr(exc), flush=True)
+
+    print("[ack:failed]", command_id, repr(last_error), flush=True)
+    return False
+
+
+def collect_groups(
+    db: WeChatDB,
+    self_username: str = "",
+) -> tuple[list[dict], dict[str, str], dict[str, dict[str, str]], dict[str, bool]]:
+    groups_map: dict[str, dict] = {}
+    group_names: dict[str, str] = {}
+    group_members: dict[str, dict[str, str]] = {}
+    group_unnamed: dict[str, bool] = {}
+
+    try:
+        for g in db.get_groups():
+            cid = str(g.get("username") or "").strip()
+            if not cid or not cid.endswith("@chatroom"):
+                continue
+            raw_name = str(g.get("name") or "").strip()
+            is_unnamed = (not raw_name) or (raw_name == cid) or raw_name.endswith("@chatroom")
+            mc = int(g.get("member_count") or 0)
+            m_map: dict[str, str] = {}
+            other_nicks: list[str] = []
+            for m in g.get("members") or []:
+                uid = str(m.get("username") or "").strip()
+                if uid:
+                    nick = str(m.get("remark") or m.get("nick_name") or uid).strip() or uid
+                    m_map[uid] = nick
+                    if uid != self_username and nick not in other_nicks:
+                        other_nicks.append(nick)
+            if is_unnamed and other_nicks:
+                display = "、".join(other_nicks[:3])
+            else:
+                display = raw_name or cid
+            groups_map[cid] = {"id": cid, "name": display, "memberCount": mc}
+            group_names[cid] = display
+            group_members[cid] = m_map
+            group_unnamed[cid] = is_unnamed
+    except Exception as exc:
+        print("[groups:scan-err]", repr(exc), flush=True)
+
+    try:
+        for s in db.get_sessions(limit=200):
+            cid = str(s.get("username") or "").strip()
+            if not cid or not cid.endswith("@chatroom") or cid in groups_map:
+                continue
+            raw_name = str(s.get("nick_name") or db.get_nickname(cid) or "").strip()
+            is_unnamed = (not raw_name) or (raw_name == cid) or raw_name.endswith("@chatroom")
+            name = raw_name or cid
+            groups_map[cid] = {"id": cid, "name": name, "memberCount": 0}
+            group_names[cid] = name
+            group_unnamed[cid] = is_unnamed
+    except Exception:
+        pass
+
+    return list(groups_map.values()), group_names, group_members, group_unnamed
+
+
+def split_group_content(raw_content: str, fallback_sender: str = "") -> tuple[str, str]:
+    text = raw_content or ""
+    m = re.match(r"^(wxid_[0-9a-zA-Z_]+):\s*\n(.*)", text, re.S)
+    if m:
+        return m.group(1).strip(), m.group(2).strip()
+    return fallback_sender.strip(), text.strip()
+
+
+def _xml_text(elem: ET.Element | None, path: str) -> str:
+    if elem is None:
+        return ""
+    node = elem.find(path)
+    if node is None or node.text is None:
+        return ""
+    return html.unescape(node.text).strip()
+
+
+def parse_appmsg_xml(xml_text: str) -> str:
+    """Parse WeChat appmsg XML (share cards like Xiaohongshu/Bilibili, quote replies, chat logs)."""
+    raw = (xml_text or "").strip()
+    if not raw:
+        return ""
+    xml_start = raw.find("<msg")
+    if xml_start < 0:
+        xml_start = raw.find("<appmsg")
+    if xml_start < 0:
+        return ""
+    fragment = raw[xml_start:]
+
+    appmsg: ET.Element | None = None
+    try:
+        root = ET.fromstring(fragment)
+        appmsg = root if root.tag == "appmsg" else root.find("appmsg")
+    except Exception:
+        appmsg = None
+
+    def _fallback(tag: str) -> str:
+        m = re.search(rf"<{tag}>(.*?)</{tag}>", fragment, re.S)
+        if not m:
+            return ""
+        val = re.sub(r"^<!\[CDATA\[(.*)\]\]>$", r"\1", m.group(1).strip(), flags=re.S)
+        return html.unescape(val).strip()
+
+    app_type = _xml_text(appmsg, "type") or _fallback("type")
+    title = _xml_text(appmsg, "title") or _fallback("title")
+    des = _xml_text(appmsg, "des") or _fallback("des")
+    url = _xml_text(appmsg, "url") or _fallback("url")
+    appname = _xml_text(appmsg, "sourcedisplayname") or _fallback("sourcedisplayname")
+
+    # Type 57: Quoted reply (引用回复)
+    if app_type == "57":
+        refer_name = _xml_text(appmsg, "refermsg/displayname") or _fallback("displayname")
+        refer_content = _xml_text(appmsg, "refermsg/content") or _fallback("content")
+        if "<msg" in refer_content or "<appmsg" in refer_content:
+            refer_content = parse_appmsg_xml(refer_content) or "[引用卡片]"
+        refer_short = refer_content[:120]
+        if title and refer_short:
+            who = f"{refer_name}：" if refer_name else ""
+            return f"{title}\n[引用 {who}{refer_short}]"
+        return title
+
+    # Type 19: Forwarded chat history (合并转发聊天记录)
+    if app_type == "19":
+        parts = [f"[转发聊天记录] {title}" if title else "[转发聊天记录]"]
+        if des:
+            parts.append(des[:500])
+        return "\n".join(parts)
+
+    # Share cards (Xiaohongshu, Bilibili, Zhihu, WeChat articles, mini-programs, etc.)
+    if title or url or des:
+        label = f"[{appname}分享]" if appname else "[分享卡片]"
+        lines = [f"{label} {title}".strip()]
+        if des and des != title:
+            lines.append(f"摘要：{des[:300]}")
+        if url and not url.startswith("https://support.weixin.qq.com/"):
+            lines.append(f"链接：{url}")
+        return "\n".join(lines)
+    return ""
+
+
+def _is_supported_msg_type(msg_type: str) -> bool:
+    return (
+        msg_type in ("\u6587\u672c", "\u56fe\u7247", "\u52a8\u753b\u8868\u60c5", "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247")
+        or ("\u94fe\u63a5" in msg_type)
+        or ("\u5361\u7247" in msg_type)
+        or ("\u5f15\u7528" in msg_type)
+    )
+
+
+def main() -> None:
+    db = WeChatDB()
+    self_info = db.get_self_info()
+    target_name = db.get_nickname(TARGET) or TARGET
+
+    print("[adapter] bridge:", BRIDGE, flush=True)
+    print("[adapter] self:", self_info.get("nick_name"), self_info.get("username"), flush=True)
+    print("[adapter] target:", target_name, TARGET, flush=True)
+    print(
+        "[adapter] delivery journal:",
+        len(journal._items),
+        "delivered;",
+        len(journal.pending_receipts()),
+        "receipt(s) pending",
+        flush=True,
+    )
+
+    self_username = str(self_info.get("username") or "")
+    self_nick = str(self_info.get("nick_name") or "").strip()
+    gui_lock = threading.RLock()
+    gui_holder: dict[str, WeChatGUI | None] = {"gui": None}
+    last_emoji_hash: dict[str, str] = {"md5": ""}
+    groups_lock = threading.RLock()
+    enabled_groups: set[str] = set()
+    attached_groups: set[str] = set()
+    group_names: dict[str, str] = {}
+    group_members: dict[str, dict[str, str]] = {}
+    group_unnamed: dict[str, bool] = {}
+    group_ui_title: dict[str, str] = {}
+    inbound_queue: queue.Queue[dict] = queue.Queue()
+    downloader = MediaDownloader(db, save_dir=str(INBOUND_MEDIA_DIR))
+
+    def get_gui(refresh: bool = False) -> WeChatGUI:
+        with gui_lock:
+            cur = gui_holder["gui"]
+            too_narrow = False
+            if cur is not None:
+                try:
+                    w = int(getattr(cur, "width", 0) or 0)
+                    if w <= 0 and hasattr(cur, "rect") and len(cur.rect) == 4:
+                        w = int(cur.rect[2]) - int(cur.rect[0])
+                    if 0 < w < 500:
+                        too_narrow = True
+                except Exception:
+                    pass
+            if refresh or cur is None or too_narrow:
+                gui_holder["gui"] = WeChatGUI()
+            return gui_holder["gui"]
+
+    def extract_image_payload(
+        msg: dict,
+        msg_type: str,
+        *,
+        conv_id: str = TARGET,
+        display_name: str = "",
+        allow_gui_capture: bool = True,
+    ) -> tuple[str, str, str, str]:
+        """Return (fallback_text, media_kind, image_b64, image_mime)."""
+        chat_label = display_name or db.get_nickname(conv_id) or conv_id
+        local_id = int(msg.get("local_id") or 0)
+        shard = msg.get("shard") or None
+
+        if msg_type == "\u56fe\u7247":
+            saved_path: Path | None = None
+            for delay in (0.3, 0.6, 0.9, 1.2, 1.5):
+                try:
+                    out = downloader.download_image(conv_id, local_id, tier="best", shard=shard)
+                    if out and Path(out).is_file():
+                        saved_path = Path(out)
+                        break
+                except Exception as exc:
+                    print("[inbound:img-retry]", local_id, repr(exc), flush=True)
+                time.sleep(delay)
+
+            if saved_path is not None:
+                try:
+                    b64, mime = prepare_upload_image(saved_path)
+                    return "[用户发送了一张图片]", "image", b64, mime
+                except Exception as exc:
+                    print("[inbound:img-decode-err]", saved_path, repr(exc), flush=True)
+                finally:
+                    try:
+                        saved_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            # Fallback to bubble screenshot if image was wxgf/unreadable (DM only; avoid GUI steal in groups)
+            if allow_gui_capture:
+                try:
+                    with gui_lock:
+                        cap_path = capture_inbound_emoji(get_gui(), chat_label)
+                    if cap_path and cap_path.is_file():
+                        try:
+                            b64, mime = prepare_upload_image(cap_path)
+                            return "[用户发送了一张图片]", "image", b64, mime
+                        finally:
+                            cap_path.unlink(missing_ok=True)
+                except Exception as exc:
+                    print("[inbound:img-cap-err]", local_id, repr(exc), flush=True)
+
+            return "[用户发送了一张图片，但本地未能提取图片文件]", "image", "", ""
+
+        # Animated sticker (动画表情): in groups skip GUI capture so ambient stickers never steal gui_lock
+        if not allow_gui_capture:
+            return "[表情包]", "sticker", "", ""
+
+        # DM sticker: wait for WeChat to render & scroll to newest bubble
+        time.sleep(1.0)
+        try:
+            b64, mime = "", "image/jpeg"
+            for attempt in range(2):
+                with gui_lock:
+                    cap_path = capture_inbound_emoji(get_gui(), chat_label)
+                if not cap_path or not cap_path.is_file():
+                    break
+                try:
+                    b64, mime = prepare_upload_image(cap_path)
+                finally:
+                    cap_path.unlink(missing_ok=True)
+                cur_md5 = hashlib.md5(b64.encode("ascii")).hexdigest()
+                if attempt == 0 and last_emoji_hash["md5"] and cur_md5 == last_emoji_hash["md5"]:
+                    print("[inbound:emoji-recapture-same]", local_id, flush=True)
+                    time.sleep(0.9)
+                    continue
+                last_emoji_hash["md5"] = cur_md5
+                break
+            if b64:
+                return "[用户发送了一个表情包]", "sticker", b64, mime
+        except Exception as exc:
+            print("[inbound:emoji-cap-err]", local_id, repr(exc), flush=True)
+
+        return "[用户发送了一个动画表情，但未能截到画面]", "sticker", "", ""
+
+    def inbound_worker() -> None:
+        print("[inbound] worker ready (DM text+image+sticker + group ambient/@)", flush=True)
+        while True:
+            item = inbound_queue.get()
+            try:
+                is_group = bool(item.get("_is_group"))
+                conv_id = str(item.get("_conv_id") or TARGET)
+                msg = item.get("_msg") or item
+                msg_type = str(msg.get("type") or "")
+                event_id = "wechat:{}:{}:{}".format(
+                    conv_id,
+                    msg.get("create_time") or 0,
+                    msg.get("local_id") or 0,
+                )
+
+                if is_group:
+                    raw_sender = str(msg.get("sender_username") or "").strip()
+                    if raw_sender.isdigit():
+                        raw_sender = ""
+                    raw_content = str(msg.get("content") or "")
+                    sender_wxid, clean_text = split_group_content(raw_content, raw_sender)
+                    with groups_lock:
+                        g_name = group_names.get(conv_id) or db.get_nickname(conv_id) or conv_id
+                        m_map = group_members.get(conv_id) or {}
+                        sender_name = m_map.get(sender_wxid) or ""
+                    if not sender_name and sender_wxid:
+                        sender_name = db.get_nickname(sender_wxid) or sender_wxid
+
+                    media_kind = ""
+                    img_b64 = ""
+                    img_mime = ""
+                    if msg_type in ("\u56fe\u7247", "\u52a8\u753b\u8868\u60c5"):
+                        clean_text, media_kind, img_b64, img_mime = extract_image_payload(
+                            msg,
+                            msg_type,
+                            conv_id=conv_id,
+                            display_name=g_name,
+                            allow_gui_capture=False,
+                        )
+                    elif msg_type != "\u6587\u672c":
+                        clean_text = parse_appmsg_xml(clean_text or raw_content)
+                        if not clean_text:
+                            continue
+                    if not clean_text:
+                        continue
+                    if self_username and sender_wxid == self_username:
+                        continue
+
+                    mentioned = bool(
+                        self_nick
+                        and (f"@{self_nick}" in clean_text)
+                    )
+                    payload = {
+                        "eventId": event_id,
+                        "conversationId": conv_id,
+                        "text": clean_text,
+                        "isGroup": True,
+                        "groupName": g_name,
+                        "senderId": sender_wxid,
+                        "senderName": sender_name or "群友",
+                        "mentioned": mentioned,
+                    }
+                    if media_kind:
+                        payload["mediaKind"] = media_kind
+                    if img_b64:
+                        payload["imageBase64"] = img_b64
+                        payload["imageMime"] = img_mime
+                    result = retry_json(
+                        "POST",
+                        "/wechat/agent/events",
+                        payload,
+                        timeout=25 if img_b64 else 12,
+                        attempts=4,
+                    )
+                    print(
+                        "[inbound:group]",
+                        g_name,
+                        sender_name or sender_wxid,
+                        "mentioned=" + str(mentioned),
+                        "has_img=" + str(bool(img_b64)),
+                        "ambient=" + str(result.get("ambient")),
+                        repr(clean_text[:80]),
+                        flush=True,
+                    )
+                    continue
+
+                if msg_type == "\u6587\u672c":
+                    text = str(msg.get("content") or "").strip()
+                    if not text:
+                        continue
+                    payload = {
+                        "eventId": event_id,
+                        "conversationId": TARGET,
+                        "text": text,
+                        "senderId": TARGET,
+                        "senderName": target_name,
+                    }
+                    result = retry_json("POST", "/wechat/agent/events", payload, timeout=12, attempts=5)
+                    print(
+                        "[inbound]",
+                        event_id,
+                        "created=" + str(result.get("created")),
+                        repr(text),
+                        flush=True,
+                    )
+                elif msg_type in ("\u56fe\u7247", "\u52a8\u753b\u8868\u60c5"):
+                    text, media_kind, img_b64, img_mime = extract_image_payload(msg, msg_type)
+                    payload = {
+                        "eventId": event_id,
+                        "conversationId": TARGET,
+                        "text": text,
+                        "mediaKind": media_kind,
+                        "senderId": TARGET,
+                        "senderName": target_name,
+                    }
+                    if img_b64:
+                        payload["imageBase64"] = img_b64
+                        payload["imageMime"] = img_mime
+                    result = retry_json("POST", "/wechat/agent/events", payload, timeout=25, attempts=4)
+                    print(
+                        "[inbound:media]",
+                        event_id,
+                        "kind=" + media_kind,
+                        "has_img=" + str(bool(img_b64)),
+                        "b64_kb=" + str(len(img_b64) // 1024),
+                        "created=" + str(result.get("created")),
+                        "capturedSticker=" + str(result.get("capturedSticker")),
+                        flush=True,
+                    )
+                else:
+                    text = parse_appmsg_xml(str(msg.get("content") or ""))
+                    if not text:
+                        continue
+                    payload = {
+                        "eventId": event_id,
+                        "conversationId": TARGET,
+                        "text": text,
+                        "senderId": TARGET,
+                        "senderName": target_name,
+                    }
+                    result = retry_json("POST", "/wechat/agent/events", payload, timeout=12, attempts=5)
+                    print(
+                        "[inbound:card]",
+                        event_id,
+                        "created=" + str(result.get("created")),
+                        repr(text[:100]),
+                        flush=True,
+                    )
+            except Exception as exc:
+                print("[inbound:error]", repr(exc), flush=True)
+            finally:
+                inbound_queue.task_done()
+
+    def on_message(msg, listener) -> None:
+        sender_username = str(msg.get("sender_username") or "")
+        sender_id = int(msg.get("sender_id") or 0)
+        if sender_id == 2 or (self_username and sender_username == self_username):
+            return
+        if sender_username and sender_username != TARGET:
+            return
+        msg_type = str(msg.get("type") or "")
+        if not _is_supported_msg_type(msg_type):
+            return
+        inbound_queue.put({"_is_group": False, "_conv_id": TARGET, "_msg": dict(msg)})
+
+    def make_group_callback(room_id: str):
+        def on_group_message(msg, _listener) -> None:
+            sender_username = str(msg.get("sender_username") or "")
+            sender_id = int(msg.get("sender_id") or 0)
+            if self_username and sender_username == self_username:
+                return
+            if not sender_username and sender_id == 2:
+                return
+            msg_type = str(msg.get("type") or "")
+            if not _is_supported_msg_type(msg_type):
+                return
+            inbound_queue.put({"_is_group": True, "_conv_id": room_id, "_msg": dict(msg)})
+
+        return on_group_message
+
+    def outbound_loop() -> None:
+        get_gui()
+        print("[outbound] sender ready", flush=True)
+
+        while True:
+            try:
+                packet = http_json("GET", "/wechat/agent/next", timeout=35)
+                command = packet.get("command")
+                if not command:
+                    continue
+
+                command_id = str(command.get("id") or "")
+                conversation_id = str(command.get("conversationId") or "")
+                kind = str(command.get("kind") or "text")
+                text = str(command.get("text") or "")
+
+                with groups_lock:
+                    is_allowed = (conversation_id == TARGET) or (conversation_id in enabled_groups)
+                    cached_gname = group_names.get(conversation_id, "")
+
+                if not is_allowed:
+                    print("[outbound:reject]", conversation_id, flush=True)
+                    acknowledge(command_id, False, "conversation_not_whitelisted")
+                    continue
+
+                if journal.contains(command_id):
+                    print("[outbound:dedupe]", command_id, flush=True)
+                    queue_success_receipt(command_id)
+                    continue
+
+                display_name = cached_gname or db.get_nickname(conversation_id) or conversation_id
+                print(
+                    "[outbound]",
+                    command_id,
+                    "kind=" + kind,
+                    "to=" + display_name,
+                    repr(text),
+                    flush=True,
+                )
+
+                before_rows = db.get_messages(conversation_id, limit=1)
+                before_sort_seq = int(before_rows[0].get("sort_seq") or 0) if before_rows else 0
+
+                def _is_self_row(row: dict) -> bool:
+                    su = str(row.get("sender_username") or "")
+                    if self_username and su == self_username:
+                        return True
+                    return int(row.get("sender_id") or 0) == 2
+
+                def _verify_in_db(expected_kind: str, expected_text: str, timeout_s: float = 5.0) -> bool:
+                    deadline = time.time() + timeout_s
+                    while time.time() < deadline:
+                        recent = db.get_messages(conversation_id, limit=10)
+                        for row in recent:
+                            if int(row.get("sort_seq") or 0) <= before_sort_seq:
+                                continue
+                            if not _is_self_row(row):
+                                continue
+                            if expected_kind == "image":
+                                if str(row.get("type") or "") == "\u56fe\u7247":
+                                    return True
+                            else:
+                                raw_c = str(row.get("content") or "")
+                                _, stripped_c = split_group_content(raw_c)
+                                if raw_c == expected_text or stripped_c == expected_text:
+                                    return True
+                        time.sleep(0.35)
+                    return False
+
+                def _is_ok(resp) -> bool:
+                    if not resp:
+                        return False
+                    if type(resp) is dict:
+                        return str(resp.get("status") or "").lower() in ("success", "ok", "\u6210\u529f")
+                    return bool(resp)
+
+                def _open_group_ui(gui: WeChatGUI) -> bool:
+                    with groups_lock:
+                        g_name = group_names.get(conversation_id) or ""
+                        is_un = group_unnamed.get(conversation_id, g_name.endswith("@chatroom"))
+                        m_nicks = [
+                            n for uid, n in (group_members.get(conversation_id) or {}).items()
+                            if uid != self_username and n
+                        ]
+                        all_nicks = list((group_members.get(conversation_id) or {}).values())
+                        cached_ui = group_ui_title.get(conversation_id, "")
+
+                    uia = gui._get_uia()
+
+                    def _title_matches_unnamed(title: str) -> bool:
+                        t = (title or "").strip()
+                        if not t:
+                            return False
+                        hits = sum(1 for n in all_nicks if n and n in t)
+                        if hits >= 2:
+                            return True
+                        if hits >= 1 and ("\u3001" in t or "," in t or "(" in t or "\uff08" in t):
+                            return True
+                        return False
+
+                    def _title_matches_group(title: str) -> bool:
+                        t = (title or "").strip()
+                        if not t:
+                            return False
+                        if is_un or not g_name or g_name.endswith("@chatroom"):
+                            return _title_matches_unnamed(t)
+                        if t == g_name:
+                            return True
+                        if t.startswith(g_name + "(") or t.startswith(g_name + " (") or t.startswith(g_name + "\uff08") or t.startswith(g_name + " \uff08"):
+                            return True
+                        return False
+
+                    def _verify_current_is_group(fallback_label: str = "") -> bool:
+                        if uia is not None:
+                            cur_t = (uia.current_chat() or "").strip()
+                            if cur_t:
+                                return _title_matches_group(cur_t)
+                        return _title_matches_group(fallback_label)
+
+                    # 1. Already on this group?
+                    if uia is not None:
+                        cur = (uia.current_chat() or "").strip()
+                        if _title_matches_group(cur):
+                            with groups_lock:
+                                group_ui_title[conversation_id] = cur
+                            return True
+
+                    # 2. Named group direct open + verify
+                    if not is_un and g_name and not g_name.endswith("@chatroom"):
+                        if gui.open_chat(g_name) and _verify_current_is_group(g_name):
+                            cur = (uia.current_chat() or "").strip() if uia is not None else g_name
+                            with groups_lock:
+                                group_ui_title[conversation_id] = cur or g_name
+                            return True
+
+                    # 3. Cached UI title (only if it passes strict group title check)
+                    if cached_ui and _title_matches_group(cached_ui):
+                        opened_cached = (
+                            uia.open_chat(cached_ui, section="\u7fa4\u804a")
+                            if uia is not None
+                            else gui.open_chat(cached_ui)
+                        )
+                        if opened_cached:
+                            time.sleep(0.25)
+                            if _verify_current_is_group(cached_ui):
+                                return True
+                        with groups_lock:
+                            group_ui_title.pop(conversation_id, None)
+
+                    # 4. Fast UIA search under "群聊" section using member nicknames + STRICT title verification
+                    # (Never trigger slow CPU OCR get_sessions() while UIA is available!)
+                    if uia is not None:
+                        # Prefer non-admin member nicknames first so we never hit the admin DM
+                        ordered_nicks = [n for n in m_nicks if n != target_name] + [n for n in m_nicks if n == target_name]
+                        search_kws = ordered_nicks[:3] + ([g_name] if g_name and not g_name.endswith("@chatroom") and g_name not in ordered_nicks[:3] else [])
+                        for kw in search_kws:
+                            if not kw:
+                                continue
+                            if uia.open_chat(kw, section="\u7fa4\u804a"):
+                                time.sleep(0.3)
+                                cur = (uia.current_chat() or "").strip()
+                                if _title_matches_group(cur):
+                                    with groups_lock:
+                                        group_ui_title[conversation_id] = cur
+                                    print("[outbound:group-opened-uia]", conversation_id, repr(cur), flush=True)
+                                    return True
+                                print("[outbound:group-uia-rejected]", conversation_id, "kw=", repr(kw), "opened=", repr(cur), flush=True)
+
+                    return False
+
+                is_group_conv = conversation_id.endswith("@chatroom")
+
+                if is_group_conv:
+                    if kind == "image" and command.get("mediaUrl"):
+                        media_url = str(command.get("mediaUrl"))
+                        media_file = str(command.get("mediaFile") or "sticker.png")
+                        local_img = download_sticker_cached(media_url, media_file)
+                        with gui_lock:
+                            gui_inst = get_gui()
+                            if _open_group_ui(gui_inst):
+                                response = gui_inst.send_image(str(local_img), who=None, verify=False)
+                            else:
+                                response = {"status": "error", "message": "group_chat_open_failed"}
+                        if _is_ok(response) and _verify_in_db("image", "", timeout_s=5.0):
+                            response = {"status": "success", "message": "group_image_verified"}
+                        elif _is_ok(response):
+                            response = {"status": "error", "message": "group_image_unverified"}
+                    else:
+                        with gui_lock:
+                            gui_inst = get_gui()
+                            if _open_group_ui(gui_inst):
+                                response = gui_inst.send_msg(text, who=None, verify=False)
+                            else:
+                                response = {"status": "error", "message": "group_chat_open_failed"}
+                        if _is_ok(response) and _verify_in_db("text", text, timeout_s=5.0):
+                            response = {"status": "success", "message": "group_msg_verified"}
+                        elif _is_ok(response):
+                            response = {"status": "error", "message": "group_msg_unverified"}
+                elif kind == "image" and command.get("mediaUrl"):
+                    media_url = str(command.get("mediaUrl"))
+                    media_file = str(command.get("mediaFile") or "sticker.png")
+                    local_img = download_sticker_cached(media_url, media_file)
+                    with gui_lock:
+                        response = get_gui().send_image(str(local_img), display_name, verify=True)
+                    if not _is_ok(response):
+                        error_text = (
+                            str(response.get("message") or "")
+                            if isinstance(response, dict)
+                            else ""
+                        )
+                        if "数据库未确认" in error_text:
+                            time.sleep(2)
+                            recent = db.get_messages(conversation_id, limit=12)
+                            confirmed = any(
+                                int(row.get("sort_seq") or 0) > before_sort_seq
+                                and _is_self_row(row)
+                                and str(row.get("type") or "") == "\u56fe\u7247"
+                                for row in recent
+                            )
+                            if confirmed:
+                                response = {"status": "success", "message": "confirmed_after_wait"}
+                                print("[outbound:late-confirm]", command_id, flush=True)
+                            else:
+                                print("[outbound:retry-fresh-gui]", command_id, flush=True)
+                                with gui_lock:
+                                    response = get_gui(refresh=True).send_image(
+                                        str(local_img), display_name, verify=True
+                                    )
+                else:
+                    with gui_lock:
+                        response = get_gui().send_msg(text, display_name, verify=True)
+
+                    # A long-lived WeChat UIA object can go stale after hours of idle time.
+                    if not _is_ok(response):
+                        error_text = (
+                            str(response.get("message") or "")
+                            if isinstance(response, dict)
+                            else ""
+                        )
+                        if "数据库未确认" in error_text:
+                            time.sleep(2)
+                            recent = db.get_messages(conversation_id, limit=12)
+                            confirmed = any(
+                                int(row.get("sort_seq") or 0) > before_sort_seq
+                                and _is_self_row(row)
+                                and str(row.get("content") or "") == text
+                                for row in recent
+                            )
+                            if confirmed:
+                                response = {"status": "success", "message": "confirmed_after_wait"}
+                                print("[outbound:late-confirm]", command_id, flush=True)
+                            else:
+                                print("[outbound:retry-fresh-gui]", command_id, flush=True)
+                                with gui_lock:
+                                    response = get_gui(refresh=True).send_msg(
+                                        text, display_name, verify=True
+                                    )
+
+                if _is_ok(response):
+                    # Persist the receipt before ACK. If the network dies here, a retry of
+                    # the same command id will ACK only and will never send WeChat twice.
+                    journal.remember(command_id)
+                    print("[outbound:sent]", command_id, flush=True)
+                    receipt_wake.set()
+                else:
+                    error = (
+                        str(response.get("message") or "send_failed")
+                        if isinstance(response, dict)
+                        else "send_failed"
+                    )
+                    print("[outbound:failed]", command_id, error, flush=True)
+                    acknowledge(command_id, False, error)
+
+            except urllib.error.HTTPError as exc:
+                print("[outbound:http]", exc.code, flush=True)
+                time.sleep(2)
+            except Exception as exc:
+                print("[outbound:error]", repr(exc), flush=True)
+                time.sleep(2)
+
+    inbound_thread = threading.Thread(
+        target=inbound_worker,
+        name="wechat-inbound",
+        daemon=True,
+    )
+    inbound_thread.start()
+
+    listener = Listener(db, interval=0.3)
+    listener.add_listener(TARGET, on_message)
+    listener.start()
+    print("[listener] active for", TARGET, flush=True)
+
+    def sync_group_listeners(new_enabled: set[str]) -> None:
+        with groups_lock:
+            to_add = sorted(new_enabled - attached_groups)
+            to_remove = sorted(attached_groups - new_enabled)
+            enabled_groups.clear()
+            enabled_groups.update(new_enabled)
+            for room_id in to_add:
+                listener.add_listener(room_id, make_group_callback(room_id))
+                attached_groups.add(room_id)
+                print("[groups] attached", room_id, group_names.get(room_id, ""), flush=True)
+            for room_id in to_remove:
+                try:
+                    listener.remove_listener(room_id)
+                except Exception:
+                    pass
+                attached_groups.discard(room_id)
+                print("[groups] detached", room_id, group_names.get(room_id, ""), flush=True)
+
+    def run_heartbeat_once(startup: bool) -> None:
+        groups_payload, g_names, g_members, g_unnamed = collect_groups(db, self_username=self_username)
+        with groups_lock:
+            group_names.update(g_names)
+            group_members.update(g_members)
+            group_unnamed.update(g_unnamed)
+        payload = {
+            "startup": startup,
+            "selfNick": self_nick,
+            "selfUsername": self_username,
+            "groups": groups_payload,
+        }
+        hb = retry_json("POST", "/wechat/agent/heartbeat", payload, timeout=12, attempts=3 if startup else 2)
+        if startup:
+            print(
+                "[heartbeat]",
+                hb.get("ok"),
+                "groups_seen=" + str(len(groups_payload)),
+                "enabled=" + str(len(hb.get("enabledGroups") or [])),
+                flush=True,
+            )
+        new_enabled = {
+            str(cid)
+            for cid in (hb.get("enabledGroups") or [])
+            if isinstance(cid, str) and cid.endswith("@chatroom")
+        }
+        sync_group_listeners(new_enabled)
+
+    def heartbeat_loop() -> None:
+        while True:
+            time.sleep(HEARTBEAT_INTERVAL_SECONDS)
+            try:
+                run_heartbeat_once(startup=False)
+            except Exception as exc:
+                print("[heartbeat:error]", repr(exc), flush=True)
+
+    # Initial heartbeat BEFORE outbound_loop so enabledGroups whitelist is populated immediately
+    try:
+        run_heartbeat_once(startup=True)
+    except Exception as exc:
+        print("[heartbeat:error]", repr(exc), flush=True)
+
+    receipt_worker = threading.Thread(
+        target=receipt_loop,
+        name="wechat-receipts",
+        daemon=True,
+    )
+    receipt_worker.start()
+
+    worker = threading.Thread(
+        target=outbound_loop,
+        name="wechat-outbound",
+        daemon=True,
+    )
+    worker.start()
+
+    hb_worker = threading.Thread(
+        target=heartbeat_loop,
+        name="wechat-heartbeat",
+        daemon=True,
+    )
+    hb_worker.start()
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        listener.stop()
+        print("[adapter] stopped", flush=True)
+
+
+if __name__ == "__main__":
+    main()

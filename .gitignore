@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+.env
+*.egg-info/
+.DS_Store
+._*
+*.db
+*.db-shm
+*.db-wal
+adapters/win10_wechat/.local/

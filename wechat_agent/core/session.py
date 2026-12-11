@@ -1,0 +1,1430 @@
+"""Unified SessionRuntime: single application entry point for all channels and scheduled tasks.
+
+Responsibilities:
+1. Build verified `Scope` + `Actor` once per inbound event.
+2. Persist idempotent `inbound_events` + `inbox_tasks` atomically before work begins.
+3. Enforce group whitelist, ambient recording, @-trigger stripping, and rate limits BEFORE
+   executing expensive commands or calling the LLM.
+4. Execute `side_channel` commands directly or invoke `AgentLoop` inside a per-scope lock.
+5. Atomically commit `turns`, `outbound_commands`, and `inbox_tasks.status = 'done'` in one
+   SQLite transaction.
+6. Provide WeChat-adapter-compatible outbound queue polling, ACK, and startup reclaim.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+from wechat_agent.config import AgentConfig
+from wechat_agent.core.loop import AgentLoop, ToolCallTrace, TraceSink
+from wechat_agent.core.scheduler import BackgroundScheduler
+from wechat_agent.core.tools import ToolContext, ToolRegistry
+from wechat_agent.memory.context import (
+    ContextBuilder,
+    load_persona_meta,
+    load_persona_repeat_breakers,
+)
+from wechat_agent.memory.service import ScopedHistory, ScopedMemory
+from wechat_agent.providers.base import LLMProvider
+from wechat_agent.rsi.lessons import LessonStore, detect_feedback_signal
+from wechat_agent.storage.db import Database
+from wechat_agent.tools.games import get_active_soup
+from wechat_agent.tools.stickers import consume_pending_sticker_upload
+from wechat_agent.tools.web import build_auto_url_reply, extract_urls, save_last_share
+from wechat_agent.types import Actor, InboundEvent, OutboundItem, Scope
+
+
+ACTIVE_DIALOG_WINDOW_S: float = 90.0
+SEMANTIC_SKIP_TOKEN: str = "[[SKIP]]"
+REPEATER_WAVE_GAP_S: float = 300.0
+DEFAULT_REPEAT_BREAKERS: tuple[str, ...] = (
+    "打断施法！",
+    "复读机被我拍停啦～",
+    "人类本质被当场抓包啦～",
+)
+
+_DISMISS_DIALOG_RE = re.compile(r"^(?:没事了|退下吧?|闭嘴|好了没事|拜拜|先不用了|安静)[。！!~～\s]*$")
+_BLIND_MEDIA_PLACEHOLDER_RE = re.compile(
+    r"^\[(?:表情包|图片|动画表情|用户发送了一个表情包|用户发送了一张图片|用户发送了一个动画表情[^\]]*|用户发送了一张图片[^\]]*)\]$"
+)
+_SHORT_FILLER_RE = re.compile(
+    r"^(?:6+|233+|h{2,}|哈{1,}|呵{2,}|嘻{2,}|草|确实|牛逼|牛批|nb|笑死|寄|典|绷|哦+|啊+|嗯+|好耶|\+1|[?？!！.。~～…]+)[。！!？?~～…\s]*$",
+    re.IGNORECASE,
+)
+_DEDUP_STRIP_RE = re.compile(r"[\s，。！？、~～….,!?:;'\"()（）【】\[\]《》<>—\-_]+")
+
+
+@dataclass
+class _RepeaterState:
+    norm_key: str
+    raw_text: str
+    senders: set[str] = field(default_factory=set)
+    last_at: float = 0.0
+    triggered: bool = False
+
+
+def _normalize_repeat_key(text: str) -> str:
+    return re.sub(r"\s+", "", (text or "").strip()).lower()
+
+
+def _normalize_dedup_text(text: str) -> str:
+    return _DEDUP_STRIP_RE.sub("", (text or "").strip()).lower()
+
+
+def _char_bigram_jaccard(a: str, b: str) -> float:
+    if len(a) < 2 or len(b) < 2:
+        return 1.0 if a == b else 0.0
+    sa = {a[i : i + 2] for i in range(len(a) - 1)}
+    sb = {b[i : i + 2] for i in range(len(b) - 1)}
+    union = len(sa | sb)
+    return (len(sa & sb) / union) if union else 0.0
+
+
+def build_dynamic_candidate_terms(
+    *,
+    self_nick: str,
+    persona_aliases: Sequence[str],
+) -> tuple[str, ...]:
+    """Build dynamic, zero-hardcoded candidate terms from live WeChat `selfNick` + persona frontmatter.
+
+    Used ONLY as a cheap prefilter to decide whether an un-mentioned group message should be
+    passed to the LLM `[[SKIP]]` semantic gate (NEVER forces a reply on its own).
+    """
+    terms: list[str] = []
+
+    def _add(t: str) -> None:
+        s = t.strip()
+        if len(s) >= 2 and s not in terms:
+            terms.append(s)
+
+    for a in persona_aliases:
+        _add(a)
+    nick = (self_nick or "").strip()
+    if nick:
+        _add(nick)
+        # If WeChat nick is a compound like "原神派蒙", also include the 2-char tail ("派蒙")
+        # for prefiltering; the LLM semantic gate still filters out false hits like "派蒙恬".
+        if len(nick) >= 4:
+            _add(nick[-2:])
+    return tuple(terms)
+
+
+def matches_candidate_terms(text: str, terms: Sequence[str]) -> bool:
+    s = (text or "").strip().lower()
+    if not s:
+        return False
+    return any(t.lower() in s for t in terms if t)
+
+
+@dataclass
+class _BurstBuffer:
+    texts: list[str] = field(default_factory=list)
+    media: list[Any] = field(default_factory=list)
+    mentioned: bool = False
+    allow_semantic_skip: bool = True
+    first_at: float = 0.0
+    last_at: float = 0.0
+    coalesced_task_ids: list[str] = field(default_factory=list)
+    co_senders: list[str] = field(default_factory=list)
+    primary_norm: str = ""
+
+
+def _is_same_group_prompt(norm_a: str, norm_b: str) -> bool:
+    if len(norm_a) < 2 or len(norm_b) < 2:
+        return False
+    if norm_a == norm_b:
+        return True
+    if len(norm_a) >= 6 and len(norm_b) >= 6 and _char_bigram_jaccard(norm_a, norm_b) >= 0.85:
+        return True
+    return False
+
+
+def _merge_burst_texts(texts: Sequence[str]) -> str:
+    """Collapse exact/consecutive duplicates in a user burst while preserving distinct intents."""
+    deduped: list[str] = []
+    seen_norm: set[str] = set()
+    for t in texts:
+        cleaned = (t or "").strip()
+        if not cleaned:
+            continue
+        norm = re.sub(r"\s+", "", cleaned).lower()
+        if norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+        deduped.append(cleaned)
+    return "\n".join(deduped)
+
+
+@dataclass(frozen=True)
+class ProcessOutcome:
+    accepted: bool
+    duplicate: bool = False
+    ambient_only: bool = False
+    rate_limited: bool = False
+    reply_text: str = ""
+    outbound_ids: tuple[str, ...] = ()
+    reason: str = ""
+    tool_traces: tuple[ToolCallTrace, ...] = ()
+    active_lesson_refs: tuple[str, ...] = ()
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class SessionRuntime:
+    def __init__(
+        self,
+        *,
+        config: AgentConfig,
+        db: Database,
+        provider: LLMProvider,
+        registry: ToolRegistry,
+        trace_sink: TraceSink | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.provider = provider
+        self.registry = registry
+        self.lesson_store = LessonStore(db)
+        self._trace_sink = trace_sink
+        self.context_builder = ContextBuilder(
+            config.personas_dir,
+            max_turns=config.history_max_turns,
+            max_chars=config.history_max_chars,
+        )
+        self.agent_loop = AgentLoop(
+            provider=provider,
+            registry=registry,
+            db=db,
+            config=config,
+            max_model_turns=config.max_model_turns,
+            max_tool_calls=config.max_tool_calls,
+            turn_timeout_s=config.turn_timeout_s,
+            trace_sink=trace_sink,
+        )
+        self.scheduler = BackgroundScheduler(
+            db=db,
+            on_outbound_added=self._notify_outbound,
+            on_digest_due=self.run_daily_digest,
+        )
+        self._scope_locks_guard = threading.Lock()
+        self._scope_locks: dict[str, threading.RLock] = {}
+        self._outbound_cond = threading.Condition()
+
+        # Per-group rate limit state (non-admin replies)
+        self._rate_lock = threading.Lock()
+        self._group_last_reply: dict[str, float] = {}
+        self._group_hour_buckets: dict[str, deque[float]] = {}
+        # Per-(scope_id, sender_id) sticky follow-up dialog deadline (no need to re-@ for 90s)
+        self._active_dialog_until: dict[tuple[str, str], float] = {}
+        # Per-scope consecutive cross-speaker repeater tracker (Scenario 2, gated by chime_enabled)
+        self._repeater_state: dict[str, _RepeaterState] = {}
+        # Per-scope recent outbound text ring buffer for content-level output deduplication
+        self._recent_outbound: dict[str, deque[tuple[float, str]]] = {}
+        # Per-scope recent triggered group prompts for cross-speaker same-prompt deduplication
+        self._recent_group_prompts: dict[str, deque[tuple[float, str, str]]] = {}
+        self._rng = random.Random()
+        # Per-(scope_id, sender_id) burst coalescing buffers
+        self._burst_cond = threading.Condition()
+        self._burst_buffers: dict[tuple[str, str], _BurstBuffer] = {}
+        self._self_nick: str = ""
+
+    def _scope_lock(self, scope_id: str) -> threading.RLock:
+        with self._scope_locks_guard:
+            lock = self._scope_locks.get(scope_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._scope_locks[scope_id] = lock
+            return lock
+
+    def get_or_create_scope(
+        self,
+        *,
+        conversation_id: str,
+        is_group: bool,
+        display_name: str = "",
+        default_enabled: bool | None = None,
+    ) -> tuple[Scope, str, bool]:
+        """Return `(Scope, persona_name, enabled)`."""
+        scope_type = "group" if is_group else "dm"
+        scope_id = Scope.make_id(scope_type, conversation_id)
+        now = time.time()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM scopes WHERE scope_id = ?", (scope_id,)
+            ).fetchone()
+            if row is None:
+                enabled_int = (
+                    (1 if default_enabled else 0)
+                    if default_enabled is not None
+                    else (0 if is_group else 1)
+                )
+                conn.execute(
+                    """
+                    INSERT INTO scopes
+                        (scope_id, scope_type, conversation_id, display_name, context_version, persona, enabled, updated_at)
+                    VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                    """,
+                    (
+                        scope_id,
+                        scope_type,
+                        conversation_id,
+                        display_name,
+                        self.config.default_persona,
+                        enabled_int,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM scopes WHERE scope_id = ?", (scope_id,)).fetchone()
+            elif display_name and display_name != row["display_name"]:
+                conn.execute(
+                    "UPDATE scopes SET display_name = ?, updated_at = ? WHERE scope_id = ?",
+                    (display_name, now, scope_id),
+                )
+                row = conn.execute("SELECT * FROM scopes WHERE scope_id = ?", (scope_id,)).fetchone()
+
+        scope = Scope(
+            scope_type=scope_type,
+            scope_id=scope_id,
+            conversation_id=conversation_id,
+            context_version=int(row["context_version"]),
+            display_name=str(row["display_name"] or ""),
+        )
+        persona = str(row["persona"] or self.config.default_persona)
+        enabled = bool(row["enabled"])
+        return scope, persona, enabled
+
+    def set_group_enabled(self, conversation_id: str, enabled: bool, display_name: str = "") -> None:
+        self.get_or_create_scope(
+            conversation_id=conversation_id,
+            is_group=True,
+            display_name=display_name,
+            default_enabled=enabled,
+        )
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE scopes SET enabled = ?, updated_at = ? WHERE conversation_id = ?",
+                (1 if enabled else 0, time.time(), conversation_id),
+            )
+
+    def enabled_group_ids(self) -> list[str]:
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT conversation_id FROM scopes WHERE scope_type = 'group' AND enabled = 1"
+            ).fetchall()
+        return [str(r["conversation_id"]) for r in rows]
+
+    def sync_heartbeat(
+        self,
+        *,
+        startup: bool,
+        self_nick: str = "",
+        groups: Sequence[dict[str, Any]] = (),
+    ) -> dict[str, Any]:
+        if self_nick:
+            self._self_nick = self_nick.strip()
+        now = time.time()
+        with self.db.transaction() as conn:
+            for g in groups:
+                cid = str(g.get("id") or "").strip()
+                if not cid or not cid.endswith("@chatroom"):
+                    continue
+                name = str(g.get("name") or cid).strip()
+                mc = int(g.get("memberCount") or 0)
+                sid = Scope.make_id("group", cid)
+                conn.execute(
+                    """
+                    INSERT INTO scopes
+                        (scope_id, scope_type, conversation_id, display_name, context_version, persona, enabled, member_count, updated_at)
+                    VALUES (?, 'group', ?, ?, 1, ?, 0, ?, ?)
+                    ON CONFLICT(scope_id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        member_count = excluded.member_count,
+                        updated_at = excluded.updated_at
+                    """,
+                    (sid, cid, name, self.config.default_persona, mc, now),
+                )
+            reclaimed = 0
+            if startup:
+                cur = conn.execute(
+                    """
+                    UPDATE outbound_commands
+                    SET status = 'pending', lease_until = 0, updated_at = ?
+                    WHERE status = 'inflight' AND updated_at < ?
+                    """,
+                    (now, now - 2.0),
+                )
+                reclaimed = cur.rowcount
+
+        if startup and reclaimed > 0:
+            with self._outbound_cond:
+                self._outbound_cond.notify_all()
+
+        return {
+            "ok": True,
+            "enabledGroups": self.enabled_group_ids(),
+            "reclaimed": reclaimed,
+        }
+
+    def _strip_mention(self, text: str) -> str:
+        s = text.strip()
+        if self._self_nick:
+            s = re.sub(rf"@{re.escape(self._self_nick)}[\u2005\s]*", "", s).strip()
+        return s
+
+    def _group_settings(self, scope_id: str) -> dict[str, Any]:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM group_settings WHERE scope_id = ?", (scope_id,)).fetchone()
+        return dict(row) if row is not None else {}
+
+    def run_daily_digest(self, scope_id: str, conversation_id: str, biz_date: str) -> None:
+        """System-triggered daily digest (explicitly non-admin `system` Actor)."""
+        scope, _, enabled = self.get_or_create_scope(conversation_id=conversation_id, is_group=True)
+        if not enabled:
+            return
+        sys_actor = Actor(kind="system", user_id="system", display_name="系统日报", is_admin=False)
+        memory = ScopedMemory(self.db, scope)
+        items: list[OutboundItem] = []
+
+        for tool_name in ("group_summary", "group_wordcloud"):
+            spec = self.registry.get(tool_name)
+            if spec is None:
+                continue
+            ok, _ = self.registry.check_authorized(
+                spec, scope=scope, actor=sys_actor, source="command", db=self.db
+            )
+            if not ok:
+                continue
+            ctx = ToolContext(
+                scope=scope,
+                actor=sys_actor,
+                memory=memory,
+                db=self.db,
+                registry=self.registry,
+                source="command",
+                config=self.config,
+                provider=self.provider,
+                event_id=f"digest:{conversation_id}:{biz_date}:{tool_name}",
+                raw_args="今日",
+            )
+            res = spec.handler(ctx, {})
+            if res.ok:
+                if res.display_text:
+                    items.append(OutboundItem(kind="text", text=res.display_text))
+                items.extend(res.outbound_media)
+
+        if items:
+            with self.db.transaction() as conn:
+                self._enqueue_outbound_in_tx(conn, conversation_id=conversation_id, items=items)
+            self._notify_outbound()
+
+    def _load_member_capabilities(self, scope_id: str, user_id: str) -> frozenset[str]:
+        if not scope_id.startswith("group:") or not user_id:
+            return frozenset()
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT capability FROM member_grants WHERE scope_id = ? AND user_id = ?",
+                (scope_id, user_id),
+            ).fetchall()
+        return frozenset(str(r["capability"]) for r in rows)
+
+    def _check_group_rate_limit(self, scope_id: str, actor: Actor) -> tuple[bool, str]:
+        if actor.is_admin or actor.has_capability("no_cooldown"):
+            return True, ""
+        gs = self._group_settings(scope_id)
+        cooldown_s = (
+            float(gs["cooldown_s"])
+            if gs.get("cooldown_s") is not None and float(gs["cooldown_s"]) >= 0
+            else self.config.group_cooldown_s
+        )
+        hourly_cap = (
+            int(gs["hourly_cap"])
+            if gs.get("hourly_cap") is not None and int(gs["hourly_cap"]) >= 0
+            else self.config.group_hourly_cap
+        )
+        if cooldown_s <= 0 and hourly_cap <= 0:
+            return True, ""
+        now = time.time()
+        with self._rate_lock:
+            last = self._group_last_reply.get(scope_id, 0.0)
+            if cooldown_s > 0 and now - last < cooldown_s:
+                return False, "cooldown"
+            bucket = self._group_hour_buckets.setdefault(scope_id, deque())
+            while bucket and now - bucket[0] > 3600.0:
+                bucket.popleft()
+            if hourly_cap > 0 and len(bucket) >= hourly_cap:
+                return False, "hourly_cap"
+            self._group_last_reply[scope_id] = now
+            bucket.append(now)
+        return True, ""
+
+    def _pick_repeater_reply(self, persona: str, raw_text: str) -> str:
+        """50% echo +1 / 50% playful persona repeat-breaker (zero hardcoded persona names)."""
+        if self._rng.random() < 0.5:
+            return raw_text
+        breakers = load_persona_repeat_breakers(self.config.personas_dir, persona) or DEFAULT_REPEAT_BREAKERS
+        return self._rng.choice(breakers)
+
+    def _track_group_repeater(
+        self,
+        *,
+        scope_id: str,
+        sender_id: str,
+        clean_text: str,
+        persona: str,
+        chime_enabled: bool,
+        has_media: bool,
+    ) -> str | None:
+        """Track consecutive identical group messages across distinct speakers.
+
+        Returns a reply string when 2+ distinct speakers consecutively send the same short text
+        and `chime_enabled` is on. No time cooldown; each repeat wave fires at most once until
+        a different message breaks the wave.
+        """
+        eligible = (
+            not has_media
+            and 1 <= len(clean_text) <= 80
+            and not clean_text.startswith("/")
+            and not _BLIND_MEDIA_PLACEHOLDER_RE.match(clean_text)
+            and not extract_urls(clean_text)
+        )
+        now = time.time()
+        with self._rate_lock:
+            if not eligible:
+                self._repeater_state.pop(scope_id, None)
+                return None
+            norm_key = _normalize_repeat_key(clean_text)
+            if not norm_key:
+                self._repeater_state.pop(scope_id, None)
+                return None
+            state = self._repeater_state.get(scope_id)
+            if state is not None and state.norm_key == norm_key and (now - state.last_at) <= REPEATER_WAVE_GAP_S:
+                state.senders.add(sender_id)
+                state.last_at = now
+                if chime_enabled and not state.triggered and len(state.senders) >= 2:
+                    state.triggered = True
+                    return self._pick_repeater_reply(persona, clean_text)
+                return None
+            self._repeater_state[scope_id] = _RepeaterState(
+                norm_key=norm_key,
+                raw_text=clean_text,
+                senders={sender_id},
+                last_at=now,
+                triggered=False,
+            )
+            return None
+
+    def _is_duplicate_outbound(self, scope_id: str, text: str) -> bool:
+        """Return True if an exact or near-identical reply was just sent to this group."""
+        window_s = float(self.config.output_dedup_window_s)
+        if window_s <= 0:
+            return False
+        norm = _normalize_dedup_text(text)
+        if len(norm) < 2:
+            return False
+        now = time.time()
+        with self._rate_lock:
+            ring = self._recent_outbound.get(scope_id)
+            if not ring:
+                return False
+            while ring and (now - ring[0][0]) > window_s:
+                ring.popleft()
+            for _, prev in ring:
+                if norm == prev:
+                    return True
+                if len(norm) >= 12 and len(prev) >= 12 and _char_bigram_jaccard(norm, prev) >= 0.80:
+                    return True
+        return False
+
+    def _record_outbound_text(self, scope_id: str, text: str) -> None:
+        window_s = float(self.config.output_dedup_window_s)
+        if window_s <= 0:
+            return
+        norm = _normalize_dedup_text(text)
+        if len(norm) < 2:
+            return
+        now = time.time()
+        with self._rate_lock:
+            ring = self._recent_outbound.setdefault(scope_id, deque(maxlen=10))
+            while ring and (now - ring[0][0]) > window_s:
+                ring.popleft()
+            ring.append((now, norm))
+
+    def _claim_or_dedup_group_prompt(self, scope_id: str, sender_id: str, text: str) -> bool:
+        """Return True if a different speaker already triggered the same prompt recently in this group.
+
+        Otherwise claim it in the short window so subsequent copies within `group_prompt_dedup_window_s`
+        are suppressed with zero extra LLM calls.
+        """
+        window_s = float(self.config.group_prompt_dedup_window_s)
+        if window_s <= 0:
+            return False
+        norm = _normalize_dedup_text(text)
+        if len(norm) < 2:
+            return False
+        now = time.time()
+        with self._rate_lock:
+            ring = self._recent_group_prompts.setdefault(scope_id, deque(maxlen=16))
+            while ring and (now - ring[0][0]) > window_s:
+                ring.popleft()
+            for _, prev_sender, prev_norm in ring:
+                if prev_sender != sender_id and _is_same_group_prompt(norm, prev_norm):
+                    return True
+            ring.append((now, sender_id, norm))
+        return False
+
+    def _release_group_prompt(self, scope_id: str, sender_id: str, text: str) -> None:
+        """Release a claimed group prompt if the leader chose [[SKIP]] without replying."""
+        norm = _normalize_dedup_text(text)
+        if len(norm) < 2:
+            return
+        with self._rate_lock:
+            ring = self._recent_group_prompts.get(scope_id)
+            if not ring:
+                return
+            kept = deque(
+                (ts, sid, pnorm)
+                for ts, sid, pnorm in ring
+                if not (sid == sender_id and pnorm == norm)
+            )
+            self._recent_group_prompts[scope_id] = kept
+
+    def _enqueue_outbound_in_tx(
+        self,
+        conn: Any,
+        *,
+        conversation_id: str,
+        items: Sequence[OutboundItem],
+    ) -> list[str]:
+        now = time.time()
+        ids: list[str] = []
+        for item in items:
+            cid = f"wechat-{uuid.uuid4().hex[:20]}"
+            conn.execute(
+                """
+                INSERT INTO outbound_commands
+                    (command_id, conversation_id, kind, text, media_url, media_file, status, attempts, lease_until, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)
+                """,
+                (
+                    cid,
+                    conversation_id,
+                    item.kind,
+                    item.text,
+                    item.media_url,
+                    item.media_file,
+                    now,
+                    now,
+                ),
+            )
+            ids.append(cid)
+        return ids
+
+    def handle_event(self, event: InboundEvent) -> ProcessOutcome:
+        """Process one inbound event synchronously (safe to run inside worker or directly in CLI/tests)."""
+        scope, persona, enabled = self.get_or_create_scope(
+            conversation_id=event.conversation_id,
+            is_group=event.is_group,
+            display_name=event.group_name if event.is_group else event.sender_name,
+        )
+        is_admin = bool(
+            self.config.admin_user_id and event.sender_id == self.config.admin_user_id
+        )
+        caps = self._load_member_capabilities(scope.scope_id, event.sender_id)
+        actor = Actor(
+            kind="user",
+            user_id=event.sender_id,
+            display_name=event.sender_name or event.sender_id,
+            is_admin=is_admin,
+            capabilities=caps,
+        )
+        memory = ScopedMemory(self.db, scope)
+        memory.record_member(actor.user_id, actor.display_name)
+
+        now = event.timestamp or time.time()
+        task_id = f"task-{uuid.uuid4().hex[:16]}"
+
+        # Step 1: Atomic idempotency check + inbox task persistence + group ambient log
+        with self.db.transaction() as conn:
+            dup = conn.execute(
+                "SELECT 1 FROM inbound_events WHERE event_id = ?", (event.event_id,)
+            ).fetchone()
+            if dup is not None:
+                return ProcessOutcome(accepted=False, duplicate=True, reason="duplicate_event")
+
+            conn.execute(
+                "INSERT INTO inbound_events (event_id, scope_id, received_at) VALUES (?, ?, ?)",
+                (event.event_id, scope.scope_id, now),
+            )
+
+            # Group whitelist gate BEFORE recording ambient content (disabled groups retain zero chat text)
+            if scope.scope_type == "group" and not enabled:
+                return ProcessOutcome(accepted=False, ambient_only=True, reason="group_not_enabled")
+
+            if scope.scope_type == "group":
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO group_messages
+                        (scope_id, event_id, sender_id, sender_name, content, is_bot, created_at)
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (scope.scope_id, event.event_id, actor.user_id, actor.display_name, event.text, now),
+                )
+
+            clean_text = self._strip_mention(event.text) if scope.scope_type == "group" else event.text.strip()
+            matched = self.registry.match_command(clean_text)
+
+            # Empty @ mention with no text and no media: record ambient only, don't waste an LLM turn
+            if (
+                scope.scope_type == "group"
+                and event.mentioned
+                and matched is None
+                and not clean_text
+                and not event.media
+            ):
+                with self._rate_lock:
+                    self._repeater_state.pop(scope.scope_id, None)
+                return ProcessOutcome(accepted=True, ambient_only=True, reason="empty_mention_ignored")
+
+            # Stale offline backlog guard: keep ambient record, but don't reply to old offline chatter
+            is_stale_event = bool(
+                self.config.stale_event_s > 0
+                and matched is None
+                and event.timestamp > 0
+                and (time.time() - float(event.timestamp)) > self.config.stale_event_s
+            )
+
+            # In groups, un-mentioned non-command messages use a 2-stage dynamic funnel:
+            # Stage 0: optional Scenario-2 cross-speaker repeater (`chime_enabled`) or auto-URL summary
+            # Stage 1 (0-cost prefilter): free_reply mode OR 90s active dialog OR dynamic alias/selfNick hit
+            # Stage 2 (LLM semantic gate): enters AgentLoop with `allow_skip=True` so the model itself
+            # emits `[[SKIP]]` on 3rd-person mentions / historical idioms / filler words.
+            auto_url: str | None = None
+            repeater_reply: str | None = None
+            allow_semantic_skip = False
+            if scope.scope_type == "group" and (event.mentioned or matched is not None):
+                with self._rate_lock:
+                    self._repeater_state.pop(scope.scope_id, None)
+            elif scope.scope_type == "group" and not event.mentioned and matched is None:
+                gs = self._group_settings(scope.scope_id)
+
+                if not is_stale_event:
+                    repeater_reply = self._track_group_repeater(
+                        scope_id=scope.scope_id,
+                        sender_id=actor.user_id,
+                        clean_text=clean_text,
+                        persona=persona,
+                        chime_enabled=bool(gs.get("chime_enabled")),
+                        has_media=bool(event.media),
+                    )
+
+                if repeater_reply is None:
+                    # Never hallucinate reactions to blind media placeholders when no actual image was uploaded
+                    if not event.media and _BLIND_MEDIA_PLACEHOLDER_RE.match(clean_text):
+                        return ProcessOutcome(
+                            accepted=True,
+                            ambient_only=True,
+                            reason="media_placeholder_without_image",
+                        )
+
+                    if gs.get("auto_url_summary"):
+                        urls = extract_urls(event.text)
+                        if urls:
+                            auto_url = urls[0]
+
+                    if auto_url is None:
+                        persona_aliases, _ = load_persona_meta(self.config.personas_dir, persona)
+                        cand_terms = build_dynamic_candidate_terms(
+                            self_nick=self._self_nick,
+                            persona_aliases=persona_aliases,
+                        )
+                        alias_hit = matches_candidate_terms(clean_text, cand_terms)
+
+                        dialog_key = (scope.scope_id, actor.user_id)
+                        with self._rate_lock:
+                            in_dialog = time.time() <= self._active_dialog_until.get(dialog_key, 0.0)
+                            if in_dialog and _DISMISS_DIALOG_RE.match(clean_text):
+                                self._active_dialog_until.pop(dialog_key, None)
+                                in_dialog = False
+
+                        # Fast 0-token filter for short filler words ("666", "哈哈", "确实") when not @-mentioned
+                        if not event.media and not alias_hit and _SHORT_FILLER_RE.match(clean_text):
+                            return ProcessOutcome(
+                                accepted=True,
+                                ambient_only=True,
+                                reason="short_filler_skipped",
+                            )
+
+                        should_probe_llm = bool(gs.get("free_reply")) or in_dialog or alias_hit
+                        if should_probe_llm:
+                            allow_semantic_skip = True
+                        else:
+                            return ProcessOutcome(accepted=True, ambient_only=True, reason="group_ambient_recorded")
+
+            if is_stale_event:
+                return ProcessOutcome(accepted=True, ambient_only=True, reason="stale_backlog_skipped")
+
+            conn.execute(
+                """
+                INSERT INTO inbox_tasks (task_id, event_id, scope_id, payload_json, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    task_id,
+                    event.event_id,
+                    scope.scope_id,
+                    json.dumps({"text": clean_text, "sender_id": actor.user_id}, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+
+        # Step 1.5: Burst coalescing (same-sender multi-bubble + cross-speaker same-prompt coalescing/dedup)
+        coalesced_media = list(event.media)
+        coalesced_mentioned = bool(event.mentioned)
+        coalesced_co_senders: list[str] = [actor.display_name]
+        claimed_group_prompt = False
+        prompt_dedup_eligible = bool(
+            scope.scope_type == "group"
+            and matched is None
+            and auto_url is None
+            and repeater_reply is None
+            and not event.media
+            and clean_text
+            and self.config.group_prompt_dedup_window_s > 0
+        )
+        if (
+            self.config.burst_quiet_s > 0
+            and matched is None
+            and auto_url is None
+            and repeater_reply is None
+        ):
+            bkey = (scope.scope_id, actor.user_id)
+            norm_prompt = _normalize_dedup_text(clean_text) if prompt_dedup_eligible else ""
+            t_mono = time.monotonic()
+            group_coalesced = False
+            group_prompt_dup = False
+            with self._burst_cond:
+                existing = self._burst_buffers.get(bkey)
+                if existing is not None:
+                    # Same-sender follower: append into leader's buffer and exit
+                    if clean_text:
+                        existing.texts.append(clean_text)
+                    if event.media:
+                        existing.media.extend(event.media)
+                    existing.mentioned = existing.mentioned or bool(event.mentioned)
+                    existing.allow_semantic_skip = existing.allow_semantic_skip and allow_semantic_skip
+                    existing.last_at = t_mono
+                    existing.coalesced_task_ids.append(task_id)
+                    self._burst_cond.notify_all()
+                    is_leader = False
+                else:
+                    # Cross-speaker same-prompt coalescing while another member's burst is still waiting
+                    peer_buf: _BurstBuffer | None = None
+                    if prompt_dedup_eligible and len(norm_prompt) >= 2:
+                        for (s_id, u_id), cand in self._burst_buffers.items():
+                            if (
+                                s_id == scope.scope_id
+                                and u_id != actor.user_id
+                                and cand.primary_norm
+                                and _is_same_group_prompt(norm_prompt, cand.primary_norm)
+                            ):
+                                peer_buf = cand
+                                break
+                    if peer_buf is not None:
+                        if actor.display_name not in peer_buf.co_senders:
+                            peer_buf.co_senders.append(actor.display_name)
+                        peer_buf.mentioned = peer_buf.mentioned or bool(event.mentioned)
+                        peer_buf.allow_semantic_skip = peer_buf.allow_semantic_skip and allow_semantic_skip
+                        peer_buf.last_at = t_mono
+                        peer_buf.coalesced_task_ids.append(task_id)
+                        self._burst_cond.notify_all()
+                        is_leader = False
+                        group_coalesced = True
+                    elif prompt_dedup_eligible and self._claim_or_dedup_group_prompt(
+                        scope.scope_id, actor.user_id, clean_text
+                    ):
+                        is_leader = False
+                        group_prompt_dup = True
+                    else:
+                        if prompt_dedup_eligible:
+                            claimed_group_prompt = True
+                        buf = _BurstBuffer(
+                            texts=[clean_text] if clean_text else [],
+                            media=list(event.media),
+                            mentioned=bool(event.mentioned),
+                            allow_semantic_skip=allow_semantic_skip,
+                            first_at=t_mono,
+                            last_at=t_mono,
+                            co_senders=[actor.display_name],
+                            primary_norm=norm_prompt,
+                        )
+                        self._burst_buffers[bkey] = buf
+                        is_leader = True
+
+            if not is_leader:
+                done_reason = (
+                    "group_same_prompt_deduped"
+                    if group_prompt_dup
+                    else ("coalesced_into_group_burst" if group_coalesced else "coalesced_into_burst")
+                )
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
+                        (done_reason, time.time(), task_id),
+                    )
+                return ProcessOutcome(accepted=True, ambient_only=True, reason=done_reason)
+
+            # Leader: wait for quiet window (up to burst_max_wait_s), then drain merged batch atomically
+            quiet_s = max(0.05, float(self.config.burst_quiet_s))
+            max_wait_s = max(quiet_s, float(self.config.burst_max_wait_s))
+            with self._burst_cond:
+                while True:
+                    cur = time.monotonic()
+                    quiet_rem = (buf.last_at + quiet_s) - cur
+                    cap_rem = (buf.first_at + max_wait_s) - cur
+                    wait_for = min(quiet_rem, cap_rem)
+                    if wait_for <= 0.0:
+                        break
+                    self._burst_cond.wait(timeout=wait_for)
+                drained = self._burst_buffers.pop(bkey, buf)
+
+            merged_text = _merge_burst_texts(drained.texts)
+            if merged_text:
+                clean_text = merged_text
+            coalesced_media = list(drained.media)
+            coalesced_mentioned = drained.mentioned
+            allow_semantic_skip = drained.allow_semantic_skip
+            if drained.co_senders:
+                coalesced_co_senders = list(drained.co_senders)
+        elif prompt_dedup_eligible:
+            if self._claim_or_dedup_group_prompt(scope.scope_id, actor.user_id, clean_text):
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'done', error = 'group_same_prompt_deduped', updated_at = ? WHERE task_id = ?",
+                        (time.time(), task_id),
+                    )
+                return ProcessOutcome(accepted=True, ambient_only=True, reason="group_same_prompt_deduped")
+            claimed_group_prompt = True
+
+        # Step 2: Execute under per-scope lock so turns in the same scope remain strictly ordered
+        with self._scope_lock(scope.scope_id):
+            # Re-read fresh scope state, enabled flag, AND member capabilities inside lock
+            # so any concurrent disable_group or revoke_permission takes effect immediately.
+            scope, persona, enabled_now = self.get_or_create_scope(
+                conversation_id=event.conversation_id,
+                is_group=event.is_group,
+                display_name=scope.display_name,
+            )
+            if scope.scope_type == "group" and not enabled_now:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'dropped', error = 'group_disabled_while_queued', updated_at = ? WHERE task_id = ?",
+                        (time.time(), task_id),
+                    )
+                return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
+
+            fresh_caps = self._load_member_capabilities(scope.scope_id, event.sender_id)
+            speaker_label = (
+                "、".join(coalesced_co_senders)
+                if len(coalesced_co_senders) > 1
+                else (event.sender_name or event.sender_id)
+            )
+            actor = Actor(
+                kind="user",
+                user_id=event.sender_id,
+                display_name=speaker_label,
+                is_admin=is_admin,
+                capabilities=fresh_caps,
+            )
+            memory = ScopedMemory(self.db, scope)
+            history = ScopedHistory(self.db, scope)
+
+            # Preserve burst-merged text when Step 1.5 coalesced multiple messages
+            if not (self.config.burst_quiet_s > 0 and matched is None and auto_url is None and repeater_reply is None):
+                clean_text = self._strip_mention(event.text) if scope.scope_type == "group" else event.text.strip()
+            matched = self.registry.match_command(clean_text)
+
+            # Scenario 2: Group cross-speaker repeater chime (0 LLM cost, wave-deduped)
+            if repeater_reply is not None:
+                with self.db.transaction() as conn:
+                    out_ids = self._enqueue_outbound_in_tx(
+                        conn,
+                        conversation_id=scope.conversation_id,
+                        items=(OutboundItem(kind="text", text=repeater_reply),),
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO group_messages
+                            (scope_id, event_id, sender_id, sender_name, content, is_bot, created_at)
+                        VALUES (?, ?, 'bot', ?, ?, 1, ?)
+                        """,
+                        (
+                            scope.scope_id,
+                            f"bot:{event.event_id}",
+                            self._self_nick or persona,
+                            repeater_reply,
+                            time.time(),
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                        (time.time(), task_id),
+                    )
+                self._notify_outbound()
+                return ProcessOutcome(
+                    accepted=True,
+                    reply_text=repeater_reply,
+                    outbound_ids=tuple(out_ids),
+                    reason="group_repeater",
+                )
+
+            # Rate-limit check BEFORE expensive command or LLM execution
+            need_rate_check = scope.scope_type == "group" and (
+                matched is None or matched[0].expensive or matched[0].lifecycle == "agent_turn"
+            )
+            if need_rate_check:
+                allowed_rl, rl_reason = self._check_group_rate_limit(scope.scope_id, actor)
+                if not allowed_rl:
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
+                            (rl_reason, time.time(), task_id),
+                        )
+                    return ProcessOutcome(accepted=True, rate_limited=True, reason=rl_reason)
+
+            # Auto-URL parser on group links / share cards when enabled:
+            # Mode A (Xiaohongshu/Bilibili): original text + stitched HD images + cache for on-demand Mode B summary
+            # General URLs / GitHub: concise summary
+            if auto_url is not None:
+                try:
+                    summary_text, media_items, share_rec = build_auto_url_reply(
+                        provider=self.provider,
+                        url=auto_url,
+                        media_dir=self.config.media_dir,
+                        fallback_text=clean_text,
+                    )
+                    if share_rec is not None:
+                        save_last_share(self.db, scope.scope_id, share_rec)
+                    items_to_send = (
+                        ((OutboundItem(kind="text", text=summary_text),) if summary_text else ())
+                        + media_items
+                    )
+                    with self.db.transaction() as conn:
+                        out_ids = self._enqueue_outbound_in_tx(
+                            conn,
+                            conversation_id=scope.conversation_id,
+                            items=items_to_send,
+                        )
+                        if scope.scope_type == "group" and summary_text:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO group_messages
+                                    (scope_id, event_id, sender_id, sender_name, content, is_bot, created_at)
+                                VALUES (?, ?, 'bot', ?, ?, 1, ?)
+                                """,
+                                (
+                                    scope.scope_id,
+                                    f"bot:{event.event_id}",
+                                    self._self_nick or persona,
+                                    summary_text,
+                                    time.time(),
+                                ),
+                            )
+                        conn.execute(
+                            "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                            (time.time(), task_id),
+                        )
+                    self._notify_outbound()
+                    return ProcessOutcome(
+                        accepted=True,
+                        reply_text=summary_text,
+                        outbound_ids=tuple(out_ids),
+                        reason="auto_url_summary",
+                    )
+                except Exception as exc:
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
+                            (str(exc)[:200], time.time(), task_id),
+                        )
+                    return ProcessOutcome(accepted=True, ambient_only=True, reason="auto_url_skipped")
+
+            # In-chat sticker upload capture in DM when admin armed `/存表情 <tag>`
+            if scope.scope_type == "dm" and actor.is_admin and event.media:
+                for att in event.media:
+                    if att.local_path and Path(att.local_path).is_file():
+                        saved = consume_pending_sticker_upload(
+                            db=self.db,
+                            stickers_root=self.config.stickers_dir,
+                            scope_id=scope.scope_id,
+                            user_id=actor.user_id,
+                            persona=persona,
+                            src_image_path=Path(att.local_path),
+                        )
+                        if saved is not None:
+                            tag, dst = saved
+                            reply_text = f"✅ 已存入人设「{persona}」表情包库：标签「{tag}」（{dst.name}）"
+                            with self.db.transaction() as conn:
+                                out_ids = self._enqueue_outbound_in_tx(
+                                    conn,
+                                    conversation_id=scope.conversation_id,
+                                    items=(OutboundItem(kind="text", text=reply_text),),
+                                )
+                                conn.execute(
+                                    "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                                    (time.time(), task_id),
+                                )
+                            self._notify_outbound()
+                            return ProcessOutcome(
+                                accepted=True,
+                                reply_text=reply_text,
+                                outbound_ids=tuple(out_ids),
+                                reason="sticker_saved",
+                            )
+
+            # Path A: Deterministic side_channel slash command (zero LLM call)
+            if matched is not None and matched[0].lifecycle == "side_channel":
+                spec, raw_args = matched
+                cmd_exec_ok = False
+                ok, reason = self.registry.check_authorized(
+                    spec, scope=scope, actor=actor, source="command", db=self.db
+                )
+                if not ok:
+                    outbound_items = (OutboundItem(kind="text", text=reason),)
+                    reply_text = reason
+                else:
+                    parsed_args = spec.arg_parser(raw_args) if spec.arg_parser else {}
+                    ctx = ToolContext(
+                        scope=scope,
+                        actor=actor,
+                        memory=memory,
+                        db=self.db,
+                        registry=self.registry,
+                        source="command",
+                        config=self.config,
+                        provider=self.provider,
+                        event_id=event.event_id,
+                        raw_args=raw_args,
+                    )
+                    res = spec.handler(ctx, parsed_args)
+                    cmd_exec_ok = bool(res.ok)
+                    reply_text = res.display_text or ("" if res.outbound_media else (res.error or "已处理。"))
+                    outbound_items = (
+                        (OutboundItem(kind="text", text=reply_text),) + res.outbound_media
+                        if reply_text
+                        else res.outbound_media
+                    )
+
+                with self.db.transaction() as conn:
+                    out_ids = self._enqueue_outbound_in_tx(
+                        conn, conversation_id=scope.conversation_id, items=outbound_items
+                    )
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                        (time.time(), task_id),
+                    )
+                if cmd_exec_ok and spec.name in ("forget", "delete_reminder"):
+                    self._maybe_record_undo_feedback(
+                        scope_id=scope.scope_id,
+                        actor_id=actor.user_id,
+                        event_id=event.event_id,
+                        undo_tool=spec.name,
+                    )
+                self._notify_outbound()
+                return ProcessOutcome(
+                    accepted=True,
+                    reply_text=reply_text,
+                    outbound_ids=tuple(out_ids),
+                    reason="command_handled",
+                )
+
+            # Path B: AgentLoop turn (all natural-language messages — including soup guesses/end & other tools)
+            clean_event = InboundEvent(
+                event_id=event.event_id,
+                conversation_id=event.conversation_id,
+                is_group=event.is_group,
+                sender_id=event.sender_id,
+                sender_name=event.sender_name,
+                text=clean_text,
+                mentioned=coalesced_mentioned,
+                group_name=event.group_name,
+                media=tuple(coalesced_media),
+                timestamp=event.timestamp,
+                mentioned_user_ids=event.mentioned_user_ids,
+            )
+            allowed_schemas = self.registry.llm_tool_schemas(scope=scope, actor=actor, db=self.db)
+            allowed_tool_names = {
+                str((t.get("function") or {}).get("name") or "") for t in allowed_schemas
+            }
+            active_lessons = self.lesson_store.select_active_for_turn(
+                scope_id=scope.scope_id,
+                allowed_tool_names=allowed_tool_names,
+            )
+            active_soup = get_active_soup(self.db, scope.scope_id)
+            active_soup_title = str(active_soup["title"]) if active_soup else ""
+            instructions, llm_messages, persisted_user_msg = self.context_builder.build(
+                scope=scope,
+                actor=actor,
+                event=clean_event,
+                persona_name=persona,
+                memory=memory,
+                history=history,
+                active_lessons=active_lessons,
+                active_soup_title=active_soup_title,
+                allow_skip=allow_semantic_skip,
+            )
+            active_lesson_refs = self.context_builder.last_rendered_lesson_refs
+            loop_res = self.agent_loop.run(
+                scope=scope,
+                actor=actor,
+                memory=memory,
+                instructions=instructions,
+                messages=llm_messages,
+                persisted_user_message=persisted_user_msg,
+                event_id=event.event_id,
+                trace_sink=self._trace_sink,
+            )
+
+            # Semantic gate chose to stay silent (`[[SKIP]]`) with zero tool executions
+            if (
+                allow_semantic_skip
+                and loop_res.tool_calls_executed == 0
+                and SEMANTIC_SKIP_TOKEN in loop_res.final_text
+            ):
+                if claimed_group_prompt:
+                    self._release_group_prompt(scope.scope_id, actor.user_id, clean_text)
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                        (time.time(), task_id),
+                    )
+                return ProcessOutcome(
+                    accepted=True,
+                    ambient_only=True,
+                    reason="semantic_skip",
+                    input_tokens=loop_res.input_tokens,
+                    output_tokens=loop_res.output_tokens,
+                )
+
+            # Output content deduplication for group plain-text LLM replies (never blocks tool/media replies)
+            if (
+                scope.scope_type == "group"
+                and loop_res.tool_calls_executed == 0
+                and not any(it.kind != "text" for it in loop_res.outbound_items)
+                and loop_res.final_text
+                and self._is_duplicate_outbound(scope.scope_id, loop_res.final_text)
+            ):
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'done', error = 'outbound_deduped', updated_at = ? WHERE task_id = ?",
+                        (time.time(), task_id),
+                    )
+                return ProcessOutcome(
+                    accepted=True,
+                    ambient_only=True,
+                    reason="outbound_deduped",
+                    input_tokens=loop_res.input_tokens,
+                    output_tokens=loop_res.output_tokens,
+                )
+
+            # Single atomic transaction: persist turn + enqueue outbound + mark inbox task done
+            with self.db.transaction() as conn:
+                history.append_turn_in_tx(
+                    conn,
+                    turn_id=f"turn-{event.event_id}",
+                    actor_id=actor.user_id,
+                    actor_name=actor.display_name,
+                    messages=loop_res.turn_messages,
+                    expected_context_version=scope.context_version,
+                )
+                out_ids = self._enqueue_outbound_in_tx(
+                    conn,
+                    conversation_id=scope.conversation_id,
+                    items=loop_res.outbound_items,
+                )
+                if scope.scope_type == "group" and loop_res.final_text:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO group_messages
+                            (scope_id, event_id, sender_id, sender_name, content, is_bot, created_at)
+                        VALUES (?, ?, 'bot', ?, ?, 1, ?)
+                        """,
+                        (
+                            scope.scope_id,
+                            f"bot:{event.event_id}",
+                            self._self_nick or persona,
+                            loop_res.final_text,
+                            time.time(),
+                        ),
+                    )
+                conn.execute(
+                    "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                    (time.time(), task_id),
+                )
+
+            sig = detect_feedback_signal(clean_text)
+            if sig:
+                self.lesson_store.record_feedback(
+                    scope_id=scope.scope_id,
+                    event_id=event.event_id,
+                    turn_id=f"turn-{event.event_id}",
+                    actor_id=actor.user_id,
+                    lesson_refs=active_lesson_refs,
+                    observed_ops=[
+                        {"tool": tr.tool_name, "authorized": tr.authorized, "ok": tr.ok}
+                        for tr in loop_res.tool_traces
+                    ],
+                    signal_kind=sig,
+                    signal_note="explicit_user_pushback",
+                    attribution="unattributed",
+                )
+
+            if scope.scope_type == "group":
+                if loop_res.final_text:
+                    self._record_outbound_text(scope.scope_id, loop_res.final_text)
+                with self._rate_lock:
+                    self._active_dialog_until[(scope.scope_id, actor.user_id)] = (
+                        time.time() + ACTIVE_DIALOG_WINDOW_S
+                    )
+
+            self._notify_outbound()
+            return ProcessOutcome(
+                accepted=True,
+                reply_text=loop_res.final_text,
+                outbound_ids=tuple(out_ids),
+                reason="agent_replied",
+                tool_traces=loop_res.tool_traces,
+                active_lesson_refs=active_lesson_refs,
+                input_tokens=loop_res.input_tokens,
+                output_tokens=loop_res.output_tokens,
+            )
+
+    def _maybe_record_undo_feedback(
+        self,
+        *,
+        scope_id: str,
+        actor_id: str,
+        event_id: str,
+        undo_tool: str,
+    ) -> None:
+        """Record metadata-only feedback when a user deletes a memory/reminder soon after creation."""
+        window_s = 600.0
+        cutoff = time.time() - window_s
+        with self.db.read() as conn:
+            recent_turn = conn.execute(
+                """
+                SELECT turn_id FROM turns
+                WHERE scope_id = ? AND actor_id = ? AND created_at >= ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (scope_id, actor_id, cutoff),
+            ).fetchone()
+        if recent_turn is None:
+            return
+        self.lesson_store.record_feedback(
+            scope_id=scope_id,
+            event_id=event_id,
+            turn_id=str(recent_turn["turn_id"]),
+            actor_id=actor_id,
+            observed_ops=[{"tool": undo_tool, "ok": True}],
+            signal_kind=f"quick_{undo_tool}",
+            signal_note=f"undo within {int(window_s)}s",
+        )
+
+    def _notify_outbound(self) -> None:
+        with self._outbound_cond:
+            self._outbound_cond.notify_all()
+
+    def poll_next_outbound(self, wait_seconds: float = 20.0) -> dict[str, Any] | None:
+        """Long-poll and lease one pending outbound command (100% compatible with Win10 adapter.py)."""
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        while True:
+            cmd = self._lease_one_outbound()
+            if cmd is not None:
+                return cmd
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            with self._outbound_cond:
+                self._outbound_cond.wait(timeout=min(remaining, 1.0))
+
+    def _lease_one_outbound(self) -> dict[str, Any] | None:
+        now = time.time()
+        with self.db.transaction() as conn:
+            # Reclaim expired leases
+            conn.execute(
+                """
+                UPDATE outbound_commands
+                SET status = 'pending', lease_until = 0, updated_at = ?
+                WHERE status = 'inflight' AND lease_until > 0 AND lease_until < ?
+                """,
+                (now, now),
+            )
+            row = conn.execute(
+                """
+                SELECT * FROM outbound_commands
+                WHERE status = 'pending'
+                ORDER BY created_at ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE outbound_commands
+                SET status = 'inflight', attempts = attempts + 1, lease_until = ?, updated_at = ?
+                WHERE command_id = ?
+                """,
+                (now + self.config.command_lease_s, now, row["command_id"]),
+            )
+            return {
+                "id": str(row["command_id"]),
+                "conversationId": str(row["conversation_id"]),
+                "kind": str(row["kind"]),
+                "text": str(row["text"]),
+                "mediaUrl": str(row["media_url"]),
+                "mediaFile": str(row["media_file"]),
+            }
+
+    def ack_outbound(self, command_id: str, *, ok: bool, error: str = "") -> bool:
+        now = time.time()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT attempts FROM outbound_commands WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if ok:
+                conn.execute(
+                    """
+                    UPDATE outbound_commands
+                    SET status = 'sent', lease_until = 0, last_error = '', updated_at = ?
+                    WHERE command_id = ?
+                    """,
+                    (now, command_id),
+                )
+            else:
+                attempts = int(row["attempts"])
+                new_status = "failed" if attempts >= 3 else "pending"
+                conn.execute(
+                    """
+                    UPDATE outbound_commands
+                    SET status = ?, lease_until = 0, last_error = ?, updated_at = ?
+                    WHERE command_id = ?
+                    """,
+                    (new_status, error[:500], now, command_id),
+                )
+        if not ok:
+            self._notify_outbound()
+        return True

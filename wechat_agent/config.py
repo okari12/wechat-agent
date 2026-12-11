@@ -1,0 +1,110 @@
+"""Configuration loading for wechat-agent."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def _load_dotenv(env_path: Path) -> None:
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    provider: str = "codex"  # "codex" | "openai_compat"
+    codex_auth_path: Path = Path.home() / ".codex" / "auth.json"
+    codex_model: str = "gpt-5.3-codex"
+    codex_reasoning_effort: str = "low"
+    codex_url: str = "https://chatgpt.com/backend-api/codex/responses"
+
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+
+    host: str = "127.0.0.1"
+    port: int = 8787
+    agent_token: str = ""
+    admin_user_id: str = ""
+
+    data_dir: Path = Path("./data")
+    personas_dir: Path = Path("./personas")
+    default_persona: str = "assistant"
+
+    max_model_turns: int = 4
+    max_tool_calls: int = 6
+    turn_timeout_s: float = 45.0
+    history_max_turns: int = 12
+    history_max_chars: int = 12000
+
+    group_cooldown_s: float = 6.0
+    group_hourly_cap: int = 40
+    command_lease_s: float = 25.0
+    burst_quiet_s: float = 0.0
+    burst_max_wait_s: float = 4.0
+    stale_event_s: float = 0.0
+    output_dedup_window_s: float = 45.0
+    group_prompt_dedup_window_s: float = 15.0
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "agent.db"
+
+    @property
+    def stickers_dir(self) -> Path:
+        return self.data_dir / "stickers"
+
+    @property
+    def media_dir(self) -> Path:
+        return self.data_dir / "media"
+
+    @classmethod
+    def from_env(cls, env_file: Path | None = None) -> "AgentConfig":
+        if env_file is not None:
+            _load_dotenv(env_file)
+        else:
+            _load_dotenv(Path.cwd() / ".env")
+
+        return cls(
+            provider=os.getenv("AGENT_PROVIDER", "codex").strip().lower(),
+            codex_auth_path=Path(os.getenv("CODEX_AUTH_PATH", "~/.codex/auth.json")).expanduser(),
+            codex_model=os.getenv("CODEX_MODEL", "gpt-5.3-codex").strip(),
+            codex_reasoning_effort=os.getenv("CODEX_REASONING_EFFORT", "low").strip(),
+            codex_url=os.getenv(
+                "CODEX_URL", "https://chatgpt.com/backend-api/codex/responses"
+            ).strip(),
+            openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/"),
+            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip(),
+            host=os.getenv("AGENT_HOST", "127.0.0.1").strip(),
+            port=int(os.getenv("AGENT_PORT", "8787")),
+            agent_token=os.getenv("WECHAT_AGENT_TOKEN", "").strip(),
+            admin_user_id=os.getenv("WECHAT_ADMIN_ID", "").strip(),
+            data_dir=Path(os.getenv("AGENT_DATA_DIR", "./data")).expanduser(),
+            personas_dir=Path(os.getenv("AGENT_PERSONAS_DIR", "./personas")).expanduser(),
+            default_persona=os.getenv("AGENT_DEFAULT_PERSONA", "assistant").strip(),
+            max_model_turns=int(os.getenv("AGENT_MAX_MODEL_TURNS", "4")),
+            max_tool_calls=int(os.getenv("AGENT_MAX_TOOL_CALLS", "6")),
+            turn_timeout_s=float(os.getenv("AGENT_TURN_TIMEOUT_S", "45")),
+            history_max_turns=int(os.getenv("AGENT_HISTORY_MAX_TURNS", "12")),
+            history_max_chars=int(os.getenv("AGENT_HISTORY_MAX_CHARS", "12000")),
+            group_cooldown_s=float(os.getenv("AGENT_GROUP_COOLDOWN_S", "6")),
+            group_hourly_cap=int(os.getenv("AGENT_GROUP_HOURLY_CAP", "40")),
+            command_lease_s=float(os.getenv("AGENT_COMMAND_LEASE_S", "25")),
+            burst_quiet_s=float(os.getenv("AGENT_BURST_QUIET_S", "0")),
+            burst_max_wait_s=float(os.getenv("AGENT_BURST_MAX_WAIT_S", "4")),
+            stale_event_s=float(os.getenv("AGENT_STALE_EVENT_S", "0")),
+            output_dedup_window_s=float(os.getenv("AGENT_OUTPUT_DEDUP_WINDOW_S", "45")),
+            group_prompt_dedup_window_s=float(os.getenv("AGENT_GROUP_PROMPT_DEDUP_WINDOW_S", "15")),
+        )

@@ -1,0 +1,266 @@
+"""Thin HTTP Gateway compatible with existing Win10 `adapter.py` protocol.
+
+Endpoints:
+- GET  /health
+- POST /wechat/agent/heartbeat
+- POST /wechat/agent/events
+- GET  /wechat/agent/next?wait=20
+- POST /wechat/agent/result
+- GET  /wechat/agent/media/<filename>
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+import threading
+import time
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from wechat_agent.config import AgentConfig
+from wechat_agent.core.session import SessionRuntime
+from wechat_agent.core.tools import ToolRegistry
+from wechat_agent.providers.codex_responses import CodexResponsesProvider
+from wechat_agent.providers.openai_compat import OpenAICompatProvider
+from wechat_agent.storage.db import Database
+from wechat_agent.tools.all import register_all_tools
+from wechat_agent.types import InboundEvent, MediaAttachment
+
+
+def build_runtime(config: AgentConfig) -> SessionRuntime:
+    config.data_dir.mkdir(parents=True, exist_ok=True)
+    config.media_dir.mkdir(parents=True, exist_ok=True)
+    config.stickers_dir.mkdir(parents=True, exist_ok=True)
+    db = Database(config.db_path)
+
+    if config.provider == "openai_compat":
+        provider: Any = OpenAICompatProvider(
+            base_url=config.openai_base_url,
+            api_key=config.openai_api_key,
+            model=config.openai_model,
+        )
+    else:
+        provider = CodexResponsesProvider(
+            auth_path=config.codex_auth_path,
+            model=config.codex_model,
+            reasoning_effort=config.codex_reasoning_effort,
+            url=config.codex_url,
+        )
+
+    registry = ToolRegistry()
+    register_all_tools(registry, config=config)
+    return SessionRuntime(config=config, db=db, provider=provider, registry=registry)
+
+
+def make_http_server(
+    runtime: SessionRuntime,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+) -> ThreadingHTTPServer:
+    bind_host = host if host is not None else runtime.config.host
+    bind_port = port if port is not None else runtime.config.port
+    expected_token = runtime.config.agent_token
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            print(f"[{ts}] {self.client_address[0]} - {format % args}", flush=True)
+
+        def _send_json(self, status: int, body: dict[str, Any], *, close: bool = False) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_auth(self) -> bool:
+            if not expected_token:
+                return True
+            auth = self.headers.get("Authorization") or ""
+            if auth == f"Bearer {expected_token}":
+                return True
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"}, close=True)
+            return False
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "version": "2.0.0a1",
+                        "provider": runtime.config.provider,
+                        "enabledGroups": len(runtime.enabled_group_ids()),
+                    },
+                )
+                return
+
+            if not self._check_auth():
+                return
+
+            if parsed.path == "/wechat/agent/next":
+                qs = parse_qs(parsed.query)
+                wait_s = min(30.0, max(0.0, float((qs.get("wait") or ["20"])[0])))
+                cmd = runtime.poll_next_outbound(wait_seconds=wait_s)
+                self._send_json(HTTPStatus.OK, {"ok": True, "command": cmd})
+                return
+
+            if parsed.path.startswith("/wechat/agent/media/"):
+                fname = unquote(parsed.path.removeprefix("/wechat/agent/media/"))
+                if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_filename"})
+                    return
+                target = (runtime.config.media_dir / fname).resolve()
+                if not str(target).startswith(str(runtime.config.media_dir.resolve())) or not target.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+                    return
+                raw = target.read_bytes()
+                mime, _ = mimetypes.guess_type(str(target))
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime or "application/octet-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if parsed.path.startswith("/wechat/agent/stickers/"):
+                rel = unquote(parsed.path.removeprefix("/wechat/agent/stickers/"))
+                parts = [p for p in rel.split("/") if p]
+                if len(parts) != 2 or any(".." in p or "\\" in p for p in parts):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_sticker_path"})
+                    return
+                target = (runtime.config.stickers_dir / parts[0] / parts[1]).resolve()
+                if not str(target).startswith(str(runtime.config.stickers_dir.resolve())) or not target.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+                    return
+                raw = target.read_bytes()
+                mime, _ = mimetypes.guess_type(str(target))
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime or "application/octet-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._check_auth():
+                return
+            parsed = urlparse(self.path)
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if parsed.path == "/wechat/agent/heartbeat":
+                res = runtime.sync_heartbeat(
+                    startup=bool(body.get("startup")),
+                    self_nick=str(body.get("selfNick") or ""),
+                    groups=body.get("groups") or (),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if parsed.path == "/wechat/agent/result":
+                cid = str(body.get("commandId") or "").strip()
+                ok_flag = bool(body.get("ok"))
+                err = str(body.get("error") or "")
+                found = runtime.ack_outbound(cid, ok=ok_flag, error=err)
+                self._send_json(HTTPStatus.OK, {"ok": found})
+                return
+
+            if parsed.path == "/wechat/agent/events":
+                event_id = str(body.get("eventId") or f"evt-{uuid.uuid4().hex[:16]}")
+                conv_id = str(body.get("conversationId") or "").strip()
+                if not conv_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing_conversationId"})
+                    return
+
+                media_list: list[MediaAttachment] = []
+                img_b64 = str(body.get("imageBase64") or "").strip()
+                if img_b64:
+                    mime = str(body.get("imageMime") or "image/jpeg")
+                    ext = ".png" if "png" in mime else ".jpg"
+                    img_path = runtime.config.media_dir / f"in_{uuid.uuid4().hex[:12]}{ext}"
+                    try:
+                        img_path.write_bytes(base64.b64decode(img_b64))
+                        mkind = "sticker" if str(body.get("mediaKind") or "") == "sticker" else "image"
+                        media_list.append(
+                            MediaAttachment(kind=mkind, mime=mime, local_path=str(img_path))
+                        )
+                    except Exception:
+                        pass
+
+                event = InboundEvent(
+                    event_id=event_id,
+                    conversation_id=conv_id,
+                    is_group=bool(body.get("isGroup")) or conv_id.endswith("@chatroom"),
+                    sender_id=str(body.get("senderId") or conv_id),
+                    sender_name=str(body.get("senderName") or body.get("senderId") or "用户"),
+                    text=str(body.get("text") or ""),
+                    mentioned=bool(body.get("mentioned")),
+                    group_name=str(body.get("groupName") or ""),
+                    media=tuple(media_list),
+                    timestamp=time.time(),
+                )
+
+                # Process asynchronously so HTTP POST returns immediately to Win10 adapter
+                threading.Thread(
+                    target=runtime.handle_event,
+                    args=(event,),
+                    daemon=True,
+                ).start()
+                self._send_json(HTTPStatus.OK, {"ok": True, "created": True, "ambient": False})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+
+    return ThreadingHTTPServer((bind_host, bind_port), Handler)
+
+
+def main() -> None:
+    config = AgentConfig.from_env()
+    runtime = build_runtime(config)
+    runtime.scheduler.start()
+    server = make_http_server(runtime)
+    print(
+        f"[wechat-agent] listening on http://{config.host}:{config.port} "
+        f"provider={config.provider} db={config.db_path}",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        runtime.scheduler.stop()
+        server.server_close()
+        runtime.db.close()
+
+
+if __name__ == "__main__":
+    main()

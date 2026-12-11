@@ -1,0 +1,304 @@
+"""Single SQLite WAL storage layer with explicit transaction boundaries."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS scopes (
+    scope_id        TEXT PRIMARY KEY,
+    scope_type      TEXT NOT NULL,
+    conversation_id TEXT NOT NULL UNIQUE,
+    display_name    TEXT NOT NULL DEFAULT '',
+    context_version INTEGER NOT NULL DEFAULT 1,
+    persona         TEXT NOT NULL DEFAULT '',
+    enabled         INTEGER NOT NULL DEFAULT 0,
+    member_count    INTEGER NOT NULL DEFAULT 0,
+    updated_at      REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_items (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_id        TEXT NOT NULL,
+    subject_id      TEXT NOT NULL,
+    category        TEXT NOT NULL,
+    content         TEXT NOT NULL,
+    importance      INTEGER NOT NULL DEFAULT 2,
+    pinned          INTEGER NOT NULL DEFAULT 0,
+    source_event_id TEXT,
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_scope_subject
+    ON memory_items (scope_id, subject_id, pinned DESC, importance DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id         TEXT NOT NULL UNIQUE,
+    scope_id        TEXT NOT NULL,
+    context_version INTEGER NOT NULL,
+    actor_id        TEXT NOT NULL,
+    actor_name      TEXT NOT NULL,
+    messages_json   TEXT NOT NULL,
+    created_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turns_scope_ver
+    ON turns (scope_id, context_version, id DESC);
+
+CREATE TABLE IF NOT EXISTS group_messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_id        TEXT NOT NULL,
+    event_id        TEXT NOT NULL UNIQUE,
+    sender_id       TEXT NOT NULL,
+    sender_name     TEXT NOT NULL,
+    content         TEXT NOT NULL,
+    is_bot          INTEGER NOT NULL DEFAULT 0,
+    created_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_messages_scope_time
+    ON group_messages (scope_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS inbound_events (
+    event_id        TEXT PRIMARY KEY,
+    scope_id        TEXT NOT NULL,
+    received_at     REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inbox_tasks (
+    task_id         TEXT PRIMARY KEY,
+    event_id        TEXT NOT NULL UNIQUE,
+    scope_id        TEXT NOT NULL,
+    payload_json    TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    error           TEXT NOT NULL DEFAULT '',
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_status
+    ON inbox_tasks (status, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS outbound_commands (
+    command_id      TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    kind            TEXT NOT NULL DEFAULT 'text',
+    text            TEXT NOT NULL DEFAULT '',
+    media_url       TEXT NOT NULL DEFAULT '',
+    media_file      TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'pending',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    lease_until     REAL NOT NULL DEFAULT 0,
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbound_status
+    ON outbound_commands (status, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS known_members (
+    scope_id        TEXT NOT NULL,
+    user_id         TEXT NOT NULL,
+    display_name    TEXT NOT NULL,
+    last_seen_at    REAL NOT NULL,
+    PRIMARY KEY (scope_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS kv_state (
+    key             TEXT PRIMARY KEY,
+    value           TEXT NOT NULL,
+    updated_at      REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_quotes (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_id        TEXT NOT NULL,
+    author_id       TEXT NOT NULL,
+    author_name     TEXT NOT NULL,
+    content         TEXT NOT NULL,
+    saved_by_id     TEXT NOT NULL,
+    saved_by_name   TEXT NOT NULL,
+    created_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_quotes_scope
+    ON group_quotes (scope_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_id        TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    creator_id      TEXT NOT NULL,
+    creator_name    TEXT NOT NULL DEFAULT '',
+    content         TEXT NOT NULL,
+    trigger_at      REAL NOT NULL,
+    repeat_spec     TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'active',
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_due
+    ON reminders (status, trigger_at ASC);
+
+CREATE TABLE IF NOT EXISTS group_settings (
+    scope_id                TEXT PRIMARY KEY,
+    conversation_id         TEXT NOT NULL UNIQUE,
+    digest_time             TEXT NOT NULL DEFAULT '',
+    digest_last_date        TEXT NOT NULL DEFAULT '',
+    chime_enabled           INTEGER NOT NULL DEFAULT 0,
+    auto_url_summary        INTEGER NOT NULL DEFAULT 0,
+    free_reply              INTEGER NOT NULL DEFAULT 0,
+    reminder_user_limit     INTEGER NOT NULL DEFAULT 3,
+    reminder_group_limit    INTEGER NOT NULL DEFAULT 15,
+    auto_memory_user_limit  INTEGER NOT NULL DEFAULT 8,
+    cooldown_s              REAL NOT NULL DEFAULT -1,
+    hourly_cap              INTEGER NOT NULL DEFAULT -1,
+    disabled_tools_json     TEXT NOT NULL DEFAULT '[]',
+    updated_at              REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS member_grants (
+    scope_id        TEXT NOT NULL,
+    user_id         TEXT NOT NULL,
+    capability      TEXT NOT NULL,
+    granted_by      TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    PRIMARY KEY (scope_id, user_id, capability)
+);
+CREATE INDEX IF NOT EXISTS idx_member_grants_scope
+    ON member_grants (scope_id, user_id);
+
+CREATE TABLE IF NOT EXISTS soup_games (
+    scope_id        TEXT PRIMARY KEY,
+    title           TEXT NOT NULL,
+    surface         TEXT NOT NULL,
+    truth           TEXT NOT NULL,
+    hint            TEXT NOT NULL,
+    rounds          INTEGER NOT NULL DEFAULT 0,
+    hint_used       INTEGER NOT NULL DEFAULT 0,
+    started_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lessons (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    lesson_key      TEXT NOT NULL,
+    revision        INTEGER NOT NULL,
+    scope_id        TEXT NOT NULL DEFAULT 'global',
+    behavior_key    TEXT NOT NULL,
+    tool_name       TEXT NOT NULL DEFAULT '',
+    guidance        TEXT NOT NULL,
+    target_failure  TEXT NOT NULL DEFAULT '',
+    guard_note      TEXT NOT NULL DEFAULT '',
+    evidence_refs   TEXT NOT NULL DEFAULT '[]',
+    parent_revision INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'candidate' CHECK(status IN ('candidate', 'verified', 'active', 'retired')),
+    eval_run_id     TEXT NOT NULL DEFAULT '',
+    approved_by     TEXT NOT NULL DEFAULT '',
+    note            TEXT NOT NULL DEFAULT '',
+    created_at      REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    UNIQUE(lesson_key, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_active
+    ON lessons (scope_id, behavior_key, status, revision DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lessons_one_active
+    ON lessons (scope_id, behavior_key) WHERE status = 'active';
+
+CREATE TABLE IF NOT EXISTS feedback_events (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_id          TEXT NOT NULL,
+    event_id          TEXT NOT NULL DEFAULT '',
+    turn_id           TEXT NOT NULL DEFAULT '',
+    actor_id          TEXT NOT NULL DEFAULT '',
+    lesson_refs_json  TEXT NOT NULL DEFAULT '[]',
+    observed_ops_json TEXT NOT NULL DEFAULT '[]',
+    signal_kind       TEXT NOT NULL,
+    signal_note       TEXT NOT NULL DEFAULT '',
+    attribution       TEXT NOT NULL DEFAULT '',
+    reviewed          INTEGER NOT NULL DEFAULT 0,
+    created_at        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_scope_time
+    ON feedback_events (scope_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    run_id            TEXT PRIMARY KEY,
+    suite_name        TEXT NOT NULL,
+    split             TEXT NOT NULL,
+    baseline_ref      TEXT NOT NULL DEFAULT 'baseline',
+    candidate_ref     TEXT NOT NULL DEFAULT '',
+    fingerprint_json  TEXT NOT NULL DEFAULT '{}',
+    l0_passed         INTEGER NOT NULL DEFAULT 0,
+    metrics_json      TEXT NOT NULL DEFAULT '{}',
+    deltas_json       TEXT NOT NULL DEFAULT '{}',
+    gate_decision     TEXT NOT NULL DEFAULT 'pending',
+    gate_reasons_json TEXT NOT NULL DEFAULT '[]',
+    decision_by       TEXT NOT NULL DEFAULT '',
+    decision_note     TEXT NOT NULL DEFAULT '',
+    created_at        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eval_runs_time
+    ON eval_runs (created_at DESC);
+"""
+
+
+class Database:
+    """Thread-safe single SQLite WAL connection with explicit atomic transactions."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(db_path),
+            check_same_thread=False,
+            isolation_level=None,  # Explicit BEGIN / COMMIT / ROLLBACK
+            timeout=30.0,
+        )
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.executescript(SCHEMA_SQL)
+            # Safe idempotent migration for existing databases
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(group_settings)").fetchall()
+            }
+            if "free_reply" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE group_settings ADD COLUMN free_reply INTEGER NOT NULL DEFAULT 0"
+                )
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Acquire lock and run an atomic IMMEDIATE SQLite transaction."""
+        with self._lock:
+            in_tx = self._conn.in_transaction
+            if not in_tx:
+                self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                if not in_tx:
+                    self._conn.execute("COMMIT")
+            except Exception:
+                if not in_tx and self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            yield self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def now(self) -> float:
+        return time.time()

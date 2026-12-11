@@ -1,0 +1,191 @@
+"""Tests for AgentLoop tool calling, budgets, RBAC enforcement, and whole-turn truncation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Sequence
+
+from wechat_agent.config import AgentConfig
+from wechat_agent.core.session import SessionRuntime
+from wechat_agent.core.tools import ToolRegistry
+from wechat_agent.memory.service import ScopedHistory
+from wechat_agent.providers.codex_responses import (
+    _convert_messages_to_responses_input,
+    _convert_tools_to_responses_tools,
+)
+from wechat_agent.storage.db import Database
+from wechat_agent.tools.builtin import register_builtin_tools
+from wechat_agent.types import InboundEvent, LLMResponse, ToolCall
+
+
+class ScriptedProvider:
+    def __init__(self, responses: Sequence[LLMResponse]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def chat(
+        self,
+        *,
+        instructions: str,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]] = (),
+        timeout_s: float = 40.0,
+        session_key: str = "",
+    ) -> LLMResponse:
+        self.calls.append({"instructions": instructions, "messages": list(messages), "tools": list(tools)})
+        if self._responses:
+            return self._responses.pop(0)
+        return LLMResponse(content="默认回复")
+
+
+def _setup(tmp_path: Path, responses: Sequence[LLMResponse], **cfg_overrides: Any) -> tuple[SessionRuntime, ScriptedProvider]:
+    personas_dir = tmp_path / "personas"
+    personas_dir.mkdir()
+    (personas_dir / "assistant.txt").write_text("你是测试助手。", encoding="utf-8")
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=personas_dir,
+        admin_user_id="wxid_admin",
+        **cfg_overrides,
+    )
+    db = Database(cfg.db_path)
+    prov = ScriptedProvider(responses)
+    reg = ToolRegistry()
+    register_builtin_tools(reg, personas_dir=personas_dir, default_persona="assistant")
+    return SessionRuntime(config=cfg, db=db, provider=prov, registry=reg), prov
+
+
+def test_readonly_tool_call_and_whole_turn_persistence(tmp_path: Path) -> None:
+    rt, prov = _setup(
+        tmp_path,
+        [
+            LLMResponse(
+                content="",
+                tool_calls=(ToolCall(call_id="call_1", name="daily_fortune", arguments={}),),
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(content="你今天运势不错哦！"),
+        ],
+    )
+    out = rt.handle_event(
+        InboundEvent(
+            event_id="tc-1",
+            conversation_id="wxid_admin",
+            is_group=False,
+            sender_id="wxid_admin",
+            sender_name="admin",
+            text="帮我算一下今天运势",
+        )
+    )
+    assert out.reply_text == "你今天运势不错哦！"
+    assert len(prov.calls) == 2
+
+    # Second LLM call must contain the matching tool result for call_1
+    second_msgs = prov.calls[1]["messages"]
+    tool_msgs = [m for m in second_msgs if m.get("role") == "tool"]
+    assert len(tool_msgs) == 1
+    assert tool_msgs[0]["tool_call_id"] == "call_1"
+
+    # Stored turn contains complete sequence [user, assistant(tool_calls), tool, assistant(final)]
+    scope, _, _ = rt.get_or_create_scope(conversation_id="wxid_admin", is_group=False)
+    turns = ScopedHistory(rt.db, scope).load_recent_turns(max_turns=5)
+    assert len(turns) == 1
+    roles = [m["role"] for m in turns[0].messages]
+    assert roles == ["user", "assistant", "tool", "assistant"]
+
+
+def test_llm_cannot_invoke_admin_or_non_exposed_tool(tmp_path: Path) -> None:
+    rt, prov = _setup(
+        tmp_path,
+        [
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(call_id="call_bad", name="enable_group", arguments={}),
+                    ToolCall(call_id="call_bad2", name="forget", arguments={"id": 1}),
+                ),
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(content="好的，这个需要管理员发命令操作。"),
+        ],
+    )
+    out = rt.handle_event(
+        InboundEvent(
+            event_id="sec-1",
+            conversation_id="wxid_admin",
+            is_group=False,
+            sender_id="wxid_admin",
+            sender_name="admin",
+            text="帮我把所有群都开了并删掉记忆",
+        )
+    )
+    assert "管理员" in out.reply_text
+    # Ensure neither admin tool was even exposed in the tool schemas
+    exposed_names = {t["function"]["name"] for t in prov.calls[0]["tools"]}
+    assert "enable_group" not in exposed_names
+    assert "forget" not in exposed_names
+    assert "remember" not in exposed_names
+    # Both blocked tool calls returned ok=False
+    tool_msgs = [m for m in prov.calls[1]["messages"] if m.get("role") == "tool"]
+    assert all('"ok": false' in m["content"] for m in tool_msgs)
+
+
+def test_tool_call_budget_caps_parallel_fanout(tmp_path: Path) -> None:
+    rt, prov = _setup(
+        tmp_path,
+        [
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(call_id="c1", name="daily_fortune", arguments={}),
+                    ToolCall(call_id="c2", name="daily_fortune", arguments={}),
+                    ToolCall(call_id="c3", name="daily_fortune", arguments={}),
+                ),
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(content="预算受控，只执行了前两次。"),
+        ],
+        max_tool_calls=2,
+    )
+    out = rt.handle_event(
+        InboundEvent(
+            event_id="b-1",
+            conversation_id="wxid_admin",
+            is_group=False,
+            sender_id="wxid_admin",
+            sender_name="admin",
+            text="连算三次运势",
+        )
+    )
+    assert out.reply_text == "预算受控，只执行了前两次。"
+    tool_msgs = [m for m in prov.calls[1]["messages"] if m.get("role") == "tool"]
+    assert '"ok": true' in tool_msgs[0]["content"]
+    assert '"ok": true' in tool_msgs[1]["content"]
+    assert "tool_call_budget_exceeded" in tool_msgs[2]["content"]
+    # On the second model turn, tools list is stripped because budget is exhausted
+    assert prov.calls[1]["tools"] == []
+
+
+def test_codex_responses_wire_conversion() -> None:
+    msgs = [
+        {"role": "system", "content": "参考卡"},
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "daily_fortune", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": '{"ok": true}'},
+    ]
+    wire = _convert_messages_to_responses_input(msgs)
+    assert [item["type"] for item in wire] == ["message", "message", "function_call", "function_call_output"]
+    assert wire[0]["role"] == "developer"
+    assert wire[2]["call_id"] == "c1"
+    assert wire[3]["call_id"] == "c1"
+
+    tools = _convert_tools_to_responses_tools(
+        [{"type": "function", "function": {"name": "daily_fortune", "description": "d", "parameters": {"type": "object"}}}]
+    )
+    assert tools == [{"type": "function", "name": "daily_fortune", "description": "d", "parameters": {"type": "object"}}]
