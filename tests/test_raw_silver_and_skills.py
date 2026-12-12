@@ -443,3 +443,57 @@ def test_eight_core_verbs_and_dynamic_skill_tool_mounting(tmp_path: Path) -> Non
     trig_tools = {t["function"]["name"] for t in prov.calls[3]["tools"]}
     assert "group_wordcloud" in trig_tools
     rt.db.close()
+
+
+def test_search_history_utc8_all_time_and_combined_legacy_stats(tmp_path: Path) -> None:
+    from wechat_agent.core.tools import ToolContext
+    from wechat_agent.memory.service import ScopedMemory
+    from wechat_agent.types import Actor, Scope
+
+    rt, _ = _make_rt(tmp_path)
+    rt.set_group_enabled("gtz@chatroom", True, display_name="时区群")
+    scope = Scope("group", "group:gtz@chatroom", "gtz@chatroom", display_name="时区群")
+    # 2026-12-12 04:07:00 UTC == 2026-12-12 12:07:00 UTC+8 (Beijing Time)
+    ts_utc = 1797048420.0
+    old_ts = ts_utc - 200 * 3600.0  # > 7 days ago
+
+    with rt.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO group_messages (scope_id, event_id, sender_id, sender_name, content, is_bot, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
+            (scope.scope_id, "leg-old", "u1", "alice", "很久以前的发言", old_ts),
+        )
+        conn.execute(
+            "INSERT INTO normalized_messages (event_id, account_id, scope_id, server_msg_id, sender_id, sender_name, is_bot, msg_type, content, source_time, created_at) VALUES (?, '', ?, '', ?, ?, 0, 'text', ?, ?, ?)",
+            ("sil-1", scope.scope_id, "u1", "alice", "12点07分的发言", ts_utc, ts_utc),
+        )
+        conn.execute(
+            "INSERT INTO normalized_messages (event_id, account_id, scope_id, server_msg_id, sender_id, sender_name, is_bot, msg_type, content, source_time, created_at) VALUES (?, '', ?, '', 'bot', '小助手', 1, 'text', '机器人回复', ?, ?)",
+            ("sil-bot", scope.scope_id, ts_utc + 1, ts_utc + 1),
+        )
+
+    spec = rt.registry.get("search_history")
+    assert spec is not None
+    ctx = ToolContext(
+        scope=scope,
+        actor=Actor("user", "u1", "alice"),
+        memory=ScopedMemory(rt.db, scope),
+        db=rt.db,
+        registry=rt.registry,
+        source="llm",
+        config=rt.config,
+    )
+    # hours=0 fetches ALL history including >7d legacy rows, formatted in UTC+8 (12:07, not 04:07!)
+    res_all = spec.handler(ctx, {"hours": 0, "limit": 100})
+    assert res_all.ok
+    assert res_all.data["total_matched"] == 3
+    assert "[12-12 12:07 alice] 12点07分的发言" in res_all.display_text
+    assert "12-12 04:07" not in res_all.display_text
+    assert "很久以前的发言" in res_all.display_text
+    assert "小助手(机器人)" in res_all.display_text
+    assert "alice(2)" in res_all.display_text  # Combined Silver + legacy stats!
+
+    # Filtering by sender_name excludes bot rows and includes all human rows
+    res_alice = spec.handler(ctx, {"sender_name": "alice", "hours": 0, "limit": 100})
+    assert res_alice.data["total_matched"] == 2
+    assert "机器人回复" not in res_alice.display_text
+    rt.db.close()

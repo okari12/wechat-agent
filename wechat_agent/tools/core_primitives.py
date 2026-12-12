@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import base64
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,23 +20,32 @@ from wechat_agent.core.skills import load_skills
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.types import ToolResult
 
-
+TZ_CN = timezone(timedelta(hours=8))
 MAX_HISTORY_CHARS: int = 8000
 
 
 def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     query = str(args.get("query") or ctx.raw_args or "").strip()
     sender_name = str(args.get("sender_name") or "").strip()
-    try:
-        hours = min(168.0, max(1.0, float(args.get("hours") or 24)))
-    except (TypeError, ValueError):
+    raw_hours = args.get("hours")
+    if raw_hours is None or str(raw_hours).strip() == "":
         hours = 24.0
-    try:
-        limit = min(150, max(1, int(args.get("limit") or 40)))
-    except (TypeError, ValueError):
-        limit = 40
+    else:
+        try:
+            hours = float(raw_hours)
+        except (TypeError, ValueError):
+            hours = 24.0
+    # hours <= 0 means ALL stored history since the bot joined this conversation
+    all_time = hours <= 0
+    if not all_time:
+        hours = min(8760.0, max(1.0, hours))
 
-    cutoff = time.time() - hours * 3600.0
+    try:
+        limit = min(200, max(1, int(args.get("limit") or 50)))
+    except (TypeError, ValueError):
+        limit = 50
+
+    cutoff = 0.0 if all_time else (time.time() - hours * 3600.0)
     resolved_uid = ""
     if sender_name:
         match, _ = ctx.memory.resolve_member(sender_name)
@@ -50,90 +59,115 @@ def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         like = f"%{query}%"
         params.extend([like, like, like])
     if resolved_uid:
-        clauses.append("(sender_id = ? OR sender_name LIKE ?)")
+        clauses.append("is_bot = 0 AND (sender_id = ? OR sender_name LIKE ?)")
         params.extend([resolved_uid, f"%{sender_name}%"])
     elif sender_name:
-        clauses.append("sender_name LIKE ?")
+        clauses.append("is_bot = 0 AND sender_name LIKE ?")
         params.append(f"%{sender_name}%")
 
+    leg_clauses = ["scope_id = ?", "created_at >= ?"]
+    leg_params: list[Any] = [ctx.scope.scope_id, cutoff]
+    if query:
+        leg_clauses.append("content LIKE ?")
+        leg_params.append(f"%{query}%")
+    if resolved_uid:
+        leg_clauses.append("is_bot = 0 AND (sender_id = ? OR sender_name LIKE ?)")
+        leg_params.extend([resolved_uid, f"%{sender_name}%"])
+    elif sender_name:
+        leg_clauses.append("is_bot = 0 AND sender_name LIKE ?")
+        leg_params.append(f"%{sender_name}%")
+
     where_sql = " AND ".join(clauses)
+    leg_where_sql = " AND ".join(leg_clauses)
     with ctx.db.read() as conn:
         rows = conn.execute(
             f"""
-            SELECT event_id, sender_name, is_bot, msg_type, content, refer_summary,
+            SELECT event_id, sender_id, sender_name, is_bot, msg_type, content, refer_summary,
                    media_id, media_summary, source_time
             FROM normalized_messages
             WHERE {where_sql}
             ORDER BY source_time DESC, id DESC
-            LIMIT ?
             """,
-            (*params, limit),
+            (*params,),
         ).fetchall()
-        stat_rows = conn.execute(
-            """
-            SELECT sender_name, COUNT(*) AS cnt
-            FROM normalized_messages
-            WHERE scope_id = ? AND source_time >= ? AND is_bot = 0
-            GROUP BY sender_id
-            ORDER BY cnt DESC
-            LIMIT 10
+        leg_rows = conn.execute(
+            f"""
+            SELECT event_id, sender_id, sender_name, is_bot, content, created_at
+            FROM group_messages
+            WHERE {leg_where_sql}
+            ORDER BY created_at DESC, id DESC
             """,
-            (ctx.scope.scope_id, cutoff),
+            (*leg_params,),
         ).fetchall()
+
+        # Combined speaker stats across Silver + legacy (deduped by event_id)
+        stat_rows: list[tuple[str, int]] = []
+        if not query and not sender_name:
+            stat_by_uid: dict[str, list[Any]] = {}
+            seen_stat_eids: set[str] = set()
+            for r in conn.execute(
+                "SELECT event_id, sender_id, sender_name FROM normalized_messages WHERE scope_id = ? AND source_time >= ? AND is_bot = 0",
+                (ctx.scope.scope_id, cutoff),
+            ).fetchall():
+                eid = str(r["event_id"])
+                seen_stat_eids.add(eid)
+                uid = str(r["sender_id"] or r["sender_name"])
+                entry = stat_by_uid.setdefault(uid, [str(r["sender_name"]), 0])
+                entry[1] += 1
+            for r in conn.execute(
+                "SELECT event_id, sender_id, sender_name FROM group_messages WHERE scope_id = ? AND created_at >= ? AND is_bot = 0",
+                (ctx.scope.scope_id, cutoff),
+            ).fetchall():
+                eid = str(r["event_id"])
+                if eid in seen_stat_eids:
+                    continue
+                seen_stat_eids.add(eid)
+                uid = str(r["sender_id"] or r["sender_name"])
+                entry = stat_by_uid.setdefault(uid, [str(r["sender_name"]), 0])
+                entry[1] += 1
+            stat_rows = sorted(
+                ((str(v[0]), int(v[1])) for v in stat_by_uid.values()),
+                key=lambda x: x[1],
+                reverse=True,
+            )[:10]
 
     merged: list[dict[str, Any]] = [dict(r) for r in rows]
-    if len(merged) < limit:
-        seen_eids = {str(r["event_id"]) for r in merged}
-        leg_clauses = ["scope_id = ?", "created_at >= ?"]
-        leg_params: list[Any] = [ctx.scope.scope_id, cutoff]
-        if query:
-            leg_clauses.append("content LIKE ?")
-            leg_params.append(f"%{query}%")
-        if resolved_uid:
-            leg_clauses.append("(sender_id = ? OR sender_name LIKE ?)")
-            leg_params.extend([resolved_uid, f"%{sender_name}%"])
-        elif sender_name:
-            leg_clauses.append("sender_name LIKE ?")
-            leg_params.append(f"%{sender_name}%")
-        with ctx.db.read() as conn:
-            leg_rows = conn.execute(
-                f"""
-                SELECT event_id, sender_name, is_bot, content, created_at
-                FROM group_messages
-                WHERE {' AND '.join(leg_clauses)}
-                ORDER BY created_at DESC, id DESC
-                LIMIT ?
-                """,
-                (*leg_params, limit),
-            ).fetchall()
-        for lr in leg_rows:
-            eid = str(lr["event_id"])
-            if eid not in seen_eids:
-                merged.append(
-                    {
-                        "event_id": eid,
-                        "sender_name": lr["sender_name"],
-                        "is_bot": lr["is_bot"],
-                        "msg_type": "text",
-                        "content": lr["content"],
-                        "refer_summary": "",
-                        "media_id": "",
-                        "media_summary": "",
-                        "source_time": lr["created_at"],
-                    }
-                )
-                seen_eids.add(eid)
+    seen_eids = {str(r["event_id"]) for r in merged}
+    for lr in leg_rows:
+        eid = str(lr["event_id"])
+        if eid not in seen_eids:
+            merged.append(
+                {
+                    "event_id": eid,
+                    "sender_id": lr["sender_id"],
+                    "sender_name": lr["sender_name"],
+                    "is_bot": lr["is_bot"],
+                    "msg_type": "text",
+                    "content": lr["content"],
+                    "refer_summary": "",
+                    "media_id": "",
+                    "media_summary": "",
+                    "source_time": lr["created_at"],
+                }
+            )
+            seen_eids.add(eid)
 
+    range_label = "全部历史" if all_time else f"近 {int(hours)}h"
     if not merged:
-        msg = f"最近 {int(hours)} 小时内未找到匹配的历史消息。"
-        return ToolResult(ok=True, data={"count": 0}, display_text=msg, llm_summary=msg)
+        msg = f"{range_label}内未找到匹配的历史消息。"
+        return ToolResult(ok=True, data={"count": 0, "total_matched": 0}, display_text=msg, llm_summary=msg)
 
     merged.sort(key=lambda r: float(r.get("source_time") or 0.0))
-    merged = merged[-limit:]
+    total_matched = len(merged)
+    earliest_ts = datetime.fromtimestamp(float(merged[0]["source_time"]), TZ_CN).strftime("%m-%d %H:%M")
+    selected = merged[-limit:]
 
     lines: list[str] = []
-    for r in merged:
-        ts = datetime.fromtimestamp(float(r["source_time"])).strftime("%m-%d %H:%M")
+    for r in selected:
+        ts = datetime.fromtimestamp(float(r["source_time"]), TZ_CN).strftime("%m-%d %H:%M")
+        speaker = str(r["sender_name"] or "群友")
+        if int(r.get("is_bot") or 0) == 1:
+            speaker = f"{speaker}(机器人)"
         parts: list[str] = []
         mid = str(r["media_id"] or "")
         msum = str(r["media_summary"] or "").strip()
@@ -145,7 +179,7 @@ def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         rsum = str(r["refer_summary"] or "").strip()
         if rsum:
             parts.append(f"(引用 {rsum[:120]})")
-        lines.append(f"[{ts} {r['sender_name']}] " + " ".join(parts))
+        lines.append(f"[{ts} {speaker}] " + " ".join(parts))
 
     # Enforce 8k char budget while preserving newest lines
     budgeted: list[str] = []
@@ -157,14 +191,21 @@ def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         used_chars += len(ln) + 1
     budgeted.reverse()
 
-    header = f"🔎 命中 {len(budgeted)} 条本会话记录（近 {int(hours)}h）："
+    header = (
+        f"🔎 共命中 {total_matched} 条本会话记录（{range_label}，东八区时间，库中最早命中：{earliest_ts}，"
+        f"当前返回最新 {len(budgeted)} 条；所有发言人均按真实微信账号落库，若群友复制复读机器人的话仍属该群友本人发出）："
+    )
     if stat_rows and not query and not sender_name:
-        top_str = "、".join(f"{r['sender_name']}({r['cnt']})" for r in stat_rows)
+        top_str = "、".join(f"{name}({cnt})" for name, cnt in stat_rows)
         header += f"\n发言统计：{top_str}"
     text = header + "\n" + "\n".join(budgeted)
     return ToolResult(
         ok=True,
-        data={"count": len(budgeted)},
+        data={
+            "count": len(budgeted),
+            "total_matched": total_matched,
+            "earliest_time": earliest_ts,
+        },
         display_text=text,
         llm_summary=text,
     )
@@ -288,8 +329,8 @@ def register_core_primitives(registry: ToolRegistry) -> None:
                 "properties": {
                     "query": {"type": "string", "description": "要搜索的关键词（留空则按时间返回最近消息）"},
                     "sender_name": {"type": "string", "description": "按发言人昵称过滤（可选）"},
-                    "hours": {"type": "number", "description": "回溯小时数，默认 24，最大 168"},
-                    "limit": {"type": "integer", "description": "返回条数上限，默认 40，最大 150"},
+                    "hours": {"type": "number", "description": "回溯小时数，默认 24；传 0 表示查询进群/建库以来的全部历史"},
+                    "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
                 },
                 "additionalProperties": False,
             },

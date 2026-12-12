@@ -19,10 +19,11 @@ import sqlite3
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+TZ_CN = timezone(timedelta(hours=8))
 PARSER_VERSION: int = 1
 MAX_RAW_PAYLOAD_CHARS: int = 48_000
 MAX_FORWARD_ITEMS: int = 25
@@ -310,8 +311,10 @@ def _can_fold_row(row: dict[str, Any]) -> bool:
 
 def _render_single_ambient_line(row: dict[str, Any]) -> str:
     ts_val = float(row.get("source_time") or row.get("created_at") or 0.0)
-    ts = datetime.fromtimestamp(ts_val).strftime("%H:%M") if ts_val > 0 else "--:--"
+    ts = datetime.fromtimestamp(ts_val, TZ_CN).strftime("%H:%M") if ts_val > 0 else "--:--"
     name = str(row.get("sender_name") or row.get("sender_id") or "群友")
+    if int(row.get("is_bot") or 0) == 1:
+        name = f"{name}(我)"
     content = str(row.get("content") or "").strip()
     media_id = str(row.get("media_id") or "")
     media_summary = str(row.get("media_summary") or "").strip()
@@ -365,7 +368,7 @@ def fold_ambient_messages_for_view(
                 lines.append(line)
         else:
             ts_val = float(group[-1].get("source_time") or group[-1].get("created_at") or 0.0)
-            ts = datetime.fromtimestamp(ts_val).strftime("%H:%M") if ts_val > 0 else "--:--"
+            ts = datetime.fromtimestamp(ts_val, TZ_CN).strftime("%H:%M") if ts_val > 0 else "--:--"
             raw_text = str(row.get("content") or "").strip()
             seen_ids: list[str] = []
             display_names: list[str] = []
