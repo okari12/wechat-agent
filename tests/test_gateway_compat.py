@@ -135,7 +135,7 @@ def test_adapter_http_protocol_roundtrip(tmp_path: Path) -> None:
 
             # 9. Admin evolution draft pull/status/update endpoints require auth and round-trip cleanly
             assert client.get(f"{base}/wechat/agent/admin/evolution/status").status_code == 401
-            draft, _ = runtime.evolution_store.upsert_draft(
+            draft, _ = rt.evolution_store.upsert_draft(
                 fingerprint="demo-tz-bug",
                 classification="L2_BUG",
                 title="修复时区展示",
