@@ -148,6 +148,24 @@ def make_http_server(
                 self._send_json(HTTPStatus.OK, {"ok": True, "command": cmd})
                 return
 
+            if parsed.path == "/wechat/agent/admin/evolution/drafts":
+                qs = parse_qs(parsed.query)
+                st = (qs.get("status") or [""])[0].strip() or None
+                try:
+                    lim = int((qs.get("limit") or ["20"])[0])
+                except ValueError:
+                    lim = 20
+                drafts = runtime.evolution_store.list_drafts(status=st, limit=lim)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "drafts": [d.to_dict() for d in drafts]},
+                )
+                return
+
+            if parsed.path == "/wechat/agent/admin/evolution/status":
+                self._send_json(HTTPStatus.OK, {"ok": True, **runtime.evolution_status()})
+                return
+
             if parsed.path.startswith("/wechat/agent/media/"):
                 fname = unquote(parsed.path.removeprefix("/wechat/agent/media/"))
                 if not fname or "/" in fname or "\\" in fname or ".." in fname:
@@ -218,6 +236,40 @@ def make_http_server(
                 res = runtime.notify_admin(str(body.get("text") or ""))
                 status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
                 self._send_json(status, res)
+                return
+
+            if parsed.path == "/wechat/agent/admin/evolution/diagnose":
+                try:
+                    lim = int(body.get("limit") or 20)
+                except (TypeError, ValueError):
+                    lim = 20
+                res = runtime.run_evolution_diagnosis(limit=lim)
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.INTERNAL_SERVER_ERROR
+                self._send_json(status, res)
+                return
+
+            if parsed.path == "/wechat/agent/admin/evolution/drafts/update":
+                draft_id = str(body.get("draftId") or "").strip()
+                if not draft_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing_draftId"})
+                    return
+                try:
+                    updated = runtime.evolution_store.update_draft(
+                        draft_id,
+                        status=body.get("status"),
+                        github_issue_number=body.get("githubIssueNumber"),
+                        github_issue_url=body.get("githubIssueUrl"),
+                        github_pr_number=body.get("githubPrNumber"),
+                        github_pr_url=body.get("githubPrUrl"),
+                        reviewer_note=body.get("reviewerNote"),
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                if updated is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "draft_not_found"})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "draft": updated.to_dict()})
                 return
 
             if parsed.path == "/wechat/agent/events":

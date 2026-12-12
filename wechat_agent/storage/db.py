@@ -291,6 +291,33 @@ CREATE TABLE IF NOT EXISTS eval_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_eval_runs_time
     ON eval_runs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS evolution_drafts (
+    draft_id               TEXT PRIMARY KEY,
+    fingerprint            TEXT NOT NULL UNIQUE,
+    classification         TEXT NOT NULL,
+    risk_tier              TEXT NOT NULL DEFAULT 'tier2',
+    title                  TEXT NOT NULL,
+    summary                TEXT NOT NULL,
+    root_cause_hypothesis  TEXT NOT NULL DEFAULT '',
+    repro_steps            TEXT NOT NULL DEFAULT '',
+    expected_behavior      TEXT NOT NULL DEFAULT '',
+    actual_behavior        TEXT NOT NULL DEFAULT '',
+    suspected_files_json   TEXT NOT NULL DEFAULT '[]',
+    suggested_test         TEXT NOT NULL DEFAULT '',
+    source_signal_ids_json TEXT NOT NULL DEFAULT '[]',
+    signal_count           INTEGER NOT NULL DEFAULT 1,
+    status                 TEXT NOT NULL DEFAULT 'pending_review',
+    github_issue_number    INTEGER NOT NULL DEFAULT 0,
+    github_issue_url       TEXT NOT NULL DEFAULT '',
+    github_pr_number       INTEGER NOT NULL DEFAULT 0,
+    github_pr_url          TEXT NOT NULL DEFAULT '',
+    reviewer_note          TEXT NOT NULL DEFAULT '',
+    created_at             REAL NOT NULL,
+    updated_at             REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evolution_drafts_status_time
+    ON evolution_drafts (status, created_at DESC);
 """
 
 

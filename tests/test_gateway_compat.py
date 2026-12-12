@@ -132,6 +132,27 @@ def test_adapter_http_protocol_roundtrip(tmp_path: Path) -> None:
             assert cmd_n is not None
             assert cmd_n["conversationId"] == "wxid_admin"  # Spoofed group ID ignored!
             assert "部署测试通知" in cmd_n["text"]
+
+            # 9. Admin evolution draft pull/status/update endpoints require auth and round-trip cleanly
+            assert client.get(f"{base}/wechat/agent/admin/evolution/status").status_code == 401
+            draft, _ = runtime.evolution_store.upsert_draft(
+                fingerprint="demo-tz-bug",
+                classification="L2_BUG",
+                title="修复时区展示",
+                summary="返回东八区时间",
+                suspected_files=["wechat_agent/tools/core_primitives.py"],
+                source_signal_ids=[1],
+            )
+            st_r = client.get(f"{base}/wechat/agent/admin/evolution/status", headers=headers)
+            assert st_r.status_code == 200 and st_r.json()["draftCounts"]["pending_review"] == 1
+            dr_r = client.get(f"{base}/wechat/agent/admin/evolution/drafts?status=pending_review", headers=headers)
+            assert dr_r.status_code == 200 and dr_r.json()["drafts"][0]["draftId"] == draft.draft_id
+            up_r = client.post(
+                f"{base}/wechat/agent/admin/evolution/drafts/update",
+                headers=headers,
+                json={"draftId": draft.draft_id, "status": "approved", "reviewerNote": "LGTM"},
+            )
+            assert up_r.status_code == 200 and up_r.json()["draft"]["status"] == "approved"
     finally:
         server.shutdown()
         server.server_close()

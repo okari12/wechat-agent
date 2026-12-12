@@ -109,7 +109,7 @@ def claim_due_digests(db: Database, *, now_dt: datetime | None = None) -> list[t
 
 
 class BackgroundScheduler:
-    """Lightweight daemon thread ticking reminders and daily digests."""
+    """Lightweight daemon thread ticking reminders, daily digests, and offline diagnosis."""
 
     def __init__(
         self,
@@ -117,11 +117,16 @@ class BackgroundScheduler:
         db: Database,
         on_outbound_added: Callable[[], None],
         on_digest_due: Callable[[str, str, str], None] | None = None,
+        on_diagnosis_due: Callable[[], None] | None = None,
+        diagnosis_interval_s: float = 21600.0,
         interval_s: float = 10.0,
     ) -> None:
         self._db = db
         self._on_outbound_added = on_outbound_added
         self._on_digest_due = on_digest_due
+        self._on_diagnosis_due = on_diagnosis_due
+        self._diagnosis_interval_s = max(0.0, float(diagnosis_interval_s))
+        self._last_diagnosis_ts: float = time.time()
         self._interval_s = max(1.0, interval_s)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -146,6 +151,14 @@ class BackgroundScheduler:
                     self._on_digest_due(scope_id, conv_id, biz_date)
                 except Exception as exc:
                     print(f"[scheduler:digest-err] {scope_id} {exc!r}", flush=True)
+        if self._on_diagnosis_due is not None and self._diagnosis_interval_s > 0:
+            now_ts = time.time()
+            if (now_ts - self._last_diagnosis_ts) >= self._diagnosis_interval_s:
+                self._last_diagnosis_ts = now_ts
+                try:
+                    self._on_diagnosis_due()
+                except Exception as exc:
+                    print(f"[scheduler:diagnosis-err] {exc!r}", flush=True)
 
     def _run(self) -> None:
         while not self._stop.is_set():

@@ -46,6 +46,7 @@ from wechat_agent.memory.context import (
 )
 from wechat_agent.memory.service import ScopedHistory, ScopedMemory
 from wechat_agent.providers.base import LLMProvider
+from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
 from wechat_agent.rsi.lessons import LessonStore, detect_feedback_signal
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.games import build_soup_context_section
@@ -220,6 +221,7 @@ class SessionRuntime:
         self.reply_planner = ReplyPlanner(self.planner_provider)
         self.registry = registry
         self.lesson_store = LessonStore(db)
+        self.evolution_store = EvolutionDraftStore(db)
         self._trace_sink = trace_sink
         self.context_builder = ContextBuilder(
             config.personas_dir,
@@ -242,6 +244,8 @@ class SessionRuntime:
             db=db,
             on_outbound_added=self._notify_outbound,
             on_digest_due=self.run_daily_digest,
+            on_diagnosis_due=self._run_scheduled_diagnosis,
+            diagnosis_interval_s=config.diagnosis_interval_s,
         )
         self._scope_locks_guard = threading.Lock()
         self._scope_locks: dict[str, threading.RLock] = {}
@@ -257,6 +261,8 @@ class SessionRuntime:
         self._repeater_state: dict[str, _RepeaterState] = {}
         # Per-scope proactive (group_repeater / ambient_bubble) cooldown & ambient message counter
         self._last_proactive_reply_at: dict[str, float] = {}
+        self._last_bot_reply_at: dict[str, float] = {}
+        self._recent_user_turns: dict[tuple[str, str], deque[tuple[float, str]]] = {}
         self._ambient_since_probe: dict[str, int] = {}
         # Per-scope recent outbound text ring buffer for content-level output deduplication
         self._recent_outbound: dict[str, deque[tuple[float, str]]] = {}
@@ -1169,6 +1175,22 @@ class SessionRuntime:
                                         self._ambient_since_probe[scope.scope_id] = cnt
 
                         if planner_trigger is None:
+                            # 0-cost ambient complaint capture if user pushed back right after a bot reply
+                            amb_sig = detect_feedback_signal(clean_text)
+                            if amb_sig:
+                                with self._rate_lock:
+                                    last_bot = self._last_bot_reply_at.get(scope.scope_id, 0.0)
+                                if (now_rt - last_bot) <= 180.0:
+                                    conn.execute(
+                                        """
+                                        INSERT INTO feedback_events (
+                                            scope_id, event_id, turn_id, actor_id,
+                                            lesson_refs_json, observed_ops_json,
+                                            signal_kind, signal_note, attribution, reviewed, created_at
+                                        ) VALUES (?, ?, '', ?, '[]', '[]', ?, 'ambient_post_reply_complaint', 'unattributed', 0, ?)
+                                        """,
+                                        (scope.scope_id, event.event_id, actor.user_id, amb_sig, now_rt),
+                                    )
                             return ProcessOutcome(accepted=True, ambient_only=True, reason="group_ambient_recorded")
 
                 allow_semantic_skip = planner_trigger is not None
@@ -1876,6 +1898,10 @@ class SessionRuntime:
                         (now_d, btid),
                     )
 
+            obs_ops = [
+                {"tool": tr.tool_name, "authorized": tr.authorized, "ok": tr.ok}
+                for tr in loop_res.tool_traces
+            ]
             sig = detect_feedback_signal(clean_text)
             if sig:
                 self.lesson_store.record_feedback(
@@ -1884,19 +1910,58 @@ class SessionRuntime:
                     turn_id=f"turn-{event.event_id}",
                     actor_id=actor.user_id,
                     lesson_refs=active_lesson_refs,
-                    observed_ops=[
-                        {"tool": tr.tool_name, "authorized": tr.authorized, "ok": tr.ok}
-                        for tr in loop_res.tool_traces
-                    ],
+                    observed_ops=obs_ops,
                     signal_kind=sig,
                     signal_note="explicit_user_pushback",
+                    attribution="unattributed",
+                )
+
+            failed_tools = [tr.tool_name for tr in loop_res.tool_traces if tr.authorized and not tr.ok]
+            if failed_tools:
+                self.lesson_store.record_feedback(
+                    scope_id=scope.scope_id,
+                    event_id=event.event_id,
+                    turn_id=f"turn-{event.event_id}",
+                    actor_id=actor.user_id,
+                    lesson_refs=active_lesson_refs,
+                    observed_ops=obs_ops,
+                    signal_kind="tool_execution_failure",
+                    signal_note=f"failed_tools:{','.join(failed_tools[:4])}",
+                    attribution="unattributed",
+                )
+
+            now_done = time.time()
+            is_rapid_repeat = False
+            norm_prompt = re.sub(r"\s+", "", clean_text).lower()
+            with self._rate_lock:
+                self._last_bot_reply_at[scope.scope_id] = now_done
+                ut_key = (scope.scope_id, actor.user_id)
+                ut_q = self._recent_user_turns.setdefault(ut_key, deque(maxlen=6))
+                while ut_q and (now_done - ut_q[0][0]) > 120.0:
+                    ut_q.popleft()
+                if len(norm_prompt) >= 4:
+                    for _, prev_p in ut_q:
+                        if prev_p and (prev_p == norm_prompt or (len(prev_p) >= 4 and (prev_p in norm_prompt or norm_prompt in prev_p))):
+                            is_rapid_repeat = True
+                            break
+                ut_q.append((now_done, norm_prompt[:120]))
+
+            if is_rapid_repeat and not sig:
+                self.lesson_store.record_feedback(
+                    scope_id=scope.scope_id,
+                    event_id=event.event_id,
+                    turn_id=f"turn-{event.event_id}",
+                    actor_id=actor.user_id,
+                    lesson_refs=active_lesson_refs,
+                    observed_ops=obs_ops,
+                    signal_kind="rapid_repeat_followup",
+                    signal_note="same_user_repeated_request_within_120s",
                     attribution="unattributed",
                 )
 
             if scope.scope_type == "group":
                 if loop_res.final_text:
                     self._record_outbound_text(scope.scope_id, loop_res.final_text)
-                now_done = time.time()
                 with self._rate_lock:
                     # Reset ambient bubble counter on any bot reply so it never fires right after speaking
                     self._ambient_since_probe[scope.scope_id] = 0
@@ -2068,3 +2133,19 @@ class SessionRuntime:
             )
         self._notify_outbound()
         return {"ok": True, "commandId": out_ids[0] if out_ids else ""}
+
+    def run_evolution_diagnosis(self, *, limit: int = 20) -> dict[str, Any]:
+        """Run one offline diagnosis pass over unreviewed friction signals."""
+        return run_diagnosis_batch(self.db, self.planner_provider, limit=limit)
+
+    def _run_scheduled_diagnosis(self) -> None:
+        res = self.run_evolution_diagnosis(limit=25)
+        if res.get("draftsCreated", 0) > 0:
+            print(
+                f"[evolution:diagnosis] reviewed={res.get('signalsReviewed')} created={res.get('draftsCreated')} updated={res.get('draftsUpdated')}",
+                flush=True,
+            )
+
+    def evolution_status(self) -> dict[str, Any]:
+        paused_file = self.config.data_dir / "auto_merge_paused.json"
+        return self.evolution_store.status_summary(paused_file=paused_file)

@@ -64,6 +64,7 @@ class AgentConfig:
     ambient_probe_every_n: int = 12
     media_max_bytes: int = 500 * 1024 * 1024
     media_max_age_s: float = 7 * 86400.0
+    diagnosis_interval_s: float = 21600.0
 
     @property
     def db_path(self) -> Path:
@@ -123,4 +124,5 @@ class AgentConfig:
             ambient_probe_every_n=max(3, int(os.getenv("AGENT_AMBIENT_PROBE_EVERY_N", "12"))),
             media_max_bytes=int(os.getenv("AGENT_MEDIA_MAX_BYTES", str(500 * 1024 * 1024))),
             media_max_age_s=float(os.getenv("AGENT_MEDIA_MAX_AGE_S", str(7 * 86400))),
+            diagnosis_interval_s=float(os.getenv("AGENT_DIAGNOSIS_INTERVAL_S", "21600")),
         )

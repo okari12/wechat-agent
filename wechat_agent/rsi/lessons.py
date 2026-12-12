@@ -43,12 +43,20 @@ MAX_INJECTED_LESSONS = 2
 # Reject obvious raw user identifiers or chat-log quotes inside behavioral guidance
 _FORBIDDEN_GUIDANCE_RE = re.compile(r"(wxid_[a-zA-Z0-9_-]+|@chatroom|\[\d{2}:\d{2}\s)")
 
-# Explicit user correction cues (metadata-only implicit feedback signal, never stores raw DM text)
+# Explicit user correction & bug complaint cues (metadata-only implicit feedback signal)
 _CORRECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("explicit_not_me", re.compile(r"(我说的是别人|不是我|说的是他|说的是她|替别人)")),
     ("explicit_dont_remember", re.compile(r"(别替我记|别记这个|不要记这个|别乱记|删掉刚才那条记忆)")),
     ("explicit_misremembered", re.compile(r"(记错了|理解错了|别给我设|取消刚才)")),
-    ("explicit_tool_failure_pushback", re.compile(r"(答非所问|没帮我设|又没设|智障|好蠢|有点垃圾|^垃圾$)")),
+    (
+        "explicit_bug_report",
+        re.compile(
+            r"(时区不对|不是东八区|时间不对|时间错了|只能(?:查|统计)\d+|查不到历史|漏了|少统计|"
+            r"记到.{0,6}名下|算错了|统计错|不回消息|没反应|报错了|出\s*bug|有\s*bug|链接没解析|读不到图)",
+            re.IGNORECASE,
+        ),
+    ),
+    ("explicit_tool_failure_pushback", re.compile(r"(答非所问|没帮我设|又没设|智障|好蠢|有点垃圾|^垃圾$|全列出来)")),
 )
 
 
