@@ -248,6 +248,34 @@ def make_http_server(
                 self._send_json(status, res)
                 return
 
+            if parsed.path == "/wechat/agent/admin/evolution/drafts/create":
+                title = str(body.get("title") or "").strip()
+                summary = str(body.get("summary") or "").strip()
+                if not title or not summary:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing_title_or_summary"})
+                    return
+                raw_files = body.get("suspectedFiles")
+                sfiles = (
+                    [str(f).strip() for f in raw_files if isinstance(f, str) and str(f).strip()]
+                    if isinstance(raw_files, list)
+                    else []
+                )
+                draft, created = runtime.evolution_store.upsert_draft(
+                    fingerprint=str(body.get("fingerprint") or ""),
+                    classification=str(body.get("classification") or "L3_FEATURE").strip().upper(),
+                    title=title,
+                    summary=summary,
+                    root_cause_hypothesis=str(body.get("rootCauseHypothesis") or ""),
+                    repro_steps=str(body.get("reproSteps") or ""),
+                    expected_behavior=str(body.get("expectedBehavior") or ""),
+                    actual_behavior=str(body.get("actualBehavior") or ""),
+                    suspected_files=sfiles,
+                    suggested_test=str(body.get("suggestedTest") or ""),
+                    allow_feature_pending=True,
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "created": created, "draft": draft.to_dict()})
+                return
+
             if parsed.path == "/wechat/agent/admin/evolution/drafts/update":
                 draft_id = str(body.get("draftId") or "").strip()
                 if not draft_id:

@@ -7,7 +7,7 @@ Pipeline:
 3. Calls an LLM to filter banter (`L0_NOISE`), separate behavioral lessons (`L1_LESSON`),
    and cluster real defects/features (`L2_BUG` / `L3_FEATURE`) into deduplicated drafts.
 4. Enforces deterministic post-LLM privacy scrubbing + Risk-Tier path classification before
-   storing drafts in `evolution_drafts` for Herdr `reviewer` / `coder` consumption.
+   storing drafts in `evolution_drafts` for external review/coding runners.
 """
 
 from __future__ import annotations
@@ -281,6 +281,7 @@ class EvolutionDraftStore:
         suspected_files: Sequence[str] = (),
         suggested_test: str = "",
         source_signal_ids: Sequence[int] = (),
+        allow_feature_pending: bool = False,
     ) -> tuple[EvolutionDraft, bool]:
         """Insert a new draft or merge signal_ids into an existing draft with the same fingerprint.
 
@@ -293,7 +294,11 @@ class EvolutionDraftStore:
             if str(f).strip()
         ][:8]
         computed_tier = classify_risk_tier(clean_files)
-        initial_status = "needs_human" if (cls == "L3_FEATURE" or computed_tier == "tier3") else "pending_review"
+        initial_status = (
+            "needs_human"
+            if (computed_tier == "tier3" or (cls == "L3_FEATURE" and not allow_feature_pending))
+            else "pending_review"
+        )
         stored_tier = "tier2" if computed_tier == "tier3" else computed_tier
 
         fp = normalize_fingerprint(fingerprint, title)

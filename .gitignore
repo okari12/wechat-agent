@@ -10,4 +10,5 @@ data/
 *.db
 *.db-shm
 *.db-wal
+.local/
 adapters/windows_wechat/.local/

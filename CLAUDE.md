@@ -1,6 +1,6 @@
 # CLAUDE.md — Coding & Review Rules for `wechat-agent`
 
-This repository is maintained with strict architectural invariants, automated tests, and a self-evolution workflow (`reviewer` + `coder`). Read and follow every rule below before editing code or reviewing a PR.
+This repository is maintained with strict architectural invariants, automated tests, and independent code review. Read and follow every rule below before editing code or reviewing a PR.
 
 ## 1. Architecture Invariants (DO NOT VIOLATE)
 

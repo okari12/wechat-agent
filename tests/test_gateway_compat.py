@@ -153,6 +153,21 @@ def test_adapter_http_protocol_roundtrip(tmp_path: Path) -> None:
                 json={"draftId": draft.draft_id, "status": "approved", "reviewerNote": "LGTM"},
             )
             assert up_r.status_code == 200 and up_r.json()["draft"]["status"] == "approved"
+
+            cr_r = client.post(
+                f"{base}/wechat/agent/admin/evolution/drafts/create",
+                headers=headers,
+                json={
+                    "fingerprint": "roadmap-p1-1-split",
+                    "classification": "L3_FEATURE",
+                    "title": "群聊自然拆句分拍回复",
+                    "summary": "长回复按语义拆分为2~3条短气泡",
+                    "suspectedFiles": ["wechat_agent/core/session.py"],
+                },
+            )
+            assert cr_r.status_code == 200 and cr_r.json()["created"] is True
+            assert cr_r.json()["draft"]["status"] == "pending_review"
+            assert cr_r.json()["draft"]["riskTier"] == "tier2"
     finally:
         server.shutdown()
         server.server_close()
