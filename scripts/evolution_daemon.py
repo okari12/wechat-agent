@@ -90,25 +90,34 @@ def _extract_json_dict(raw: str) -> dict[str, Any] | None:
 
 
 def _extract_last_json_dict(raw: str) -> dict[str, Any] | None:
-    """Extract the last valid JSON object from terminal scrollback text."""
+    """Extract the last valid JSON object from terminal scrollback text.
+
+    Uses `strict=False` and collapses terminal wrap newlines inside strings because
+    TUI agents (like Claude Code) visually wrap long JSON responses across rows.
+    """
     text = (raw or "").strip()
     if not text:
         return None
-    dec = json.JSONDecoder()
+    # Collapse TUI soft-wrap line breaks while keeping JSON structure intact
+    cleaned = re.sub(r"\r?\n[ \t]+", " ", text)
+    dec = json.JSONDecoder(strict=False)
     last_obj: dict[str, Any] | None = None
-    idx = 0
-    while idx < len(text):
-        pos = text.find("{", idx)
-        if pos < 0:
-            break
-        try:
-            obj, end = dec.raw_decode(text, pos)
-            if isinstance(obj, dict) and ("decision" in obj or "summary" in obj):
-                last_obj = obj
-            idx = max(pos + 1, end)
-        except json.JSONDecodeError:
-            idx = pos + 1
-    return last_obj or _extract_json_dict(text)
+    for candidate in (cleaned, text):
+        idx = 0
+        while idx < len(candidate):
+            pos = candidate.find("{", idx)
+            if pos < 0:
+                break
+            try:
+                obj, end = dec.raw_decode(candidate, pos)
+                if isinstance(obj, dict) and ("decision" in obj or "summary" in obj):
+                    last_obj = obj
+                idx = max(pos + 1, end)
+            except json.JSONDecodeError:
+                idx = pos + 1
+        if last_obj is not None:
+            return last_obj
+    return _extract_json_dict(cleaned) or _extract_json_dict(text)
 
 
 @dataclass(frozen=True)

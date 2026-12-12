@@ -315,3 +315,19 @@ def test_orchestrator_blocks_tier3_worktree_edit_and_pauses_tier2_for_human(tmp_
     assert r2["outcome"] == "awaiting_human_merge"
     assert git_gh2.merged_prs == []
     assert any("等你确认合并" in n for n in vps2.notifications)
+
+
+def test_extract_last_json_dict_handles_tui_soft_wrapped_json() -> None:
+    mod = _load_daemon_module()
+    tui_scrollback = (
+        'Prompt example: {"decision": "APPROVE", "reason": "placeholder"}\n'
+        '⏺ {"decision": "REJECT", "reason": "该缺陷已在 feb2be3\n'
+        '  中修复，不应重复开单。", "issue_title": "", "issue_body": "",\n'
+        '  "suspected_files": ["wechat_agent/tools/core_primitives.py"]}\n'
+        "✻ Cooked for 1m 3s\n"
+    )
+    parsed = mod._extract_last_json_dict(tui_scrollback)
+    assert parsed is not None
+    assert parsed["decision"] == "REJECT"
+    assert "feb2be3" in parsed["reason"]
+    assert parsed["suspected_files"] == ["wechat_agent/tools/core_primitives.py"]
