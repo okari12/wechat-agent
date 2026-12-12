@@ -815,6 +815,10 @@ class EvolutionOrchestrator:
                 if pr_num > 0:
                     self.git_gh.comment_pr(pr_number=pr_num, body=review_comment)
 
+                files_preview = ", ".join(changed_files[:6]) + (" 等" if len(changed_files) > 6 else "")
+                coder_sum_short = str(coder_report.get("summary") or issue_title).strip()[:220]
+                review_short = pr_review_summary.strip()[:200]
+
                 if verdict.allow_auto_merge:
                     self.git_gh.merge_pr(pr_number=pr_num)
                     self.ledger.record_merge(pr_number=pr_num, draft_id=draft_id)
@@ -826,7 +830,10 @@ class EvolutionOrchestrator:
                     self.vps.notify_admin(
                         f"🤖 Tier 1 已自动合并 PR #{pr_num}（VPS 将在 2 分钟内自动测完上线）\n"
                         f"标题：{issue_title}\n"
-                        f"改动：+{insertions}/-{deletions} | 测试：{test_summary}\n"
+                        f"具体改动：{coder_sum_short}\n"
+                        f"涉及文件：{files_preview}（+{insertions}/-{deletions}）\n"
+                        f"审核结论：{review_short}\n"
+                        f"测试：{test_summary}\n"
                         f"链接：{pr_url}"
                     )
                     return {"draftId": draft_id, "outcome": "auto_merged", "prNumber": pr_num, "prUrl": pr_url}
@@ -839,8 +846,10 @@ class EvolutionOrchestrator:
                 self.vps.notify_admin(
                     f"⏸️ PR #{pr_num} 已准备好，等你确认合并\n"
                     f"标题：{issue_title}\n"
-                    f"风险级别：{verdict.risk_tier}（+{insertions}/-{deletions}）| 审核：{pr_decision} | CI：{'通过' if ci_passed else '未过'}\n"
-                    f"未自动合并原因：{', '.join(verdict.blocked_reasons)}\n"
+                    f"具体改动：{coder_sum_short}\n"
+                    f"涉及文件：{files_preview}（+{insertions}/-{deletions}，{verdict.risk_tier}）\n"
+                    f"审核结论：{pr_decision} — {review_short}\n"
+                    f"CI：{'通过' if ci_passed else '未过'} | 需人工原因：{', '.join(verdict.blocked_reasons)}\n"
                     f"链接：{pr_url}"
                 )
                 return {

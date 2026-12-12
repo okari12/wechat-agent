@@ -185,9 +185,22 @@ sudo -n systemctl restart "${SERVICE_NAME}"
 if check_health 15; then
   echo "${NEW_SHA}" > "${DEPLOYED_SHA_FILE}"
   rm -f "${FAILED_SHA_FILE}"
+
+  # Build human-readable change details (commit list + changed files stat)
+  if [[ -n "${PREV_SHA}" ]] && git -C "${STAGING_DIR}" cat-file -e "${PREV_SHA}^{commit}" 2>/dev/null; then
+    COMMIT_LIST="$(git -C "${STAGING_DIR}" log --no-merges --pretty=format:'• %h %s' "${PREV_SHA}..${NEW_SHA}" | head -n 5)"
+    DIFF_STAT="$(git -C "${STAGING_DIR}" diff --stat "${PREV_SHA}..${NEW_SHA}" | head -n 8)"
+  else
+    COMMIT_LIST="• ${SHORT_NEW} ${COMMIT_SUBJECT}"
+    DIFF_STAT="$(git -C "${STAGING_DIR}" show --stat --format='' "${NEW_SHA}" | head -n 8)"
+  fi
+
   MSG="✅ 自动部署上线 (${SHORT_NEW})
-提交：${COMMIT_SUBJECT}
-校验：${TEST_SUMMARY}，/health 探活正常。"
+【变更内容】
+${COMMIT_LIST}
+【涉及文件】
+${DIFF_STAT}
+【验证】${TEST_SUMMARY}，/health 探活正常。"
   if [[ -n "${ADAPTER_CHANGED}" ]]; then
     MSG="${MSG}
 ⚠️ 注意：本次包含 adapters/ 改动，请按需同步 Win10 端。"
