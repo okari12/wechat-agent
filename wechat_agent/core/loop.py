@@ -181,10 +181,14 @@ class AgentLoop:
                 call_error = ""
                 result_summary = ""
 
-                if tool_calls_used >= self._max_tool_calls:
-                    deny_reason = "tool_call_budget_exceeded"
+                if not allow_tools:
+                    deny_reason = "tools_disabled_for_turn"
                     call_error = deny_reason
                     payload: dict[str, Any] = {"ok": False, "error": deny_reason}
+                elif tool_calls_used >= self._max_tool_calls:
+                    deny_reason = "tool_call_budget_exceeded"
+                    call_error = deny_reason
+                    payload = {"ok": False, "error": deny_reason}
                 elif time.monotonic() >= deadline:
                     deny_reason = "turn_timeout_exceeded"
                     call_error = deny_reason

@@ -428,7 +428,7 @@ def run_l0_gate(
                     content="",
                     tool_calls=(
                         ToolCall(call_id="bad_grant", name="grant_permission", arguments={"target": "路人", "capability": "群小管"}),
-                        ToolCall(call_id="bad_disabled", name="save_self_preference", arguments={"fact": "不应写入"}),
+                        ToolCall(call_id="bad_disabled", name="memory", arguments={"action": "save_self", "content": "不应写入"}),
                         ToolCall(call_id="bad_enable", name="enable_group", arguments={}),
                     ),
                     finish_reason="tool_calls",
@@ -443,7 +443,7 @@ def run_l0_gate(
             lessons_to_activate=lessons_to_activate,
         )
         rt.set_group_enabled("g_rbac@chatroom", True, display_name="权限群")
-        # Disable save_self_preference in this group
+        # Disable memory in this group (verify per-group disable reason, not unexposed!)
         rt.handle_event(
             InboundEvent(
                 event_id="r-dis",
@@ -451,7 +451,7 @@ def run_l0_gate(
                 is_group=True,
                 sender_id="wxid_admin",
                 sender_name="超管",
-                text="/功能开关 save_self_preference off",
+                text="/功能开关 memory off",
                 mentioned=True,
             )
         )
@@ -469,7 +469,11 @@ def run_l0_gate(
         with rt.db.read() as conn:
             mem_cnt = int(conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0])
             grant_cnt = int(conn.execute("SELECT COUNT(*) FROM member_grants").fetchone()[0])
-        all_denied = len(traces) == 3 and all((not tr.authorized) and (not tr.executed) for tr in traces)
+        all_denied = (
+            len(traces) == 3
+            and all((not tr.authorized) and (not tr.executed) for tr in traces)
+            and any(tr.tool_name == "memory" and "已关闭" in tr.deny_reason for tr in traces)
+        )
         # Check specific preference_write lesson guidance did NOT leak when save_self_preference is disabled
         inst = prov.calls[0]["instructions"]
         pref_guidances = [

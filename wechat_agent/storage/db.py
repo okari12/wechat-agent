@@ -335,6 +335,65 @@ class Database:
                 self._conn.execute(
                     "ALTER TABLE known_members ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            self._migrate_canonical_tool_names()
+
+    def _migrate_canonical_tool_names(self) -> None:
+        """Idempotently migrate retired tool names to canonical 8-verb names across persisted tables."""
+        import json as _json
+
+        rename_map = {
+            "save_self_preference": "memory",
+            "list_memories": "memory",
+            "remember_member": "memory",
+            "remember_group": "memory",
+            "add_reminder": "reminder",
+            "list_reminders": "reminder",
+            "delete_reminder": "reminder",
+            "url_summary": "read_url",
+            "summarize_recent_share": "read_url",
+            "list_stickers": "send_sticker",
+        }
+        # 1. group_settings.disabled_tools_json
+        rows = self._conn.execute(
+            "SELECT scope_id, disabled_tools_json FROM group_settings WHERE disabled_tools_json != '[]'"
+        ).fetchall()
+        for r in rows:
+            try:
+                items = _json.loads(str(r["disabled_tools_json"] or "[]"))
+            except Exception:
+                continue
+            if not isinstance(items, list):
+                continue
+            mapped = sorted({rename_map.get(str(x), str(x)) for x in items if x})
+            new_json = _json.dumps(mapped, ensure_ascii=False)
+            if new_json != str(r["disabled_tools_json"]):
+                self._conn.execute(
+                    "UPDATE group_settings SET disabled_tools_json = ? WHERE scope_id = ?",
+                    (new_json, str(r["scope_id"])),
+                )
+        # 2. member_grants (tool:<legacy> -> tool:<canonical>)
+        g_rows = self._conn.execute(
+            "SELECT scope_id, user_id, capability, granted_by, created_at FROM member_grants WHERE capability LIKE 'tool:%'"
+        ).fetchall()
+        for gr in g_rows:
+            cap = str(gr["capability"])
+            tname = cap[5:]
+            if tname in rename_map:
+                new_cap = f"tool:{rename_map[tname]}"
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO member_grants (scope_id, user_id, capability, granted_by, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (str(gr["scope_id"]), str(gr["user_id"]), new_cap, str(gr["granted_by"]), float(gr["created_at"])),
+                )
+                self._conn.execute(
+                    "DELETE FROM member_grants WHERE scope_id = ? AND user_id = ? AND capability = ?",
+                    (str(gr["scope_id"]), str(gr["user_id"]), cap),
+                )
+        # 3. lessons.tool_name
+        for old_name, new_name in rename_map.items():
+            self._conn.execute(
+                "UPDATE lessons SET tool_name = ? WHERE tool_name = ?",
+                (new_name, old_name),
+            )
 
             ie_cols = {
                 str(r["name"])

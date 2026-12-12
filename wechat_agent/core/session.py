@@ -48,7 +48,7 @@ from wechat_agent.memory.service import ScopedHistory, ScopedMemory
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.rsi.lessons import LessonStore, detect_feedback_signal
 from wechat_agent.storage.db import Database
-from wechat_agent.tools.games import get_active_soup
+from wechat_agent.tools.games import build_soup_context_section
 from wechat_agent.tools.stickers import consume_pending_sticker_upload
 from wechat_agent.tools.web import build_auto_url_reply, extract_urls, save_last_share
 from wechat_agent.types import Actor, InboundEvent, MediaAttachment, OutboundItem, Scope
@@ -1731,13 +1731,17 @@ class SessionRuntime:
                     sender_aliases=event.sender_aliases,
                 )
                 allow_turn_tools = planner_trigger not in ("group_repeater", "ambient_bubble")
-                active_soup = get_active_soup(self.db, scope.scope_id)
-                active_soup_title = str(active_soup["title"]) if active_soup else ""
+                soup_section = (
+                    build_soup_context_section(self.db, scope.scope_id)
+                    if allow_turn_tools
+                    else None
+                )
+                extra_sections = (soup_section,) if soup_section is not None else ()
                 mounted_tools = (
                     collect_mounted_tools(
                         self.config.skills_dir,
                         clean_text,
-                        extra_tools=("turtle_soup",) if active_soup else (),
+                        extra_tools=("turtle_soup",) if soup_section is not None else (),
                     )
                     if allow_turn_tools
                     else frozenset()
@@ -1760,7 +1764,7 @@ class SessionRuntime:
                     allowed_tool_names=allowed_tool_names,
                 )
                 # Right-Brain never gets a conflicted allow_skip prompt once Left-Brain ReplyPlanner approved
-                instructions, llm_messages, persisted_user_msg = self.context_builder.build(
+                built_ctx = self.context_builder.build_context(
                     scope=scope,
                     actor=actor,
                     event=clean_event,
@@ -1768,18 +1772,18 @@ class SessionRuntime:
                     memory=memory,
                     history=history,
                     active_lessons=active_lessons,
-                    active_soup_title=active_soup_title,
+                    extra_sections=extra_sections,
                     allow_skip=False,
                     planner_hint=planner_hint,
                 )
-                active_lesson_refs = self.context_builder.last_rendered_lesson_refs
+                active_lesson_refs = built_ctx.rendered_lesson_refs
                 loop_res = self.agent_loop.run(
                     scope=scope,
                     actor=actor,
                     memory=memory,
-                    instructions=instructions,
-                    messages=llm_messages,
-                    persisted_user_message=persisted_user_msg,
+                    instructions=built_ctx.system_instructions,
+                    messages=built_ctx.messages,
+                    persisted_user_message=built_ctx.persisted_user_message,
                     event_id=event.event_id,
                     trace_sink=self._trace_sink,
                     allow_tools=allow_turn_tools,

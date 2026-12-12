@@ -61,10 +61,10 @@ def test_readonly_tool_call_and_whole_turn_persistence(tmp_path: Path) -> None:
         [
             LLMResponse(
                 content="",
-                tool_calls=(ToolCall(call_id="call_1", name="daily_fortune", arguments={}),),
+                tool_calls=(ToolCall(call_id="call_1", name="memory", arguments={"action": "list"}),),
                 finish_reason="tool_calls",
             ),
-            LLMResponse(content="你今天运势不错哦！"),
+            LLMResponse(content="目前还没有记住的事项哦！"),
         ],
     )
     out = rt.handle_event(
@@ -74,17 +74,18 @@ def test_readonly_tool_call_and_whole_turn_persistence(tmp_path: Path) -> None:
             is_group=False,
             sender_id="wxid_admin",
             sender_name="admin",
-            text="帮我算一下今天运势",
+            text="帮我看下你记住了什么",
         )
     )
-    assert out.reply_text == "你今天运势不错哦！"
+    assert out.reply_text == "目前还没有记住的事项哦！"
     assert len(prov.calls) == 2
 
-    # Second LLM call must contain the matching tool result for call_1
+    # Second LLM call must contain the matching tool result for call_1 with ok: true
     second_msgs = prov.calls[1]["messages"]
     tool_msgs = [m for m in second_msgs if m.get("role") == "tool"]
     assert len(tool_msgs) == 1
     assert tool_msgs[0]["tool_call_id"] == "call_1"
+    assert '"ok": true' in tool_msgs[0]["content"]
 
     # Stored turn contains complete sequence [user, assistant(tool_calls), tool, assistant(final)]
     scope, _, _ = rt.get_or_create_scope(conversation_id="wxid_admin", is_group=False)

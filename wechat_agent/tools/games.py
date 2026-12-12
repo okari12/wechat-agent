@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
+from wechat_agent.memory.context import ContextSection
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
 from wechat_agent.types import Scope, ToolResult
@@ -185,6 +186,26 @@ def _h_turtle_soup(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         "卡住了可以说「给个提示」，想看答案说「公布答案」。"
     )
     return ToolResult(ok=True, display_text=msg, llm_summary=msg)
+
+
+def build_soup_context_section(db: Database, scope_id: str) -> ContextSection | None:
+    """Feature-owned context section for an active Sea-Turtle Soup game (keeps context.py game-agnostic)."""
+    active = get_active_soup(db, scope_id)
+    if not active:
+        return None
+    title = str(active["title"] or "").strip()
+    return ContextSection(
+        section_id="active_game_soup",
+        priority=55,
+        trust="system",
+        max_chars=360,
+        content=(
+            f"当前会话有一局进行中的海龟汤《{title}》："
+            "猜汤底调用 turtle_soup(action='guess', question=...)；"
+            "要提示调用 action='hint'；要结束/公布答案必须调用 action='end'（不可只口头宣布结束）；"
+            "提出设提醒、查资料等无关需求时正常调用对应工具，不要当作猜汤。"
+        ),
+    )
 
 
 def register_game_tools(registry: ToolRegistry) -> None:

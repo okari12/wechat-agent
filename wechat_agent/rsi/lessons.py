@@ -29,8 +29,8 @@ VALID_BEHAVIOR_KEYS = frozenset({
 })
 
 BEHAVIOR_DEFAULT_TOOL: dict[str, str] = {
-    "preference_write": "save_self_preference",
-    "reminder_intent": "add_reminder",
+    "preference_write": "memory",
+    "reminder_intent": "reminder",
     "quote_capture": "save_quote",
     "tool_routing": "",
     "reply_conciseness": "",

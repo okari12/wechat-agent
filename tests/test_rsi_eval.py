@@ -202,7 +202,7 @@ def test_lesson_lifecycle_bound_eval_run_single_active_override_and_safe_rollbac
 
     selected_g1 = store.select_active_for_turn(
         scope_id="group:g1@chatroom",
-        allowed_tool_names={"save_self_preference", "daily_fortune"},
+        allowed_tool_names={"memory", "web_search"},
     )
     assert len(selected_g1) == 1 and selected_g1[0]["scope_id"] == "group:g1@chatroom"
 
@@ -210,7 +210,7 @@ def test_lesson_lifecycle_bound_eval_run_single_active_override_and_safe_rollbac
     assert (
         store.select_active_for_turn(
             scope_id="group:g1@chatroom",
-            allowed_tool_names={"daily_fortune"},
+            allowed_tool_names={"web_search"},
         )
         == []
     )
@@ -448,10 +448,10 @@ def test_trace_sink_exception_and_online_feedback_capture(tmp_path: Path) -> Non
         [
             LLMResponse(
                 content="",
-                tool_calls=(ToolCall(call_id="c1", name="daily_fortune", arguments={}),),
+                tool_calls=(ToolCall(call_id="c1", name="memory", arguments={"action": "list"}),),
                 finish_reason="tool_calls",
             ),
-            LLMResponse(content="运势大吉"),
+            LLMResponse(content="记忆清空啦"),
             LLMResponse(content="好的不记"),
         ]
     )
@@ -468,7 +468,7 @@ def test_trace_sink_exception_and_online_feedback_capture(tmp_path: Path) -> Non
             text="算下运势",
         )
     )
-    assert r_ok.reply_text == "运势大吉"
+    assert r_ok.reply_text == "记忆清空啦"
 
     rt.handle_event(
         InboundEvent(
