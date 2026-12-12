@@ -85,6 +85,8 @@ class InboundEvent:
     timestamp: float = 0.0
     # Optional explicitly resolved mentioned member IDs (only populated when uniquely known)
     mentioned_user_ids: tuple[str, ...] = ()
+    # Optional known aliases for sender (WeChat remark / room nickname / original nick)
+    sender_aliases: tuple[str, ...] = ()
     # Raw envelope fields (Bronze -> Silver pipeline; all optional for backward compatibility)
     server_msg_id: str = ""
     source_time: float = 0.0

@@ -57,6 +57,11 @@ class AgentConfig:
     stale_event_s: float = 0.0
     output_dedup_window_s: float = 45.0
     group_prompt_dedup_window_s: float = 15.0
+    planner_model: str = ""
+    in_dialog_window_s: float = 45.0
+    proactive_cooldown_s: float = 150.0
+    repeater_min_senders: int = 3
+    ambient_probe_every_n: int = 12
     media_max_bytes: int = 500 * 1024 * 1024
     media_max_age_s: float = 7 * 86400.0
 
@@ -111,6 +116,11 @@ class AgentConfig:
             stale_event_s=float(os.getenv("AGENT_STALE_EVENT_S", "0")),
             output_dedup_window_s=float(os.getenv("AGENT_OUTPUT_DEDUP_WINDOW_S", "45")),
             group_prompt_dedup_window_s=float(os.getenv("AGENT_GROUP_PROMPT_DEDUP_WINDOW_S", "15")),
+            planner_model=os.getenv("AGENT_PLANNER_MODEL", "").strip(),
+            in_dialog_window_s=float(os.getenv("AGENT_IN_DIALOG_WINDOW_S", "45")),
+            proactive_cooldown_s=float(os.getenv("AGENT_PROACTIVE_COOLDOWN_S", "150")),
+            repeater_min_senders=max(2, int(os.getenv("AGENT_REPEATER_MIN_SENDERS", "3"))),
+            ambient_probe_every_n=max(3, int(os.getenv("AGENT_AMBIENT_PROBE_EVERY_N", "12"))),
             media_max_bytes=int(os.getenv("AGENT_MEDIA_MAX_BYTES", str(500 * 1024 * 1024))),
             media_max_age_s=float(os.getenv("AGENT_MEDIA_MAX_AGE_S", str(7 * 86400))),
         )

@@ -236,13 +236,16 @@ def test_wake_word_boundary_sticky_dialog_and_free_reply(tmp_path: Path) -> None
     rt, prov = _make_rt(
         tmp_path,
         [
-            # 1. "秦始皇派蒙恬" enters semantic gate -> LLM outputs [[SKIP]] -> silent drop!
-            LLMResponse(content="[[SKIP]]"),
-            # 2. Direct address to persona alias -> LLM replies and opens 90s dialog
+            # 1. "秦始皇派蒙恬" enters Left-Brain ReplyPlanner -> skip (Right-Brain NOT called!)
+            LLMResponse(content='{"action":"skip","reason":"历史人名巧合"}'),
+            # 2. Direct address to persona alias -> Left-Brain approves, Right-Brain replies & opens 45s dialog
+            LLMResponse(content='{"action":"reply","reason":"在叫小助手","hint":"正常回答"}'),
             LLMResponse(content="好哒我听见啦！"),
-            # 3. Follow-up within 90s -> replies
+            # 3. Follow-up within 45s -> Left-Brain approves, Right-Brain replies
+            LLMResponse(content='{"action":"reply","reason":"追问运势","hint":"顺着答明天"}'),
             LLMResponse(content="收到追问！"),
-            # 4. free_reply mode -> replies
+            # 4. free_reply mode -> Left-Brain approves, Right-Brain replies
+            LLMResponse(content='{"action":"reply","reason":"免艾特模式正常互动","hint":"简短回应"}'),
             LLMResponse(content="免艾特模式已响应！"),
         ],
     )
@@ -252,7 +255,7 @@ def test_wake_word_boundary_sticky_dialog_and_free_reply(tmp_path: Path) -> None
     rt.sync_heartbeat(startup=False, self_nick="原神派蒙")
     rt.set_group_enabled("g_wake@chatroom", True, display_name="唤醒测试群")
 
-    # 1. Historical idiom hits prefilter -> LLM semantic gate returns [[SKIP]] -> zero outbound, zero turns!
+    # 1. Historical idiom hits prefilter -> Left-Brain ReplyPlanner returns skip -> zero outbound, zero turns!
     r_skip = rt.handle_event(
         InboundEvent(
             event_id="w-1",
@@ -264,8 +267,8 @@ def test_wake_word_boundary_sticky_dialog_and_free_reply(tmp_path: Path) -> None
             mentioned=False,
         )
     )
-    assert r_skip.ambient_only and r_skip.reason == "semantic_skip" and r_skip.reply_text == ""
-    assert "[[SKIP]]" in prov.calls[0]["instructions"]
+    assert r_skip.ambient_only and r_skip.reason == "planner_skip" and r_skip.reply_text == ""
+    assert "读空气决策器" in prov.calls[0]["instructions"]
 
     # 2. Unrelated chat spends ZERO tokens (filtered out before LLM)
     calls_before = len(prov.calls)

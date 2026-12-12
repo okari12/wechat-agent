@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS known_members (
     scope_id        TEXT NOT NULL,
     user_id         TEXT NOT NULL,
     display_name    TEXT NOT NULL,
+    aliases_json    TEXT NOT NULL DEFAULT '[]',
     last_seen_at    REAL NOT NULL,
     PRIMARY KEY (scope_id, user_id)
 );
@@ -197,6 +198,7 @@ CREATE TABLE IF NOT EXISTS group_settings (
     chime_enabled           INTEGER NOT NULL DEFAULT 0,
     auto_url_summary        INTEGER NOT NULL DEFAULT 0,
     free_reply              INTEGER NOT NULL DEFAULT 0,
+    proactive_enabled       INTEGER NOT NULL DEFAULT 0,
     reminder_user_limit     INTEGER NOT NULL DEFAULT 3,
     reminder_group_limit    INTEGER NOT NULL DEFAULT 15,
     auto_memory_user_limit  INTEGER NOT NULL DEFAULT 8,
@@ -319,6 +321,19 @@ class Database:
             if "free_reply" not in gs_cols:
                 self._conn.execute(
                     "ALTER TABLE group_settings ADD COLUMN free_reply INTEGER NOT NULL DEFAULT 0"
+                )
+            if "proactive_enabled" not in gs_cols:
+                self._conn.execute(
+                    "ALTER TABLE group_settings ADD COLUMN proactive_enabled INTEGER NOT NULL DEFAULT 0"
+                )
+
+            km_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(known_members)").fetchall()
+            }
+            if "aliases_json" not in km_cols:
+                self._conn.execute(
+                    "ALTER TABLE known_members ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'"
                 )
 
             ie_cols = {

@@ -250,7 +250,7 @@ def test_group_repeater_wave_and_no_cooldown(tmp_path: Path) -> None:
     personas_dir = tmp_path / "personas"
     personas_dir.mkdir()
     (personas_dir / "klee.md").write_text(
-        "---\nname: 可莉\naliases: [可莉]\nrepeat_breakers:\n  - 打断施法！\n---\n你是可莉。",
+        "---\nname: 可莉\naliases: [可莉]\n---\n你是可莉。",
         encoding="utf-8",
     )
     cfg = AgentConfig(
@@ -260,52 +260,72 @@ def test_group_repeater_wave_and_no_cooldown(tmp_path: Path) -> None:
         admin_user_id="wxid_admin",
         group_cooldown_s=0.0,
         group_hourly_cap=0,
+        proactive_cooldown_s=0.0,
+        repeater_min_senders=3,
     )
     db = Database(cfg.db_path)
-    llm_calls = 0
+    planner_calls = 0
+    reply_calls = 0
 
-    class _NoCallProvider:
+    class _PlannerProv:
         def chat(self, **kwargs: Any) -> LLMResponse:
-            nonlocal llm_calls
-            llm_calls += 1
-            return LLMResponse(content="should not be called")
+            nonlocal planner_calls
+            planner_calls += 1
+            return LLMResponse(content='{"action":"reply","reason":"3人玩梗","hint":"顺着玩一句"}')
+
+    class _ReplyProv:
+        def chat(self, **kwargs: Any) -> LLMResponse:
+            nonlocal reply_calls
+            reply_calls += 1
+            return LLMResponse(content=f"可莉也来凑热闹第{reply_calls}次！")
 
     from wechat_agent.tools.schedule_tools import register_schedule_tools
 
     reg = ToolRegistry()
     register_builtin_tools(reg, personas_dir=personas_dir, default_persona="klee")
     register_schedule_tools(reg)
-    rt = SessionRuntime(config=cfg, db=db, provider=_NoCallProvider(), registry=reg)
+    rt = SessionRuntime(
+        config=cfg,
+        db=db,
+        provider=_ReplyProv(),
+        planner_provider=_PlannerProv(),
+        registry=reg,
+    )
     rt.set_group_enabled("grp@chatroom", True, display_name="测试群")
 
-    # 1. With chime_enabled=0 (default), 2 distinct speakers repeating stays ambient
+    # 1. With chime_enabled=0 (default), 3 distinct speakers repeating stays ambient (0 LLM calls)
     r1 = rt.handle_event(InboundEvent("rep-1", "grp@chatroom", True, "u1", "Alice", "那怪不得慢", False))
     r2 = rt.handle_event(InboundEvent("rep-2", "grp@chatroom", True, "u2", "Bob", "那怪不得慢", False))
-    assert r1.ambient_only and r2.ambient_only
+    r3 = rt.handle_event(InboundEvent("rep-3", "grp@chatroom", True, "u3", "Carl", "那怪不得慢", False))
+    assert r1.ambient_only and r2.ambient_only and r3.ambient_only
+    assert planner_calls == 0 and reply_calls == 0
 
     # 2. Enable /插话 on
     en = rt.handle_event(InboundEvent("rep-en", "grp@chatroom", True, "wxid_admin", "admin", "/插话 on", True))
     assert en.reason == "command_handled"
 
-    # 3. Same user repeating twice does NOT trigger
+    # 3. Same user repeating twice or only 2 distinct speakers does NOT trigger (threshold = 3)
     s1 = rt.handle_event(InboundEvent("rep-s1", "grp@chatroom", True, "u1", "Alice", "确实离谱", False))
     s2 = rt.handle_event(InboundEvent("rep-s2", "grp@chatroom", True, "u1", "Alice", "确实离谱", False))
-    assert s1.ambient_only and s2.ambient_only
+    s3 = rt.handle_event(InboundEvent("rep-s3", "grp@chatroom", True, "u2", "Bob", "确实离谱", False))
+    assert s1.ambient_only and s2.ambient_only and s3.ambient_only
+    assert planner_calls == 0 and reply_calls == 0
 
-    # 4. Second distinct user triggers repeater (0 LLM calls), 3rd user in same wave does NOT double-fire
-    rt._rng.seed(1)
-    w1 = rt.handle_event(InboundEvent("rep-w1", "grp@chatroom", True, "u2", "Bob", "确实离谱", False))
+    # 4. 3rd distinct user triggers Left-Brain -> Right-Brain once; 4th user in same wave does NOT double-fire
+    w1 = rt.handle_event(InboundEvent("rep-w1", "grp@chatroom", True, "u3", "Carl", "确实离谱", False))
     assert w1.reason == "group_repeater"
-    assert w1.reply_text in ("确实离谱", "打断施法！")
-    w2 = rt.handle_event(InboundEvent("rep-w2", "grp@chatroom", True, "u3", "kl", "确实离谱", False))
+    assert w1.reply_text == "可莉也来凑热闹第1次！"
+    w2 = rt.handle_event(InboundEvent("rep-w2", "grp@chatroom", True, "u4", "Dave", "确实离谱", False))
     assert w2.ambient_only
+    assert planner_calls == 1 and reply_calls == 1
 
-    # 5. A new wave immediately triggers again with ZERO time cooldown
+    # 5. A new wave with 3 speakers triggers again when proactive_cooldown_s=0
     rt.handle_event(InboundEvent("rep-n1", "grp@chatroom", True, "u1", "Alice", "吃饭去了", False))
-    w3 = rt.handle_event(InboundEvent("rep-n2", "grp@chatroom", True, "u3", "kl", "吃饭去了", False))
+    rt.handle_event(InboundEvent("rep-n2", "grp@chatroom", True, "u2", "Bob", "吃饭去了", False))
+    w3 = rt.handle_event(InboundEvent("rep-n3", "grp@chatroom", True, "u3", "Carl", "吃饭去了", False))
     assert w3.reason == "group_repeater"
-    assert w3.reply_text in ("吃饭去了", "打断施法！")
-    assert llm_calls == 0
+    assert w3.reply_text == "可莉也来凑热闹第2次！"
+    assert planner_calls == 2 and reply_calls == 2
     db.close()
 
 

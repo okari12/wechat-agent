@@ -40,12 +40,19 @@ def build_runtime(config: AgentConfig) -> SessionRuntime:
     config.stickers_dir.mkdir(parents=True, exist_ok=True)
     db = Database(config.db_path)
 
+    planner_provider: Any = None
     if config.provider == "openai_compat":
         provider: Any = OpenAICompatProvider(
             base_url=config.openai_base_url,
             api_key=config.openai_api_key,
             model=config.openai_model,
         )
+        if config.planner_model:
+            planner_provider = OpenAICompatProvider(
+                base_url=config.openai_base_url,
+                api_key=config.openai_api_key,
+                model=config.planner_model,
+            )
     else:
         provider = CodexResponsesProvider(
             auth_path=config.codex_auth_path,
@@ -53,10 +60,23 @@ def build_runtime(config: AgentConfig) -> SessionRuntime:
             reasoning_effort=config.codex_reasoning_effort,
             url=config.codex_url,
         )
+        if config.planner_model:
+            planner_provider = CodexResponsesProvider(
+                auth_path=config.codex_auth_path,
+                model=config.planner_model,
+                reasoning_effort="low",
+                url=config.codex_url,
+            )
 
     registry = ToolRegistry()
     register_all_tools(registry, config=config)
-    return SessionRuntime(config=config, db=db, provider=provider, registry=registry)
+    return SessionRuntime(
+        config=config,
+        db=db,
+        provider=provider,
+        planner_provider=planner_provider,
+        registry=registry,
+    )
 
 
 def make_http_server(
@@ -254,9 +274,21 @@ def make_http_server(
                     except Exception:
                         pass
 
-                raw_mentioned = body.get("mentionedUserIds") or ()
-                mentioned_uids = tuple(
-                    str(u).strip() for u in raw_mentioned if isinstance(u, str) and u.strip()
+                raw_mentioned = body.get("mentionedUserIds")
+                mentioned_uids = (
+                    tuple(str(u).strip() for u in raw_mentioned if isinstance(u, str) and u.strip())
+                    if isinstance(raw_mentioned, list)
+                    else ()
+                )
+                raw_aliases = body.get("senderAliases")
+                sender_aliases = (
+                    tuple(
+                        str(a).strip()[:40]
+                        for a in raw_aliases
+                        if isinstance(a, str) and a.strip()
+                    )[:8]
+                    if isinstance(raw_aliases, list)
+                    else ()
                 )
                 try:
                     src_ts = float(body.get("sourceTime") or 0.0)
@@ -278,6 +310,7 @@ def make_http_server(
                     media=tuple(media_list),
                     timestamp=time.time(),
                     mentioned_user_ids=mentioned_uids,
+                    sender_aliases=sender_aliases,
                     server_msg_id=str(body.get("serverMsgId") or "").strip(),
                     source_time=src_ts,
                     ingest_mode=ingest_mode,

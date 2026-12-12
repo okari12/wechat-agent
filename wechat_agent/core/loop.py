@@ -101,6 +101,7 @@ class AgentLoop:
         persisted_user_message: dict[str, Any],
         event_id: str = "",
         trace_sink: TraceSink | None = None,
+        allow_tools: bool = True,
     ) -> LoopResult:
         deadline = time.monotonic() + self._turn_timeout_s
         working_messages: list[dict[str, Any]] = list(messages)
@@ -109,7 +110,11 @@ class AgentLoop:
         traces: list[ToolCallTrace] = []
         active_sink = trace_sink or self._trace_sink
 
-        allowed_schemas = self._registry.llm_tool_schemas(scope=scope, actor=actor, db=self._db)
+        allowed_schemas = (
+            self._registry.llm_tool_schemas(scope=scope, actor=actor, db=self._db)
+            if allow_tools
+            else ()
+        )
         model_turns = 0
         tool_calls_used = 0
         total_input_tokens = 0

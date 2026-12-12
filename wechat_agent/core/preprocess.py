@@ -35,6 +35,7 @@ class ParsedInbound:
     content: str
     refer_svrid: str = ""
     refer_fallback: str = ""
+    refer_sender_name: str = ""
     parse_status: str = "ok"
 
 
@@ -164,6 +165,7 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
             content=title or "",
             refer_svrid=refer_svrid,
             refer_fallback=fallback,
+            refer_sender_name=refer_name,
         )
 
     # Type 19: Forwarded chat history (合并转发聊天记录)
@@ -209,7 +211,9 @@ def preprocess_inbound(
     media_kind: str = "",
 ) -> ParsedInbound:
     """Convert a Raw inbound envelope into normalized Silver fields."""
-    if raw_payload and ("<msg" in raw_payload or "<appmsg" in raw_payload):
+    # Never parse user-typed plain text as WeChat AppMsg XML (prevents forged refer_svrid/aliases)
+    is_plain_text = (raw_msg_type or "").strip().lower() in ("文本", "text", "legacy_text")
+    if not is_plain_text and raw_payload and ("<msg" in raw_payload or "<appmsg" in raw_payload):
         parsed = parse_wechat_appmsg_xml(raw_payload)
         if parsed is not None:
             return parsed

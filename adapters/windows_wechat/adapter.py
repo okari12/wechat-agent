@@ -376,11 +376,20 @@ def acknowledge(command_id: str, ok: bool, error: str = "") -> bool:
 def collect_groups(
     db: WeChatDB,
     self_username: str = "",
-) -> tuple[list[dict], dict[str, str], dict[str, dict[str, str]], dict[str, bool]]:
+    enabled_groups: set[str] | None = None,
+) -> tuple[
+    list[dict],
+    dict[str, str],
+    dict[str, dict[str, str]],
+    dict[str, dict[str, list[str]]],
+    dict[str, bool],
+]:
     groups_map: dict[str, dict] = {}
     group_names: dict[str, str] = {}
     group_members: dict[str, dict[str, str]] = {}
+    group_member_aliases: dict[str, dict[str, list[str]]] = {}
     group_unnamed: dict[str, bool] = {}
+    allowed_set = enabled_groups if enabled_groups is not None else set()
 
     try:
         for g in db.get_groups():
@@ -391,21 +400,59 @@ def collect_groups(
             is_unnamed = (not raw_name) or (raw_name == cid) or raw_name.endswith("@chatroom")
             mc = int(g.get("member_count") or 0)
             m_map: dict[str, str] = {}
+            m_aliases: dict[str, list[str]] = {}
+            members_payload: list[dict] = []
             other_nicks: list[str] = []
+            include_roster = cid in allowed_set
             for m in g.get("members") or []:
                 uid = str(m.get("username") or "").strip()
-                if uid:
-                    nick = str(m.get("remark") or m.get("nick_name") or uid).strip() or uid
-                    m_map[uid] = nick
-                    if uid != self_username and nick not in other_nicks:
+                if not uid:
+                    continue
+                cand_names = [
+                    str(m.get(k) or "").strip()
+                    for k in ("remark", "room_nick", "display_name", "nick_name")
+                ]
+                primary_nick = ""
+                aliases: list[str] = []
+                seen_low: set[str] = set()
+                for cn in cand_names:
+                    if not cn or cn == uid:
+                        continue
+                    if not primary_nick:
+                        primary_nick = cn
+                        seen_low.add(cn.lower())
+                        seen_low.add(cn[:40].lower())
+                        continue
+                    al = cn[:40].strip()
+                    if al and al.lower() not in seen_low:
+                        seen_low.add(al.lower())
+                        aliases.append(al)
+                        if len(aliases) >= 6:
+                            break
+                nick = primary_nick or uid
+                m_map[uid] = nick
+                if aliases:
+                    m_aliases[uid] = aliases
+                if uid != self_username:
+                    if nick not in other_nicks:
                         other_nicks.append(nick)
+                    if include_roster and len(members_payload) < 60:
+                        members_payload.append({"id": uid, "name": nick[:40], "aliases": aliases})
             if is_unnamed and other_nicks:
                 display = "、".join(other_nicks[:3])
             else:
                 display = raw_name or cid
-            groups_map[cid] = {"id": cid, "name": display, "memberCount": mc}
+            entry: dict = {
+                "id": cid,
+                "name": display,
+                "memberCount": mc,
+            }
+            if include_roster and members_payload:
+                entry["members"] = members_payload
+            groups_map[cid] = entry
             group_names[cid] = display
             group_members[cid] = m_map
+            group_member_aliases[cid] = m_aliases
             group_unnamed[cid] = is_unnamed
     except Exception as exc:
         print("[groups:scan-err]", repr(exc), flush=True)
@@ -424,7 +471,7 @@ def collect_groups(
     except Exception:
         pass
 
-    return list(groups_map.values()), group_names, group_members, group_unnamed
+    return list(groups_map.values()), group_names, group_members, group_member_aliases, group_unnamed
 
 
 def split_group_content(raw_content: str, fallback_sender: str = "") -> tuple[str, str]:
@@ -507,22 +554,41 @@ def parse_appmsg_xml(xml_text: str) -> str:
     return ""
 
 
-def _resolve_mentioned_user_ids(text: str, members_map: dict[str, str], *, self_username: str = "") -> list[str]:
-    """Uniquely resolve `@nickname` mentions in group text to member wxids (longest-first token match)."""
+def _resolve_mentioned_user_ids(
+    text: str,
+    members_map: dict[str, str],
+    *,
+    member_aliases: dict[str, list[str]] | None = None,
+    self_username: str = "",
+    self_nick: str = "",
+) -> list[str]:
+    """Uniquely resolve `@nickname` or `@alias` mentions in group text to member wxids (longest-first token match)."""
     if not text or "@" not in text or not members_map:
         return []
+    bot_nick_low = (self_nick or "").strip().lower()
     by_name: dict[str, list[str]] = {}
+    alias_src = member_aliases or {}
     for uid, nick in members_map.items():
-        n = (nick or "").strip()
-        if not n or (self_username and uid == self_username):
+        if self_username and uid == self_username:
             continue
-        by_name.setdefault(n, []).append(uid)
+        names = [nick, *(alias_src.get(uid) or ())]
+        for raw_n in names:
+            n = (raw_n or "").strip()
+            low = n.lower()
+            if not n or (bot_nick_low and low == bot_nick_low):
+                continue
+            lst = by_name.setdefault(low, [])
+            if uid not in lst:
+                lst.append(uid)
     found: list[str] = []
-    # Match longest nicknames first with token boundary so "@小王子" never falsely matches "小王"
+    # Match longest nicknames first with pre-@ and post-name token boundaries
     remaining = text
-    for name in sorted(by_name.keys(), key=len, reverse=True):
-        uids = by_name[name]
-        pat = re.compile(rf"@{re.escape(name)}(?=[\u2005\s,，。！？!?]|$)")
+    for name_low in sorted(by_name.keys(), key=len, reverse=True):
+        uids = by_name[name_low]
+        pat = re.compile(
+            rf"(?<![A-Za-z0-9._%+-])@{re.escape(name_low)}(?=[\u2005\s,，。！？!?]|$)",
+            re.IGNORECASE,
+        )
         if pat.search(remaining):
             remaining = pat.sub("", remaining)
             if len(uids) == 1 and uids[0] not in found:
@@ -567,6 +633,7 @@ def main() -> None:
     attached_groups: set[str] = set()
     group_names: dict[str, str] = {}
     group_members: dict[str, dict[str, str]] = {}
+    group_member_aliases: dict[str, dict[str, list[str]]] = {}
     group_unnamed: dict[str, bool] = {}
     group_ui_title: dict[str, str] = {}
     inbound_queue: queue.Queue[dict] = queue.Queue()
@@ -749,7 +816,9 @@ def main() -> None:
                     with groups_lock:
                         g_name = group_names.get(conv_id) or db.get_nickname(conv_id) or conv_id
                         m_map = dict(group_members.get(conv_id) or {})
+                        m_aliases = dict(group_member_aliases.get(conv_id) or {})
                         sender_name = m_map.get(sender_wxid) or ""
+                        sender_aliases = list(m_aliases.get(sender_wxid) or ())
                     if not sender_name and sender_wxid:
                         sender_name = db.get_nickname(sender_wxid) or sender_wxid
 
@@ -783,7 +852,11 @@ def main() -> None:
                         and (f"@{self_nick}" in clean_text)
                     )
                     mentioned_uids = _resolve_mentioned_user_ids(
-                        clean_text, m_map, self_username=self_username
+                        clean_text,
+                        m_map,
+                        member_aliases=m_aliases,
+                        self_username=self_username,
+                        self_nick=self_nick,
                     )
                     payload = {
                         "eventId": event_id,
@@ -793,6 +866,7 @@ def main() -> None:
                         "groupName": g_name,
                         "senderId": sender_wxid,
                         "senderName": sender_name or "群友",
+                        "senderAliases": sender_aliases,
                         "mentioned": mentioned,
                         "mentionedUserIds": mentioned_uids,
                         "serverMsgId": server_msg_id,
@@ -1226,10 +1300,15 @@ def main() -> None:
                 print("[groups] detached", room_id, group_names.get(room_id, ""), flush=True)
 
     def run_heartbeat_once(startup: bool) -> None:
-        groups_payload, g_names, g_members, g_unnamed = collect_groups(db, self_username=self_username)
+        with groups_lock:
+            cur_enabled = set(enabled_groups)
+        groups_payload, g_names, g_members, g_member_aliases, g_unnamed = collect_groups(
+            db, self_username=self_username, enabled_groups=cur_enabled
+        )
         with groups_lock:
             group_names.update(g_names)
             group_members.update(g_members)
+            group_member_aliases.update(g_member_aliases)
             group_unnamed.update(g_unnamed)
         payload = {
             "startup": startup,

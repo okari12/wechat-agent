@@ -20,6 +20,60 @@ from wechat_agent.storage.db import Database
 from wechat_agent.types import MemoryCategory, MemoryItem, Scope, StoredTurn
 
 
+def _clean_alias(raw: str) -> str:
+    cleaned = " ".join(str(raw or "").replace("<", "").replace(">", "").split()).strip()
+    if len(cleaned) > 40:
+        cleaned = cleaned[:40].strip()
+    return cleaned
+
+
+def _parse_aliases_json(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in parsed:
+        val = _clean_alias(str(item))
+        if val and val.lower() not in seen:
+            seen.add(val.lower())
+            out.append(val)
+    return out
+
+
+def _merge_aliases(
+    existing: Sequence[str],
+    incoming: Sequence[str],
+    *,
+    primary_name: str,
+    user_id: str,
+    max_aliases: int = 8,
+) -> list[str]:
+    skip_lower = {
+        _clean_alias(primary_name).lower(),
+        _clean_alias(user_id).lower(),
+        "",
+    }
+    merged: list[str] = []
+    seen: set[str] = set()
+    # Keep freshest incoming aliases first so stale aliases never lock out new real nicknames
+    for raw in (*incoming, *existing):
+        val = _clean_alias(raw)
+        low = val.lower()
+        if not val or low in skip_lower or low in seen:
+            continue
+        seen.add(low)
+        merged.append(val)
+        if len(merged) >= max_aliases:
+            break
+    return merged
+
+
 def _row_to_memory(row: sqlite3.Row) -> MemoryItem:
     return MemoryItem(
         id=int(row["id"]),
@@ -204,31 +258,146 @@ class ScopedMemory:
             ).fetchone()
             return int(row["context_version"]) if row else self.scope.context_version + 1
 
-    def record_member(self, user_id: str, display_name: str) -> None:
-        if not user_id:
+    def record_member_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        user_id: str,
+        display_name: str,
+        aliases: Sequence[str] = (),
+        *,
+        update_last_seen: bool = True,
+    ) -> None:
+        uid = str(user_id or "").strip()
+        if not uid:
             return
         now = time.time()
-        with self._db.transaction() as conn:
+        clean_name = _clean_alias(display_name) or uid
+        row = conn.execute(
+            "SELECT display_name, aliases_json, last_seen_at FROM known_members WHERE scope_id = ? AND user_id = ?",
+            (self.scope_id, uid),
+        ).fetchone()
+        if row is None:
+            merged = _merge_aliases((), aliases, primary_name=clean_name, user_id=uid)
             conn.execute(
                 """
-                INSERT INTO known_members (scope_id, user_id, display_name, last_seen_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(scope_id, user_id) DO UPDATE SET
-                    display_name = excluded.display_name,
-                    last_seen_at = excluded.last_seen_at
+                INSERT INTO known_members (scope_id, user_id, display_name, aliases_json, last_seen_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (self.scope_id, user_id, display_name or user_id, now),
+                (
+                    self.scope_id,
+                    uid,
+                    clean_name,
+                    json.dumps(merged, ensure_ascii=False),
+                    now if update_last_seen else 0.0,
+                ),
+            )
+        else:
+            prev_name = _clean_alias(str(row["display_name"] or ""))
+            existing_aliases = _parse_aliases_json(row["aliases_json"])
+            final_name = prev_name if (clean_name == uid and prev_name and prev_name != uid) else clean_name
+            extra = list(aliases)
+            if prev_name and prev_name.lower() != final_name.lower():
+                extra.append(prev_name)
+            if clean_name and clean_name.lower() != final_name.lower():
+                extra.append(clean_name)
+            merged = _merge_aliases(
+                existing_aliases,
+                extra,
+                primary_name=final_name,
+                user_id=uid,
+            )
+            last_seen = now if update_last_seen else float(row["last_seen_at"] or 0.0)
+            conn.execute(
+                """
+                UPDATE known_members
+                SET display_name = ?, aliases_json = ?, last_seen_at = ?
+                WHERE scope_id = ? AND user_id = ?
+                """,
+                (
+                    final_name,
+                    json.dumps(merged, ensure_ascii=False),
+                    last_seen,
+                    self.scope_id,
+                    uid,
+                ),
             )
 
+    def record_member(
+        self,
+        user_id: str,
+        display_name: str,
+        aliases: Sequence[str] = (),
+        *,
+        update_last_seen: bool = True,
+    ) -> None:
+        if not str(user_id or "").strip():
+            return
+        with self._db.transaction() as conn:
+            self.record_member_in_tx(
+                conn,
+                user_id,
+                display_name,
+                aliases=aliases,
+                update_last_seen=update_last_seen,
+            )
+
+    def add_member_alias(self, user_id: str, alias: str) -> bool:
+        """Attach an observed alias (e.g. WeChat room nickname / quote sender) to an existing member."""
+        uid = str(user_id or "").strip()
+        clean_alias = _clean_alias(alias)
+        if not uid or not clean_alias:
+            return False
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT display_name, aliases_json FROM known_members WHERE scope_id = ? AND user_id = ?",
+                (self.scope_id, uid),
+            ).fetchone()
+            if row is None:
+                return False
+            primary = str(row["display_name"] or uid)
+            existing = _parse_aliases_json(row["aliases_json"])
+            merged = _merge_aliases(existing, (clean_alias,), primary_name=primary, user_id=uid)
+            if merged == existing:
+                return False
+            conn.execute(
+                "UPDATE known_members SET aliases_json = ? WHERE scope_id = ? AND user_id = ?",
+                (json.dumps(merged, ensure_ascii=False), self.scope_id, uid),
+            )
+            return True
+
+    def list_members(self, *, limit: int = 24) -> list[dict[str, Any]]:
+        """List known members in this scope (most recently active first)."""
+        with self._db.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT user_id, display_name, aliases_json, last_seen_at
+                FROM known_members
+                WHERE scope_id = ?
+                ORDER BY last_seen_at DESC, display_name ASC
+                LIMIT ?
+                """,
+                (self.scope_id, max(1, int(limit))),
+            ).fetchall()
+        return [
+            {
+                "user_id": str(r["user_id"]),
+                "display_name": str(r["display_name"]),
+                "aliases": _parse_aliases_json(r["aliases_json"]),
+                "last_seen_at": float(r["last_seen_at"] or 0.0),
+            }
+            for r in rows
+        ]
+
     def resolve_member(self, query: str) -> tuple[tuple[str, str] | None, list[tuple[str, str]]]:
-        """Resolve a member strictly inside this scope.
+        """Resolve a member strictly inside this scope (matches user_id, display_name, or aliases).
 
         Returns `(unique_match, candidates)` where each tuple is `(user_id, display_name)`.
-        If multiple members share a nickname, returns `(None, candidates)` to force disambiguation.
+        If multiple members share a nickname/alias, returns `(None, candidates)` to force disambiguation.
         """
         q = query.strip().lstrip("@")
         if not q:
             return None, []
+        ql = q.lower()
         with self._db.read() as conn:
             exact_id = conn.execute(
                 "SELECT user_id, display_name FROM known_members WHERE scope_id = ? AND user_id = ?",
@@ -239,25 +408,46 @@ class ScopedMemory:
                 return match, [match]
 
             rows = conn.execute(
-                "SELECT user_id, display_name FROM known_members WHERE scope_id = ?",
+                "SELECT user_id, display_name, aliases_json FROM known_members WHERE scope_id = ?",
                 (self.scope_id,),
             ).fetchall()
 
         exact_name = [
             (str(r["user_id"]), str(r["display_name"]))
             for r in rows
-            if str(r["display_name"]).lower() == q.lower()
+            if str(r["display_name"]).lower() == ql
         ]
         if len(exact_name) == 1:
             return exact_name[0], exact_name
         if len(exact_name) > 1:
             return None, exact_name
 
-        partial = [
+        exact_alias = [
             (str(r["user_id"]), str(r["display_name"]))
             for r in rows
-            if q.lower() in str(r["display_name"]).lower()
+            if any(a.lower() == ql for a in _parse_aliases_json(r["aliases_json"]))
         ]
+        partial_display = [
+            (str(r["user_id"]), str(r["display_name"]))
+            for r in rows
+            if ql in str(r["display_name"]).lower()
+        ]
+        # Prevent spoofed aliases from hijacking another member's partial display_name query (e.g. /赋权 罕见)
+        if exact_alias:
+            combined: dict[str, tuple[str, str]] = {uid: (uid, name) for uid, name in exact_alias}
+            for uid, name in partial_display:
+                combined.setdefault(uid, (uid, name))
+            cands = list(combined.values())
+            if len(cands) == 1:
+                return cands[0], cands
+            return None, cands
+
+        partial: list[tuple[str, str]] = []
+        for r in rows:
+            dname = str(r["display_name"])
+            aliases = _parse_aliases_json(r["aliases_json"])
+            if ql in dname.lower() or any(ql in a.lower() for a in aliases):
+                partial.append((str(r["user_id"]), dname))
         if len(partial) == 1:
             return partial[0], partial
         return None, partial

@@ -346,8 +346,8 @@ def register_schedule_tools(registry: ToolRegistry) -> None:
             allow_llm_for_admin=True,
             help_group="管理",
             help_usage="/插话 on|off",
-            help_desc="开关本群复读机插话（2人连续复读自动跟风或打断）",
-            description="超级管理员专用：开启或关闭本群复读机插话功能（开启后当2个不同群友连续发同一句话时，随机跟风+1或打断复读）。",
+            help_desc="开关本群复读接梗（≥3人连续复读交由Agent临场决定是否接话）",
+            description="超级管理员专用：开启或关闭本群复读接梗功能（开启后当3个及以上不同群友连续复读同一句话时，交由读空气决策层与Agent临场决定是否自然玩梗，不再发硬编码台词）。",
             parameters_schema={
                 "type": "object",
                 "properties": {"enabled": {"type": "boolean"}},
@@ -363,6 +363,34 @@ def register_schedule_tools(registry: ToolRegistry) -> None:
                 ),
                 "chime_enabled",
                 "插话",
+            ),
+        ),
+        ToolSpec(
+            name="group_proactive",
+            commands=("/冒泡", "/潜水冒泡"),
+            scopes=("group",),
+            admin_only=True,
+            expose_to_llm=True,
+            allow_llm_for_admin=True,
+            help_group="管理",
+            help_usage="/冒泡 on|off",
+            help_desc="开关本群低频潜水冒泡（群聊热闹时由读空气层决定是否偶尔插一句）",
+            description="超级管理员专用：开启或关闭本群低频潜水冒泡模式（默认关闭；开启后群里积累一定条数新聊天且冷却结束后，由读空气决策层判断是否偶尔自然插一句）。",
+            parameters_schema={
+                "type": "object",
+                "properties": {"enabled": {"type": "boolean"}},
+                "required": ["enabled"],
+                "additionalProperties": False,
+            },
+            handler=lambda ctx, a: _h_toggle_flag(
+                ToolContext(
+                    **{
+                        **ctx.__dict__,
+                        "raw_args": ("on" if a["enabled"] else "off") if "enabled" in a else ctx.raw_args,
+                    }
+                ),
+                "proactive_enabled",
+                "冒泡",
             ),
         ),
         ToolSpec(
