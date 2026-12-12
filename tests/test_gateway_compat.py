@@ -117,6 +117,21 @@ def test_adapter_http_protocol_roundtrip(tmp_path: Path) -> None:
                 json={"startup": False, "selfNick": "原神派蒙", "groups": []},
             )
             assert hb2.json()["enabledGroups"] == ["10000000001@chatroom"]
+
+            # 8. Internal /wechat/agent/admin/notify enforces auth & locks recipient to admin_user_id
+            unauth_n = client.post(f"{base}/wechat/agent/admin/notify", json={"text": "nope"})
+            assert unauth_n.status_code == 401
+            ok_n = client.post(
+                f"{base}/wechat/agent/admin/notify",
+                headers=headers,
+                json={"text": "✅ 部署测试通知", "conversationId": "10000000001@chatroom"},
+            )
+            assert ok_n.status_code == 200 and ok_n.json()["ok"] is True
+            nxt_n = client.get(f"{base}/wechat/agent/next?wait=3", headers=headers)
+            cmd_n = nxt_n.json()["command"]
+            assert cmd_n is not None
+            assert cmd_n["conversationId"] == "wxid_admin"  # Spoofed group ID ignored!
+            assert "部署测试通知" in cmd_n["text"]
     finally:
         server.shutdown()
         server.server_close()

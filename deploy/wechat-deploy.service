@@ -1,0 +1,12 @@
+[Unit]
+Description=WeChat Agent Pull-Based Auto-Deployer (with staging pytest and rollback)
+After=network-online.target wechat-agent.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=okari
+Group=okari
+WorkingDirectory=/opt/wechat-agent
+ExecStart=/usr/bin/bash /opt/wechat-agent/scripts/vps_auto_deploy.sh
+TimeoutStartSec=180

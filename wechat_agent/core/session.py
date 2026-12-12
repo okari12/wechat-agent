@@ -2045,3 +2045,26 @@ class SessionRuntime:
         if not ok:
             self._notify_outbound()
         return True
+
+    def notify_admin(self, text: str) -> dict[str, Any]:
+        """Enqueue an operational notification strictly to `config.admin_user_id`.
+
+        The recipient is hard-locked to the configured admin DM and never accepts
+        caller-supplied group or user IDs.
+        """
+        admin_id = (self.config.admin_user_id or "").strip()
+        if not admin_id or admin_id.endswith("@chatroom"):
+            return {"ok": False, "error": "admin_user_id_not_configured"}
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return {"ok": False, "error": "empty_text"}
+        if len(clean_text) > 2000:
+            clean_text = clean_text[:1997] + "..."
+        with self.db.transaction() as conn:
+            out_ids = self._enqueue_outbound_in_tx(
+                conn,
+                conversation_id=admin_id,
+                items=(OutboundItem(kind="text", text=clean_text),),
+            )
+        self._notify_outbound()
+        return {"ok": True, "commandId": out_ids[0] if out_ids else ""}

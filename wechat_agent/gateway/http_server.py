@@ -214,6 +214,12 @@ def make_http_server(
                 self._send_json(HTTPStatus.OK, {"ok": found})
                 return
 
+            if parsed.path == "/wechat/agent/admin/notify":
+                res = runtime.notify_admin(str(body.get("text") or ""))
+                status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                self._send_json(status, res)
+                return
+
             if parsed.path == "/wechat/agent/events":
                 event_id = str(body.get("eventId") or f"evt-{uuid.uuid4().hex[:16]}")
                 conv_id = str(body.get("conversationId") or "").strip()

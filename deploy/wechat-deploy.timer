@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll origin/main every 2 minutes for wechat-agent auto-deploy
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=120s
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
