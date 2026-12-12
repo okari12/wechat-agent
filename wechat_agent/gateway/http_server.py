@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.preprocess import resolve_safe_media_path
 from wechat_agent.core.session import SessionRuntime
 from wechat_agent.core.tools import ToolRegistry
 from wechat_agent.providers.codex_responses import CodexResponsesProvider
@@ -132,8 +133,8 @@ def make_http_server(
                 if not fname or "/" in fname or "\\" in fname or ".." in fname:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_filename"})
                     return
-                target = (runtime.config.media_dir / fname).resolve()
-                if not str(target).startswith(str(runtime.config.media_dir.resolve())) or not target.is_file():
+                target = resolve_safe_media_path(runtime.config.media_dir, str(runtime.config.media_dir / fname))
+                if target is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
                     return
                 raw = target.read_bytes()
@@ -200,25 +201,75 @@ def make_http_server(
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing_conversationId"})
                     return
 
+                is_group = bool(body.get("isGroup")) or conv_id.endswith("@chatroom")
+                raw_mode = body.get("ingestMode")
+                if raw_mode is None or str(raw_mode).strip() == "":
+                    ingest_mode = "live"
+                else:
+                    ingest_mode_norm = str(raw_mode).strip().lower()
+                    if ingest_mode_norm not in ("live", "backfill"):
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": "invalid_ingestMode"},
+                        )
+                        return
+                    ingest_mode = ingest_mode_norm
+
+                # Enforce scope authorization BEFORE persisting any media or member metadata to disk
+                if is_group and not runtime.is_group_enabled(conv_id):
+                    self._send_json(HTTPStatus.OK, {"ok": True, "created": False, "ambient": True, "reason": "group_not_enabled"})
+                    return
+
                 media_list: list[MediaAttachment] = []
                 img_b64 = str(body.get("imageBase64") or "").strip()
                 if img_b64:
                     mime = str(body.get("imageMime") or "image/jpeg")
                     ext = ".png" if "png" in mime else ".jpg"
-                    img_path = runtime.config.media_dir / f"in_{uuid.uuid4().hex[:12]}{ext}"
                     try:
-                        img_path.write_bytes(base64.b64decode(img_b64))
-                        mkind = "sticker" if str(body.get("mediaKind") or "") == "sticker" else "image"
-                        media_list.append(
-                            MediaAttachment(kind=mkind, mime=mime, local_path=str(img_path))
-                        )
+                        img_bytes = base64.b64decode(img_b64)
+                        runtime.config.media_dir.mkdir(parents=True, exist_ok=True)
+                        media_id = ""
+                        img_path: Path | None = None
+                        for _ in range(4):
+                            cand_id = f"img_{uuid.uuid4().hex}"
+                            cand_path = runtime.config.media_dir / f"{cand_id}{ext}"
+                            try:
+                                with open(cand_path, "xb") as fh:
+                                    fh.write(img_bytes)
+                                media_id = cand_id
+                                img_path = cand_path
+                                break
+                            except FileExistsError:
+                                continue
+                        if img_path is not None:
+                            mkind = "sticker" if str(body.get("mediaKind") or "") == "sticker" else "image"
+                            media_list.append(
+                                MediaAttachment(
+                                    kind=mkind,
+                                    mime=mime,
+                                    local_path=str(img_path),
+                                    media_id=media_id,
+                                )
+                            )
                     except Exception:
                         pass
+
+                raw_mentioned = body.get("mentionedUserIds") or ()
+                mentioned_uids = tuple(
+                    str(u).strip() for u in raw_mentioned if isinstance(u, str) and u.strip()
+                )
+                try:
+                    src_ts = float(body.get("sourceTime") or 0.0)
+                except (TypeError, ValueError):
+                    src_ts = 0.0
+                raw_payload = str(body.get("rawPayload") or "")
+                if len(raw_payload) > 256_000:
+                    raw_payload = raw_payload[:256_000]
 
                 event = InboundEvent(
                     event_id=event_id,
                     conversation_id=conv_id,
-                    is_group=bool(body.get("isGroup")) or conv_id.endswith("@chatroom"),
+                    is_group=is_group,
                     sender_id=str(body.get("senderId") or conv_id),
                     sender_name=str(body.get("senderName") or body.get("senderId") or "用户"),
                     text=str(body.get("text") or ""),
@@ -226,6 +277,13 @@ def make_http_server(
                     group_name=str(body.get("groupName") or ""),
                     media=tuple(media_list),
                     timestamp=time.time(),
+                    mentioned_user_ids=mentioned_uids,
+                    server_msg_id=str(body.get("serverMsgId") or "").strip(),
+                    source_time=src_ts,
+                    ingest_mode=ingest_mode,
+                    raw_msg_type=str(body.get("rawMsgType") or ("legacy_text" if not raw_payload else "")).strip(),
+                    raw_payload=raw_payload,
+                    account_id=str(body.get("accountId") or "").strip(),
                 )
 
                 # Process asynchronously so HTTP POST returns immediately to the Windows adapter

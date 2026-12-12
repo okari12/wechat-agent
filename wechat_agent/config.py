@@ -40,6 +40,7 @@ class AgentConfig:
 
     data_dir: Path = Path("./data")
     personas_dir: Path = Path("./personas")
+    skills_dir: Path = Path("./skills")
     default_persona: str = "assistant"
 
     max_model_turns: int = 4
@@ -56,6 +57,8 @@ class AgentConfig:
     stale_event_s: float = 0.0
     output_dedup_window_s: float = 45.0
     group_prompt_dedup_window_s: float = 15.0
+    media_max_bytes: int = 500 * 1024 * 1024
+    media_max_age_s: float = 7 * 86400.0
 
     @property
     def db_path(self) -> Path:
@@ -93,6 +96,7 @@ class AgentConfig:
             admin_user_id=os.getenv("WECHAT_ADMIN_ID", "").strip(),
             data_dir=Path(os.getenv("AGENT_DATA_DIR", "./data")).expanduser(),
             personas_dir=Path(os.getenv("AGENT_PERSONAS_DIR", "./personas")).expanduser(),
+            skills_dir=Path(os.getenv("AGENT_SKILLS_DIR", "./skills")).expanduser(),
             default_persona=os.getenv("AGENT_DEFAULT_PERSONA", "assistant").strip(),
             max_model_turns=int(os.getenv("AGENT_MAX_MODEL_TURNS", "4")),
             max_tool_calls=int(os.getenv("AGENT_MAX_TOOL_CALLS", "6")),
@@ -107,4 +111,6 @@ class AgentConfig:
             stale_event_s=float(os.getenv("AGENT_STALE_EVENT_S", "0")),
             output_dedup_window_s=float(os.getenv("AGENT_OUTPUT_DEDUP_WINDOW_S", "45")),
             group_prompt_dedup_window_s=float(os.getenv("AGENT_GROUP_PROMPT_DEDUP_WINDOW_S", "15")),
+            media_max_bytes=int(os.getenv("AGENT_MEDIA_MAX_BYTES", str(500 * 1024 * 1024))),
+            media_max_age_s=float(os.getenv("AGENT_MEDIA_MAX_AGE_S", str(7 * 86400))),
         )

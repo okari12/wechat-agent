@@ -66,11 +66,12 @@ class MediaAttachment:
     mime: str = "image/jpeg"
     local_path: str = ""
     caption: str = ""
+    media_id: str = ""
 
 
 @dataclass(frozen=True)
 class InboundEvent:
-    """Normalized platform-agnostic inbound event."""
+    """Normalized platform-agnostic inbound event (supports both legacy text and raw envelopes)."""
 
     event_id: str
     conversation_id: str
@@ -84,6 +85,13 @@ class InboundEvent:
     timestamp: float = 0.0
     # Optional explicitly resolved mentioned member IDs (only populated when uniquely known)
     mentioned_user_ids: tuple[str, ...] = ()
+    # Raw envelope fields (Bronze -> Silver pipeline; all optional for backward compatibility)
+    server_msg_id: str = ""
+    source_time: float = 0.0
+    ingest_mode: Literal["live", "backfill"] = "live"
+    raw_msg_type: str = ""
+    raw_payload: str = ""
+    account_id: str = ""
 
 
 @dataclass(frozen=True)

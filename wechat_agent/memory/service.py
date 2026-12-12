@@ -61,6 +61,13 @@ class ScopedMemory:
             raise ValueError("memory content must not be empty")
         now = time.time()
         with self._db.transaction() as conn:
+            if source_event_id:
+                tomb = conn.execute(
+                    "SELECT 1 FROM forgotten_sources WHERE scope_id = ? AND source_event_id = ?",
+                    (self.scope_id, source_event_id),
+                ).fetchone()
+                if tomb is not None:
+                    raise ValueError("source_event_forgotten")
             # Exact-content dedupe within the same (scope_id, subject_id, category)
             existing = conn.execute(
                 """
@@ -137,9 +144,13 @@ class ScopedMemory:
         return [_row_to_memory(r) for r in rows]
 
     def forget(self, memory_id: int) -> tuple[bool, int]:
-        """Atomically delete memory item in this scope and advance context_version."""
+        """Atomically delete memory item in this scope, record source tombstone, and advance context_version."""
         now = time.time()
         with self._db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT source_event_id FROM memory_items WHERE id = ? AND scope_id = ?",
+                (int(memory_id), self.scope_id),
+            ).fetchone()
             cur = conn.execute(
                 "DELETE FROM memory_items WHERE id = ? AND scope_id = ?",
                 (int(memory_id), self.scope_id),
@@ -150,6 +161,15 @@ class ScopedMemory:
                     (self.scope_id,),
                 ).fetchone()
                 return False, int(row["context_version"]) if row else self.scope.context_version
+
+            if existing is not None and existing["source_event_id"]:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO forgotten_sources (scope_id, source_event_id, forgotten_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (self.scope_id, str(existing["source_event_id"]), now),
+                )
 
             conn.execute(
                 """
@@ -300,23 +320,44 @@ class ScopedHistory:
         exclude_event_id: str = "",
         limit: int = 15,
     ) -> list[dict[str, Any]]:
-        """Load recent group chat messages in this scope for ambient context."""
+        """Load recent group chat messages from Silver, smoothly topping up from legacy `group_messages`."""
         if self.scope.scope_type != "group":
             return []
+        fetch_lim = max(1, int(limit))
         with self._db.read() as conn:
-            rows = conn.execute(
+            silver_rows = conn.execute(
                 """
-                SELECT event_id, sender_id, sender_name, content, is_bot, created_at
-                FROM group_messages
+                SELECT event_id, sender_id, sender_name, content, is_bot,
+                       refer_summary, media_id, media_summary, source_time, created_at
+                FROM normalized_messages
                 WHERE scope_id = ? AND event_id != ?
-                ORDER BY created_at DESC, id DESC
+                ORDER BY source_time DESC, id DESC
                 LIMIT ?
                 """,
-                (self.scope.scope_id, exclude_event_id, max(1, int(limit))),
+                (self.scope.scope_id, exclude_event_id, fetch_lim),
             ).fetchall()
-        items = [dict(r) for r in rows]
-        items.reverse()
-        return items
+            items = [dict(r) for r in silver_rows]
+            if len(items) < fetch_lim:
+                seen_eids = {str(it["event_id"]) for it in items}
+                leg_rows = conn.execute(
+                    """
+                    SELECT event_id, sender_id, sender_name, content, is_bot, created_at
+                    FROM group_messages
+                    WHERE scope_id = ? AND event_id != ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (self.scope.scope_id, exclude_event_id, fetch_lim),
+                ).fetchall()
+                for lr in leg_rows:
+                    eid = str(lr["event_id"])
+                    if eid not in seen_eids:
+                        d = dict(lr)
+                        d["source_time"] = d["created_at"]
+                        items.append(d)
+                        seen_eids.add(eid)
+        items.sort(key=lambda r: float(r.get("source_time") or r.get("created_at") or 0.0))
+        return items[-fetch_lim:]
 
     def append_turn_in_tx(
         self,

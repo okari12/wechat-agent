@@ -345,28 +345,19 @@ def test_output_dedup_empty_mention_filler_and_unlimited_rate(tmp_path: Path) ->
     rt.sync_heartbeat(startup=True, self_nick="原神派蒙")
     rt.set_group_enabled("grp@chatroom", True, display_name="测试群")
 
-    # 1. Empty @ mention is ignored with 0 LLM calls
+    # 1. Empty @ mention is NOT dropped — it enters AgentLoop with recent context prompt
     empty_at = rt.handle_event(InboundEvent("e-0", "grp@chatroom", True, "u1", "Dave", "@原神派蒙", True))
-    assert empty_at.ambient_only and empty_at.reason == "empty_mention_ignored"
-    assert prov.calls == 0
-
-    # 2. First reply goes through; unlimited VPS rate-limit allows immediate non-admin follow-ups
-    o1 = rt.handle_event(InboundEvent("e-1", "grp@chatroom", True, "u1", "Dave", "@原神派蒙 你是谁", True))
-    assert o1.reason == "agent_replied" and len(o1.outbound_ids) == 1
-
-    # 3. Short filler word during active 90s dialog is skipped at 0 token cost
-    filler = rt.handle_event(InboundEvent("e-fill", "grp@chatroom", True, "u1", "Dave", "666", False))
-    assert filler.ambient_only and filler.reason == "short_filler_skipped"
+    assert empty_at.reason == "agent_replied" and len(empty_at.outbound_ids) == 1
     assert prov.calls == 1
 
-    # 4. Exact duplicate & near-duplicate outbound replies within 45s are suppressed (even for different prompts)
+    # 2. Exact duplicate & near-duplicate outbound replies within 45s are suppressed (even for different prompts)
     o2 = rt.handle_event(InboundEvent("e-2", "grp@chatroom", True, "u2", "Bob", "@原神派蒙 介绍一下你自己", True))
     assert o2.reason == "outbound_deduped" and not o2.outbound_ids
 
     o3 = rt.handle_event(InboundEvent("e-3", "grp@chatroom", True, "u3", "Alice", "@原神派蒙 你是哪位来着", True))
     assert o3.reason == "outbound_deduped" and not o3.outbound_ids
 
-    # 5. Distinct reply passes cleanly
+    # 3. Distinct reply passes cleanly (unlimited VPS rate-limit allows immediate non-admin follow-ups)
     o4 = rt.handle_event(InboundEvent("e-4", "grp@chatroom", True, "u2", "Bob", "@原神派蒙 今天干嘛", True))
     assert o4.reason == "agent_replied" and len(o4.outbound_ids) == 1
     db.close()

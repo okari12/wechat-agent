@@ -507,12 +507,36 @@ def parse_appmsg_xml(xml_text: str) -> str:
     return ""
 
 
+def _resolve_mentioned_user_ids(text: str, members_map: dict[str, str], *, self_username: str = "") -> list[str]:
+    """Uniquely resolve `@nickname` mentions in group text to member wxids (longest-first token match)."""
+    if not text or "@" not in text or not members_map:
+        return []
+    by_name: dict[str, list[str]] = {}
+    for uid, nick in members_map.items():
+        n = (nick or "").strip()
+        if not n or (self_username and uid == self_username):
+            continue
+        by_name.setdefault(n, []).append(uid)
+    found: list[str] = []
+    # Match longest nicknames first with token boundary so "@小王子" never falsely matches "小王"
+    remaining = text
+    for name in sorted(by_name.keys(), key=len, reverse=True):
+        uids = by_name[name]
+        pat = re.compile(rf"@{re.escape(name)}(?=[\u2005\s,，。！？!?]|$)")
+        if pat.search(remaining):
+            remaining = pat.sub("", remaining)
+            if len(uids) == 1 and uids[0] not in found:
+                found.append(uids[0])
+    return found
+
+
 def _is_supported_msg_type(msg_type: str) -> bool:
     return (
-        msg_type in ("\u6587\u672c", "\u56fe\u7247", "\u52a8\u753b\u8868\u60c5", "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247")
+        msg_type in ("\u6587\u672c", "\u56fe\u7247", "\u52a8\u753b\u8868\u60c5", "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u89c6\u9891", "\u8bed\u97f3")
         or ("\u94fe\u63a5" in msg_type)
         or ("\u5361\u7247" in msg_type)
         or ("\u5f15\u7528" in msg_type)
+        or ("\u6587\u4ef6" in msg_type)
     )
 
 
@@ -705,6 +729,10 @@ def main() -> None:
                 conv_id = str(item.get("_conv_id") or TARGET)
                 msg = item.get("_msg") or item
                 msg_type = str(msg.get("type") or "")
+                server_msg_id = str(msg.get("server_id") or "").strip()
+                if server_msg_id == "0":
+                    server_msg_id = ""
+                source_time = float(msg.get("create_time") or 0)
                 event_id = "wechat:{}:{}:{}".format(
                     conv_id,
                     msg.get("create_time") or 0,
@@ -716,10 +744,11 @@ def main() -> None:
                     if raw_sender.isdigit():
                         raw_sender = ""
                     raw_content = str(msg.get("content") or "")
-                    sender_wxid, clean_text = split_group_content(raw_content, raw_sender)
+                    sender_wxid, stripped_raw = split_group_content(raw_content, raw_sender)
+                    clean_text = stripped_raw
                     with groups_lock:
                         g_name = group_names.get(conv_id) or db.get_nickname(conv_id) or conv_id
-                        m_map = group_members.get(conv_id) or {}
+                        m_map = dict(group_members.get(conv_id) or {})
                         sender_name = m_map.get(sender_wxid) or ""
                     if not sender_name and sender_wxid:
                         sender_name = db.get_nickname(sender_wxid) or sender_wxid
@@ -736,11 +765,15 @@ def main() -> None:
                             allow_photo_gui_capture=True,
                             allow_sticker_gui_capture=False,
                         )
+                    elif msg_type == "\u89c6\u9891":
+                        clean_text = "[\u89c6\u9891]"
+                    elif msg_type == "\u8bed\u97f3":
+                        clean_text = "[\u8bed\u97f3]"
                     elif msg_type != "\u6587\u672c":
-                        clean_text = parse_appmsg_xml(clean_text or raw_content)
-                        if not clean_text:
+                        clean_text = parse_appmsg_xml(stripped_raw or raw_content)
+                        if not clean_text and not stripped_raw:
                             continue
-                    if not clean_text:
+                    if not clean_text and not stripped_raw:
                         continue
                     if self_username and sender_wxid == self_username:
                         continue
@@ -748,6 +781,9 @@ def main() -> None:
                     mentioned = bool(
                         self_nick
                         and (f"@{self_nick}" in clean_text)
+                    )
+                    mentioned_uids = _resolve_mentioned_user_ids(
+                        clean_text, m_map, self_username=self_username
                     )
                     payload = {
                         "eventId": event_id,
@@ -758,6 +794,13 @@ def main() -> None:
                         "senderId": sender_wxid,
                         "senderName": sender_name or "群友",
                         "mentioned": mentioned,
+                        "mentionedUserIds": mentioned_uids,
+                        "serverMsgId": server_msg_id,
+                        "sourceTime": source_time,
+                        "ingestMode": "live",
+                        "rawMsgType": msg_type,
+                        "rawPayload": stripped_raw[:48000],
+                        "accountId": self_username,
                     }
                     if media_kind:
                         payload["mediaKind"] = media_kind
@@ -775,6 +818,7 @@ def main() -> None:
                         "[inbound:group]",
                         g_name,
                         sender_name or sender_wxid,
+                        "srv=" + (server_msg_id or "-"),
                         "mentioned=" + str(mentioned),
                         "has_img=" + str(bool(img_b64)),
                         "ambient=" + str(result.get("ambient")),
@@ -783,17 +827,24 @@ def main() -> None:
                     )
                     continue
 
+                raw_dm = str(msg.get("content") or "").strip()
+                dm_base = {
+                    "eventId": event_id,
+                    "conversationId": TARGET,
+                    "senderId": TARGET,
+                    "senderName": target_name,
+                    "serverMsgId": server_msg_id,
+                    "sourceTime": source_time,
+                    "ingestMode": "live",
+                    "rawMsgType": msg_type,
+                    "rawPayload": raw_dm[:48000],
+                    "accountId": self_username,
+                }
                 if msg_type == "\u6587\u672c":
-                    text = str(msg.get("content") or "").strip()
+                    text = raw_dm
                     if not text:
                         continue
-                    payload = {
-                        "eventId": event_id,
-                        "conversationId": TARGET,
-                        "text": text,
-                        "senderId": TARGET,
-                        "senderName": target_name,
-                    }
+                    payload = {**dm_base, "text": text}
                     result = retry_json("POST", "/wechat/agent/events", payload, timeout=12, attempts=5)
                     print(
                         "[inbound]",
@@ -804,14 +855,7 @@ def main() -> None:
                     )
                 elif msg_type in ("\u56fe\u7247", "\u52a8\u753b\u8868\u60c5"):
                     text, media_kind, img_b64, img_mime = extract_image_payload(msg, msg_type)
-                    payload = {
-                        "eventId": event_id,
-                        "conversationId": TARGET,
-                        "text": text,
-                        "mediaKind": media_kind,
-                        "senderId": TARGET,
-                        "senderName": target_name,
-                    }
+                    payload = {**dm_base, "text": text, "mediaKind": media_kind}
                     if img_b64:
                         payload["imageBase64"] = img_b64
                         payload["imageMime"] = img_mime
@@ -827,22 +871,16 @@ def main() -> None:
                         flush=True,
                     )
                 else:
-                    text = parse_appmsg_xml(str(msg.get("content") or ""))
-                    if not text:
+                    text = parse_appmsg_xml(raw_dm)
+                    if not text and not raw_dm:
                         continue
-                    payload = {
-                        "eventId": event_id,
-                        "conversationId": TARGET,
-                        "text": text,
-                        "senderId": TARGET,
-                        "senderName": target_name,
-                    }
+                    payload = {**dm_base, "text": text or f"[{msg_type}]"}
                     result = retry_json("POST", "/wechat/agent/events", payload, timeout=12, attempts=5)
                     print(
                         "[inbound:card]",
                         event_id,
                         "created=" + str(result.get("created")),
-                        repr(text[:100]),
+                        repr((text or msg_type)[:100]),
                         flush=True,
                     )
             except Exception as exc:

@@ -6,6 +6,7 @@ from wechat_agent.config import AgentConfig
 from wechat_agent.core.tools import ToolRegistry
 from wechat_agent.tools.analytics import register_analytics_tools
 from wechat_agent.tools.builtin import register_builtin_tools
+from wechat_agent.tools.core_primitives import register_core_primitives
 from wechat_agent.tools.games import register_game_tools
 from wechat_agent.tools.permissions import register_permission_tools
 from wechat_agent.tools.quotes import register_quote_tools
@@ -27,3 +28,4 @@ def register_all_tools(registry: ToolRegistry, *, config: AgentConfig) -> None:
     register_sticker_tools(registry)
     register_schedule_tools(registry)
     register_permission_tools(registry)
+    register_core_primitives(registry)

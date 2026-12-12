@@ -67,7 +67,53 @@ CREATE INDEX IF NOT EXISTS idx_group_messages_scope_time
 CREATE TABLE IF NOT EXISTS inbound_events (
     event_id        TEXT PRIMARY KEY,
     scope_id        TEXT NOT NULL,
-    received_at     REAL NOT NULL
+    received_at     REAL NOT NULL,
+    account_id      TEXT NOT NULL DEFAULT '',
+    server_msg_id   TEXT NOT NULL DEFAULT '',
+    source_time     REAL NOT NULL DEFAULT 0,
+    ingest_mode     TEXT NOT NULL DEFAULT 'live',
+    raw_msg_type    TEXT NOT NULL DEFAULT 'legacy_text',
+    raw_payload     TEXT NOT NULL DEFAULT '',
+    parse_status    TEXT NOT NULL DEFAULT 'ok',
+    parser_version  INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS normalized_messages (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id                TEXT NOT NULL UNIQUE,
+    account_id              TEXT NOT NULL DEFAULT '',
+    scope_id                TEXT NOT NULL,
+    server_msg_id           TEXT NOT NULL DEFAULT '',
+    sender_id               TEXT NOT NULL,
+    sender_name             TEXT NOT NULL,
+    is_bot                  INTEGER NOT NULL DEFAULT 0,
+    msg_type                TEXT NOT NULL DEFAULT 'text',
+    content                 TEXT NOT NULL DEFAULT '',
+    refer_svrid             TEXT NOT NULL DEFAULT '',
+    refer_event_id          TEXT NOT NULL DEFAULT '',
+    refer_summary           TEXT NOT NULL DEFAULT '',
+    mentioned_user_ids_json TEXT NOT NULL DEFAULT '[]',
+    media_id                TEXT NOT NULL DEFAULT '',
+    media_path              TEXT NOT NULL DEFAULT '',
+    media_mime              TEXT NOT NULL DEFAULT '',
+    media_summary           TEXT NOT NULL DEFAULT '',
+    outbound_command_id     TEXT NOT NULL DEFAULT '',
+    source_time             REAL NOT NULL,
+    created_at              REAL NOT NULL,
+    parser_version          INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_norm_scope_time
+    ON normalized_messages (scope_id, source_time DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_norm_scope_svrid
+    ON normalized_messages (scope_id, server_msg_id);
+CREATE INDEX IF NOT EXISTS idx_norm_scope_media
+    ON normalized_messages (scope_id, media_id);
+
+CREATE TABLE IF NOT EXISTS forgotten_sources (
+    scope_id        TEXT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    forgotten_at    REAL NOT NULL,
+    PRIMARY KEY (scope_id, source_event_id)
 );
 
 CREATE TABLE IF NOT EXISTS inbox_tasks (
@@ -265,15 +311,38 @@ class Database:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
-            # Safe idempotent migration for existing databases
-            cols = {
+            # Safe idempotent migrations for existing databases
+            gs_cols = {
                 str(r["name"])
                 for r in self._conn.execute("PRAGMA table_info(group_settings)").fetchall()
             }
-            if "free_reply" not in cols:
+            if "free_reply" not in gs_cols:
                 self._conn.execute(
                     "ALTER TABLE group_settings ADD COLUMN free_reply INTEGER NOT NULL DEFAULT 0"
                 )
+
+            ie_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(inbound_events)").fetchall()
+            }
+            ie_migrations = (
+                ("account_id", "TEXT NOT NULL DEFAULT ''"),
+                ("server_msg_id", "TEXT NOT NULL DEFAULT ''"),
+                ("source_time", "REAL NOT NULL DEFAULT 0"),
+                ("ingest_mode", "TEXT NOT NULL DEFAULT 'live'"),
+                ("raw_msg_type", "TEXT NOT NULL DEFAULT 'legacy_text'"),
+                ("raw_payload", "TEXT NOT NULL DEFAULT ''"),
+                ("parse_status", "TEXT NOT NULL DEFAULT 'ok'"),
+                ("parser_version", "INTEGER NOT NULL DEFAULT 1"),
+            )
+            for col_name, col_def in ie_migrations:
+                if col_name not in ie_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE inbound_events ADD COLUMN {col_name} {col_def}"
+                    )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_inbound_scope_svrid ON inbound_events (scope_id, server_msg_id)"
+            )
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
