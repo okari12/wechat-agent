@@ -174,9 +174,9 @@ def test_dynamic_feature_toggle_and_auto_self_memory_cap(tmp_path: Path) -> None
             # 小张 chats 3 self-preferences -> oldest trimmed cleanly to cap 2
             LLMResponse(
                 tool_calls=(
-                    ToolCall(call_id="m1", name="save_self_preference", arguments={"content": "习惯1：爱喝美式"}),
-                    ToolCall(call_id="m2", name="save_self_preference", arguments={"content": "习惯2：用Arch Linux"}),
-                    ToolCall(call_id="m3", name="save_self_preference", arguments={"content": "习惯3：晚上10点在线"}),
+                    ToolCall(call_id="m1", name="memory", arguments={"action": "save_self", "content": "习惯1：爱喝美式"}),
+                    ToolCall(call_id="m2", name="memory", arguments={"action": "save_self", "content": "习惯2：用Arch Linux"}),
+                    ToolCall(call_id="m3", name="memory", arguments={"action": "save_self", "content": "习惯3：晚上10点在线"}),
                 ),
                 finish_reason="tool_calls",
             ),
@@ -196,7 +196,7 @@ def test_dynamic_feature_toggle_and_auto_self_memory_cap(tmp_path: Path) -> None
     rt.handle_event(InboundEvent("tf-4", "g2@chatroom", True, "wxid_xz", "小张", "我爱喝美式、用Arch、晚上10点在线", True))
     member_llm_tools = {t["function"]["name"] for t in prov.calls[0]["tools"]}
     assert "turtle_soup" not in member_llm_tools
-    assert "save_self_preference" in member_llm_tools
+    assert "memory" in member_llm_tools
 
     with rt.db.read() as conn:
         rows = conn.execute(

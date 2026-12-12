@@ -56,8 +56,9 @@ class ToolSpec:
     required_capability: str = ""
     # Whether this tool can be called natively by the LLM when the actor is authorized.
     expose_to_llm: bool = False
-    # Explicitly permit LLM invocation even for `admin_only` tools (ONLY when `actor.is_admin=True`,
-    # e.g. verbal grant/revoke/policy update). Destructive tools keep this False.
+    # Skill-mounted tool: omitted from base LLM schema unless explicitly mounted by an active skill.
+    skill_scoped: bool = False
+    # Explicitly permit LLM invocation even for `admin_only` tools (ONLY when `actor.is_admin=True`).
     allow_llm_for_admin: bool = False
     expensive: bool = False
     lifecycle: CommandLifecycle = "side_channel"
@@ -132,6 +133,7 @@ class ToolRegistry:
         actor: Actor,
         source: Literal["command", "llm"],
         db: Database | None = None,
+        mounted_tools: frozenset[str] = frozenset(),
     ) -> tuple[bool, str]:
         if scope.scope_type not in spec.scopes:
             return False, "该功能不支持在当前会话类型中使用。"
@@ -152,8 +154,11 @@ class ToolRegistry:
         if spec.required_capability and not actor.has_capability(spec.required_capability):
             return False, f"该功能需要「{spec.required_capability}」权限或管理员身份。"
 
-        if source == "llm" and not spec.expose_to_llm:
-            return False, f"工具 {spec.name} 未对模型开放自主调用。"
+        if source == "llm":
+            if not spec.expose_to_llm:
+                return False, f"工具 {spec.name} 未对模型开放自主调用。"
+            if spec.skill_scoped and spec.name not in mounted_tools:
+                return False, f"技能工具 {spec.name} 当前未激活。"
 
         return True, ""
 
@@ -163,11 +168,19 @@ class ToolRegistry:
         scope: Scope,
         actor: Actor,
         db: Database | None = None,
+        mounted_tools: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Return OpenAI-format tool definitions visible to the LLM for this `(scope, actor)`."""
         schemas: list[dict[str, Any]] = []
         for spec in self._order:
-            ok, _ = self.check_authorized(spec, scope=scope, actor=actor, source="llm", db=db)
+            ok, _ = self.check_authorized(
+                spec,
+                scope=scope,
+                actor=actor,
+                source="llm",
+                db=db,
+                mounted_tools=mounted_tools,
+            )
             if not ok:
                 continue
             schemas.append(

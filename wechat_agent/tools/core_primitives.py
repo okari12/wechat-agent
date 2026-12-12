@@ -21,6 +21,9 @@ from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.types import ToolResult
 
 
+MAX_HISTORY_CHARS: int = 8000
+
+
 def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     query = str(args.get("query") or ctx.raw_args or "").strip()
     sender_name = str(args.get("sender_name") or "").strip()
@@ -29,18 +32,27 @@ def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     except (TypeError, ValueError):
         hours = 24.0
     try:
-        limit = min(40, max(1, int(args.get("limit") or 20)))
+        limit = min(150, max(1, int(args.get("limit") or 40)))
     except (TypeError, ValueError):
-        limit = 20
+        limit = 40
 
     cutoff = time.time() - hours * 3600.0
+    resolved_uid = ""
+    if sender_name:
+        match, _ = ctx.memory.resolve_member(sender_name)
+        if match is not None:
+            resolved_uid = match[0]
+
     clauses = ["scope_id = ?", "source_time >= ?"]
     params: list[Any] = [ctx.scope.scope_id, cutoff]
     if query:
         clauses.append("(content LIKE ? OR refer_summary LIKE ? OR media_summary LIKE ?)")
         like = f"%{query}%"
         params.extend([like, like, like])
-    if sender_name:
+    if resolved_uid:
+        clauses.append("(sender_id = ? OR sender_name LIKE ?)")
+        params.extend([resolved_uid, f"%{sender_name}%"])
+    elif sender_name:
         clauses.append("sender_name LIKE ?")
         params.append(f"%{sender_name}%")
 
@@ -62,9 +74,9 @@ def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             SELECT sender_name, COUNT(*) AS cnt
             FROM normalized_messages
             WHERE scope_id = ? AND source_time >= ? AND is_bot = 0
-            GROUP BY sender_name
+            GROUP BY sender_id
             ORDER BY cnt DESC
-            LIMIT 8
+            LIMIT 10
             """,
             (ctx.scope.scope_id, cutoff),
         ).fetchall()
@@ -77,7 +89,10 @@ def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         if query:
             leg_clauses.append("content LIKE ?")
             leg_params.append(f"%{query}%")
-        if sender_name:
+        if resolved_uid:
+            leg_clauses.append("(sender_id = ? OR sender_name LIKE ?)")
+            leg_params.extend([resolved_uid, f"%{sender_name}%"])
+        elif sender_name:
             leg_clauses.append("sender_name LIKE ?")
             leg_params.append(f"%{sender_name}%")
         with ctx.db.read() as conn:
@@ -132,14 +147,24 @@ def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             parts.append(f"(引用 {rsum[:120]})")
         lines.append(f"[{ts} {r['sender_name']}] " + " ".join(parts))
 
-    header = f"🔎 命中 {len(merged)} 条本会话记录（近 {int(hours)}h）："
+    # Enforce 8k char budget while preserving newest lines
+    budgeted: list[str] = []
+    used_chars = 0
+    for ln in reversed(lines):
+        if used_chars + len(ln) + 1 > MAX_HISTORY_CHARS and budgeted:
+            break
+        budgeted.append(ln)
+        used_chars += len(ln) + 1
+    budgeted.reverse()
+
+    header = f"🔎 命中 {len(budgeted)} 条本会话记录（近 {int(hours)}h）："
     if stat_rows and not query and not sender_name:
         top_str = "、".join(f"{r['sender_name']}({r['cnt']})" for r in stat_rows)
         header += f"\n发言统计：{top_str}"
-    text = header + "\n" + "\n".join(lines)
+    text = header + "\n" + "\n".join(budgeted)
     return ToolResult(
         ok=True,
-        data={"count": len(merged)},
+        data={"count": len(budgeted)},
         display_text=text,
         llm_summary=text,
     )
@@ -242,7 +267,7 @@ def _h_read_skill(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     return ToolResult(
         ok=True,
-        data={"skill": spec.name},
+        data={"skill": spec.name, "mounted_tools": list(spec.tools)},
         display_text=spec.body,
         llm_summary=f"【Skill: {spec.name}】\n{spec.body}",
     )
@@ -264,7 +289,7 @@ def register_core_primitives(registry: ToolRegistry) -> None:
                     "query": {"type": "string", "description": "要搜索的关键词（留空则按时间返回最近消息）"},
                     "sender_name": {"type": "string", "description": "按发言人昵称过滤（可选）"},
                     "hours": {"type": "number", "description": "回溯小时数，默认 24，最大 168"},
-                    "limit": {"type": "integer", "description": "返回条数上限，默认 20，最大 40"},
+                    "limit": {"type": "integer", "description": "返回条数上限，默认 40，最大 150"},
                 },
                 "additionalProperties": False,
             },

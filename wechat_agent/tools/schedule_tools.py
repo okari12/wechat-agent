@@ -267,52 +267,85 @@ def _h_toggle_flag(ctx: ToolContext, col: str, label: str) -> ToolResult:
     return ToolResult(ok=True, display_text=f"已{state}本群「{label}」功能。")
 
 
+def _h_reminder_unified(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    action = str(args.get("action") or "list").strip().lower()
+    if action == "add":
+        return _h_add_reminder(
+            ctx,
+            {"when": args.get("when") or "", "content": args.get("content") or ""},
+        )
+    if action == "list":
+        return _h_list_reminders(ctx, {})
+    if action == "delete":
+        return _h_del_reminder(ctx, {"reminder_id": args.get("reminder_id")})
+    return ToolResult(
+        ok=False,
+        display_text=f"不支持的提醒操作：{action}",
+        llm_summary=f"无效 action={action}，可选：add / list / delete",
+        error="invalid_action",
+    )
+
+
 def register_schedule_tools(registry: ToolRegistry) -> None:
     specs = (
         ToolSpec(
-            name="add_reminder",
-            commands=("/提醒", "/remind"),
+            name="reminder",
             expose_to_llm=True,
-            help_group="提醒",
-            help_usage="/提醒 <时间> <内容>",
-            help_desc="设定定时提醒（如 30分钟后 / 明天 09:00）",
-            description="为当前会话设定一个定时提醒。支持格式：'30分钟后'、'2小时后'、'明天 09:00'、'20:30'、'每天 20:30'（群内普通成员仅可设一次性提醒）。",
+            description=(
+                "管理当前会话的定时提醒：add=新增提醒（支持 '30分钟后'/'2小时后'/'明天 09:00'/'20:30'/'每天 20:30'）；"
+                "list=查看待触发提醒；delete=按编号取消提醒（群内普通成员仅可设一次性提醒且仅可删自己的）。"
+            ),
             parameters_schema={
                 "type": "object",
                 "properties": {
-                    "when": {"type": "string", "description": "触发时间表达式，如 '30分钟后' / '明天 09:00' / '20:30' / '每天 20:30'"},
-                    "content": {"type": "string", "description": "提醒事项内容"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "list", "delete"],
+                        "description": "操作类型",
+                    },
+                    "when": {
+                        "type": "string",
+                        "description": "add 时必填：时间表达式，如 '30分钟后' / '明天 09:00' / '20:30'",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "add 时必填：提醒事项内容",
+                    },
+                    "reminder_id": {
+                        "type": "integer",
+                        "description": "delete 时必填：提醒编号",
+                    },
                 },
-                "required": ["when", "content"],
+                "required": ["action"],
                 "additionalProperties": False,
             },
+            handler=_h_reminder_unified,
+        ),
+        ToolSpec(
+            name="add_reminder",
+            commands=("/提醒", "/remind"),
+            expose_to_llm=False,
+            help_group="提醒",
+            help_usage="/提醒 <时间> <内容>",
+            help_desc="设定定时提醒（如 30分钟后 / 明天 09:00）",
             handler=_h_add_reminder,
         ),
         ToolSpec(
             name="list_reminders",
             commands=("/提醒列表", "/reminders"),
-            expose_to_llm=True,
+            expose_to_llm=False,
             help_group="提醒",
             help_usage="/提醒列表",
             help_desc="查看当前会话的待触发提醒",
-            description="查看当前会话里有哪些待触发的定时提醒（只读）。",
-            parameters_schema={"type": "object", "properties": {}, "additionalProperties": False},
             handler=_h_list_reminders,
         ),
         ToolSpec(
             name="delete_reminder",
             commands=("/删提醒", "/delremind"),
-            expose_to_llm=True,
+            expose_to_llm=False,
             help_group="提醒",
             help_usage="/删提醒 <编号>",
             help_desc="取消指定编号的提醒（普通群友仅可删自己的）",
-            description="取消当前会话中指定编号的定时提醒（普通群友只能取消自己创建的提醒）。",
-            parameters_schema={
-                "type": "object",
-                "properties": {"reminder_id": {"type": "integer", "description": "提醒编号"}},
-                "required": ["reminder_id"],
-                "additionalProperties": False,
-            },
             handler=_h_del_reminder,
         ),
         ToolSpec(

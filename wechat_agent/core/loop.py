@@ -102,6 +102,7 @@ class AgentLoop:
         event_id: str = "",
         trace_sink: TraceSink | None = None,
         allow_tools: bool = True,
+        mounted_tools: frozenset[str] = frozenset(),
     ) -> LoopResult:
         deadline = time.monotonic() + self._turn_timeout_s
         working_messages: list[dict[str, Any]] = list(messages)
@@ -109,9 +110,15 @@ class AgentLoop:
         collected_media: list[OutboundItem] = []
         traces: list[ToolCallTrace] = []
         active_sink = trace_sink or self._trace_sink
+        active_mounted: set[str] = set(mounted_tools)
 
         allowed_schemas = (
-            self._registry.llm_tool_schemas(scope=scope, actor=actor, db=self._db)
+            self._registry.llm_tool_schemas(
+                scope=scope,
+                actor=actor,
+                db=self._db,
+                mounted_tools=frozenset(active_mounted),
+            )
             if allow_tools
             else ()
         )
@@ -190,7 +197,12 @@ class AgentLoop:
                         payload = {"ok": False, "error": deny_reason}
                     else:
                         ok, reason = self._registry.check_authorized(
-                            spec, scope=scope, actor=actor, source="llm", db=self._db
+                            spec,
+                            scope=scope,
+                            actor=actor,
+                            source="llm",
+                            db=self._db,
+                            mounted_tools=frozenset(active_mounted),
                         )
                         if not ok:
                             deny_reason = reason
@@ -217,6 +229,27 @@ class AgentLoop:
                                 result_summary = result.llm_summary or result.display_text
                                 if result.outbound_media:
                                     collected_media.extend(result.outbound_media)
+                                # If `read_skill` activates a skill with declared tools, mount them for next turns
+                                if (
+                                    allow_tools
+                                    and tc.name == "read_skill"
+                                    and result.ok
+                                    and isinstance(result.data, dict)
+                                ):
+                                    new_tools = result.data.get("mounted_tools")
+                                    if isinstance(new_tools, list):
+                                        added = False
+                                        for tname in new_tools:
+                                            if isinstance(tname, str) and tname.strip() and tname.strip() not in active_mounted:
+                                                active_mounted.add(tname.strip())
+                                                added = True
+                                        if added:
+                                            allowed_schemas = self._registry.llm_tool_schemas(
+                                                scope=scope,
+                                                actor=actor,
+                                                db=self._db,
+                                                mounted_tools=frozenset(active_mounted),
+                                            )
                                 payload = {
                                     "ok": result.ok,
                                     "summary": result_summary,

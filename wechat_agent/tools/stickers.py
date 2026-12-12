@@ -118,15 +118,22 @@ def _h_list_stickers(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
 
 def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     tag = str(args.get("tag") or ctx.raw_args).strip()
-    if not tag:
-        return ToolResult(ok=False, display_text="用法：/发表情 <标签>", llm_summary="缺少表情标签", error="missing_tag")
     persona = _current_persona(ctx)
+    catalog = list_persona_stickers(_stickers_root(ctx), persona)
+    avail = sorted(catalog.keys())
+    if not tag:
+        if not avail:
+            msg = f"人设「{persona}」还没有表情包。"
+        else:
+            msg = f"可用表情包标签：{', '.join(avail)}"
+        return ToolResult(ok=True, data={"persona": persona, "tags": avail}, display_text=msg, llm_summary=msg)
     picked = pick_sticker(_stickers_root(ctx), persona, tag)
     if picked is None:
+        avail_note = f"；可用标签：{', '.join(avail)}" if avail else "（当前表情库为空）"
         return ToolResult(
             ok=False,
             display_text=f"人设「{persona}」里没找到「{tag}」表情包，发 `/stickers` 查看可用标签。",
-            llm_summary=f"未找到标签「{tag}」对应的表情包",
+            llm_summary=f"未找到标签「{tag}」对应的表情包{avail_note}",
             error="sticker_not_found",
         )
     pack, path = picked
@@ -188,12 +195,10 @@ def register_sticker_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="list_stickers",
             commands=("/stickers", "/表情"),
-            expose_to_llm=True,
+            expose_to_llm=False,
             help_group="表情包",
             help_usage="/stickers",
             help_desc="查看当前人设可用表情包标签",
-            description="查看当前人设下可用的表情包标签列表（只读）",
-            parameters_schema={"type": "object", "properties": {}, "additionalProperties": False},
             handler=_h_list_stickers,
         )
     )
@@ -205,11 +210,10 @@ def register_sticker_tools(registry: ToolRegistry) -> None:
             help_group="表情包",
             help_usage="/发表情 <标签>",
             help_desc="发送指定标签的表情包",
-            description="在回复中附带发送一张当前人设的表情包（只读选择素材，需先知道或匹配标签）",
+            description="在回复中附带发送当前人设的表情包（不传 tag 或未命中时会返回可用标签列表）。",
             parameters_schema={
                 "type": "object",
-                "properties": {"tag": {"type": "string", "description": "表情包标签，例如 开心、害羞、惊讶"}},
-                "required": ["tag"],
+                "properties": {"tag": {"type": "string", "description": "可选：表情包标签，如 开心、害羞、惊讶；留空返回可用标签"}},
                 "additionalProperties": False,
             },
             handler=_h_send_sticker,

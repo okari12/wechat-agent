@@ -137,9 +137,9 @@ def test_tool_call_budget_caps_parallel_fanout(tmp_path: Path) -> None:
             LLMResponse(
                 content="",
                 tool_calls=(
-                    ToolCall(call_id="c1", name="daily_fortune", arguments={}),
-                    ToolCall(call_id="c2", name="daily_fortune", arguments={}),
-                    ToolCall(call_id="c3", name="daily_fortune", arguments={}),
+                    ToolCall(call_id="c1", name="memory", arguments={"action": "list"}),
+                    ToolCall(call_id="c2", name="memory", arguments={"action": "list"}),
+                    ToolCall(call_id="c3", name="memory", arguments={"action": "list"}),
                 ),
                 finish_reason="tool_calls",
             ),

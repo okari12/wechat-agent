@@ -20,6 +20,15 @@ class SkillSpec:
     triggers: tuple[str, ...]
     body: str
     path: Path
+    tools: tuple[str, ...] = ()
+
+
+def _parse_str_tuple(raw: object) -> tuple[str, ...]:
+    if isinstance(raw, list):
+        return tuple(str(t).strip() for t in raw if str(t).strip())
+    if isinstance(raw, str) and raw.strip():
+        return (raw.strip(),)
+    return ()
 
 
 def load_skills(skills_dir: Path) -> dict[str, SkillSpec]:
@@ -35,13 +44,8 @@ def load_skills(skills_dir: Path) -> dict[str, SkillSpec]:
         meta, body = parse_persona_frontmatter(raw)
         name = str(meta.get("name") or p.stem).strip()
         desc = str(meta.get("description") or "").strip()
-        raw_triggers = meta.get("triggers")
-        if isinstance(raw_triggers, list):
-            triggers = tuple(str(t).strip() for t in raw_triggers if str(t).strip())
-        elif isinstance(raw_triggers, str) and raw_triggers.strip():
-            triggers = (raw_triggers.strip(),)
-        else:
-            triggers = ()
+        triggers = _parse_str_tuple(meta.get("triggers"))
+        tools = _parse_str_tuple(meta.get("tools"))
         if not name or not body:
             continue
         specs[name] = SkillSpec(
@@ -50,16 +54,42 @@ def load_skills(skills_dir: Path) -> dict[str, SkillSpec]:
             triggers=triggers,
             body=body,
             path=p,
+            tools=tools,
         )
     return specs
 
 
-def render_skill_catalog(skills_dir: Path, *, max_items: int = 12) -> str:
-    """Render a compact one-line-per-skill index for `system_instructions`."""
+def match_triggered_skills(skills_dir: Path, text: str) -> list[SkillSpec]:
+    """Return skills whose declared `triggers` match `text` (case-insensitive substring)."""
+    s = (text or "").strip().lower()
+    if not s:
+        return []
+    matched: list[SkillSpec] = []
+    for spec in load_skills(skills_dir).values():
+        if any(t.lower() in s for t in spec.triggers if t):
+            matched.append(spec)
+    return matched
+
+
+def collect_mounted_tools(
+    skills_dir: Path,
+    text: str,
+    *,
+    extra_tools: tuple[str, ...] = (),
+) -> frozenset[str]:
+    """Collect skill-scoped tool names activated by user text triggers or runtime state."""
+    mounted: set[str] = {t.strip() for t in extra_tools if t and t.strip()}
+    for spec in match_triggered_skills(skills_dir, text):
+        mounted.update(spec.tools)
+    return frozenset(mounted)
+
+
+def render_skill_catalog(skills_dir: Path, *, max_items: int = 5) -> str:
+    """Render a compact one-line-per-skill index (capped to prevent prompt bloat)."""
     specs = load_skills(skills_dir)
     if not specs:
         return ""
-    lines = ["【可用技能库 Skills（需要详细玩法/流程时先调用 read_skill 加载说明书）】"]
+    lines = ["【可用技能（按需调用 read_skill 加载详细流程）】"]
     for spec in list(specs.values())[:max_items]:
         lines.append(f"- {spec.name}: {spec.description}")
     return "\n".join(lines)

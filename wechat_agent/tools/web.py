@@ -799,24 +799,43 @@ def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolRes
     )
 
 
+def _h_read_url(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    url = str(args.get("url") or "").strip()
+    if url:
+        return _h_url_summary(ctx, {"url": url})
+    return _h_summarize_recent_share(ctx, {"focus": str(args.get("focus") or "").strip()})
+
+
 def register_web_tools(registry: ToolRegistry) -> None:
+    registry.register(
+        ToolSpec(
+            name="read_url",
+            expose_to_llm=True,
+            expensive=True,
+            description=(
+                "读取公网网页/GitHub/小红书/B站链接的正文与配图内容（带 SSRF 防护）；"
+                "不传 url 时自动读取当前会话最近缓存或刚发的小红书/B站分享卡片与配图。"
+            ),
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "可选：公网 http/https 链接；留空则读取本会话最近的分享卡片"},
+                    "focus": {"type": "string", "description": "可选：希望重点关注的内容方向"},
+                },
+                "additionalProperties": False,
+            },
+            handler=_h_read_url,
+        )
+    )
     registry.register(
         ToolSpec(
             name="summarize_recent_share",
             commands=("/总结卡片",),
-            expose_to_llm=True,
+            expose_to_llm=False,
             expensive=True,
             help_group="实用",
             help_usage="/总结卡片",
             help_desc="AI 视觉深度总结刚发的小红书/B站图文内容",
-            description="当用户让你总结刚才群里或私聊发的小红书/B站分享帖、或要求读出刚才那些配图/PPT里的内容时调用此工具（会自动读取缓存的配图并用视觉模型深度总结）。",
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "focus": {"type": "string", "description": "用户特别想关注的方面（可选）"},
-                },
-                "additionalProperties": False,
-            },
             handler=_h_summarize_recent_share,
         )
     )
@@ -824,18 +843,11 @@ def register_web_tools(registry: ToolRegistry) -> None:
         ToolSpec(
             name="url_summary",
             commands=("/摘要", "/tldr"),
-            expose_to_llm=True,
+            expose_to_llm=False,
             expensive=True,
             help_group="实用",
             help_usage="/摘要 <链接>",
             help_desc="速读公网文章或 GitHub 仓库",
-            description="抓取并总结一个公网 http/https 网页或 GitHub 仓库的内容要点（自动拦截内网地址）。",
-            parameters_schema={
-                "type": "object",
-                "properties": {"url": {"type": "string", "description": "公网 http/https 链接"}},
-                "required": ["url"],
-                "additionalProperties": False,
-            },
             handler=_h_url_summary,
         )
     )

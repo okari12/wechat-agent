@@ -393,3 +393,53 @@ def test_single_flight_batch_drain_respects_actor_boundary(tmp_path: Path) -> No
     assert reasons["sf-4"] == "agent_replied"
     assert "batched_single_flight" in (reasons["sf-2"], reasons["sf-3"])
     db.close()
+
+
+def test_eight_core_verbs_and_dynamic_skill_tool_mounting(tmp_path: Path) -> None:
+    rt, prov = _make_rt(
+        tmp_path,
+        responses=[
+            # 1. Ordinary chat: exact 8 core verbs (no group_wordcloud, no turtle_soup, no admin tools)
+            LLMResponse(content="我是可莉呀！"),
+            # 2. Indirect phrasing without trigger keyword: LLM calls read_skill("group_insights") -> mounts group_wordcloud on turn 2!
+            LLMResponse(
+                tool_calls=(ToolCall(call_id="rs1", name="read_skill", arguments={"skill_name": "group_insights"}),),
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(content="好哒，我先看看记录！"),
+            # 3. Direct trigger keyword "词云": group_wordcloud is pre-mounted on turn 1!
+            LLMResponse(content="词云马上来！"),
+        ],
+    )
+    (rt.config.skills_dir / "group_insights.md").write_text(
+        "---\nname: group_insights\ndescription: 复盘与词云\ntriggers: [词云, 复盘]\ntools: [group_wordcloud]\n---\n用 search_history + group_wordcloud。",
+        encoding="utf-8",
+    )
+    rt.set_group_enabled("g8@chatroom", True, display_name="八动词群")
+
+    # 1. Ordinary chat sees EXACTLY the 8 core verbs
+    rt.handle_event(InboundEvent("v1", "g8@chatroom", True, "wxid_admin", "admin", "你是谁 你能干什么", True))
+    base_names = sorted(t["function"]["name"] for t in prov.calls[0]["tools"])
+    assert base_names == [
+        "inspect_media",
+        "memory",
+        "read_skill",
+        "read_url",
+        "reminder",
+        "search_history",
+        "send_sticker",
+        "web_search",
+    ]
+
+    # 2. Dynamic mounting via read_skill mid-loop
+    rt.handle_event(InboundEvent("v2", "g8@chatroom", True, "u1", "Alice", "帮我看看今天大家热聊的话题图", True))
+    turn1_tools = {t["function"]["name"] for t in prov.calls[1]["tools"]}
+    turn2_tools = {t["function"]["name"] for t in prov.calls[2]["tools"]}
+    assert "group_wordcloud" not in turn1_tools
+    assert "group_wordcloud" in turn2_tools
+
+    # 3. Trigger keyword pre-mounts group_wordcloud on turn 1
+    rt.handle_event(InboundEvent("v3", "g8@chatroom", True, "u1", "Alice", "帮我画个词云", True))
+    trig_tools = {t["function"]["name"] for t in prov.calls[3]["tools"]}
+    assert "group_wordcloud" in trig_tools
+    rt.db.close()

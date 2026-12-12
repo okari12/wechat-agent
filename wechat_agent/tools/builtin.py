@@ -216,6 +216,35 @@ def _h_forget(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
     )
 
 
+def _h_memory_unified(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    action = str(args.get("action") or "list").strip().lower()
+    if action == "list":
+        return _h_list_memories(ctx, {"target": args.get("target") or ""})
+    if action == "save_self":
+        return _h_save_self_preference(ctx, {"content": args.get("content") or ""})
+    if action == "save_member":
+        if ctx.scope.scope_type != "group":
+            return ToolResult(ok=False, display_text="私聊请使用 save_self 保存记忆。", error="wrong_scope")
+        if not ctx.actor.has_capability("manage_memory"):
+            return ToolResult(ok=False, display_text="记录他人特征需要管理记忆权限或管理员身份。", error="forbidden")
+        return _h_remember_member(
+            ctx,
+            {"target": args.get("target") or "", "trait": args.get("content") or ""},
+        )
+    if action == "save_group":
+        if ctx.scope.scope_type != "group":
+            return ToolResult(ok=False, display_text="私聊不支持群记忆。", error="wrong_scope")
+        if not ctx.actor.has_capability("manage_memory"):
+            return ToolResult(ok=False, display_text="记录群文化需要管理记忆权限或管理员身份。", error="forbidden")
+        return _h_remember_group(ctx, {"content": args.get("content") or ""})
+    return ToolResult(
+        ok=False,
+        display_text=f"不支持的记忆操作：{action}",
+        llm_summary=f"无效 action={action}，可选：list / save_self / save_member / save_group",
+        error="invalid_action",
+    )
+
+
 def _h_group_stats(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     period = str(args.get("period") or ctx.raw_args or "今日").strip()
     now = time.time()
@@ -386,74 +415,67 @@ def register_builtin_tools(
             handler=_h_new,
         ),
         ToolSpec(
+            name="memory",
+            expose_to_llm=True,
+            description=(
+                "读写当前会话长期记忆（严格隔离，绝不跨群）："
+                "list=查看本会话或某群友已保存记忆；"
+                "save_self=记录当前发言人长期有效的个人偏好/习惯/背景（临时闲聊不要记）；"
+                "save_member/save_group=记录群友特征或群文化（需管理记忆权限）。"
+            ),
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "save_self", "save_member", "save_group"],
+                        "description": "操作类型",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "save_* 时必填：简洁的一句话记忆内容",
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "可选：list 或 save_member 时指定的群友昵称",
+                    },
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+            handler=_h_memory_unified,
+        ),
+        ToolSpec(
             name="daily_fortune",
             commands=("/运势", "/fortune"),
-            expose_to_llm=True,
+            expose_to_llm=False,
             help_group="娱乐",
             help_usage="/运势",
             help_desc="测测今日运势",
-            description="查询当前发言用户今天的运势（只读）",
-            parameters_schema={"type": "object", "properties": {}, "additionalProperties": False},
             handler=_h_fortune,
         ),
         ToolSpec(
             name="group_stats",
             commands=("/榜单", "/群统计"),
             scopes=("group",),
-            expose_to_llm=True,
+            expose_to_llm=False,
             help_group="群聊",
             help_usage="/榜单 [今日|本周]",
             help_desc="查看本群发言活跃排行",
-            description="查询当前群聊今日或近7天的发言活跃排行榜（只读）",
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "period": {
-                        "type": "string",
-                        "enum": ["今日", "本周"],
-                        "description": "统计周期",
-                    }
-                },
-                "additionalProperties": False,
-            },
             handler=_h_group_stats,
         ),
         ToolSpec(
             name="list_memories",
             commands=("/记忆", "/memories"),
-            expose_to_llm=True,
+            expose_to_llm=False,
             help_group="记忆",
             help_usage="/记忆 [群友昵称]",
             help_desc="查看当前会话的长期记忆与人物特征",
-            description="读取当前会话范围内已保存的长期记忆或某位群友的特征（只读，严格限定在当前会话）",
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "target": {
-                        "type": "string",
-                        "description": "可选：群聊中指定查询的群友昵称",
-                    }
-                },
-                "additionalProperties": False,
-            },
             handler=_h_list_memories,
         ),
         ToolSpec(
             name="save_self_preference",
-            expose_to_llm=True,
-            description=(
-                "当当前发言用户自然透露出明确、长期有效的个人偏好、习惯、背景或重要事实"
-                "（例如饮食偏好、作息、常用工具、重要计划）时，自动调用此工具保存。"
-                "严禁记录临时闲聊吐槽，且只能记录当前发言者本人的特征。"
-            ),
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "content": {"type": "string", "description": "简洁的一句话长期偏好或事实，例如「不吃辣」「晚上10点后在线」"}
-                },
-                "required": ["content"],
-                "additionalProperties": False,
-            },
+            expose_to_llm=False,
             handler=_h_save_self_preference,
         ),
         ToolSpec(
@@ -469,20 +491,10 @@ def register_builtin_tools(
             commands=("/记人",),
             scopes=("group",),
             required_capability="manage_memory",
-            expose_to_llm=True,
+            expose_to_llm=False,
             help_group="记忆",
             help_usage="/记人 <昵称> <特征>",
             help_desc="记录某位群友在本群的特征",
-            description="记录本群指定群友的长期特征或外号（仅管理员或拥有管理记忆权限者可调）。",
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string", "description": "群友昵称"},
-                    "trait": {"type": "string", "description": "简洁的特征描述"},
-                },
-                "required": ["target", "trait"],
-                "additionalProperties": False,
-            },
             handler=_h_remember_member,
         ),
         ToolSpec(
@@ -490,19 +502,10 @@ def register_builtin_tools(
             commands=("/记群",),
             scopes=("group",),
             required_capability="manage_memory",
-            expose_to_llm=True,
+            expose_to_llm=False,
             help_group="记忆",
             help_usage="/记群 <群文化/黑话>",
             help_desc="记录本群的共同特征与内部梗",
-            description="记录本群的共同文化、黑话或约定（仅管理员或拥有管理记忆权限者可调）。",
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "content": {"type": "string", "description": "群文化、黑话或约定内容"},
-                },
-                "required": ["content"],
-                "additionalProperties": False,
-            },
             handler=_h_remember_group,
         ),
         ToolSpec(

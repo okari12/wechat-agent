@@ -160,7 +160,7 @@ def test_turtle_soup_lifecycle_and_solve(tmp_path: Path) -> None:
             LLMResponse(content="不是哦，方向偏了！"),
             LLMResponse(
                 content="",
-                tool_calls=(ToolCall(call_id="sr1", name="add_reminder", arguments={"when": "30分钟后", "content": "下班打卡"}),),
+                tool_calls=(ToolCall(call_id="sr1", name="reminder", arguments={"action": "add", "when": "30分钟后", "content": "下班打卡"}),),
                 finish_reason="tool_calls",
             ),
             LLMResponse(content="好哒，30分钟后提醒你下班打卡！"),

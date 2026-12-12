@@ -193,6 +193,7 @@ def register_game_tools(registry: ToolRegistry) -> None:
             name="turtle_soup",
             commands=("/海龟汤", "/soup"),
             expose_to_llm=True,
+            skill_scoped=True,
             help_group="娱乐",
             help_usage="/海龟汤 [提示|结束]",
             help_desc="开启或控制 AI 主持的海龟汤推理游戏",

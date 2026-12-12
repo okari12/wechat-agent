@@ -266,19 +266,11 @@ def register_analytics_tools(registry: ToolRegistry) -> None:
             name="group_summary",
             commands=("/总结", "/summary"),
             scopes=("group",),
-            expose_to_llm=True,
+            expose_to_llm=False,
             expensive=True,
             help_group="群聊",
             help_usage="/总结 [条数|今日|本周]",
             help_desc="AI 提炼本群近期聊天要点",
-            description="总结本群今天、本周或最近 N 条聊天记录的核心话题与结论。",
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "period": {"type": "string", "description": "今日、本周，或条数如 '50'"}
-                },
-                "additionalProperties": False,
-            },
             handler=_h_summary,
         ),
         ToolSpec(
@@ -286,6 +278,7 @@ def register_analytics_tools(registry: ToolRegistry) -> None:
             commands=("/词云", "/wordcloud"),
             scopes=("group",),
             expose_to_llm=True,
+            skill_scoped=True,
             expensive=True,
             help_group="群聊",
             help_usage="/词云 [今日|本周]",
@@ -304,19 +297,11 @@ def register_analytics_tools(registry: ToolRegistry) -> None:
             name="member_profile",
             commands=("/画像", "/profile"),
             scopes=("group",),
-            expose_to_llm=True,
+            expose_to_llm=False,
             expensive=True,
             help_group="群聊",
             help_usage="/画像 [群友昵称]",
             help_desc="基于本群发言生成趣味人物画像",
-            description="基于某位群友在本群的历史发言生成幽默友善的娱乐画像（留空则画发言人自己）。",
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string", "description": "可选：要画像的群友昵称"}
-                },
-                "additionalProperties": False,
-            },
             handler=_h_profile,
         ),
     )

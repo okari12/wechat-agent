@@ -37,6 +37,7 @@ from wechat_agent.core.preprocess import (
     resolve_safe_media_path,
 )
 from wechat_agent.core.scheduler import BackgroundScheduler
+from wechat_agent.core.skills import collect_mounted_tools
 from wechat_agent.core.tools import ToolContext, ToolRegistry
 from wechat_agent.memory.context import (
     ContextBuilder,
@@ -1730,8 +1731,24 @@ class SessionRuntime:
                     sender_aliases=event.sender_aliases,
                 )
                 allow_turn_tools = planner_trigger not in ("group_repeater", "ambient_bubble")
+                active_soup = get_active_soup(self.db, scope.scope_id)
+                active_soup_title = str(active_soup["title"]) if active_soup else ""
+                mounted_tools = (
+                    collect_mounted_tools(
+                        self.config.skills_dir,
+                        clean_text,
+                        extra_tools=("turtle_soup",) if active_soup else (),
+                    )
+                    if allow_turn_tools
+                    else frozenset()
+                )
                 allowed_schemas = (
-                    self.registry.llm_tool_schemas(scope=scope, actor=actor, db=self.db)
+                    self.registry.llm_tool_schemas(
+                        scope=scope,
+                        actor=actor,
+                        db=self.db,
+                        mounted_tools=mounted_tools,
+                    )
                     if allow_turn_tools
                     else ()
                 )
@@ -1742,8 +1759,6 @@ class SessionRuntime:
                     scope_id=scope.scope_id,
                     allowed_tool_names=allowed_tool_names,
                 )
-                active_soup = get_active_soup(self.db, scope.scope_id)
-                active_soup_title = str(active_soup["title"]) if active_soup else ""
                 # Right-Brain never gets a conflicted allow_skip prompt once Left-Brain ReplyPlanner approved
                 instructions, llm_messages, persisted_user_msg = self.context_builder.build(
                     scope=scope,
@@ -1768,6 +1783,7 @@ class SessionRuntime:
                     event_id=event.event_id,
                     trace_sink=self._trace_sink,
                     allow_tools=allow_turn_tools,
+                    mounted_tools=mounted_tools,
                 )
             except Exception as exc:
                 # Release claimed followers, mark leader failed, and release prompt dedup lock on any crash
