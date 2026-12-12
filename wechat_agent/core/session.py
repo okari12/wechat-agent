@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.bubbles import split_conversational_bubbles
 from wechat_agent.core.loop import AgentLoop, ToolCallTrace, TraceSink
 from wechat_agent.core.planner import PlannerDecision, PlannerTrigger, ReplyPlanner
 from wechat_agent.core.preprocess import (
@@ -1862,6 +1863,22 @@ class SessionRuntime:
                     output_tokens=total_out_tok,
                 )
 
+            # Group plain-text replies may be split into natural 2~3 bubbles for
+            # delivery only; turns/silver history keep the single full final_text.
+            outbound_items = loop_res.outbound_items
+            if (
+                scope.scope_type == "group"
+                and matched is None
+                and outbound_items
+                and all(item.kind == "text" for item in outbound_items)
+                and loop_res.final_text
+            ):
+                bubbles = split_conversational_bubbles(loop_res.final_text)
+                if len(bubbles) > 1:
+                    outbound_items = tuple(
+                        OutboundItem(kind="text", text=bubble) for bubble in bubbles
+                    )
+
             # Single atomic transaction: persist turn + enqueue outbound + mark leader & followers done
             with self.db.transaction() as conn:
                 history.append_turn_in_tx(
@@ -1875,7 +1892,7 @@ class SessionRuntime:
                 out_ids = self._enqueue_outbound_in_tx(
                     conn,
                     conversation_id=scope.conversation_id,
-                    items=loop_res.outbound_items,
+                    items=outbound_items,
                 )
                 self._record_bot_silver_in_tx(
                     conn,
@@ -2055,7 +2072,7 @@ class SessionRuntime:
                 """
                 SELECT * FROM outbound_commands
                 WHERE status = 'pending'
-                ORDER BY created_at ASC
+                ORDER BY created_at ASC, rowid ASC
                 LIMIT 1
                 """
             ).fetchone()
