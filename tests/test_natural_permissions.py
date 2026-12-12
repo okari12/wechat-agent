@@ -54,7 +54,7 @@ def test_granted_group_mod_can_manage_group_but_cannot_redelegate_or_cross_group
     rt, prov = _make_rt(
         tmp_path,
         [
-            # 1. Super-admin verbally grants group_mod to 小张
+            # 1. Even super-admin chatting in NL MUST NOT see control-plane tools (confused-deputy defense)
             LLMResponse(
                 tool_calls=(
                     ToolCall(
@@ -65,7 +65,7 @@ def test_granted_group_mod_can_manage_group_but_cannot_redelegate_or_cross_group
                 ),
                 finish_reason="tool_calls",
             ),
-            LLMResponse(content="好啦，已经把小张设为本群小管啦！"),
+            LLMResponse(content="请使用 /赋权 命令哦！"),
             # 2. 小张 tries to verbally re-delegate permission to 小明 -> must be blocked
             LLMResponse(
                 tool_calls=(
@@ -88,15 +88,32 @@ def test_granted_group_mod_can_manage_group_but_cannot_redelegate_or_cross_group
     rt.handle_event(InboundEvent("m2", "gA@chatroom", True, "wxid_xm", "小明", "我来了", False))
     rt.handle_event(InboundEvent("q1", "gA@chatroom", True, "wxid_super", "admin", "/录金句 测试金句", True))
 
-    # Super-admin verbally grants group_mod to 小张 in Group A
+    # Control-plane tools MUST NEVER be exposed to LLM even for super-admin
+    rt.handle_event(
+        InboundEvent("gr-nl", "gA@chatroom", True, "wxid_super", "admin", "把小张设成这个群的小管", True)
+    )
+    admin_tool_names = {t["function"]["name"] for t in prov.calls[0]["tools"]}
+    for ctrl in (
+        "grant_permission",
+        "revoke_permission",
+        "list_permissions",
+        "update_group_policy",
+        "toggle_group_feature",
+        "group_digest",
+        "group_chime",
+        "group_proactive",
+        "group_auto_url",
+        "group_free_reply",
+    ):
+        assert ctrl not in admin_tool_names
+    admin_tool_reply = [m for m in prov.calls[1]["messages"] if m.get("role") == "tool"][-1]["content"]
+    assert '"ok": false' in admin_tool_reply
+
+    # Super-admin grants group_mod via explicit slash command
     res_grant = rt.handle_event(
-        InboundEvent("gr-1", "gA@chatroom", True, "wxid_super", "admin", "把小张设成这个群的小管", True)
+        InboundEvent("gr-1", "gA@chatroom", True, "wxid_super", "admin", "/赋权 小张 群小管", True)
     )
     assert "小管" in res_grant.reply_text
-    # Verify super-admin DID see grant_permission in tool schemas
-    admin_tool_names = {t["function"]["name"] for t in prov.calls[0]["tools"]}
-    assert "grant_permission" in admin_tool_names
-    assert "update_group_policy" in admin_tool_names
 
     # Now 小张 CAN delete quote in Group A and record 小明's trait in Group A
     del_ok = rt.handle_event(InboundEvent("d-ok", "gA@chatroom", True, "wxid_xz", "小张", "/删金句 1", True))
@@ -122,24 +139,12 @@ def test_granted_group_mod_can_manage_group_but_cannot_redelegate_or_cross_group
 
 
 def test_member_reminders_limits_ownership_and_verbal_policy_update(tmp_path: Path) -> None:
-    rt, _ = _make_rt(
-        tmp_path,
-        [
-            # Super-admin verbally sets reminder_user_limit = 1
-            LLMResponse(
-                tool_calls=(
-                    ToolCall(call_id="p1", name="update_group_policy", arguments={"reminder_user_limit": 1}),
-                ),
-                finish_reason="tool_calls",
-            ),
-            LLMResponse(content="好，已改成每人最多 1 条提醒！"),
-        ],
-    )
+    rt, _ = _make_rt(tmp_path, [])
     rt.set_group_enabled("g1@chatroom", True, display_name="测试群")
 
-    # Super-admin verbally updates reminder_user_limit -> 1
-    up = rt.handle_event(InboundEvent("pol-1", "g1@chatroom", True, "wxid_super", "admin", "把本群每人提醒上限改成1条", True))
-    assert "1 条" in up.reply_text
+    # Super-admin updates reminder_user_limit -> 1 via slash command
+    up = rt.handle_event(InboundEvent("pol-1", "g1@chatroom", True, "wxid_super", "admin", "/策略 提醒上限 1", True))
+    assert "1" in up.reply_text
 
     # Member 小张 sets 1st one-shot reminder -> succeeds
     r1 = rt.handle_event(InboundEvent("rm-1", "g1@chatroom", True, "wxid_xz", "小张", "/提醒 30分钟后 喝水", True))
@@ -166,22 +171,6 @@ def test_dynamic_feature_toggle_and_auto_self_memory_cap(tmp_path: Path) -> None
     rt, prov = _make_rt(
         tmp_path,
         [
-            # Super-admin disables 海龟汤
-            LLMResponse(
-                tool_calls=(
-                    ToolCall(call_id="f1", name="toggle_group_feature", arguments={"feature": "海龟汤", "enabled": False}),
-                ),
-                finish_reason="tool_calls",
-            ),
-            LLMResponse(content="已关闭本群海龟汤功能。"),
-            # Super-admin sets auto_memory_user_limit = 2
-            LLMResponse(
-                tool_calls=(
-                    ToolCall(call_id="f2", name="update_group_policy", arguments={"auto_memory_user_limit": 2}),
-                ),
-                finish_reason="tool_calls",
-            ),
-            LLMResponse(content="已将自动记忆上限设为2条。"),
             # 小张 chats 3 self-preferences -> oldest trimmed cleanly to cap 2
             LLMResponse(
                 tool_calls=(
@@ -196,8 +185,8 @@ def test_dynamic_feature_toggle_and_auto_self_memory_cap(tmp_path: Path) -> None
     )
     rt.set_group_enabled("g2@chatroom", True, display_name="功能群")
 
-    rt.handle_event(InboundEvent("tf-1", "g2@chatroom", True, "wxid_super", "admin", "把海龟汤关掉", True))
-    rt.handle_event(InboundEvent("tf-2", "g2@chatroom", True, "wxid_super", "admin", "自动记特征上限改成2", True))
+    rt.handle_event(InboundEvent("tf-1", "g2@chatroom", True, "wxid_super", "admin", "/功能开关 海龟汤 off", True))
+    rt.handle_event(InboundEvent("tf-2", "g2@chatroom", True, "wxid_super", "admin", "/策略 自动记忆上限 2", True))
 
     # Regular member trying /海龟汤 is blocked
     blocked = rt.handle_event(InboundEvent("tf-3", "g2@chatroom", True, "wxid_xz", "小张", "/海龟汤", True))
@@ -205,7 +194,7 @@ def test_dynamic_feature_toggle_and_auto_self_memory_cap(tmp_path: Path) -> None
 
     # Regular member chatting does NOT see turtle_soup in LLM tools, and auto-memory enforces cap=2
     rt.handle_event(InboundEvent("tf-4", "g2@chatroom", True, "wxid_xz", "小张", "我爱喝美式、用Arch、晚上10点在线", True))
-    member_llm_tools = {t["function"]["name"] for t in prov.calls[4]["tools"]}
+    member_llm_tools = {t["function"]["name"] for t in prov.calls[0]["tools"]}
     assert "turtle_soup" not in member_llm_tools
     assert "save_self_preference" in member_llm_tools
 

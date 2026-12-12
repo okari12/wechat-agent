@@ -219,12 +219,47 @@ def _h_update_group_policy(ctx: ToolContext, args: dict[str, Any]) -> ToolResult
         "cooldown_s": (0, 120, "回复冷却秒数"),
         "hourly_cap": (5, 200, "每小时回复上限"),
     }
+    key_aliases: dict[str, str] = {
+        "reminder_user_limit": "reminder_user_limit",
+        "每人提醒上限": "reminder_user_limit",
+        "提醒上限": "reminder_user_limit",
+        "reminder_group_limit": "reminder_group_limit",
+        "全群提醒上限": "reminder_group_limit",
+        "auto_memory_user_limit": "auto_memory_user_limit",
+        "每人自动特征上限": "auto_memory_user_limit",
+        "自动记忆上限": "auto_memory_user_limit",
+        "cooldown_s": "cooldown_s",
+        "冷却": "cooldown_s",
+        "冷却秒数": "cooldown_s",
+        "hourly_cap": "hourly_cap",
+        "小时上限": "hourly_cap",
+    }
+    parsed_args = dict(args)
+    if not parsed_args and ctx.raw_args:
+        for tok in ctx.raw_args.split():
+            if "=" in tok:
+                k_raw, v_raw = tok.split("=", 1)
+                col = key_aliases.get(k_raw.strip()) or key_aliases.get(k_raw.strip().lower())
+                if col:
+                    try:
+                        parsed_args[col] = float(v_raw) if col == "cooldown_s" else int(v_raw)
+                    except ValueError:
+                        return ToolResult(ok=False, display_text=f"参数值无效：{tok}", error="invalid_args")
+        if not parsed_args:
+            parts = ctx.raw_args.split()
+            if len(parts) == 2:
+                col = key_aliases.get(parts[0].strip()) or key_aliases.get(parts[0].strip().lower())
+                if col:
+                    try:
+                        parsed_args[col] = float(parts[1]) if col == "cooldown_s" else int(parts[1])
+                    except ValueError:
+                        return ToolResult(ok=False, display_text=f"参数值无效：{parts[1]}", error="invalid_args")
 
     updates: dict[str, Any] = {}
     notes: list[str] = []
     for col, (lo, hi, label) in bounds.items():
-        if col in args and args[col] is not None:
-            val = float(args[col]) if col == "cooldown_s" else int(args[col])
+        if col in parsed_args and parsed_args[col] is not None:
+            val = float(parsed_args[col]) if col == "cooldown_s" else int(parsed_args[col])
             if not (lo <= val <= hi):
                 msg = f"{label} 超出安全范围（允许 {lo} ~ {hi}）。"
                 return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="out_of_bounds")
@@ -300,8 +335,8 @@ def register_permission_tools(registry: ToolRegistry) -> None:
             commands=("/赋权",),
             scopes=("group",),
             admin_only=True,
-            expose_to_llm=True,
-            allow_llm_for_admin=True,
+            expose_to_llm=False,
+            allow_llm_for_admin=False,
             help_group="管理",
             help_usage="/赋权 <昵称> <权限>",
             help_desc="授予群友本群权限（不可二次转授）",
@@ -325,8 +360,8 @@ def register_permission_tools(registry: ToolRegistry) -> None:
             commands=("/收权",),
             scopes=("group",),
             admin_only=True,
-            expose_to_llm=True,
-            allow_llm_for_admin=True,
+            expose_to_llm=False,
+            allow_llm_for_admin=False,
             help_group="管理",
             help_usage="/收权 <昵称> [权限|all]",
             help_desc="收回群友在本群的已授权限",
@@ -347,8 +382,8 @@ def register_permission_tools(registry: ToolRegistry) -> None:
             commands=("/权限",),
             scopes=("group",),
             admin_only=True,
-            expose_to_llm=True,
-            allow_llm_for_admin=True,
+            expose_to_llm=False,
+            allow_llm_for_admin=False,
             help_group="管理",
             help_usage="/权限",
             help_desc="查看本群所有已授权成员",
@@ -361,8 +396,8 @@ def register_permission_tools(registry: ToolRegistry) -> None:
             commands=("/策略",),
             scopes=("group",),
             admin_only=True,
-            expose_to_llm=True,
-            allow_llm_for_admin=True,
+            expose_to_llm=False,
+            allow_llm_for_admin=False,
             help_group="管理",
             help_usage="/策略",
             help_desc="查看或口头修改本群提醒上限/记忆上限/冷却等策略",
@@ -388,8 +423,8 @@ def register_permission_tools(registry: ToolRegistry) -> None:
             commands=("/功能开关",),
             scopes=("group",),
             admin_only=True,
-            expose_to_llm=True,
-            allow_llm_for_admin=True,
+            expose_to_llm=False,
+            allow_llm_for_admin=False,
             help_group="管理",
             help_usage="/功能开关 <功能名> on|off",
             help_desc="按群开启或关闭指定功能（如词云/海龟汤/搜索）",
