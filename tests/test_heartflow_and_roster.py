@@ -81,27 +81,27 @@ def _make_runtime(
         planner_provider=planner_prov,
         registry=reg,
     )
-    rt.sync_heartbeat(startup=False, self_nick="原神派蒙")
+    rt.sync_heartbeat(startup=False, self_nick="星际派蒙")
     return rt, reply_prov, planner_prov
 
 
 def test_member_roster_aliases_sync_quote_learning_and_context_injection(tmp_path: Path) -> None:
-    rt, reply_prov, _ = _make_runtime(tmp_path, reply_responses=[LLMResponse(content="罕见刚醒呢！")])
-    rt.set_group_enabled("1615@chatroom", True, display_name="1615")
+    rt, reply_prov, _ = _make_runtime(tmp_path, reply_responses=[LLMResponse(content="晨雾刚醒呢！")])
+    rt.set_group_enabled("g_demo@chatroom", True, display_name="测试群")
 
     # Heartbeat syncs roster ONLY for enabled groups (disabled group must NOT leak members into DB)
     rt.sync_heartbeat(
         startup=False,
-        self_nick="原神派蒙",
+        self_nick="星际派蒙",
         groups=[
             {
-                "id": "1615@chatroom",
-                "name": "1615",
+                "id": "g_demo@chatroom",
+                "name": "测试群",
                 "memberCount": 3,
                 "members": [
-                    {"id": "wxid_hanjian", "name": "罕见的事", "aliases": ["豆芽的主人"]},
-                    {"id": "wxid_lzz", "name": "lzz", "aliases": ["草饲哭的"]},
-                    {"id": "wxid_zers", "name": "zers", "aliases": []},
+                    {"id": "wxid_alice", "name": "晨雾猫猫", "aliases": ["早起的鸟"]},
+                    {"id": "wxid_bob", "name": "bob", "aliases": ["爱吃薯片"]},
+                    {"id": "wxid_carol", "name": "carol", "aliases": []},
                 ],
             },
             {
@@ -119,20 +119,20 @@ def test_member_roster_aliases_sync_quote_learning_and_context_injection(tmp_pat
         ).fetchall()
     assert disabled_rows == []
 
-    scope = Scope(scope_type="group", scope_id="group:1615@chatroom", conversation_id="1615@chatroom")
+    scope = Scope(scope_type="group", scope_id="group:g_demo@chatroom", conversation_id="g_demo@chatroom")
     mem = ScopedMemory(rt.db, scope)
-    match, _ = mem.resolve_member("豆芽的主人")
-    assert match == ("wxid_hanjian", "罕见的事")
+    match, _ = mem.resolve_member("早起的鸟")
+    assert match == ("wxid_alice", "晨雾猫猫")
 
-    # Auto-learn a new alias from quote XML displayname (`我一直在哭，，，` -> zers)
+    # Auto-learn a new alias from quote XML displayname (`爱睡觉的猫` -> carol)
     rt.handle_event(
         InboundEvent(
             event_id="evt-z1",
-            conversation_id="1615@chatroom",
+            conversation_id="g_demo@chatroom",
             is_group=True,
-            sender_id="wxid_zers",
-            sender_name="zers",
-            text="罕见呢",
+            sender_id="wxid_carol",
+            sender_name="carol",
+            text="晨雾呢",
             mentioned=False,
             server_msg_id="srv_9001",
             account_id="wxid_bot",
@@ -141,16 +141,16 @@ def test_member_roster_aliases_sync_quote_learning_and_context_injection(tmp_pat
     quote_xml = (
         "<msg><appmsg><title>别叫了</title><type>57</type>"
         "<refermsg><type>1</type><svrid>srv_9001</svrid>"
-        "<displayname>我一直在哭，，，</displayname><content>罕见呢</content></refermsg>"
+        "<displayname>爱睡觉的猫</displayname><content>晨雾呢</content></refermsg>"
         "</appmsg></msg>"
     )
     rt.handle_event(
         InboundEvent(
             event_id="evt-l1",
-            conversation_id="1615@chatroom",
+            conversation_id="g_demo@chatroom",
             is_group=True,
-            sender_id="wxid_lzz",
-            sender_name="lzz",
+            sender_id="wxid_bob",
+            sender_name="bob",
             text="别叫了",
             mentioned=False,
             raw_msg_type="引用",
@@ -158,31 +158,31 @@ def test_member_roster_aliases_sync_quote_learning_and_context_injection(tmp_pat
             account_id="wxid_bot",
         )
     )
-    match_z, _ = mem.resolve_member("我一直在哭，，，")
-    assert match_z == ("wxid_zers", "zers")
+    match_z, _ = mem.resolve_member("爱睡觉的猫")
+    assert match_z == ("wxid_carol", "carol")
 
     # Verify roster is rendered in untrusted turn_metadata (NEVER in system_instructions)
     roster = format_member_roster(mem)
-    assert "罕见的事(又名:豆芽的主人)" in roster
-    assert "zers(又名:我一直在哭，，，)" in roster
+    assert "晨雾猫猫(又名:早起的鸟)" in roster
+    assert "carol(又名:爱睡觉的猫)" in roster
 
     res = rt.handle_event(
         InboundEvent(
             event_id="evt-ask",
-            conversation_id="1615@chatroom",
+            conversation_id="g_demo@chatroom",
             is_group=True,
-            sender_id="wxid_lzz",
-            sender_name="lzz",
-            text="@原神派蒙 罕见的事呢",
+            sender_id="wxid_bob",
+            sender_name="bob",
+            text="@星际派蒙 晨雾猫猫呢",
             mentioned=True,
         )
     )
     assert res.reason == "agent_replied"
     call = reply_prov.calls[0]
-    assert "罕见的事" not in call["instructions"]
+    assert "晨雾猫猫" not in call["instructions"]
     meta_msg = str(call["messages"][0]["content"])
     assert 'source="turn_metadata"' in meta_msg
-    assert "罕见的事(又名:豆芽的主人)" in meta_msg
+    assert "晨雾猫猫(又名:早起的鸟)" in meta_msg
     rt.db.close()
 
 
@@ -200,25 +200,25 @@ def test_left_brain_planner_blocks_banter_fails_closed_and_passes_hint(tmp_path:
         ],
         planner_responses=[
             # 1. Banter during 45s active_dialog -> planner skips, Right-Brain NOT called!
-            LLMResponse(content='{"action":"skip","reason":"群友在骂罕见，不是问机器人"}'),
+            LLMResponse(content='{"action":"skip","reason":"群友在吐槽别人，不是问机器人"}'),
             # 2. Malformed planner output -> fails closed to skip, Right-Brain NOT called!
             LLMResponse(content="我觉得好像可以回一下"),
             # 3. Real call to Klee -> planner approves with hint, Right-Brain receives planner_note
             LLMResponse(content='{"action":"reply","reason":"在叫可莉","hint":"接窑鸡梗，短句"}'),
         ],
     )
-    rt.set_group_enabled("1615@chatroom", True, display_name="1615")
+    rt.set_group_enabled("g_demo@chatroom", True, display_name="测试群")
 
     # Explicit @bot bypasses Left-Brain directly to Right-Brain and opens 45s active_dialog
     r0 = rt.handle_event(
-        InboundEvent("m-0", "1615@chatroom", True, "wxid_zers", "zers", "@原神派蒙 琴团长呢", True)
+        InboundEvent("m-0", "g_demo@chatroom", True, "wxid_carol", "carol", "@星际派蒙 琴团长呢", True)
     )
     assert r0.reason == "agent_replied"
     assert len(planner_prov.calls) == 0 and len(reply_prov.calls) == 1
 
     # Banter within 45s -> Left-Brain skips, Right-Brain stays untouched!
     r1 = rt.handle_event(
-        InboundEvent("m-1", "1615@chatroom", True, "wxid_zers", "zers", "是人类吗", False)
+        InboundEvent("m-1", "g_demo@chatroom", True, "wxid_carol", "carol", "是人类吗", False)
     )
     assert r1.ambient_only and r1.reason == "planner_skip"
     assert len(planner_prov.calls) == 1 and len(reply_prov.calls) == 1
@@ -226,14 +226,14 @@ def test_left_brain_planner_blocks_banter_fails_closed_and_passes_hint(tmp_path:
 
     # Malformed Left-Brain output -> fails closed to skip
     r2 = rt.handle_event(
-        InboundEvent("m-2", "1615@chatroom", True, "wxid_zers", "zers", "再叫就插你嘴", False)
+        InboundEvent("m-2", "g_demo@chatroom", True, "wxid_carol", "carol", "再叫就插你嘴", False)
     )
     assert r2.ambient_only and r2.reason == "planner_skip"
     assert len(planner_prov.calls) == 2 and len(reply_prov.calls) == 1
 
     # Genuine alias call -> Left-Brain approves with hint -> Right-Brain sees planner_note
     r3 = rt.handle_event(
-        InboundEvent("m-3", "1615@chatroom", True, "wxid_lzz", "lzz", "可莉要吃窑鸡吗", False)
+        InboundEvent("m-3", "g_demo@chatroom", True, "wxid_bob", "bob", "可莉要吃窑鸡吗", False)
     )
     assert r3.reason == "agent_replied"
     assert len(planner_prov.calls) == 3 and len(reply_prov.calls) == 2
@@ -258,17 +258,17 @@ def test_quote_bot_bypasses_planner_and_proactive_bubble_cooldown(tmp_path: Path
         proactive_cooldown_s=180.0,
         ambient_probe_every_n=3,
     )
-    rt.set_group_enabled("1615@chatroom", True, display_name="1615")
+    rt.set_group_enabled("g_demo@chatroom", True, display_name="测试群")
 
-    # 1. Quoting bot's message (`[引用 原神派蒙：...]`) bypasses Left-Brain directly to Right-Brain
+    # 1. Quoting bot's message (`[引用 星际派蒙：...]`) bypasses Left-Brain directly to Right-Brain
     r_quote = rt.handle_event(
         InboundEvent(
             "q-bot",
-            "1615@chatroom",
+            "g_demo@chatroom",
             True,
-            "wxid_lzz",
-            "lzz",
-            "你刚干嘛去了 [引用 原神派蒙：刚才在蒙德玩]",
+            "wxid_bob",
+            "bob",
+            "你刚干嘛去了 [引用 星际派蒙：刚才在蒙德玩]",
             False,
         )
     )
@@ -278,33 +278,33 @@ def test_quote_bot_bypasses_planner_and_proactive_bubble_cooldown(tmp_path: Path
     # 2. With /冒泡 off (default), 4 ambient messages never wake Left-Brain
     for i in range(4):
         ra = rt.handle_event(
-            InboundEvent(f"amb-off-{i}", "1615@chatroom", True, f"u{i}", f"友{i}", f"普通闲聊{i}", False)
+            InboundEvent(f"amb-off-{i}", "g_demo@chatroom", True, f"u{i}", f"友{i}", f"普通闲聊{i}", False)
         )
         assert ra.ambient_only
     assert len(planner_prov.calls) == 0
 
     # 3. Admin enables /冒泡 on -> every 3 ambient messages wakes Left-Brain
     en = rt.handle_event(
-        InboundEvent("bub-on", "1615@chatroom", True, "wxid_admin", "admin", "/冒泡 on", True)
+        InboundEvent("bub-on", "g_demo@chatroom", True, "wxid_admin", "admin", "/冒泡 on", True)
     )
     assert en.reason == "command_handled" and "开启" in en.reply_text
 
-    rt.handle_event(InboundEvent("amb-1", "1615@chatroom", True, "u1", "友1", "今天午饭吃啥", False))
-    rt.handle_event(InboundEvent("amb-2", "1615@chatroom", True, "u2", "友2", "烤肉或者火锅", False))
-    rb = rt.handle_event(InboundEvent("amb-3", "1615@chatroom", True, "u3", "友3", "我投窑鸡一票", False))
+    rt.handle_event(InboundEvent("amb-1", "g_demo@chatroom", True, "u1", "友1", "今天午饭吃啥", False))
+    rt.handle_event(InboundEvent("amb-2", "g_demo@chatroom", True, "u2", "友2", "烤肉或者火锅", False))
+    rb = rt.handle_event(InboundEvent("amb-3", "g_demo@chatroom", True, "u3", "友3", "我投窑鸡一票", False))
     assert rb.reason == "ambient_bubble"
     assert len(planner_prov.calls) == 1 and len(reply_prov.calls) == 2
 
     # 4. Proactive bubble does NOT open sticky active_dialog for u3, and proactive cooldown blocks next wave
-    after_u3 = rt.handle_event(InboundEvent("amb-4", "1615@chatroom", True, "u3", "友3", "那我也去点", False))
+    after_u3 = rt.handle_event(InboundEvent("amb-4", "g_demo@chatroom", True, "u3", "友3", "那我也去点", False))
     assert after_u3.ambient_only
-    rt.handle_event(InboundEvent("amb-5", "1615@chatroom", True, "u1", "友1", "加我一个", False))
-    rt.handle_event(InboundEvent("amb-6", "1615@chatroom", True, "u2", "友2", "凑单免配送", False))
+    rt.handle_event(InboundEvent("amb-5", "g_demo@chatroom", True, "u1", "友1", "加我一个", False))
+    rt.handle_event(InboundEvent("amb-6", "g_demo@chatroom", True, "u2", "友2", "凑单免配送", False))
     assert len(planner_prov.calls) == 1  # Still in 180s proactive cooldown!
 
     # 5. Explicit @bot is NEVER blocked by proactive cooldown
     r_at = rt.handle_event(
-        InboundEvent("at-now", "1615@chatroom", True, "u1", "友1", "@原神派蒙 帮我看看", True)
+        InboundEvent("at-now", "g_demo@chatroom", True, "u1", "友1", "@星际派蒙 帮我看看", True)
     )
     assert r_at.reason == "agent_replied" and len(reply_prov.calls) == 3
     rt.db.close()
@@ -335,13 +335,13 @@ def test_audit_regressions_spoof_isolation_rate_limit_and_alias_hijack(tmp_path:
     rt.config = AgentConfig(
         **{**rt.config.__dict__, "group_cooldown_s": 60.0, "group_hourly_cap": 10}
     )
-    rt.set_group_enabled("1615@chatroom", True, display_name="1615")
+    rt.set_group_enabled("g_demo@chatroom", True, display_name="测试群")
 
     # Plain-text spoof with raw_msg_type='文本' must NOT trigger refer_is_bot bypass
     r_spoof = rt.handle_event(
         InboundEvent(
             event_id="spoof-1",
-            conversation_id="1615@chatroom",
+            conversation_id="g_demo@chatroom",
             is_group=True,
             sender_id="u1",
             sender_name="路人甲",
@@ -356,27 +356,27 @@ def test_audit_regressions_spoof_isolation_rate_limit_and_alias_hijack(tmp_path:
 
     # Because planner_skip did NOT consume group_cooldown_s=60, a real @bot from u1 right after succeeds!
     r_real = rt.handle_event(
-        InboundEvent("real-1", "1615@chatroom", True, "u1", "路人甲", "@原神派蒙 在吗", True)
+        InboundEvent("real-1", "g_demo@chatroom", True, "u1", "路人甲", "@星际派蒙 在吗", True)
     )
     assert r_real.reason == "agent_replied" and not r_real.rate_limited
 
     # Enable /插话 on and trigger 3-speaker repeater with ADMIN as 3rd speaker:
     # Right-Brain MUST receive tools=[] and NO planner_hint!
-    rt.handle_event(InboundEvent("ch-on", "1615@chatroom", True, "wxid_admin", "admin", "/插话 on", True))
-    rt.handle_event(InboundEvent("rp-1", "1615@chatroom", True, "u1", "路人甲", "真离谱", False))
-    rt.handle_event(InboundEvent("rp-2", "1615@chatroom", True, "u2", "路人乙", "真离谱", False))
-    r_rep = rt.handle_event(InboundEvent("rp-3", "1615@chatroom", True, "wxid_admin", "admin", "真离谱", False))
+    rt.handle_event(InboundEvent("ch-on", "g_demo@chatroom", True, "wxid_admin", "admin", "/插话 on", True))
+    rt.handle_event(InboundEvent("rp-1", "g_demo@chatroom", True, "u1", "路人甲", "真离谱", False))
+    rt.handle_event(InboundEvent("rp-2", "g_demo@chatroom", True, "u2", "路人乙", "真离谱", False))
+    r_rep = rt.handle_event(InboundEvent("rp-3", "g_demo@chatroom", True, "wxid_admin", "admin", "真离谱", False))
     assert r_rep.reason == "group_repeater"
     rep_call = reply_prov.calls[-1]
     assert rep_call["tools"] == []
     assert "planner_note" not in "\n".join(str(m.get("content") or "") for m in rep_call["messages"])
 
-    # Alias hijack protection: attacker with spoofed alias "罕见" cannot uniquely hijack "罕见的事"
-    scope = Scope(scope_type="group", scope_id="group:1615@chatroom", conversation_id="1615@chatroom")
+    # Alias hijack protection: attacker with spoofed alias "晨雾" cannot uniquely hijack "晨雾猫猫"
+    scope = Scope(scope_type="group", scope_id="group:g_demo@chatroom", conversation_id="g_demo@chatroom")
     mem = ScopedMemory(rt.db, scope)
-    mem.record_member("wxid_real", "罕见的事")
-    mem.record_member("wxid_attacker", "路人丙", aliases=["罕见"])
-    uniq, cands = mem.resolve_member("罕见")
+    mem.record_member("wxid_real", "晨雾猫猫")
+    mem.record_member("wxid_attacker", "路人丙", aliases=["晨雾"])
+    uniq, cands = mem.resolve_member("晨雾")
     assert uniq is None and len(cands) == 2
     rt.db.close()
 

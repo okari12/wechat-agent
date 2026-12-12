@@ -203,7 +203,7 @@ ${DIFF_STAT}
 【验证】${TEST_SUMMARY}，/health 探活正常。"
   if [[ -n "${ADAPTER_CHANGED}" ]]; then
     MSG="${MSG}
-⚠️ 注意：本次包含 adapters/ 改动，请按需同步 Win10 端。"
+⚠️ 注意：本次包含 adapters/ 改动，请按需同步 Windows 端。"
   fi
   notify_admin "${MSG}"
   echo "[deploy] Deployed ${SHORT_NEW} successfully."

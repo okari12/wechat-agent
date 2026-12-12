@@ -432,7 +432,7 @@ class ScopedMemory:
             for r in rows
             if ql in str(r["display_name"]).lower()
         ]
-        # Prevent spoofed aliases from hijacking another member's partial display_name query (e.g. /赋权 罕见)
+        # Prevent spoofed aliases from hijacking another member's partial display_name query (e.g. /赋权 小明)
         if exact_alias:
             combined: dict[str, tuple[str, str]] = {uid: (uid, name) for uid, name in exact_alias}
             for uid, name in partial_display:

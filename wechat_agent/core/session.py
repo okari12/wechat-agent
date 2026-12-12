@@ -133,7 +133,7 @@ def build_dynamic_candidate_terms(
     nick = (self_nick or "").strip()
     if nick:
         _add(nick)
-        # If WeChat nick is a compound like "原神派蒙", also include the 2-char tail ("派蒙")
+        # If WeChat nick is a compound like "星际派蒙", also include the 2-char tail ("派蒙")
         # for prefiltering; the LLM semantic gate still filters out false hits like "派蒙恬".
         if len(nick) >= 4:
             _add(nick[-2:])

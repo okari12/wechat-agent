@@ -218,8 +218,8 @@ def test_wake_word_boundary_sticky_dialog_and_free_reply(tmp_path: Path) -> None
     aliases, body = load_persona_meta(pdir, "hutao")
     assert aliases == ("胡桃", "堂主") and "往生堂" in body and "---" not in body
 
-    terms = build_dynamic_candidate_terms(self_nick="原神派蒙", persona_aliases=aliases)
-    assert "胡桃" in terms and "堂主" in terms and "原神派蒙" in terms and "派蒙" in terms
+    terms = build_dynamic_candidate_terms(self_nick="星际派蒙", persona_aliases=aliases)
+    assert "胡桃" in terms and "堂主" in terms and "星际派蒙" in terms and "派蒙" in terms
     assert matches_candidate_terms("秦始皇派蒙恬北击匈奴", terms)
 
     rt, prov = _make_rt(
@@ -241,7 +241,7 @@ def test_wake_word_boundary_sticky_dialog_and_free_reply(tmp_path: Path) -> None
     (rt.config.personas_dir / "assistant.md").write_text(
         "---\nname: 小助手\naliases: [小助手]\n---\n测试助手", encoding="utf-8"
     )
-    rt.sync_heartbeat(startup=False, self_nick="原神派蒙")
+    rt.sync_heartbeat(startup=False, self_nick="星际派蒙")
     rt.set_group_enabled("g_wake@chatroom", True, display_name="唤醒测试群")
 
     # 1. Historical idiom hits prefilter -> Left-Brain ReplyPlanner returns skip -> zero outbound, zero turns!

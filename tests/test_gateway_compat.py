@@ -72,7 +72,7 @@ def test_adapter_http_protocol_roundtrip(tmp_path: Path) -> None:
                 headers=headers,
                 json={
                     "startup": True,
-                    "selfNick": "原神派蒙",
+                    "selfNick": "星际派蒙",
                     "groups": [{"id": "10000000001@chatroom", "name": "admin、小张", "memberCount": 3}],
                 },
             )
@@ -114,7 +114,7 @@ def test_adapter_http_protocol_roundtrip(tmp_path: Path) -> None:
             hb2 = client.post(
                 f"{base}/wechat/agent/heartbeat",
                 headers=headers,
-                json={"startup": False, "selfNick": "原神派蒙", "groups": []},
+                json={"startup": False, "selfNick": "星际派蒙", "groups": []},
             )
             assert hb2.json()["enabledGroups"] == ["10000000001@chatroom"]
 

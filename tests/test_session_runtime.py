@@ -362,23 +362,23 @@ def test_output_dedup_empty_mention_filler_and_unlimited_rate(tmp_path: Path) ->
     reg = ToolRegistry()
     register_builtin_tools(reg, personas_dir=personas_dir, default_persona="assistant")
     rt = SessionRuntime(config=cfg, db=db, provider=prov, registry=reg)
-    rt.sync_heartbeat(startup=True, self_nick="原神派蒙")
+    rt.sync_heartbeat(startup=True, self_nick="星际派蒙")
     rt.set_group_enabled("grp@chatroom", True, display_name="测试群")
 
     # 1. Empty @ mention is NOT dropped — it enters AgentLoop with recent context prompt
-    empty_at = rt.handle_event(InboundEvent("e-0", "grp@chatroom", True, "u1", "Dave", "@原神派蒙", True))
+    empty_at = rt.handle_event(InboundEvent("e-0", "grp@chatroom", True, "u1", "Dave", "@星际派蒙", True))
     assert empty_at.reason == "agent_replied" and len(empty_at.outbound_ids) == 1
     assert prov.calls == 1
 
     # 2. Exact duplicate & near-duplicate outbound replies within 45s are suppressed (even for different prompts)
-    o2 = rt.handle_event(InboundEvent("e-2", "grp@chatroom", True, "u2", "Bob", "@原神派蒙 介绍一下你自己", True))
+    o2 = rt.handle_event(InboundEvent("e-2", "grp@chatroom", True, "u2", "Bob", "@星际派蒙 介绍一下你自己", True))
     assert o2.reason == "outbound_deduped" and not o2.outbound_ids
 
-    o3 = rt.handle_event(InboundEvent("e-3", "grp@chatroom", True, "u3", "Alice", "@原神派蒙 你是哪位来着", True))
+    o3 = rt.handle_event(InboundEvent("e-3", "grp@chatroom", True, "u3", "Alice", "@星际派蒙 你是哪位来着", True))
     assert o3.reason == "outbound_deduped" and not o3.outbound_ids
 
     # 3. Distinct reply passes cleanly (unlimited VPS rate-limit allows immediate non-admin follow-ups)
-    o4 = rt.handle_event(InboundEvent("e-4", "grp@chatroom", True, "u2", "Bob", "@原神派蒙 今天干嘛", True))
+    o4 = rt.handle_event(InboundEvent("e-4", "grp@chatroom", True, "u2", "Bob", "@星际派蒙 今天干嘛", True))
     assert o4.reason == "agent_replied" and len(o4.outbound_ids) == 1
     db.close()
 
@@ -411,7 +411,7 @@ def test_group_cross_speaker_same_prompt_coalesce_and_dedup(tmp_path: Path) -> N
     reg = ToolRegistry()
     register_builtin_tools(reg, personas_dir=personas_dir, default_persona="assistant")
     rt = SessionRuntime(config=cfg, db=db, provider=_CapProvider(), registry=reg)
-    rt.sync_heartbeat(startup=True, self_nick="原神派蒙")
+    rt.sync_heartbeat(startup=True, self_nick="星际派蒙")
     rt.set_group_enabled("grp@chatroom", True, display_name="测试群")
 
     # 1. KL and Bob send identical @ question within 50ms -> coalesced into ONE LLM call with both names
@@ -425,8 +425,8 @@ def test_group_cross_speaker_same_prompt_coalesce_and_dedup(tmp_path: Path) -> N
         with lock:
             outcomes.append(out)
 
-    t1 = threading.Thread(target=_send, args=("cp-1", "u_dave", "Dave", "@原神派蒙 和你有什么关系？"))
-    t2 = threading.Thread(target=_send, args=("cp-2", "u_mz", "Bob", "@原神派蒙 和你有什么关系？"))
+    t1 = threading.Thread(target=_send, args=("cp-1", "u_dave", "Dave", "@星际派蒙 和你有什么关系？"))
+    t2 = threading.Thread(target=_send, args=("cp-2", "u_mz", "Bob", "@星际派蒙 和你有什么关系？"))
     t1.start()
     time.sleep(0.05)
     t2.start()
@@ -442,14 +442,14 @@ def test_group_cross_speaker_same_prompt_coalesce_and_dedup(tmp_path: Path) -> N
 
     # 2. admin sends the same @ question 1s later (within 15s window) -> deduped at 0 LLM cost
     o3 = rt.handle_event(
-        InboundEvent("cp-3", "grp@chatroom", True, "wxid_admin", "admin", "@原神派蒙 和你有什么关系？", True, timestamp=time.time())
+        InboundEvent("cp-3", "grp@chatroom", True, "wxid_admin", "admin", "@星际派蒙 和你有什么关系？", True, timestamp=time.time())
     )
     assert o3.ambient_only and o3.reason == "group_same_prompt_deduped"
     assert len(seen_inputs) == 1
 
     # 3. Different question immediately succeeds
     o4 = rt.handle_event(
-        InboundEvent("cp-4", "grp@chatroom", True, "wxid_admin", "admin", "@原神派蒙 晚饭吃什么", True, timestamp=time.time())
+        InboundEvent("cp-4", "grp@chatroom", True, "wxid_admin", "admin", "@星际派蒙 晚饭吃什么", True, timestamp=time.time())
     )
     assert o4.reason == "agent_replied" and len(seen_inputs) == 2
     db.close()
@@ -482,7 +482,7 @@ def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None
     reg = ToolRegistry()
     register_builtin_tools(reg, personas_dir=personas_dir, default_persona="assistant")
     rt = SessionRuntime(config=cfg, db=db, provider=_VisionCapProvider(), registry=reg)
-    rt.sync_heartbeat(startup=True, self_nick="原神派蒙")
+    rt.sync_heartbeat(startup=True, self_nick="星际派蒙")
     rt.set_group_enabled("grp@chatroom", True, display_name="测试群")
 
     # 1. Alice posts an un-mentioned photo in the group -> ambient only, but cached for 60s
@@ -502,7 +502,7 @@ def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None
 
     # 2. Alice immediately follows up with @bot text (no media on this message) -> image auto-attached!
     q1 = rt.handle_event(
-        InboundEvent("img-2", "grp@chatroom", True, "u_alice", "Alice", "@原神派蒙 这张图说的是谁", True)
+        InboundEvent("img-2", "grp@chatroom", True, "u_alice", "Alice", "@星际派蒙 这张图说的是谁", True)
     )
     assert q1.reason == "agent_replied"
     assert isinstance(seen_contents[0], list)
@@ -510,7 +510,7 @@ def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None
 
     # 3. Another member (Bob) also asks about the photo within 60s -> image auto-attached via hint regex!
     q2 = rt.handle_event(
-        InboundEvent("img-3", "grp@chatroom", True, "u_bob", "Bob", "@原神派蒙 帮我认一下上面是谁", True)
+        InboundEvent("img-3", "grp@chatroom", True, "u_bob", "Bob", "@星际派蒙 帮我认一下上面是谁", True)
     )
     assert q2.reason == "agent_replied"
     assert isinstance(seen_contents[1], list)
@@ -518,7 +518,7 @@ def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None
 
     # 4. Another member asking an unrelated question does NOT get the image attached
     q3 = rt.handle_event(
-        InboundEvent("img-4", "grp@chatroom", True, "u_bob", "Bob", "@原神派蒙 明天下雨吗", True)
+        InboundEvent("img-4", "grp@chatroom", True, "u_bob", "Bob", "@星际派蒙 明天下雨吗", True)
     )
     assert q3.reason == "agent_replied"
     assert isinstance(seen_contents[2], str)
