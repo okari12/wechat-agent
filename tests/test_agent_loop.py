@@ -5,17 +5,20 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Sequence
 
+import pytest
+
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.loop import AgentLoop
 from wechat_agent.core.session import SessionRuntime
-from wechat_agent.core.tools import ToolRegistry
-from wechat_agent.memory.service import ScopedHistory
+from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
+from wechat_agent.memory.service import ScopedHistory, ScopedMemory
 from wechat_agent.providers.codex_responses import (
     _convert_messages_to_responses_input,
     _convert_tools_to_responses_tools,
 )
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.builtin import register_builtin_tools
-from wechat_agent.types import InboundEvent, LLMResponse, ToolCall
+from wechat_agent.types import Actor, InboundEvent, LLMResponse, OutboundItem, Scope, ToolCall, ToolResult
 
 
 class ScriptedProvider:
@@ -190,3 +193,82 @@ def test_codex_responses_wire_conversion() -> None:
         [{"type": "function", "function": {"name": "daily_fortune", "description": "d", "parameters": {"type": "object"}}}]
     )
     assert tools == [{"type": "function", "name": "daily_fortune", "description": "d", "parameters": {"type": "object"}}]
+
+
+def test_loop_timeout_with_partial_media_uses_tool_summary_not_generic_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("wechat_agent.core.loop.time.monotonic", lambda: clock["now"])
+    db = Database(tmp_path / "partial_loop.db")
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=tmp_path / "personas",
+        skills_dir=tmp_path / "skills",
+        turn_timeout_s=10.0,
+    )
+    reg = ToolRegistry()
+    partial_summary = "已发出 2 张，另有 2 张未取回/尚未尝试：c.png、d.png。"
+
+    def handler(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+        clock["now"] += 9.5
+        media = tuple(
+            OutboundItem(kind="image", media_url=f"/wechat/agent/media/{name}", media_file=name)
+            for name in ("a.png", "b.png")
+        )
+        return ToolResult(
+            ok=False,
+            data={"degraded": True, "partial": True, "timed_out": True},
+            display_text=partial_summary,
+            llm_summary=partial_summary,
+            outbound_media=media,
+            error="sandbox_timeout",
+        )
+
+    reg.register(
+        ToolSpec(
+            name="partial_media",
+            handler=handler,
+            expose_to_llm=True,
+            scopes=("dm", "group"),
+            description="synthetic partial media tool",
+        )
+    )
+    prov = ScriptedProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(call_id="c_partial", name="partial_media", arguments={}),
+                ),
+                finish_reason="tool_calls",
+            ),
+        ]
+    )
+    scope = Scope("group", "group:synth-group-19", "synth-group-19", display_name="合成测试群")
+    actor = Actor("user", "u_alice", "Alice", is_admin=False)
+    loop = AgentLoop(
+        provider=prov,
+        registry=reg,
+        db=db,
+        config=cfg,
+        turn_timeout_s=10.0,
+        max_model_turns=3,
+    )
+    res = loop.run(
+        scope=scope,
+        actor=actor,
+        memory=ScopedMemory(db, scope),
+        instructions="synthetic instructions",
+        messages=[{"role": "user", "content": "合成多图任务"}],
+        persisted_user_message={"role": "user", "content": "合成多图任务"},
+    )
+
+    assert len(prov.calls) == 1
+    assert res.final_text == partial_summary
+    assert "刚才处理超时了" not in res.final_text
+    assert "请再发一次" not in res.final_text and "请重发" not in res.final_text
+    media_items = [it for it in res.outbound_items if it.kind == "image"]
+    assert len(media_items) == 2
+    assert [it.kind for it in res.outbound_items] == ["text", "image", "image"]
+    db.close()
