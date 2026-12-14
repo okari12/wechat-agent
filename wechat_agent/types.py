@@ -94,6 +94,8 @@ class InboundEvent:
     raw_msg_type: str = ""
     raw_payload: str = ""
     account_id: str = ""
+    # Optional per-group bot nickname reported directly by the platform adapter
+    bot_group_nick: str = ""
 
 
 @dataclass(frozen=True)
@@ -115,7 +117,7 @@ class LLMResponse:
 
 @dataclass(frozen=True)
 class OutboundItem:
-    kind: Literal["text", "image"] = "text"
+    kind: Literal["text", "image", "file", "video", "image_batch", "forward_bundle"] = "text"
     text: str = ""
     media_url: str = ""
     media_file: str = ""

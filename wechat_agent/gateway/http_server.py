@@ -14,6 +14,8 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import shutil
+import signal
 import threading
 import time
 import uuid
@@ -175,13 +177,14 @@ def make_http_server(
                 if target is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
                     return
-                raw = target.read_bytes()
+                fsize = target.stat().st_size
                 mime, _ = mimetypes.guess_type(str(target))
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", mime or "application/octet-stream")
-                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Length", str(fsize))
                 self.end_headers()
-                self.wfile.write(raw)
+                with target.open("rb") as fh:
+                    shutil.copyfileobj(fh, self.wfile, length=65536)
                 return
 
             if parsed.path.startswith("/wechat/agent/stickers/"):
@@ -403,6 +406,7 @@ def make_http_server(
                     raw_msg_type=str(body.get("rawMsgType") or ("legacy_text" if not raw_payload else "")).strip(),
                     raw_payload=raw_payload,
                     account_id=str(body.get("accountId") or "").strip(),
+                    bot_group_nick=str(body.get("botGroupNick") or "").strip(),
                 )
 
                 # Process asynchronously so HTTP POST returns immediately to the Windows adapter
@@ -423,7 +427,20 @@ def main() -> None:
     config = AgentConfig.from_env()
     runtime = build_runtime(config)
     runtime.scheduler.start()
+    replayed = runtime.replay_orphaned_tasks_async(max_age_s=60.0)
+    if replayed:
+        print(f"[wechat-agent] replaying {replayed} orphaned recent task(s)", flush=True)
     server = make_http_server(runtime)
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        print("[wechat-agent] SIGTERM received, draining in-flight turns...", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True, name="sigterm-shutdown").start()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except (ValueError, OSError):
+        pass
+
     print(
         f"[wechat-agent] listening on http://{config.host}:{config.port} "
         f"provider={config.provider} db={config.db_path}",
@@ -434,6 +451,9 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        drained = runtime.wait_for_inflight(timeout_s=25.0)
+        if not drained:
+            print("[wechat-agent] shutdown drain timed out; closing anyway", flush=True)
         runtime.scheduler.stop()
         server.server_close()
         runtime.db.close()
