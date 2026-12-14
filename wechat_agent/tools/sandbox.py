@@ -85,10 +85,13 @@ def _format_media_progress(
     not_attempted_files: list[str],
     *,
     stage: str = "",
+    requested_total: int | None = None,
 ) -> tuple[str, int, int, list[str], bool]:
     sent_count = len(outbound_media)
     requested_count = (
-        len(output_files)
+        requested_total
+        if requested_total is not None
+        else len(output_files)
         if output_files
         else sent_count + len(missing_files) + len(not_attempted_files)
     )
@@ -612,12 +615,40 @@ def _h_run_code(
     def _timeout_result(stage: str) -> ToolResult:
         if output_files and not outbound_media and not missing_files and not not_attempted_files:
             not_attempted_files.extend(output_files)
+        if not output_files and not outbound_media and not missing_files and not not_attempted_files:
+            msg = f"沙箱执行超时（超过 {timeout_s} 秒），请简化代码或减少循环次数。"
+            return ToolResult(
+                ok=False,
+                data={
+                    "language": language,
+                    "success": False,
+                    "degraded": True,
+                    "partial": False,
+                    "timed_out": True,
+                    "timeout_stage": stage,
+                    "missing_files": [],
+                    "not_attempted_files": [],
+                    "remaining_files": [],
+                    "rejected_files": rejected_files,
+                    "requested_output_files": [],
+                    "requested_count": 0,
+                    "sent_count": 0,
+                    "image_count": 0,
+                    "file_count": 0,
+                },
+                display_text=msg,
+                llm_summary=msg,
+                error="sandbox_timeout",
+                outbound_media=(),
+            )
+        requested_total = len(output_files) + len(outbound_media)
         msg, sent_count, requested_count, remaining, partial = _format_media_progress(
             outbound_media,
             output_files,
             missing_files,
             not_attempted_files,
             stage=stage,
+            requested_total=requested_total,
         )
         return ToolResult(
             ok=False,
@@ -775,6 +806,8 @@ def _h_run_code(
             outbound_media.extend(
                 _extract_ipython_images(payload, cfg.media_dir, inline_overflow)
             )
+        inline_artifact_count = len(outbound_media)
+        requested_total = len(output_files) + inline_artifact_count + len(inline_overflow)
         if output_files:
             (
                 extra_items,
@@ -824,6 +857,7 @@ def _h_run_code(
                 output_files,
                 missing_files,
                 not_attempted_files,
+                requested_total=requested_total,
             )
         )
 

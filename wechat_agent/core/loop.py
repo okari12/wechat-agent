@@ -144,13 +144,22 @@ class AgentLoop:
 
             # If tool budget is exhausted, strip tools so the model produces a final answer
             tools_for_call = allowed_schemas if tool_calls_used < self._max_tool_calls else ()
-            resp = self._provider.chat(
-                instructions=instructions,
-                messages=working_messages,
-                tools=tools_for_call,
-                timeout_s=min(remaining, 35.0),
-                session_key=scope.scope_id,
-            )
+            try:
+                resp = self._provider.chat(
+                    instructions=instructions,
+                    messages=working_messages,
+                    tools=tools_for_call,
+                    timeout_s=min(remaining, 35.0),
+                    session_key=scope.scope_id,
+                )
+            except Exception:
+                if collected_media:
+                    final_text = last_tool_summary.strip() or (
+                        f"本轮模型响应超时，已保留 {len(collected_media)} 项图片/文件产物，"
+                        "剩余内容尚未完成。"
+                    )
+                    break
+                raise
             model_turns += 1
             total_input_tokens += int(resp.input_tokens or 0)
             total_output_tokens += int(resp.output_tokens or 0)
@@ -257,10 +266,10 @@ class AgentLoop:
                                 result = spec.handler(ctx, dict(tc.arguments))
                                 call_ok = bool(result.ok)
                                 result_summary = result.llm_summary or result.display_text
+                                if result_summary:
+                                    last_tool_summary = result_summary
                                 if result.outbound_media:
                                     collected_media.extend(result.outbound_media)
-                                    if result_summary:
-                                        last_tool_summary = result_summary
                                 # If `read_skill` activates a skill with declared tools, mount them for next turns
                                 if (
                                     allow_tools

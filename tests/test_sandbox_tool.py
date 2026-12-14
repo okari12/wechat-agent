@@ -702,3 +702,85 @@ def test_code_sandbox_skill_documents_batch_limit() -> None:
     body = (REPO_ROOT / "skills" / "code_sandbox.md").read_text(encoding="utf-8")
     assert "单次最多回传 4 张图片" in body
     assert "分" in body and "剩余" in body and "不得宣称全部完成" in body
+
+
+def test_sandbox_timeout_without_output_files_keeps_actionable_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _SANDBOX_POOL._entries.clear()
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(sandbox_mod, "_now", lambda: clock["now"], raising=False)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            return httpx.Response(201, json={"id": "sbx_plain_timeout"})
+        if request.url.path.endswith("/python/exec"):
+            raise httpx.ReadTimeout("synthetic plain timeout", request=request)
+        raise AssertionError(f"Unexpected: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    ctx = _fake_clock_ctx(tmp_path, deadline=1004.0)
+    res = _h_run_code(
+        ctx,
+        {"code": "print('slow')", "timeout_s": 15},
+        http_client=client,
+    )
+
+    assert res.ok is False
+    assert res.error == "sandbox_timeout"
+    assert "沙箱执行超时" in res.display_text
+    assert "请简化代码或减少循环次数" in res.display_text
+    assert "已发出 0 个" not in res.display_text
+    assert "未取回/尚未尝试" not in res.display_text
+    assert res.data["sent_count"] == 0 and res.data["requested_count"] == 0
+    assert res.data["timed_out"] is True and res.data["degraded"] is True
+
+
+def test_sandbox_mixed_inline_and_output_counts_use_consistent_denominator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _SANDBOX_POOL._entries.clear()
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(sandbox_mod, "_now", lambda: clock["now"], raising=False)
+    png_b64 = base64.b64encode(TINY_PNG).decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            return httpx.Response(201, json={"id": "sbx_mixed"})
+        if request.url.path == "/v1/sandboxes/sbx_mixed/python/exec":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "output": "ok\n",
+                    "exit_code": 0,
+                    "data": {"output": {"images": [{"image/png": png_b64}, {"image/png": png_b64}]}},
+                },
+            )
+        if request.url.path.endswith("/filesystem/download"):
+            rel = request.url.params["path"]
+            dl_timeout = request.extensions["timeout"]["read"]
+            if rel == "out1.png":
+                clock["now"] += 1.5
+                return httpx.Response(200, content=TINY_PNG)
+            if rel == "out2.png":
+                clock["now"] += dl_timeout
+                raise httpx.ReadTimeout("synthetic mixed timeout", request=request)
+        raise AssertionError(f"Unexpected: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    ctx = _fake_clock_ctx(tmp_path, deadline=1004.0)
+    res = _h_run_code(
+        ctx,
+        {"code": "print('ok')", "output_files": ["out1.png", "out2.png"]},
+        http_client=client,
+    )
+
+    assert len(res.outbound_media) == 3
+    assert res.data["sent_count"] == 3
+    assert res.data["requested_count"] == 4
+    assert res.data["sent_count"] <= res.data["requested_count"]
+    assert "已发出 3 张" in res.display_text
+    assert "另有 1 张未取回/尚未尝试" in res.display_text
+    assert "共请求 4 张" in res.display_text
+    assert "共请求 2 张" not in res.display_text
