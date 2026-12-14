@@ -108,6 +108,15 @@ _BLIND_MEDIA_PLACEHOLDER_RE = re.compile(
     r"^\[(?:表情包|图片|动画表情|用户发送了一个表情包|用户发送了一张图片|用户发送了一个动画表情[^\]]*|用户发送了一张图片[^\]]*)\]$"
 )
 _DEDUP_STRIP_RE = re.compile(r"[\s，。！？、~～….,!?:;'\"()（）【】\[\]《》<>—\-_]+")
+# A sent @ token: optional U+2005/spaces after `@`, then everything up to whitespace.
+_AT_MENTION_TOKEN_RE = re.compile(r"@[ \u2005]*([^\s\u2005]+)")
+# Suffix that WeChat group display names commonly carry, e.g. `合成助手（状态）`.
+# Parentheses only: ordinary square-bracket body content must never be swallowed.
+_MENTION_STATUS_SUFFIX_RE = re.compile(r"^[（(][^（）()]{1,24}[）)]$")
+# Deterministic per-scope cooldown: after replying to a pure @, later pure @s in the
+# short window are skipped without consulting the planner or the LLM.
+EMPTY_MENTION_REPLY_COOLDOWN_S: float = 30.0
+
 
 
 @dataclass
@@ -170,6 +179,23 @@ def matches_candidate_terms(text: str, terms: Sequence[str]) -> bool:
     if not s:
         return False
     return any(t.lower() in s for t in terms if t)
+
+
+def _is_self_mention_token(token: str, self_names: Sequence[str]) -> bool:
+    """True when a bare `@token` names the bot itself.
+
+    Accepts the exact runtime name (canonical nick / persona alias / live group display
+    name) and a name followed by a single parenthesized status suffix such as `（状态）`.
+    Other members whose nickname merely *starts with* the bot name are rejected.
+    """
+    for name in self_names:
+        if not name:
+            continue
+        if token == name:
+            return True
+        if token.startswith(name) and _MENTION_STATUS_SUFFIX_RE.fullmatch(token[len(name):]):
+            return True
+    return False
 
 
 @dataclass
@@ -301,6 +327,8 @@ class SessionRuntime:
         # Per-scope proactive (group_repeater / ambient_bubble) cooldown & ambient message counter
         self._last_proactive_reply_at: dict[str, float] = {}
         self._last_bot_reply_at: dict[str, float] = {}
+        # Per-scope wall-clock of the last reply to a pure @ (deterministic cooldown).
+        self._last_empty_mention_reply_at: dict[str, float] = {}
         self._recent_user_turns: dict[tuple[str, str], deque[tuple[float, str]]] = {}
         # Last completed outbound turn per (scope, sender) for double-reply detection
         self._recent_completed_turns: dict[tuple[str, str], tuple[float, str]] = {}
@@ -513,11 +541,68 @@ class SessionRuntime:
             "reclaimed": reclaimed,
         }
 
-    def _strip_mention(self, text: str) -> str:
+    def _self_mention_names(
+        self, scope_id: str, account_id: str, persona: str
+    ) -> tuple[str, ...]:
+        """Dynamic names that identify the bot in this scope (longest first)."""
+        names: list[str] = []
+
+        def _add(raw: Any) -> None:
+            s = str(raw or "").strip()
+            if len(s) >= 2 and s not in names:
+                names.append(s)
+
+        _add(self._self_nick)
+        try:
+            persona_aliases, _ = load_persona_meta(self.config.personas_dir, persona)
+        except Exception:
+            persona_aliases = ()
+        for alias in persona_aliases:
+            _add(alias)
+        if account_id:
+            with self.db.read() as conn:
+                row = conn.execute(
+                    "SELECT display_name, aliases_json FROM known_members "
+                    "WHERE scope_id = ? AND user_id = ?",
+                    (scope_id, account_id),
+                ).fetchone()
+            if row is not None:
+                _add(row["display_name"])
+                try:
+                    for alias in json.loads(str(row["aliases_json"] or "[]")):
+                        _add(alias)
+                except Exception:
+                    pass
+        return tuple(sorted(names, key=len, reverse=True))
+
+    def _text_mentions_self(self, text: str, self_names: Sequence[str]) -> bool:
+        return any(
+            _is_self_mention_token(m.group(1), self_names)
+            for m in _AT_MENTION_TOKEN_RE.finditer(text or "")
+        )
+
+    def _strip_mention(self, text: str, self_names: Sequence[str] = ()) -> str:
         s = text.strip()
-        if self._self_nick:
-            s = re.sub(rf"@{re.escape(self._self_nick)}[\u2005\s]*", "", s).strip()
-        return s
+        names = tuple(self_names) or ((self._self_nick,) if self._self_nick else ())
+        if not names:
+            return s
+
+        # 1) A whole `@token` that is (or is a parenthesized-suffix variant of) a self name.
+        s = _AT_MENTION_TOKEN_RE.sub(
+            lambda m: "" if _is_self_mention_token(m.group(1), names) else m.group(0),
+            s,
+        )
+        # 2) Mentions glued to following punctuation/body, e.g. an @ immediately
+        #    followed by a comma and more text.
+        #    A trailing boundary is required so another member whose nick merely starts
+        #    with a self name is preserved.
+        for name in sorted(names, key=len, reverse=True):
+            s = re.sub(
+                rf"@[ \u2005]*{re.escape(name)}(?=$|[\s\u2005,\uff0c\u3002\uff01\uff1f!?:\uff1a;\uff1b\u3001)\uff09\]\u3011])",
+                "",
+                s,
+            )
+        return s.strip()
 
     def _group_settings(self, scope_id: str) -> dict[str, Any]:
         with self.db.read() as conn:
@@ -950,6 +1035,11 @@ class SessionRuntime:
         memory.record_member(actor.user_id, actor.display_name, aliases=event.sender_aliases)
 
         now = event.timestamp or time.time()
+        self_names = (
+            self._self_mention_names(scope.scope_id, event.account_id, persona)
+            if scope.scope_type == "group"
+            else ()
+        )
         source_time = event.source_time if event.source_time > 0 else now
         ingest_mode = "backfill" if event.ingest_mode == "backfill" else "live"
         task_id = f"task-{uuid.uuid4().hex[:16]}"
@@ -1075,6 +1165,13 @@ class SessionRuntime:
             )
 
             normalized_event_text = parsed.content if parsed.content else event.text
+            effective_mentioned = bool(
+                event.mentioned
+                or (
+                    scope.scope_type == "group"
+                    and self._text_mentions_self(normalized_event_text, self_names)
+                )
+            )
             conn.execute(
                 """
                 INSERT OR IGNORE INTO normalized_messages (
@@ -1165,7 +1262,7 @@ class SessionRuntime:
                     )
 
             clean_text = (
-                self._strip_mention(normalized_event_text)
+                self._strip_mention(normalized_event_text, self_names)
                 if scope.scope_type == "group"
                 else normalized_event_text.strip()
             )
@@ -1175,7 +1272,7 @@ class SessionRuntime:
             is_pure_empty_mention = False
             if (
                 scope.scope_type == "group"
-                and event.mentioned
+                and effective_mentioned
                 and matched is None
                 and not clean_text
                 and not event.media
@@ -1204,7 +1301,7 @@ class SessionRuntime:
             allow_semantic_skip = False
             heartflow_batch_size = 1
             heartflow_batch_span_s = 0.0
-            explicit_direct = bool(event.mentioned or refer_is_bot or matched is not None)
+            explicit_direct = bool(effective_mentioned or refer_is_bot or matched is not None)
             if scope.scope_type == "group" and explicit_direct:
                 with self._rate_lock:
                     self._repeater_state.pop(scope.scope_id, None)
@@ -1213,7 +1310,7 @@ class SessionRuntime:
                 # Metadata-only feature-request signal: explicit bot mention + suggestion cue.
                 if (
                     not is_stale_event
-                    and (event.mentioned or refer_is_bot)
+                    and (effective_mentioned or refer_is_bot)
                     and detect_feature_request(clean_text)
                 ):
                     self.lesson_store.record_feedback(
@@ -1295,7 +1392,7 @@ class SessionRuntime:
                         text=clean_text,
                         at_mono=now_mono,
                         at_wall=now_rt,
-                        is_mention=event.mentioned,
+                        is_mention=effective_mentioned,
                         is_quote_bot=refer_is_bot,
                         is_command=matched is not None,
                         is_media=bool(event.media),
@@ -1404,7 +1501,7 @@ class SessionRuntime:
 
         # Step 1.5: Burst coalescing (same-sender multi-bubble + cross-speaker same-prompt coalescing/dedup)
         coalesced_media = list(event.media)
-        event_direct = bool(event.mentioned or refer_is_bot)
+        event_direct = bool(effective_mentioned or refer_is_bot)
         coalesced_mentioned = event_direct
         coalesced_co_senders: list[str] = [actor.display_name]
 
@@ -1514,7 +1611,7 @@ class SessionRuntime:
                 text=clean_text,
                 at_mono=t_mono,
                 at_wall=time.time(),
-                is_mention=event.mentioned,
+                is_mention=effective_mentioned,
                 is_quote_bot=refer_is_bot,
                 is_media=bool(event.media),
                 is_pure_emoji=is_pure_emoji_text(clean_text),
@@ -1709,6 +1806,36 @@ class SessionRuntime:
                     else "empty_mention"
                 )
                 allow_semantic_skip = True
+
+            # Deterministic anti-repeat cooldown for sequential pure @s: once the bot has
+            # answered a bare @ in this scope, later bare @s in the short window are dropped
+            # here, without asking the planner or the LLM again (never prompt-only dedup).
+            if (
+                empty_debounce_no_content
+                and scope.scope_type == "group"
+                and matched is None
+                and planner_trigger in ("empty_mention", "queued_followup")
+            ):
+                now_wall = time.time()
+                with self._rate_lock:
+                    last_empty_reply = self._last_empty_mention_reply_at.get(
+                        scope.scope_id, 0.0
+                    )
+                if (
+                    last_empty_reply > 0.0
+                    and (now_wall - last_empty_reply) < EMPTY_MENTION_REPLY_COOLDOWN_S
+                ):
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
+                            ("empty_mention_cooldown", now_wall, task_id),
+                        )
+                    self.heartflow.finish_turn(scope.scope_id, replied=False)
+                    return ProcessOutcome(
+                        accepted=True,
+                        ambient_only=True,
+                        reason="empty_mention_cooldown",
+                    )
 
             # Rate-limit check BEFORE expensive command or LLM execution.
             # For planner-gated probes, check read-only here and consume quota ONLY if planner approves.
@@ -2471,6 +2598,8 @@ class SessionRuntime:
             norm_prompt = re.sub(r"\s+", "", clean_text).lower()
             with self._rate_lock:
                 self._last_bot_reply_at[scope.scope_id] = now_done
+                if out_ids and empty_debounce_no_content:
+                    self._last_empty_mention_reply_at[scope.scope_id] = now_done
                 ut_key = (scope.scope_id, actor.user_id)
                 ut_q = self._recent_user_turns.setdefault(ut_key, deque(maxlen=6))
                 while ut_q and (now_done - ut_q[0][0]) > 120.0:
