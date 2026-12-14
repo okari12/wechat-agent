@@ -537,3 +537,72 @@ def test_core_policy_is_assembled_into_real_system_instructions(tmp_path: Path) 
     assert "已证实" in instructions
     assert "web_search" not in instructions
     db.close()
+
+
+def test_agent_loop_passes_deadline_and_preserves_headroom_for_final_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Integration test: AgentLoop propagates deadline_monotonic and web_search leaves >1.0s headroom
+    so the outer loop completes its final LLM reply instead of dropping the tool result on timeout."""
+    monkeypatch.setenv("TAVILY_API_KEY", SYNTHETIC_KEY)
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(web, "_now", lambda: clock["now"])
+    monkeypatch.setattr(web, "_sleep", lambda s: clock.__setitem__("now", clock["now"] + s))
+    monkeypatch.setattr("wechat_agent.core.loop.time.monotonic", lambda: clock["now"])
+
+    seen_deadlines: list[float] = []
+    orig_fallback = web._search_web_with_fallback
+
+    def spy_fallback(query: str, *, max_results: int = 5, deadline_monotonic: float | None = None) -> dict[str, Any]:
+        if deadline_monotonic is not None:
+            seen_deadlines.append(deadline_monotonic)
+        return orig_fallback(query, max_results=max_results, deadline_monotonic=deadline_monotonic)
+
+    monkeypatch.setattr(web, "_search_web_with_fallback", spy_fallback)
+
+    def make_slow_client(**kwargs: Any) -> httpx.Client:
+        timeout_s = float(kwargs.get("timeout", 0.0))
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            clock["now"] += timeout_s
+            raise httpx.ReadTimeout("synthetic slow timeout", request=request)
+
+        return httpx.Client(
+            transport=httpx.MockTransport(handler),
+            timeout=timeout_s,
+            follow_redirects=bool(kwargs.get("follow_redirects", False)),
+        )
+
+    monkeypatch.setattr(web, "_make_http_client", make_slow_client)
+
+    db = Database(tmp_path / "loop_deadline.db")
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=REPO_ROOT / "personas",
+        skills_dir=REPO_ROOT / "skills",
+    )
+    reg = ToolRegistry()
+    register_all_tools(reg, config=cfg)
+    scope = Scope("group", SYNTH_SCOPE_ID, SYNTH_CONVERSATION_ID, display_name="合成测试群")
+    actor = Actor("user", "u_alice", "Alice", is_admin=False)
+    instructions = _build_system_instructions(db, scope, actor)
+
+    provider = _PolicyAwareLoopProvider()
+    loop = AgentLoop(provider=provider, registry=reg, db=db, config=cfg, turn_timeout_s=8.0)
+    res = loop.run(
+        scope=scope,
+        actor=actor,
+        memory=ScopedMemory(db, scope),
+        instructions=instructions,
+        messages=[{"role": "user", "content": "合成测试问题"}],
+        persisted_user_message={"role": "user", "content": "合成测试问题"},
+    )
+
+    assert seen_deadlines, "AgentLoop must pass deadline_monotonic to web_search"
+    # Search stopped strictly before (1000.0 + 8.0) - 1.0, leaving headroom for the final LLM reply
+    assert seen_deadlines[0] <= 1000.0 + 8.0 - web.WEB_SEARCH_LOOP_HEADROOM_S + 1e-6
+    assert len(provider.calls) == 2
+    assert "刚才处理超时了" not in res.final_text
+    assert "联网检索暂不可用" in res.final_text
+    db.close()

@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -88,7 +89,12 @@ from wechat_agent.tools.stickers import (
     record_sticker_usage,
     resolve_sticker_selection,
 )
-from wechat_agent.tools.web import build_auto_url_reply, extract_urls, save_last_share
+from wechat_agent.tools.web import (
+    build_auto_url_reply,
+    canonicalize_social_url,
+    extract_urls,
+    save_last_share,
+)
 from wechat_agent.types import Actor, InboundEvent, MediaAttachment, OutboundItem, Scope
 
 
@@ -106,6 +112,14 @@ _DISMISS_DIALOG_RE = re.compile(r"^(?:没事了|退下吧?|闭嘴|好了没事|�
 _BLIND_MEDIA_PLACEHOLDER_RE = re.compile(
     r"^\[(?:表情包|图片|动画表情|用户发送了一个表情包|用户发送了一张图片|用户发送了一个动画表情[^\]]*|用户发送了一张图片[^\]]*)\]$"
 )
+# A sent @ token: optional U+2005/spaces after `@`, then everything up to whitespace.
+_AT_MENTION_TOKEN_RE = re.compile(r"@[ \u2005]*([^\s\u2005]+)")
+# Suffix that WeChat group display names commonly carry, e.g. `合成助手（状态）`.
+# Parentheses only: ordinary square-bracket body content must never be swallowed.
+_MENTION_STATUS_SUFFIX_RE = re.compile(r"^[（(][^（）()]{1,24}[）)]$")
+# Deterministic per-scope cooldown: after replying to a pure @, later pure @s in the
+# short window are skipped without consulting the planner or the LLM.
+EMPTY_MENTION_REPLY_COOLDOWN_S: float = 30.0
 
 
 @dataclass
@@ -155,6 +169,23 @@ def matches_candidate_terms(text: str, terms: Sequence[str]) -> bool:
     if not s:
         return False
     return any(t.lower() in s for t in terms if t)
+
+
+def _is_self_mention_token(token: str, self_names: Sequence[str]) -> bool:
+    """True when a bare `@token` names the bot itself.
+
+    Accepts the exact runtime name (canonical nick / persona alias / live group display
+    name) and a name followed by a single parenthesized status suffix such as `（状态）`.
+    Other members whose nickname merely *starts with* the bot name are rejected.
+    """
+    for name in self_names:
+        if not name:
+            continue
+        if token == name:
+            return True
+        if token.startswith(name) and _MENTION_STATUS_SUFFIX_RE.fullmatch(token[len(name):]):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -287,12 +318,16 @@ class SessionRuntime:
         # Per-scope proactive (group_repeater / ambient_bubble) cooldown & ambient message counter
         self._last_proactive_reply_at: dict[str, float] = {}
         self._last_bot_reply_at: dict[str, float] = {}
+        # Per-scope wall-clock of the last reply to a pure @ (deterministic cooldown).
+        self._last_empty_mention_reply_at: dict[str, float] = {}
         self._recent_user_turns: dict[tuple[str, str], deque[tuple[float, str]]] = {}
         # Last completed outbound turn per (scope, sender) for double-reply detection
         self._recent_completed_turns: dict[tuple[str, str], tuple[float, str]] = {}
         self._ambient_since_probe: dict[str, int] = {}
         # Per-scope recent group image attachments (bridges WeChat split "send image" -> "@bot ask" turns)
         self._recent_group_images: dict[str, deque[tuple[float, str, str, MediaAttachment]]] = {}
+        self._recent_scope_urls: dict[tuple[str, str], float] = {}
+        self._url_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="auto-url")
         self._rng = random.Random()
         # Unified empty-@ debounce, burst coalescing, and prompt/output deduplication
         self.coalescer = TurnCoalescer(
@@ -515,27 +550,119 @@ class SessionRuntime:
             "reclaimed": reclaimed,
         }
 
+    def _self_mention_names(
+        self,
+        scope_id: str,
+        account_id: str,
+        persona: str,
+        *,
+        bot_group_nick: str = "",
+    ) -> tuple[str, ...]:
+        """Dynamic names that identify the bot in this scope (longest first)."""
+        if self._self_nick and self.bot_identity.global_nick != self._self_nick:
+            self.bot_identity.global_nick = self._self_nick
+        names: list[str] = []
+
+        def _add(raw: Any) -> None:
+            s = str(raw or "").strip()
+            if len(s) >= 2 and s not in names:
+                names.append(s)
+
+        for n in self.bot_identity.names_for_scope(
+            scope_id, event_bot_group_nick=bot_group_nick
+        ):
+            _add(n)
+        _add(self._self_nick)
+        try:
+            persona_aliases, _ = load_persona_meta(self.config.personas_dir, persona)
+        except Exception:
+            persona_aliases = ()
+        for alias in persona_aliases:
+            _add(alias)
+        if account_id:
+            with self.db.read() as conn:
+                row = conn.execute(
+                    "SELECT display_name, aliases_json FROM known_members "
+                    "WHERE scope_id = ? AND user_id = ?",
+                    (scope_id, account_id),
+                ).fetchone()
+            if row is not None:
+                _add(row["display_name"])
+                try:
+                    for alias in json.loads(str(row["aliases_json"] or "[]")):
+                        _add(alias)
+                except Exception:
+                    pass
+        return tuple(sorted(names, key=len, reverse=True))
+
+    def _text_mentions_self(self, text: str, self_names: Sequence[str]) -> bool:
+        return any(
+            _is_self_mention_token(m.group(1), self_names)
+            for m in _AT_MENTION_TOKEN_RE.finditer(text or "")
+        )
+
     def _strip_mention(
         self,
         text: str,
+        self_names: Sequence[str] = (),
         *,
         scope_id: str = "",
         bot_group_nick: str = "",
         mentioned: bool = False,
         mentioned_other_ids: Sequence[str] = (),
     ) -> str:
+        s = (text or "").strip()
         if self._self_nick and self.bot_identity.global_nick != self._self_nick:
             self.bot_identity.global_nick = self._self_nick
-        names = self.bot_identity.names_for_scope(
-            scope_id,
-            event_bot_group_nick=bot_group_nick,
+        identity_names = (
+            self.bot_identity.names_for_scope(scope_id, event_bot_group_nick=bot_group_nick)
+            if (scope_id or bot_group_nick or self._self_nick)
+            else ()
         )
-        return strip_bot_mentions(
-            text,
-            bot_names=names,
-            mentioned=mentioned,
-            mentioned_other_ids=mentioned_other_ids,
-        )
+        merged: list[str] = []
+        for n in (*self_names, *identity_names):
+            c = str(n or "").strip()
+            if c and c not in merged:
+                merged.append(c)
+        names = tuple(sorted(merged, key=len, reverse=True))
+
+        if names:
+            # 1) A whole `@token` that is (or is a parenthesized-suffix variant of) a self name.
+            s = _AT_MENTION_TOKEN_RE.sub(
+                lambda m: "" if _is_self_mention_token(m.group(1), names) else m.group(0),
+                s,
+            )
+            # 2) Mentions glued to following punctuation/body, e.g. an @ immediately
+            #    followed by a comma and more text.
+            #    A trailing boundary is required so another member whose nick merely starts
+            #    with a self name is preserved.
+            for name in names:
+                s = re.sub(
+                    rf"@[ \u2005]*{re.escape(name)}(?=$|[\s\u2005,\uff0c\u3002\uff01\uff1f!?:\uff1a;\uff1b\u3001)\uff09\]\u3011])",
+                    "",
+                    s,
+                )
+            s = s.strip()
+
+        # Protocol-level fallback: if WeChat flagged `mentioned=True`, no other member IDs were
+        # resolved, and the remaining text is strictly a single standalone `@<unknown_renamed_nick>`
+        # that isn't another member prefixed with our name, treat it as a bare empty @.
+        if mentioned and s and not mentioned_other_ids:
+            m_only = _AT_MENTION_TOKEN_RE.fullmatch(s)
+            if m_only:
+                tok = m_only.group(1)
+                prefix_other = any(
+                    tok.startswith(n) and tok != n and not _is_self_mention_token(tok, names)
+                    for n in names
+                )
+                if not prefix_other:
+                    s = strip_bot_mentions(
+                        s,
+                        bot_names=names,
+                        mentioned=mentioned,
+                        mentioned_other_ids=mentioned_other_ids,
+                    )
+        return s.strip()
 
     def _group_settings(self, scope_id: str) -> dict[str, Any]:
         with self.db.read() as conn:
@@ -840,6 +967,13 @@ class SessionRuntime:
                 if not text:
                     msg_type = "image"
                 break
+            if it.kind == "video" and it.media_file:
+                media_id = f"botvid_{uuid.uuid4().hex[:8]}"
+                media_summary = f"[视频] {it.media_file}"
+                if not text:
+                    msg_type = "video"
+                    text = media_summary
+                break
             if it.kind == "file" and it.media_file:
                 media_id = f"botfile_{uuid.uuid4().hex[:8]}"
                 media_summary = f"[文件] {it.media_file}"
@@ -983,6 +1117,112 @@ class SessionRuntime:
             ).start()
         return len(replays)
 
+    def _execute_auto_url_task(
+        self,
+        *,
+        scope: Scope,
+        persona: str,
+        event: InboundEvent,
+        task_id: str,
+        auto_url: str,
+        url_key: str,
+        clean_text: str,
+    ) -> ProcessOutcome:
+        """Fetch/parse/compress an auto-URL link and enqueue outbound reply (safe off the scope lock)."""
+        try:
+            summary_text, media_items, share_rec = build_auto_url_reply(
+                provider=self.provider,
+                url=auto_url,
+                media_dir=self.config.media_dir,
+                fallback_text=clean_text,
+                max_video_bytes=max(0, int(self.config.max_video_mb)) * 1024 * 1024,
+                video_target_bytes=max(0, int(self.config.video_target_mb)) * 1024 * 1024,
+                max_video_duration_s=max(0, int(self.config.video_max_duration_s)),
+                bilibili_max_duration_s=max(0, int(self.config.bilibili_video_max_duration_s)),
+                cache_ttl_s=max(0.0, float(self.config.url_cache_ttl_s)),
+            )
+            if not summary_text and not media_items:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_unreadable_skipped', updated_at = ? WHERE task_id = ?",
+                        (time.time(), task_id),
+                    )
+                return ProcessOutcome(
+                    accepted=True,
+                    ambient_only=True,
+                    reason="auto_url_unreadable_skipped",
+                )
+            if share_rec is not None:
+                save_last_share(self.db, scope.scope_id, share_rec)
+            if (
+                scope.scope_type == "group"
+                and self.config.link_merge_forward
+                and media_items
+            ):
+                bundle_payload: dict[str, Any] = {
+                    "text": summary_text,
+                    "items": [
+                        {
+                            "kind": it.kind,
+                            "mediaUrl": it.media_url,
+                            "mediaFile": it.media_file,
+                        }
+                        for it in media_items
+                        if it.media_url
+                    ],
+                }
+                if self.config.link_merge_forward_staging_chat:
+                    bundle_payload["stagingChat"] = self.config.link_merge_forward_staging_chat
+                items_to_send: tuple[OutboundItem, ...] = (
+                    OutboundItem(
+                        kind="forward_bundle",
+                        text=json.dumps(bundle_payload, ensure_ascii=False),
+                    ),
+                )
+            else:
+                items_to_send = (
+                    ((OutboundItem(kind="text", text=summary_text),) if summary_text else ())
+                    + media_items
+                )
+            with self.db.transaction() as conn:
+                out_ids = self._enqueue_outbound_in_tx(
+                    conn,
+                    conversation_id=scope.conversation_id,
+                    items=items_to_send,
+                )
+                self._record_bot_silver_in_tx(
+                    conn,
+                    scope=scope,
+                    event_id=event.event_id,
+                    persona=persona,
+                    text=summary_text,
+                    outbound_ids=out_ids,
+                    outbound_items=items_to_send,
+                    account_id=event.account_id,
+                )
+                conn.execute(
+                    "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                    (time.time(), task_id),
+                )
+            with self._rate_lock:
+                self._recent_scope_urls[(scope.scope_id, url_key)] = time.time()
+            self._notify_outbound()
+            return ProcessOutcome(
+                accepted=True,
+                reply_text=summary_text,
+                outbound_ids=tuple(out_ids),
+                reason="auto_url_summary",
+            )
+        except Exception as exc:
+            with self._rate_lock:
+                self._recent_scope_urls.pop((scope.scope_id, url_key), None)
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
+                    (str(exc)[:200], time.time(), task_id),
+                )
+            return ProcessOutcome(accepted=True, ambient_only=True, reason="auto_url_skipped")
+
     def handle_event(self, event: InboundEvent) -> ProcessOutcome:
         """Process one inbound event synchronously (safe to run inside worker or directly in CLI/tests)."""
         with self._inflight_cond:
@@ -1020,6 +1260,16 @@ class SessionRuntime:
         memory.record_member(actor.user_id, actor.display_name, aliases=event.sender_aliases)
 
         now = event.timestamp or time.time()
+        self_names = (
+            self._self_mention_names(
+                scope.scope_id,
+                event.account_id,
+                persona,
+                bot_group_nick=event.bot_group_nick,
+            )
+            if scope.scope_type == "group"
+            else ()
+        )
         source_time = event.source_time if event.source_time > 0 else now
         ingest_mode = "backfill" if event.ingest_mode == "backfill" else "live"
         task_id = f"task-{uuid.uuid4().hex[:16]}"
@@ -1149,6 +1399,13 @@ class SessionRuntime:
             )
 
             normalized_event_text = parsed.content if parsed.content else event.text
+            effective_mentioned = bool(
+                event.mentioned
+                or (
+                    scope.scope_type == "group"
+                    and self._text_mentions_self(normalized_event_text, self_names)
+                )
+            )
             conn.execute(
                 """
                 INSERT OR IGNORE INTO normalized_messages (
@@ -1241,9 +1498,10 @@ class SessionRuntime:
             clean_text = (
                 self._strip_mention(
                     normalized_event_text,
+                    self_names,
                     scope_id=scope.scope_id,
                     bot_group_nick=event.bot_group_nick,
-                    mentioned=event.mentioned,
+                    mentioned=effective_mentioned,
                     mentioned_other_ids=event.mentioned_user_ids,
                 )
                 if scope.scope_type == "group"
@@ -1255,7 +1513,7 @@ class SessionRuntime:
             is_pure_empty_mention = False
             if (
                 scope.scope_type == "group"
-                and event.mentioned
+                and effective_mentioned
                 and matched is None
                 and not clean_text
                 and not event.media
@@ -1284,7 +1542,7 @@ class SessionRuntime:
             allow_semantic_skip = False
             heartflow_batch_size = 1
             heartflow_batch_span_s = 0.0
-            explicit_direct = bool(event.mentioned or refer_is_bot or matched is not None)
+            explicit_direct = bool(effective_mentioned or refer_is_bot or matched is not None)
             if scope.scope_type == "group" and explicit_direct:
                 with self._rate_lock:
                     self._repeater_state.pop(scope.scope_id, None)
@@ -1293,7 +1551,7 @@ class SessionRuntime:
                 # Metadata-only feature-request signal: explicit bot mention + suggestion cue.
                 if (
                     not is_stale_event
-                    and (event.mentioned or refer_is_bot)
+                    and (effective_mentioned or refer_is_bot)
                     and detect_feature_request(clean_text)
                 ):
                     self.lesson_store.record_feedback(
@@ -1368,7 +1626,7 @@ class SessionRuntime:
                         text=clean_text,
                         at_mono=now_mono,
                         at_wall=now_rt,
-                        is_mention=event.mentioned,
+                        is_mention=effective_mentioned,
                         is_quote_bot=refer_is_bot,
                         is_command=matched is not None,
                         is_media=bool(event.media),
@@ -1480,7 +1738,7 @@ class SessionRuntime:
 
         # Step 1.4 & 1.5: Unified TurnCoalescer (empty-@ debounce + burst coalescing + prompt dedup)
         coalesced_media = list(event.media)
-        event_direct = bool(event.mentioned or refer_is_bot)
+        event_direct = bool(effective_mentioned or refer_is_bot)
         coalesced_mentioned = event_direct
         coalesced_co_senders: list[str] = [actor.display_name]
         empty_debounce_handled = False
@@ -1546,7 +1804,7 @@ class SessionRuntime:
                 text=clean_text,
                 at_mono=time.monotonic(),
                 at_wall=time.time(),
-                is_mention=event.mentioned,
+                is_mention=effective_mentioned,
                 is_quote_bot=refer_is_bot,
                 is_media=bool(event.media),
                 is_pure_emoji=is_pure_emoji_text(clean_text),
@@ -1668,6 +1926,36 @@ class SessionRuntime:
                 )
                 allow_semantic_skip = True
 
+            # Deterministic anti-repeat cooldown for sequential pure @s: once the bot has
+            # answered a bare @ in this scope, later bare @s in the short window are dropped
+            # here, without asking the planner or the LLM again (never prompt-only dedup).
+            if (
+                empty_debounce_no_content
+                and scope.scope_type == "group"
+                and matched is None
+                and planner_trigger in ("empty_mention", "queued_followup")
+            ):
+                now_wall = time.time()
+                with self._rate_lock:
+                    last_empty_reply = self._last_empty_mention_reply_at.get(
+                        scope.scope_id, 0.0
+                    )
+                if (
+                    last_empty_reply > 0.0
+                    and (now_wall - last_empty_reply) < EMPTY_MENTION_REPLY_COOLDOWN_S
+                ):
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
+                            ("empty_mention_cooldown", now_wall, task_id),
+                        )
+                    self.heartflow.finish_turn(scope.scope_id, replied=False)
+                    return ProcessOutcome(
+                        accepted=True,
+                        ambient_only=True,
+                        reason="empty_mention_cooldown",
+                    )
+
             # Rate-limit check BEFORE expensive command or LLM execution.
             # For planner-gated probes, check read-only here and consume quota ONLY if planner approves.
             need_rate_check = scope.scope_type == "group" and (
@@ -1691,89 +1979,79 @@ class SessionRuntime:
                     return ProcessOutcome(accepted=True, rate_limited=True, reason=rl_reason)
 
             # Auto-URL parser on group links / share cards when enabled:
-            # Mode A (Xiaohongshu/Bilibili): original text + stitched HD images + cache for on-demand Mode B summary
+            # Mode A (Xiaohongshu/Bilibili/X): original text + HD images / compressed video + cache for follow-up Vision Q&A
             # General URLs / GitHub: concise summary
             if auto_url is not None:
-                try:
-                    summary_text, media_items, share_rec = build_auto_url_reply(
-                        provider=self.provider,
-                        url=auto_url,
-                        media_dir=self.config.media_dir,
-                        fallback_text=clean_text,
-                    )
-                    if not summary_text and not media_items:
-                        with self.db.transaction() as conn:
-                            conn.execute(
-                                "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_unreadable_skipped', updated_at = ? WHERE task_id = ?",
-                                (time.time(), task_id),
-                            )
-                        return ProcessOutcome(
-                            accepted=True,
-                            ambient_only=True,
-                            reason="auto_url_unreadable_skipped",
-                        )
-                    if share_rec is not None:
-                        save_last_share(self.db, scope.scope_id, share_rec)
-                    if (
-                        scope.scope_type == "group"
-                        and self.config.link_merge_forward
-                        and media_items
-                    ):
-                        bundle_payload: dict[str, Any] = {
-                            "text": summary_text,
-                            "items": [
-                                {"mediaUrl": it.media_url, "mediaFile": it.media_file}
-                                for it in media_items
-                                if it.media_url
-                            ],
-                        }
-                        if self.config.link_merge_forward_staging_chat:
-                            bundle_payload["stagingChat"] = self.config.link_merge_forward_staging_chat
-                        items_to_send: tuple[OutboundItem, ...] = (
-                            OutboundItem(
-                                kind="forward_bundle",
-                                text=json.dumps(bundle_payload, ensure_ascii=False),
-                            ),
-                        )
+                url_key = canonicalize_social_url(auto_url) or auto_url
+                now_u = time.time()
+                dedup_window_s = 120.0
+                with self._rate_lock:
+                    # Prune stale dedup entries
+                    stale_keys = [
+                        k for k, ts in self._recent_scope_urls.items() if (now_u - ts) > dedup_window_s
+                    ]
+                    for sk in stale_keys:
+                        self._recent_scope_urls.pop(sk, None)
+                    prev_ts = self._recent_scope_urls.get((scope.scope_id, url_key))
+                    if prev_ts is not None and (now_u - prev_ts) <= dedup_window_s:
+                        dup_url = True
                     else:
-                        items_to_send = (
-                            ((OutboundItem(kind="text", text=summary_text),) if summary_text else ())
-                            + media_items
-                        )
+                        self._recent_scope_urls[(scope.scope_id, url_key)] = now_u
+                        dup_url = False
+
+                if dup_url:
                     with self.db.transaction() as conn:
-                        out_ids = self._enqueue_outbound_in_tx(
-                            conn,
-                            conversation_id=scope.conversation_id,
-                            items=items_to_send,
-                        )
-                        self._record_bot_silver_in_tx(
-                            conn,
-                            scope=scope,
-                            event_id=event.event_id,
-                            persona=persona,
-                            text=summary_text,
-                            outbound_ids=out_ids,
-                            outbound_items=items_to_send,
-                            account_id=event.account_id,
-                        )
                         conn.execute(
-                            "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                            "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_duplicate_skipped', updated_at = ? WHERE task_id = ?",
                             (time.time(), task_id),
                         )
-                    self._notify_outbound()
                     return ProcessOutcome(
                         accepted=True,
-                        reply_text=summary_text,
-                        outbound_ids=tuple(out_ids),
-                        reason="auto_url_summary",
+                        ambient_only=True,
+                        reason="auto_url_duplicate_skipped",
                     )
-                except Exception as exc:
+
+                if self.config.auto_url_async:
                     with self.db.transaction() as conn:
                         conn.execute(
-                            "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
-                            (str(exc)[:200], time.time(), task_id),
+                            "UPDATE inbox_tasks SET status = 'running', updated_at = ? WHERE task_id = ?",
+                            (time.time(), task_id),
                         )
-                    return ProcessOutcome(accepted=True, ambient_only=True, reason="auto_url_skipped")
+                    with self._inflight_cond:
+                        self._inflight_count += 1
+
+                    def _bg_auto_url() -> None:
+                        try:
+                            self._execute_auto_url_task(
+                                scope=scope,
+                                persona=persona,
+                                event=event,
+                                task_id=task_id,
+                                auto_url=auto_url,
+                                url_key=url_key,
+                                clean_text=clean_text,
+                            )
+                        finally:
+                            with self._inflight_cond:
+                                self._inflight_count = max(0, self._inflight_count - 1)
+                                if self._inflight_count == 0:
+                                    self._inflight_cond.notify_all()
+
+                    self._url_executor.submit(_bg_auto_url)
+                    return ProcessOutcome(
+                        accepted=True,
+                        reason="auto_url_async_dispatched",
+                    )
+
+                return self._execute_auto_url_task(
+                    scope=scope,
+                    persona=persona,
+                    event=event,
+                    task_id=task_id,
+                    auto_url=auto_url,
+                    url_key=url_key,
+                    clean_text=clean_text,
+                )
 
             # In-chat sticker upload capture in DM when admin armed `/存表情 <tag>`
             if scope.scope_type == "dm" and actor.is_admin and event.media:
@@ -2451,6 +2729,8 @@ class SessionRuntime:
             norm_prompt = re.sub(r"\s+", "", clean_text).lower()
             with self._rate_lock:
                 self._last_bot_reply_at[scope.scope_id] = now_done
+                if out_ids and empty_debounce_no_content:
+                    self._last_empty_mention_reply_at[scope.scope_id] = now_done
                 ut_key = (scope.scope_id, actor.user_id)
                 ut_q = self._recent_user_turns.setdefault(ut_key, deque(maxlen=6))
                 while ut_q and (now_done - ut_q[0][0]) > 120.0:
@@ -2673,13 +2953,19 @@ class SessionRuntime:
             ).fetchone()
             if row is None:
                 return None
+            row_kind = str(row["kind"] or "")
+            lease_s = (
+                max(float(self.config.command_lease_s), 210.0)
+                if row_kind in ("video", "forward_bundle")
+                else float(self.config.command_lease_s)
+            )
             conn.execute(
                 """
                 UPDATE outbound_commands
                 SET status = 'inflight', attempts = attempts + 1, lease_until = ?, updated_at = ?
                 WHERE command_id = ?
                 """,
-                (now + self.config.command_lease_s, now, row["command_id"]),
+                (now + lease_s, now, row["command_id"]),
             )
             return {
                 "id": str(row["command_id"]),
@@ -2692,9 +2978,10 @@ class SessionRuntime:
 
     def ack_outbound(self, command_id: str, *, ok: bool, error: str = "") -> bool:
         now = time.time()
+        cleanup_video_files: list[str] = []
         with self.db.transaction() as conn:
             row = conn.execute(
-                "SELECT attempts FROM outbound_commands WHERE command_id = ?",
+                "SELECT attempts, kind, text, media_url FROM outbound_commands WHERE command_id = ?",
                 (command_id,),
             ).fetchone()
             if row is None:
@@ -2708,6 +2995,21 @@ class SessionRuntime:
                     """,
                     (now, command_id),
                 )
+                rkind = str(row["kind"] or "")
+                if rkind == "video":
+                    murl = str(row["media_url"] or "")
+                    if murl.startswith("/wechat/agent/media/"):
+                        cleanup_video_files.append(murl.removeprefix("/wechat/agent/media/"))
+                elif rkind == "forward_bundle":
+                    try:
+                        bdata = json.loads(str(row["text"] or "{}"))
+                        for it in bdata.get("items") or ():
+                            if isinstance(it, dict) and str(it.get("kind") or "") == "video":
+                                murl = str(it.get("mediaUrl") or "")
+                                if murl.startswith("/wechat/agent/media/"):
+                                    cleanup_video_files.append(murl.removeprefix("/wechat/agent/media/"))
+                    except Exception:
+                        pass
             else:
                 attempts = int(row["attempts"])
                 new_status = "failed" if attempts >= 3 else "pending"
@@ -2719,6 +3021,16 @@ class SessionRuntime:
                     """,
                     (new_status, error[:500], now, command_id),
                 )
+        for fname in cleanup_video_files:
+            if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
+                target = resolve_safe_media_path(
+                    self.config.media_dir, str(self.config.media_dir / fname)
+                )
+                if target is not None:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         if not ok:
             self._notify_outbound()
         return True

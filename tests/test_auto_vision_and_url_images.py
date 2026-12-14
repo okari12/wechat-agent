@@ -365,3 +365,405 @@ def test_auto_url_emits_configurable_forward_bundle_when_enabled(tmp_path: Path,
     assert [x["mediaFile"] for x in payload["items"]] == ["x1.jpg", "x2.jpg"]
     assert payload["stagingChat"] == "自定义中转群"
     db.close()
+
+
+def test_parse_twitter_rich_downloads_video_and_falls_back_on_oversize(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    fx_payload = {
+        "tweet": {
+            "text": "Watch this demo!",
+            "likes": 500,
+            "retweets": 20,
+            "replies": 5,
+            "author": {"name": "VideoCreator", "screen_name": "vc"},
+            "media": {
+                "videos": [
+                    {
+                        "url": "https://video.twimg.com/hd_1080p.mp4",
+                        "thumbnail_url": "https://pbs.twimg.com/thumb.jpg",
+                        "formats": [
+                            {"url": "https://video.twimg.com/hd_1080p.mp4", "bitrate": 2176000, "container": "mp4"},
+                            {"url": "https://video.twimg.com/sd_480p.mp4", "bitrate": 832000, "container": "mp4"},
+                        ],
+                    }
+                ]
+            },
+        }
+    }
+    monkeypatch.setattr(
+        web_mod,
+        "_fetch_with_per_hop_ssrf_guard",
+        lambda url, **kw: (url, "application/json", json.dumps(fx_payload).encode("utf-8")),
+    )
+
+    tried_urls: list[str] = []
+
+    def fake_download_video(url: str, media_dir: Path, **kw: Any) -> tuple[Path | None, str]:
+        tried_urls.append(url)
+        if "1080p" in url:
+            return None, "too_large"
+        p = media_dir / "xvid_demo.mp4"
+        p.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 16384)
+        return p, ""
+
+    monkeypatch.setattr(web_mod, "_download_video_to_file", fake_download_video)
+    parsed = web_mod.parse_twitter_rich(
+        "https://x.com/vc/status/999888777", tmp_path, max_video_bytes=10 * 1024 * 1024
+    )
+    assert parsed is not None
+    meta_text, outbound_media, _rec = parsed
+    # Highest bitrate tried first, stepped down to 480p when 1080p was too_large!
+    assert tried_urls == [
+        "https://video.twimg.com/hd_1080p.mp4",
+        "https://video.twimg.com/sd_480p.mp4",
+    ]
+    assert len(outbound_media) == 1
+    assert outbound_media[0].kind == "video"
+    assert outbound_media[0].media_file == "xvid_demo.mp4"
+    assert "已附带 1 段推文视频" in meta_text
+
+
+def test_ack_outbound_cleans_up_temp_video_file(tmp_path: Path) -> None:
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.core.session import SessionRuntime
+    from wechat_agent.core.tools import ToolRegistry
+    from wechat_agent.storage.db import Database
+    from wechat_agent.types import OutboundItem
+
+    pdir = tmp_path / "personas"
+    pdir.mkdir()
+    (pdir / "assistant.txt").write_text("测试", encoding="utf-8")
+    cfg = AgentConfig(data_dir=tmp_path / "data", personas_dir=pdir)
+    cfg.media_dir.mkdir(parents=True, exist_ok=True)
+    vid_file = cfg.media_dir / "xvid_temp.mp4"
+    vid_file.write_bytes(b"fake-mp4-bytes")
+
+    db = Database(cfg.db_path)
+    rt = SessionRuntime(config=cfg, db=db, provider=_VisionCaptureProvider("ok"), registry=ToolRegistry())
+    bundle_json = json.dumps(
+        {
+            "text": "标题",
+            "items": [{"kind": "video", "mediaUrl": "/wechat/agent/media/xvid_temp.mp4", "mediaFile": "xvid_temp.mp4"}],
+        },
+        ensure_ascii=False,
+    )
+    with db.transaction() as conn:
+        ids = rt._enqueue_outbound_in_tx(
+            conn,
+            conversation_id="g1@chatroom",
+            items=(OutboundItem(kind="forward_bundle", text=bundle_json),),
+        )
+    assert vid_file.is_file()
+    cmd = rt.poll_next_outbound(wait_seconds=0.1)
+    assert cmd is not None and cmd["id"] == ids[0]
+    assert rt.ack_outbound(ids[0], ok=True) is True
+    # Temp video file MUST be auto-deleted on VPS after positive ACK
+    assert not vid_file.exists()
+    db.close()
+
+
+def test_compress_video_for_wechat_passthrough_and_adaptive_shrink(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    # Case 1: H.264 video <= target_bytes passes through without calling ffmpeg
+    small = tmp_path / "small.mp4"
+    small.write_bytes(b"0" * (200 * 1024))
+    called: list[list[str]] = []
+    monkeypatch.setattr(web_mod, "_probe_video_meta", lambda p: (30.0, 1280, 720, "h264"))
+    monkeypatch.setattr(web_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def fake_run(cmd: list[str], **kw: Any) -> Any:
+        called.append(cmd)
+        out_p = Path(cmd[-1])
+        out_p.write_bytes(b"1" * (80 * 1024))
+
+        class _R:
+            returncode = 0
+
+        return _R()
+
+    monkeypatch.setattr(web_mod.subprocess, "run", fake_run)
+    p1, orig1, final1 = web_mod._compress_video_for_wechat(small, target_bytes=500 * 1024)
+    assert p1 == small and orig1 == final1 == 200 * 1024
+    assert called == []
+
+    # Case 2: Oversized video (> target_bytes) invokes ffmpeg with adaptive bitrate + faststart + yuv420p
+    big = tmp_path / "big.mp4"
+    big.write_bytes(b"0" * (1200 * 1024))
+    monkeypatch.setattr(web_mod, "_probe_video_meta", lambda p: (600.0, 1920, 1080, "h264"))
+    p2, orig2, final2 = web_mod._compress_video_for_wechat(big, target_bytes=500 * 1024)
+    assert p2 == big
+    assert orig2 == 1200 * 1024
+    assert final2 == 80 * 1024
+    assert big.stat().st_size == 80 * 1024
+    assert len(called) == 1
+    cmd = called[0]
+    assert "libx264" in cmd
+    assert "yuv420p" in cmd
+    assert "+faststart" in cmd
+    assert "ultrafast" in cmd
+
+
+def test_nsfw_social_link_blocked_before_media_download(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    web_mod.clear_url_result_cache()
+    download_called = False
+
+    def fail_if_downloaded(*a: Any, **kw: Any) -> Any:
+        nonlocal download_called
+        download_called = True
+        raise AssertionError("NSFW link must never trigger media download!")
+
+    monkeypatch.setattr(web_mod, "_download_video_to_file", fail_if_downloaded)
+    monkeypatch.setattr(web_mod, "_download_image_bytes", fail_if_downloaded)
+
+    # Case 1: Handle-level block before even calling FxTwitter
+    res1 = web_mod.parse_twitter_rich("https://x.com/porn_demo_bot/status/1234567890", tmp_path)
+    assert res1 is not None
+    txt1, media1, rec1 = res1
+    assert "成人/敏感内容" in txt1
+    assert media1 == ()
+    assert rec1.get("nsfw_blocked") is True
+    assert not download_called
+
+    # Case 2: FxTwitter `possibly_sensitive=True` flag on normal handle
+    fx_sensitive = {
+        "tweet": {
+            "text": "Normal looking caption",
+            "possibly_sensitive": True,
+            "author": {"name": "SomeUser", "screen_name": "someuser"},
+            "media": {"videos": [{"url": "https://video.twimg.com/v.mp4"}]},
+        }
+    }
+    monkeypatch.setattr(
+        web_mod,
+        "_fetch_with_per_hop_ssrf_guard",
+        lambda url, **kw: (url, "application/json", json.dumps(fx_sensitive).encode("utf-8")),
+    )
+    res2 = web_mod.parse_twitter_rich("https://x.com/someuser/status/9876543210", tmp_path)
+    assert res2 is not None
+    txt2, media2, rec2 = res2
+    assert "成人/敏感内容" in txt2
+    assert media2 == ()
+    assert rec2.get("nsfw_blocked") is True
+    assert not download_called
+
+
+def test_url_cache_reuses_video_and_read_url_never_leaks_loose_video(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.tools.web as web_mod
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.core.tools import ToolContext, ToolRegistry
+    from wechat_agent.memory.service import ScopedMemory
+    from wechat_agent.storage.db import Database
+    from wechat_agent.types import Actor, OutboundItem, Scope
+
+    web_mod.clear_url_result_cache()
+    fetch_calls = 0
+
+    def fake_parse_twitter(url: str, media_dir: Path, **kw: Any) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]]:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        vp = media_dir / f"xvid_cached_{fetch_calls}.mp4"
+        vp.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 20480)
+        kf = media_dir / f"xvid_kf_{fetch_calls}.jpg"
+        kf.write_bytes(b"\xff\xd8\xff\xe0" + b"B" * 2048)
+        return (
+            "🐦 X/Twitter | Demo\nHello\n🎬 已附带 1 段推文视频（共 1.0MB）",
+            (OutboundItem(kind="video", media_url=f"/wechat/agent/media/{vp.name}", media_file=vp.name),),
+            {
+                "platform": "x",
+                "url": url,
+                "title": "X推文 - Demo",
+                "text": "🐦 X/Twitter | Demo\nHello",
+                "image_paths": [str(kf)],
+                "keyframe_sheet": str(kf),
+            },
+        )
+
+    monkeypatch.setattr(web_mod, "parse_twitter_rich", fake_parse_twitter)
+    prov = _VisionCaptureProvider("关键帧总结：画面是一个演示视频")
+
+    # 1st call downloads & caches
+    t1, m1, _ = web_mod.build_auto_url_reply(
+        provider=prov,
+        url="https://x.com/demo/status/555666777?s=19",
+        media_dir=tmp_path,
+    )
+    assert fetch_calls == 1 and len(m1) == 1 and m1[0].kind == "video"
+    # Simulate ACK deleting the first delivery file
+    (tmp_path / m1[0].media_file).unlink()
+
+    # 2nd call with different tracking query hits cache & materializes fresh hardlink
+    t2, m2, _ = web_mod.build_auto_url_reply(
+        provider=prov,
+        url="https://twitter.com/demo/status/555666777?s=20&t=abc",
+        media_dir=tmp_path,
+    )
+    assert fetch_calls == 1
+    assert t2 == t1
+    assert len(m2) == 1 and (tmp_path / m2[0].media_file).is_file()
+
+    # Calling read_url on the same link reuses cached keyframes via Vision and NEVER emits loose video
+    cfg = AgentConfig(data_dir=tmp_path / "data")
+    db = Database(cfg.db_path)
+    scope = Scope(scope_type="group", scope_id="group:g1@chatroom", conversation_id="g1@chatroom", context_version=1)
+    ctx = ToolContext(
+        scope=scope,
+        actor=Actor(kind="user", user_id="u1", display_name="Tester"),
+        db=db,
+        memory=ScopedMemory(db, scope),
+        registry=ToolRegistry(),
+        source="llm_tool",
+        provider=prov,
+        config=cfg,
+    )
+    res = web_mod._h_url_summary(ctx, {"url": "https://x.com/demo/status/555666777?s=99"})
+    assert res.ok is True
+    assert res.data.get("cache_hit") is True
+    assert res.outbound_media == ()
+    assert "关键帧总结" in res.display_text
+    db.close()
+
+
+def test_auto_url_async_nonblocking_and_scope_dedup(tmp_path: Path, monkeypatch: Any) -> None:
+    import threading
+    import wechat_agent.core.session as session_mod
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.core.session import SessionRuntime
+    from wechat_agent.core.tools import ToolRegistry
+    from wechat_agent.storage.db import Database
+    from wechat_agent.types import InboundEvent, OutboundItem
+
+    pdir = tmp_path / "personas"
+    pdir.mkdir()
+    (pdir / "assistant.txt").write_text("测试人设", encoding="utf-8")
+
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=pdir,
+        auto_url_async=True,
+        link_merge_forward=True,
+        group_cooldown_s=0.0,
+    )
+    db = Database(cfg.db_path)
+    rt = SessionRuntime(config=cfg, db=db, provider=_VisionCaptureProvider("秒回聊天！"), registry=ToolRegistry())
+    rt.set_group_enabled("g_async@chatroom", True, display_name="异步测试群")
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO group_settings (scope_id, conversation_id, auto_url_summary, updated_at) VALUES (?, ?, 1, 1.0)",
+            ("group:g_async@chatroom", "g_async@chatroom"),
+        )
+
+    gate = threading.Event()
+    started = threading.Event()
+    call_count = 0
+
+    def slow_auto_url(**kw: Any) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]]:
+        nonlocal call_count
+        call_count += 1
+        started.set()
+        gate.wait(timeout=5.0)
+        return (
+            "🐦 慢视频文案",
+            (OutboundItem(kind="video", media_url="/wechat/agent/media/v.mp4", media_file="v.mp4"),),
+            {"platform": "x", "url": kw["url"], "text": "🐦 慢视频文案", "image_paths": []},
+        )
+
+    monkeypatch.setattr(session_mod, "build_auto_url_reply", slow_auto_url)
+
+    # 1. Dispatch slow URL -> returns immediately without blocking!
+    o1 = rt.handle_event(
+        InboundEvent(
+            event_id="ev-async-1",
+            conversation_id="g_async@chatroom",
+            is_group=True,
+            sender_id="u1",
+            sender_name="Alice",
+            text="https://x.com/user/status/1122334455?s=19",
+            mentioned=False,
+        )
+    )
+    assert o1.reason == "auto_url_async_dispatched"
+    assert started.wait(timeout=2.0)
+
+    # 2. Posting the exact same URL (different tracking params) while in-flight is deduplicated immediately!
+    o_dup = rt.handle_event(
+        InboundEvent(
+            event_id="ev-async-dup",
+            conversation_id="g_async@chatroom",
+            is_group=True,
+            sender_id="u2",
+            sender_name="Bob",
+            text="https://twitter.com/user/status/1122334455?s=20",
+            mentioned=False,
+        )
+    )
+    assert o_dup.reason == "auto_url_duplicate_skipped"
+
+    # 3. Normal @mention chat replies IMMEDIATELY even while the video download is still blocked on `gate`!
+    o_chat = rt.handle_event(
+        InboundEvent(
+            event_id="ev-async-chat",
+            conversation_id="g_async@chatroom",
+            is_group=True,
+            sender_id="u3",
+            sender_name="Carol",
+            text="@bot 在吗",
+            mentioned=True,
+        )
+    )
+    assert o_chat.reply_text == "秒回聊天！"
+
+    # 4. Release slow video job -> forward_bundle lands cleanly on outbound queue
+    gate.set()
+    rt.wait_for_inflight(timeout_s=5.0)
+    assert call_count == 1
+    cmds = []
+    for _ in range(3):
+        c = rt.poll_next_outbound(wait_seconds=0.1)
+        if c is None:
+            break
+        cmds.append(c)
+    assert any(c["kind"] == "forward_bundle" for c in cmds)
+    db.close()
+
+
+def test_extract_video_keyframes_grid_stitches_real_sheet(tmp_path: Path, monkeypatch: Any) -> None:
+    import inspect
+    import wechat_agent.tools.web as web_mod
+
+    vid = tmp_path / "sample.mp4"
+    vid.write_bytes(b"fake-video-bytes")
+    # Valid 1x1 PNG padded >512B to exercise the keyframe pipeline without requiring Pillow in minimal test venvs
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00"
+        b"\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    ) + (b"\x00" * 600)
+
+    monkeypatch.setattr(web_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    class _Proc:
+        returncode = 0
+        stdout = png_1x1
+
+    monkeypatch.setattr(web_mod.subprocess, "run", lambda cmd, **kw: _Proc())
+
+    # Spy on _stitch_images_to_sheets and bind against its real signature so mismatched kwargs always fail!
+    real_sig = inspect.signature(web_mod._stitch_images_to_sheets)
+    captured_calls: list[Any] = []
+
+    def spy_stitch(*a: Any, **kw: Any) -> list[Path]:
+        bound = real_sig.bind(*a, **kw)
+        captured_calls.append(bound.arguments)
+        out = Path(bound.arguments["output_dir"]) / f"{bound.arguments['prefix']}_1.jpg"
+        out.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 512)
+        return [out]
+
+    monkeypatch.setattr(web_mod, "_stitch_images_to_sheets", spy_stitch)
+    sheet = web_mod._extract_video_keyframes_grid(vid, tmp_path, duration=30.0, num_frames=6)
+    assert sheet is not None and sheet.is_file()
+    assert len(captured_calls) == 1
+    assert len(captured_calls[0]["raw_images"]) == 6

@@ -46,6 +46,7 @@ IMAGE_KEY_PATH = LOCAL_DIR / "image_key.txt"
 INBOUND_MEDIA_DIR = LOCAL_DIR / "inbound_media"
 STICKER_CACHE_DIR = LOCAL_DIR / "stickers_cache"
 OUTBOUND_FILES_DIR = LOCAL_DIR / "outbound_files"
+OUTBOUND_VIDEOS_DIR = LOCAL_DIR / "outbound_videos"
 JOURNAL_LIMIT = 2_000
 ACK_DELAYS = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 8.0)
 RECEIPT_RETRY_SECONDS = 3.0
@@ -174,6 +175,56 @@ def download_outbound_file(media_url: str, media_file: str, command_id: str) -> 
     tmp.write_bytes(raw)
     tmp.replace(target)
     return target
+
+
+def download_outbound_video(media_url: str, media_file: str, command_id: str) -> Path:
+    """Stream-download an outbound MP4 video (up to 200MB) without loading it into RAM."""
+    safe_cid = re.sub(r"[^a-zA-Z0-9._-]", "_", command_id or "vid")[:48]
+    dest_dir = OUTBOUND_VIDEOS_DIR / safe_cid
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    raw_name = Path(media_file or "video.mp4").name
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name).strip(" .")
+    if not safe_name.lower().endswith(".mp4"):
+        safe_name = (safe_name or "video") + ".mp4"
+    target = dest_dir / safe_name
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    tmp = target.with_name(target.name + ".tmp")
+    request = urllib.request.Request(
+        BRIDGE + media_url,
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        method="GET",
+    )
+    total = 0
+    with urllib.request.urlopen(request, timeout=120, context=HTTP_SSL_CONTEXT) as resp:
+        with tmp.open("wb") as fh:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                total += len(chunk)
+    if total <= 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("empty_video_download")
+    tmp.replace(target)
+    return target
+
+
+def _cleanup_temp_video(path: Path | None) -> None:
+    """Remove a temporary downloaded video file and its empty command subdirectory."""
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        parent = path.parent
+        if parent.parent == OUTBOUND_VIDEOS_DIR and not any(parent.iterdir()):
+            parent.rmdir()
+    except OSError:
+        pass
 
 
 def download_media_batch(items: list[dict]) -> list[Path]:
@@ -309,8 +360,9 @@ def merge_forward_via_staging(
     target_candidates: list[str],
     bundle_text: str,
     local_imgs: list[Path],
+    local_videos: list[Path] | None = None,
 ) -> dict:
-    """Send text + batched images to a configurable staging chat, then multi-select & merge-forward to target.
+    """Send text + batched images + videos to a configurable staging chat, then multi-select & merge-forward to target.
 
     `staging_chat` is fully configurable (default: 文件传输助手; can be switched to any
     dedicated staging group via WECHAT_FORWARD_STAGING_CHAT or AGENT_FORWARD_STAGING_CHAT).
@@ -318,7 +370,8 @@ def merge_forward_via_staging(
     staging_name = (staging_chat or "").strip()
     if not staging_name:
         return {"status": "error", "message": "staging_chat_empty"}
-    expected_msgs = (1 if bundle_text else 0) + len(local_imgs)
+    vids = list(local_videos or ())
+    expected_msgs = (1 if bundle_text else 0) + len(local_imgs) + len(vids)
     if expected_msgs < 2:
         return {"status": "error", "message": "bundle_too_small_for_merge"}
 
@@ -381,23 +434,71 @@ def merge_forward_via_staging(
         ):
             return {"status": "error", "message": "staging_send_images_failed"}
 
-    # Wait for staging messages to settle in DB & UI
+    if vids:
+        for vp in vids:
+            resp_v = gui.send_file(str(vp), who=None, verify=False)
+            v_ok = (
+                isinstance(resp_v, dict)
+                and str(resp_v.get("status") or "").lower() in ("success", "ok", "\u6210\u529f")
+            ) or (not isinstance(resp_v, dict) and bool(resp_v))
+            if not v_ok:
+                return {"status": "error", "message": "staging_send_video_failed"}
+            time.sleep(1.5)
+
+    # Wait for staging messages (and FULL Tencent CDN video upload!) to settle before clicking 合并转发
     if staging_conv_id:
-        settle_deadline = time.time() + max(5.0, min(14.0, 1.0 * expected_msgs))
+        settle_s = max(5.0, min(14.0, 1.0 * expected_msgs))
+        if vids:
+            settle_s = max(settle_s, min(150.0, 90.0 * len(vids)))
+        settle_t0 = time.time()
+        settle_deadline = settle_t0 + settle_s
+        vids_uploaded_ok = not bool(vids)
         while time.time() < settle_deadline:
             try:
                 recent = db.get_messages(staging_conv_id, limit=expected_msgs + 6)
-                new_cnt = sum(
-                    1
-                    for r in recent
-                    if int(r.get("sort_seq") or 0) > staging_before_seq
-                )
-                if new_cnt >= expected_msgs:
-                    break
+                new_rows = [
+                    r for r in recent if int(r.get("sort_seq") or 0) > staging_before_seq
+                ]
+                if len(new_rows) >= expected_msgs:
+                    if not vids:
+                        break
+                    # For videos, verify EVERY video row has finished uploading to Tencent CDN
+                    # (`server_id > 0` AND `cdnvideourl` populated AND `offset >= length`).
+                    # Clicking 合并转发 before CDN upload completes turns the video into a dead `[视频]` text stub!
+                    vid_rows = [
+                        r for r in new_rows if str(r.get("type") or "") == "\u89c6\u9891"
+                    ]
+                    if len(vid_rows) >= len(vids):
+                        done_vids = 0
+                        for vr in vid_rows[: len(vids)]:
+                            lid = int(vr.get("local_id") or 0)
+                            row_meta = db.get_message_row(staging_conv_id, lid) if lid > 0 else None
+                            srv_id = int((row_meta or {}).get("server_id") or 0)
+                            raw_vc = (row_meta or {}).get("content") or vr.get("content") or ""
+                            vc = _decompress_db_content(raw_vc)
+                            has_cdn = 'cdnvideourl="' in vc and 'cdnvideourl=""' not in vc
+                            m_len = re.search(r'length="(\d+)"', vc)
+                            m_off = re.search(r'offset="(\d+)"', vc)
+                            off_done = (
+                                (int(m_off.group(1)) >= int(m_len.group(1)) and int(m_len.group(1)) > 0)
+                                if (m_len and m_off)
+                                else True
+                            )
+                            if srv_id > 0 and has_cdn and off_done:
+                                done_vids += 1
+                        if done_vids >= len(vids):
+                            vids_uploaded_ok = True
+                            print(
+                                f"[outbound:staging-video-ready] count={len(vids)} elapsed={time.time() - settle_t0:.1f}s",
+                                flush=True,
+                            )
+                            break
             except Exception:
                 break
-            time.sleep(0.35)
-    time.sleep(0.7)
+            time.sleep(0.8 if vids else 0.4)
+        if vids and not vids_uploaded_ok:
+            return {"status": "error", "message": "staging_video_upload_timeout"}
+    time.sleep(1.2 if vids else 0.7)
 
     try:
         # 3. Right-click latest message -> click 多选
@@ -424,15 +525,18 @@ def merge_forward_via_staging(
 
         # 4. Check the latest `expected_msgs` message rows using visual green-checkbox detection
         #    and proper Windows wheel units (+120 = 1 notch up toward history).
+        #    Crucial WeChat 4.2 layout invariant: every row's multi-select checkbox sits near its
+        #    TOP-LEFT (`br.top + 12..48`). Never click/check a tall bubble whose top is still
+        #    clipped above `lbr.top` — scroll up first until its checkbox enters the viewport!
         from PIL import ImageGrab as _IG
 
-        def _row_is_checked_green(left_x: int, vis_top: int, vis_bot: int) -> bool:
-            """Detect WeChat's green multi-select checkmark circle in the left margin of a row."""
+        def _row_is_checked_green(left_x: int, cb_top: int, cb_bot: int) -> bool:
+            """Detect WeChat's green multi-select checkmark circle in the row's top-left checkbox strip."""
             try:
                 x1 = max(0, int(left_x) + 4)
-                x2 = max(x1 + 8, int(left_x) + 46)
-                y1 = max(0, int(vis_top))
-                y2 = max(y1 + 8, int(vis_bot))
+                x2 = max(x1 + 8, int(left_x) + 48)
+                y1 = max(0, int(cb_top))
+                y2 = max(y1 + 8, int(cb_bot))
                 shot = _IG.grab(bbox=(x1, y1, x2, y2)).convert("RGB")
                 green_px = 0
                 for r, g, b in shot.getdata():
@@ -447,9 +551,10 @@ def merge_forward_via_staging(
         def _visible_chat_rows():
             lst = uia._message_list(win)
             if lst is None:
-                return None, []
+                return None, [], False
             lbr = lst.BoundingRectangle
             out = []
+            has_clipped_top = False
             for ch in lst.GetChildren():
                 try:
                     cn = (ch.ClassName or "").strip()
@@ -458,15 +563,23 @@ def merge_forward_via_staging(
                     if cn in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
                         continue
                     br = ch.BoundingRectangle
-                    vis_top = max(int(br.top), int(lbr.top) + 6)
-                    vis_bot = min(int(br.bottom), int(lbr.bottom) - 6)
-                    if vis_bot - vis_top < 32:
+                    if br.bottom - br.top < 32:
                         continue
-                    out.append((vis_bot, ch, br, vis_top, vis_bot))
+                    # If row top is above the visible message list, its top-left checkbox is off-screen;
+                    # skip it for now and let the loop scroll up until its top enters the viewport.
+                    if int(br.top) < int(lbr.top) - 6:
+                        if int(br.bottom) > int(lbr.top) + 20:
+                            has_clipped_top = True
+                        continue
+                    if int(br.top) + 34 > int(lbr.bottom):
+                        continue
+                    cb_top = max(int(lbr.top) + 2, int(br.top) + 2)
+                    cb_bot = min(int(lbr.bottom) - 2, int(br.top) + 68)
+                    out.append((int(br.top), ch, br, cb_top, cb_bot))
                 except Exception:
                     continue
             out.sort(key=lambda t: t[0], reverse=True)
-            return lbr, out
+            return lbr, out, has_clipped_top
 
         caption_anchor = ""
         if bundle_text:
@@ -475,45 +588,47 @@ def merge_forward_via_staging(
 
         # Bottom-most row is auto-checked upon entering 多选
         checked_total = 1
-        reached_caption = False
+        reached_caption = not bool(caption_anchor)
         stagnant = 0
 
-        for _step in range(36):
-            if checked_total >= expected_msgs or reached_caption:
+        for _step in range(48):
+            if checked_total >= expected_msgs and reached_caption:
                 break
-            lbr, vis = _visible_chat_rows()
+            lbr, vis, has_clipped_top = _visible_chat_rows()
             if lbr is None:
                 break
             added_this_pass = 0
-            for _vb, ch, br, vis_top, vis_bot in vis:
-                if _row_is_checked_green(br.left, vis_top, vis_bot):
-                    # Even if already checked, check whether it's our caption row
-                    if caption_anchor and caption_anchor in (ch.Name or ""):
+            for _top_y, ch, br, cb_top, cb_bot in vis:
+                is_caption_row = bool(caption_anchor and caption_anchor in (ch.Name or ""))
+                if _row_is_checked_green(br.left, cb_top, cb_bot):
+                    if is_caption_row:
                         reached_caption = True
                     continue
-                click_x = int(br.left + 24)
-                click_y = int((vis_top + vis_bot) // 2)
+                # Stop checking older unrelated rows if we already reached the caption
+                if reached_caption and checked_total >= expected_msgs:
+                    break
+                click_x = int(br.left + 22)
+                click_y = min(int(lbr.bottom) - 12, max(int(lbr.top) + 12, int(br.top) + 26))
                 uia._click_at(click_x, click_y)
-                time.sleep(0.22)
-                if not _row_is_checked_green(br.left, vis_top, vis_bot):
-                    # Fallback click slightly lower/higher inside the visible strip
-                    alt_y = min(vis_bot - 10, vis_top + 26)
+                time.sleep(0.24)
+                if not _row_is_checked_green(br.left, cb_top, cb_bot):
+                    alt_y = min(cb_bot - 8, int(br.top) + 42)
                     if abs(alt_y - click_y) >= 8:
                         uia._click_at(click_x, alt_y)
-                        time.sleep(0.22)
-                if _row_is_checked_green(br.left, vis_top, vis_bot):
+                        time.sleep(0.24)
+                if _row_is_checked_green(br.left, cb_top, cb_bot):
                     checked_total += 1
                     added_this_pass += 1
-                    if caption_anchor and caption_anchor in (ch.Name or ""):
+                    if is_caption_row:
                         reached_caption = True
                         break
-                    if checked_total >= expected_msgs:
+                    if checked_total >= expected_msgs and reached_caption:
                         break
-            if checked_total >= expected_msgs or reached_caption:
+            if checked_total >= expected_msgs and reached_caption:
                 break
-            if added_this_pass == 0:
+            if added_this_pass == 0 and not has_clipped_top:
                 stagnant += 1
-                if stagnant >= 4:
+                if stagnant >= 5:
                     break
             else:
                 stagnant = 0
@@ -522,16 +637,19 @@ def merge_forward_via_staging(
             cy = int((lbr.top + lbr.bottom) // 2)
             uia._set_cursor(cx, cy)
             time.sleep(0.08)
-            for _ in range(2):
+            notches = 3 if has_clipped_top else 2
+            for _ in range(notches):
                 try:
                     uia._mouse_wheel(120)
                 except Exception:
                     ctypes.windll.user32.mouse_event(0x0800, 0, 0, 120, 0)
-                time.sleep(0.18)
-            time.sleep(0.30)
+                time.sleep(0.16)
+            time.sleep(0.28)
 
         if checked_total < 2:
             return {"status": "error", "message": f"multiselect_too_few:{checked_total}"}
+        if caption_anchor and not reached_caption:
+            return {"status": "error", "message": f"multiselect_caption_missed:{checked_total}"}
 
         # 5. Click 合并转发 in MultiSelectToolBar
         merge_btn = uia_driver._find_by(
@@ -1347,12 +1465,12 @@ def main() -> None:
         th.join(timeout=timeout_s)
         if th.is_alive():
             # wechatauto blocks up to 60-120s waiting for user to click a photo when AES key is absent
-            img_key_backoff_until["ts"] = time.time() + 180.0
-            print("[inbound:img-timeout]", local_id, f"exceeded {timeout_s}s (backing off 180s)", flush=True)
+            img_key_backoff_until["ts"] = time.time() + 600.0
+            print("[inbound:img-timeout]", local_id, f"exceeded {timeout_s}s (backing off 600s)", flush=True)
             return None, "timeout"
         err = box["err"]
         if err and ("ImageKeyUnavailable" in err or "AES" in err):
-            img_key_backoff_until["ts"] = time.time() + 180.0
+            img_key_backoff_until["ts"] = time.time() + 600.0
             print("[inbound:img-key-missing]", local_id, err[:160], flush=True)
             return None, "key_unavailable"
         if err:
@@ -1377,7 +1495,7 @@ def main() -> None:
             saved_path: Path | None = None
             delays = (0.3,) if not allow_sticker_gui_capture else (0.3, 0.6)
             for delay in delays:
-                saved_path, err = _download_image_bounded(conv_id, local_id, shard, timeout_s=3.5)
+                saved_path, err = _download_image_bounded(conv_id, local_id, shard, timeout_s=2.0)
                 if saved_path is not None:
                     break
                 if err in ("timeout", "key_unavailable", "key_backoff"):
@@ -1753,6 +1871,10 @@ def main() -> None:
                                 rtype = str(row.get("type") or "")
                                 if rtype in ("\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u6587\u4ef6"):
                                     matched_n += 1
+                            elif expected_kind == "video":
+                                rtype = str(row.get("type") or "")
+                                if rtype in ("\u89c6\u9891", "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u6587\u4ef6"):
+                                    matched_n += 1
                             elif expected_kind == "forward":
                                 rtype = str(row.get("type") or "")
                                 if rtype in ("\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u804a\u5929\u8bb0\u5f55"):
@@ -1893,78 +2015,133 @@ def main() -> None:
                             str(bundle_obj.get("stagingChat") or "").strip()
                             or FORWARD_STAGING_CHAT
                         )
-                        local_imgs = download_media_batch(bundle_items) if bundle_items else []
-                        target_cands: list[str] = []
-                        with groups_lock:
-                            g_nm = group_names.get(conversation_id) or ""
-                            ui_t = group_ui_title.get(conversation_id) or ""
-                        for c in (
-                            g_nm,
-                            re.sub(r"\s*[(\uff08]\d+[)\uff09]\s*$", "", ui_t).strip(),
-                            ui_t,
-                            display_name,
-                        ):
-                            if c and not c.endswith("@chatroom") and c not in target_cands:
-                                target_cands.append(c)
+                        img_items = [
+                            it
+                            for it in bundle_items
+                            if isinstance(it, dict) and str(it.get("kind") or "image") != "video"
+                        ]
+                        vid_items = [
+                            it
+                            for it in bundle_items
+                            if isinstance(it, dict) and str(it.get("kind") or "") == "video"
+                        ]
+                        local_imgs = download_media_batch(img_items) if img_items else []
+                        local_videos: list[Path] = []
+                        try:
+                            for v_idx, vit in enumerate(vid_items):
+                                vurl = str(vit.get("mediaUrl") or "")
+                                vfile = str(vit.get("mediaFile") or f"video_{v_idx}.mp4")
+                                if vurl:
+                                    local_videos.append(
+                                        download_outbound_video(vurl, vfile, f"{command_id}_{v_idx}")
+                                    )
+                            target_cands: list[str] = []
+                            with groups_lock:
+                                g_nm = group_names.get(conversation_id) or ""
+                                ui_t = group_ui_title.get(conversation_id) or ""
+                            for c in (
+                                g_nm,
+                                re.sub(r"\s*[(\uff08]\d+[)\uff09]\s*$", "", ui_t).strip(),
+                                ui_t,
+                                display_name,
+                            ):
+                                if c and not c.endswith("@chatroom") and c not in target_cands:
+                                    target_cands.append(c)
 
-                        merge_ok = False
-                        if FORWARD_ENABLED and staging_chat and (1 if bundle_text else 0) + len(local_imgs) >= 2:
-                            with gui_lock:
-                                gui_inst = get_gui()
-                                response = merge_forward_via_staging(
-                                    gui_inst,
-                                    db,
-                                    staging_chat=staging_chat,
-                                    target_candidates=target_cands,
-                                    bundle_text=bundle_text,
-                                    local_imgs=local_imgs,
-                                )
-                            if _is_ok(response) and _verify_in_db("forward", "", timeout_s=8.0):
-                                response = {"status": "success", "message": "group_forward_bundle_verified"}
-                                merge_ok = True
-                            else:
-                                print(
-                                    "[outbound:forward-fallback]",
-                                    command_id,
-                                    repr(response),
-                                    flush=True,
-                                )
+                            merge_ok = False
+                            total_bundle_msgs = (1 if bundle_text else 0) + len(local_imgs) + len(local_videos)
+                            if FORWARD_ENABLED and staging_chat and total_bundle_msgs >= 2:
+                                with gui_lock:
+                                    gui_inst = get_gui()
+                                    response = merge_forward_via_staging(
+                                        gui_inst,
+                                        db,
+                                        staging_chat=staging_chat,
+                                        target_candidates=target_cands,
+                                        bundle_text=bundle_text,
+                                        local_imgs=local_imgs,
+                                        local_videos=local_videos,
+                                    )
+                                if _is_ok(response) and _verify_in_db(
+                                    "forward", "", timeout_s=15.0 if local_videos else 8.0
+                                ):
+                                    response = {"status": "success", "message": "group_forward_bundle_verified"}
+                                    merge_ok = True
+                                else:
+                                    print(
+                                        "[outbound:forward-fallback]",
+                                        command_id,
+                                        repr(response),
+                                        flush=True,
+                                    )
 
-                        if not merge_ok:
-                            # Automatic fallback: send text + batched original images directly to target group
+                            if not merge_ok:
+                                # Automatic fallback: send text + batched images + videos directly to target group
+                                with gui_lock:
+                                    gui_inst = get_gui()
+                                    if _open_group_ui(gui_inst):
+                                        ok_fb = True
+                                        if bundle_text:
+                                            r_t = gui_inst.send_msg(bundle_text, who=None, verify=False)
+                                            ok_fb = ok_fb and _is_ok(r_t)
+                                            time.sleep(0.35)
+                                        if ok_fb and local_imgs:
+                                            r_i = send_images_batch_to_open_chat(gui_inst, local_imgs)
+                                            ok_fb = ok_fb and _is_ok(r_i)
+                                        if ok_fb and local_videos:
+                                            for vp in local_videos:
+                                                r_v = gui_inst.send_file(str(vp), who=None, verify=False)
+                                                ok_fb = ok_fb and _is_ok(r_v)
+                                                time.sleep(1.5)
+                                        response = (
+                                            {"status": "success", "message": "group_forward_fallback_sent"}
+                                            if ok_fb
+                                            else {"status": "error", "message": "group_forward_fallback_failed"}
+                                        )
+                                    else:
+                                        response = {"status": "error", "message": "group_chat_open_failed"}
+                                if _is_ok(response):
+                                    if local_videos:
+                                        verified_fb = _verify_in_db(
+                                            "video",
+                                            "",
+                                            timeout_s=max(20.0, 15.0 * len(local_videos)),
+                                            expected_count=len(local_videos),
+                                        )
+                                    elif local_imgs:
+                                        verified_fb = _verify_in_db(
+                                            "image",
+                                            "",
+                                            timeout_s=max(6.0, min(18.0, 1.2 * len(local_imgs))),
+                                            expected_count=len(local_imgs),
+                                        )
+                                    else:
+                                        verified_fb = _verify_in_db("text", bundle_text, timeout_s=5.0)
+                                    if verified_fb:
+                                        response = {"status": "success", "message": "group_forward_fallback_verified"}
+                                    else:
+                                        response = {"status": "error", "message": "group_forward_fallback_unverified"}
+                        finally:
+                            for vp in local_videos:
+                                _cleanup_temp_video(vp)
+                    elif kind == "video" and command.get("mediaUrl"):
+                        media_url = str(command.get("mediaUrl"))
+                        media_file = str(command.get("mediaFile") or "video.mp4")
+                        local_vid: Path | None = None
+                        try:
+                            local_vid = download_outbound_video(media_url, media_file, command_id)
                             with gui_lock:
                                 gui_inst = get_gui()
                                 if _open_group_ui(gui_inst):
-                                    ok_fb = True
-                                    if bundle_text:
-                                        r_t = gui_inst.send_msg(bundle_text, who=None, verify=False)
-                                        ok_fb = ok_fb and _is_ok(r_t)
-                                        time.sleep(0.35)
-                                    if ok_fb and local_imgs:
-                                        r_i = send_images_batch_to_open_chat(gui_inst, local_imgs)
-                                        ok_fb = ok_fb and _is_ok(r_i)
-                                    response = (
-                                        {"status": "success", "message": "group_forward_fallback_sent"}
-                                        if ok_fb
-                                        else {"status": "error", "message": "group_forward_fallback_failed"}
-                                    )
+                                    response = gui_inst.send_file(str(local_vid), who=None, verify=False)
                                 else:
                                     response = {"status": "error", "message": "group_chat_open_failed"}
-                            if _is_ok(response):
-                                verified_fb = (
-                                    _verify_in_db(
-                                        "image",
-                                        "",
-                                        timeout_s=max(6.0, min(18.0, 1.2 * len(local_imgs))),
-                                        expected_count=len(local_imgs),
-                                    )
-                                    if local_imgs
-                                    else _verify_in_db("text", bundle_text, timeout_s=5.0)
-                                )
-                                if verified_fb:
-                                    response = {"status": "success", "message": "group_forward_fallback_verified"}
-                                else:
-                                    response = {"status": "error", "message": "group_forward_fallback_unverified"}
+                            if _is_ok(response) and _verify_in_db("video", "", timeout_s=25.0):
+                                response = {"status": "success", "message": "group_video_verified"}
+                            elif _is_ok(response):
+                                response = {"status": "error", "message": "group_video_unverified"}
+                        finally:
+                            _cleanup_temp_video(local_vid)
                     elif kind == "image_batch":
                         try:
                             batch_obj = json.loads(text) if text else {}
@@ -2029,6 +2206,24 @@ def main() -> None:
                             response = {"status": "success", "message": "group_msg_verified"}
                         elif _is_ok(response):
                             response = {"status": "error", "message": "group_msg_unverified"}
+                elif kind == "video" and command.get("mediaUrl"):
+                    media_url = str(command.get("mediaUrl"))
+                    media_file = str(command.get("mediaFile") or "video.mp4")
+                    local_vid_dm: Path | None = None
+                    try:
+                        local_vid_dm = download_outbound_video(media_url, media_file, command_id)
+                        with gui_lock:
+                            gui_inst = get_gui()
+                            if gui_inst.open_chat(display_name):
+                                response = gui_inst.send_file(str(local_vid_dm), who=None, verify=False)
+                            else:
+                                response = {"status": "error", "message": "dm_chat_open_failed"}
+                        if _is_ok(response) and _verify_in_db("video", "", timeout_s=25.0):
+                            response = {"status": "success", "message": "dm_video_verified"}
+                        elif _is_ok(response):
+                            response = {"status": "error", "message": "dm_video_unverified"}
+                    finally:
+                        _cleanup_temp_video(local_vid_dm)
                 elif kind == "image_batch":
                     try:
                         batch_obj = json.loads(text) if text else {}
