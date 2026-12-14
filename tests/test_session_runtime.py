@@ -537,3 +537,173 @@ def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None
     assert q3.reason == "agent_replied"
     assert isinstance(seen_contents[2], str)
     db.close()
+
+
+def _make_blocking_runtime(tmp_path: Path) -> tuple[SessionRuntime, Any]:
+    import threading
+
+    personas_dir = tmp_path / "personas"
+    personas_dir.mkdir()
+    (personas_dir / "assistant.md").write_text("---\nname: 助手\n---\n你是助手。", encoding="utf-8")
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=personas_dir,
+        admin_user_id="synth_admin_22",
+        group_cooldown_s=0.0,
+        group_hourly_cap=0,
+        output_dedup_window_s=0.0,
+        group_prompt_dedup_window_s=0.0,
+        burst_quiet_s=0.0,
+    )
+    db = Database(cfg.db_path)
+
+    class _BlockingProvider:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.seen: list[str] = []
+
+        def chat(
+            self,
+            *,
+            instructions: str,
+            messages: Sequence[dict[str, Any]],
+            tools: Sequence[dict[str, Any]] = (),
+            timeout_s: float = 40.0,
+            session_key: str = "",
+        ) -> LLMResponse:
+            with self.lock:
+                call_no = len(self.seen) + 1
+                self.seen.append(str(messages[-1].get("content") or ""))
+            if call_no == 1:
+                self.started.set()
+                self.release.wait(timeout=5.0)
+            return LLMResponse(content=f"合成摘要回复#{call_no}")
+
+    prov = _BlockingProvider()
+    reg = ToolRegistry()
+    register_builtin_tools(reg, personas_dir=personas_dir, default_persona="assistant")
+    rt = SessionRuntime(config=cfg, db=db, provider=prov, registry=reg)
+    rt.sync_heartbeat(startup=True, self_nick="助手")
+    rt.set_group_enabled("synth-group-22", True, display_name="合成22群")
+    return rt, prov
+
+
+def test_inflight_same_user_synonymous_prompt_merges_into_single_reply(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    rt, prov = _make_blocking_runtime(tmp_path)
+    outcomes: dict[str, Any] = {}
+    second_entered = threading.Event()
+
+    def _first() -> None:
+        outcomes["first"] = rt.handle_event(
+            InboundEvent("inflight-dup-1", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结一下", True)
+        )
+
+    def _second() -> None:
+        second_entered.set()
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("inflight-dup-2", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结呢", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert prov.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    assert second_entered.wait(timeout=2.0)
+    time.sleep(0.08)
+    prov.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(prov.seen) == 1
+    assert outcomes["first"].reason == "agent_replied"
+    assert outcomes["second"].reason != "agent_replied"
+    assert outcomes["second"].ambient_only is True
+    with rt.db.read() as conn:
+        n_out = conn.execute(
+            "SELECT COUNT(*) FROM outbound_commands WHERE conversation_id = ?",
+            ("synth-group-22",),
+        ).fetchone()[0]
+    assert n_out == 1
+    rt.db.close()
+
+
+def test_inflight_different_request_is_processed_after_current_turn(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    rt, prov = _make_blocking_runtime(tmp_path)
+    outcomes: dict[str, Any] = {}
+    second_entered = threading.Event()
+
+    def _first() -> None:
+        outcomes["first"] = rt.handle_event(
+            InboundEvent("inflight-new-1", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结一下", True)
+        )
+
+    def _second() -> None:
+        second_entered.set()
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("inflight-new-2", "synth-group-22", True, "u_synth_22", "合成用户甲", "帮我查一下明天的天气", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert prov.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    assert second_entered.wait(timeout=2.0)
+    time.sleep(0.08)
+    prov.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(prov.seen) == 2
+    assert "明天的天气" in prov.seen[1]
+    assert outcomes["first"].reason == "agent_replied"
+    assert outcomes["second"].reason == "agent_replied"
+    assert outcomes["second"].outbound_ids
+    rt.db.close()
+
+
+def test_inflight_other_user_is_not_merged_into_current_users_turn(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    rt, prov = _make_blocking_runtime(tmp_path)
+    outcomes: dict[str, Any] = {}
+    second_entered = threading.Event()
+
+    def _first() -> None:
+        outcomes["first"] = rt.handle_event(
+            InboundEvent("inflight-iso-1", "synth-group-22", True, "u_synth_22_a", "合成用户甲", "总结一下", True)
+        )
+
+    def _second() -> None:
+        second_entered.set()
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("inflight-iso-2", "synth-group-22", True, "u_synth_22_b", "合成用户乙", "帮我总结一下今天的重点", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert prov.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    assert second_entered.wait(timeout=2.0)
+    time.sleep(0.08)
+    prov.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(prov.seen) == 2
+    assert "今天的重点" not in prov.seen[0]
+    assert "今天的重点" in prov.seen[1]
+    assert outcomes["first"].reason == "agent_replied"
+    assert outcomes["second"].reason == "agent_replied"
+    rt.db.close()

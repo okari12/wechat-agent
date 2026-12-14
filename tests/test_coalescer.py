@@ -73,3 +73,44 @@ def test_coalescer_helpers() -> None:
     assert merge_burst_texts(["第一句", "第一句", "第二句"]) == "第一句\n第二句"
     assert stronger_planner_trigger("ambient_bubble", "alias_hit") == "alias_hit"
     assert stronger_planner_trigger("active_dialog", None) is None
+
+
+def test_inflight_same_intent_followup_state_is_scope_and_sender_isolated() -> None:
+    from wechat_agent.core.coalescer import is_same_intent_followup
+
+    assert is_same_intent_followup("总结一下", "总结呢")
+    assert is_same_intent_followup("帮我总结一下今天的聊天", "总结呢")
+    assert not is_same_intent_followup("总结一下", "帮我查一下明天的天气")
+
+    c = TurnCoalescer()
+    token = c.begin_inflight_turn(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_a",
+        text="总结一下",
+    )
+    assert c.is_same_intent_inflight_followup(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_a",
+        text="总结呢",
+    )
+    assert not c.is_same_intent_inflight_followup(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_b",
+        text="总结呢",
+    )
+    assert not c.is_same_intent_inflight_followup(
+        scope_id="group:other-synth-22",
+        sender_id="u_synth_22_a",
+        text="总结呢",
+    )
+    assert not c.is_same_intent_inflight_followup(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_a",
+        text="帮我查一下明天的天气",
+    )
+    c.finish_inflight_turn(token)
+    assert not c.is_same_intent_inflight_followup(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_a",
+        text="总结呢",
+    )

@@ -1930,6 +1930,31 @@ class SessionRuntime:
                 ),
             )
 
+        # Issue #22: a synonymous retry/urge from the SAME user arriving while that user's
+        # turn is still generating reuses the in-flight result instead of generating/sending twice.
+        if (
+            matched is None
+            and auto_url is None
+            and not event.media
+            and not refer_summary
+            and not is_pure_empty_mention
+            and self.coalescer.is_same_intent_inflight_followup(
+                scope_id=scope.scope_id,
+                sender_id=actor.user_id,
+                text=clean_text,
+            )
+        ):
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
+                    ("coalesced_into_inflight_turn", time.time(), task_id),
+                )
+            return ProcessOutcome(
+                accepted=True,
+                ambient_only=True,
+                reason="coalesced_into_inflight_turn",
+            )
+
         # Step 1.4 & 1.5: Unified TurnCoalescer (empty-@ debounce + burst coalescing + prompt dedup)
         coalesced_media = list(event.media)
         event_direct = bool(effective_mentioned or refer_is_bot)
@@ -2378,6 +2403,14 @@ class SessionRuntime:
                     if extra_lines:
                         clean_text = clean_text + "\n" + "\n".join(extra_lines)
 
+            # Issue #22: track this (scope, speaker) turn as in-flight while generating.
+            inflight_token = self.coalescer.begin_inflight_turn(
+                scope_id=scope.scope_id,
+                sender_id=actor.user_id,
+                text=clean_text,
+            )
+            inflight_handed_off = False
+
             # Wrap ALL post-claim execution (ReplyPlanner + ContextBuilder + AgentLoop) in one rollback guard
             planner_decision: PlannerDecision | None = None
             planner_hint = ""
@@ -2727,6 +2760,7 @@ class SessionRuntime:
                     allow_tools=allow_turn_tools,
                     mounted_tools=mounted_tools,
                 )
+                inflight_handed_off = True
             except Exception as exc:
                 # Release claimed followers, mark leader failed, and release prompt dedup lock on any crash
                 if claimed_group_prompt:
@@ -2743,6 +2777,9 @@ class SessionRuntime:
                             (now_r, btid),
                         )
                 raise
+            finally:
+                if not inflight_handed_off:
+                    self.coalescer.finish_inflight_turn(inflight_token)
 
             total_in_tok = loop_res.input_tokens + (planner_decision.input_tokens if planner_decision else 0)
             total_out_tok = loop_res.output_tokens + (planner_decision.output_tokens if planner_decision else 0)
@@ -2772,6 +2809,7 @@ class SessionRuntime:
                             "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
                             (now_d, btid),
                         )
+                self.coalescer.finish_inflight_turn(inflight_token)
                 return ProcessOutcome(
                     accepted=True,
                     ambient_only=True,
@@ -2832,6 +2870,7 @@ class SessionRuntime:
                         (now_d, btid),
                     )
 
+            self.coalescer.finish_inflight_turn(inflight_token)
             obs_ops = [
                 {"tool": tr.tool_name, "authorized": tr.authorized, "ok": tr.ok}
                 for tr in loop_res.tool_traces

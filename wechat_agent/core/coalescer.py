@@ -40,6 +40,56 @@ def normalize_dedup_text(text: str) -> str:
     return _DEDUP_STRIP_RE.sub("", (text or "").strip()).lower()
 
 
+_AT_TOKEN_STRIP_RE = re.compile(r"@[^\s\u2005]+")
+_FOLLOWUP_FILLER_PHRASES = tuple(
+    sorted(
+        (
+            "帮我", "请你", "麻烦", "给我", "怎么还没", "好了没", "好了吗",
+            "还没好", "快一点", "赶紧", "快点", "再", "一下", "下", "呢",
+            "吗", "吧", "啊", "呀", "哦", "嘛", "了", "的", "呗", "捏",
+            "请", "再发", "发一下", "快点发", "怎么还",
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+_URGENT_FOLLOWUP_RE = re.compile(
+    r"^(?:怎么还没好吗|怎么还没好|怎么还没|怎么还|好了没有|好了没|好了吗|好没|"
+    r"快点|快一点|赶紧|在吗|人呢|还在吗|还没好吗|还没好|还没|咋还没好|咋还没|"
+    r"怎么这么慢|催一下|麻烦快点|急死了|急|谢谢|好的|嗯|哦)+$"
+)
+
+
+def _strip_mentions_for_intent(text: str) -> str:
+    return _AT_TOKEN_STRIP_RE.sub("", (text or "").strip())
+
+
+def normalize_followup_intent(text: str) -> str:
+    norm = normalize_dedup_text(_strip_mentions_for_intent(text))
+    for phrase in _FOLLOWUP_FILLER_PHRASES:
+        norm = norm.replace(phrase, "")
+    return norm
+
+
+def is_same_intent_followup(primary_text: str, followup_text: str) -> bool:
+    """True when a same-user follow-up is a synonymous retry/urging of the in-flight request."""
+    p_raw = normalize_dedup_text(_strip_mentions_for_intent(primary_text))
+    f_raw = normalize_dedup_text(_strip_mentions_for_intent(followup_text))
+    if not p_raw or not f_raw:
+        return False
+    if p_raw == f_raw:
+        return True
+    if _URGENT_FOLLOWUP_RE.fullmatch(f_raw):
+        return True
+    p = normalize_followup_intent(primary_text)
+    f = normalize_followup_intent(followup_text)
+    if not p or not f:
+        return False
+    if p == f:
+        return True
+    return len(f) >= 2 and f in p
+
+
 def char_bigram_jaccard(a: str, b: str) -> float:
     if len(a) < 2 or len(b) < 2:
         return 1.0 if a == b else 0.0
@@ -100,6 +150,14 @@ class BurstBuffer:
     leader_privileged: bool = False
 
 
+@dataclass
+class InflightTurn:
+    scope_id: str
+    sender_id: str
+    text: str
+    started_at: float = 0.0
+
+
 @dataclass(frozen=True)
 class CoalesceOutcome:
     """Result of waiting on either empty-@ debounce or burst coalescing."""
@@ -140,6 +198,9 @@ class TurnCoalescer:
 
         self.empty_mention_cond = threading.Condition()
         self.empty_mention_buffers: dict[tuple[str, str], EmptyMentionBuffer] = {}
+
+        self._inflight_cond = threading.Condition()
+        self._inflight_turns: dict[tuple[str, str], InflightTurn] = {}
 
     # ------------------------------------------------------------------ dedup
     def is_duplicate_outbound(self, scope_id: str, text: str) -> bool:
@@ -209,6 +270,41 @@ class TurnCoalescer:
                 if not (sid == sender_id and pnorm == norm)
             )
             self._recent_group_prompts[scope_id] = kept
+
+    # ----------------------------------------------------- in-flight turns
+    def begin_inflight_turn(self, *, scope_id: str, sender_id: str, text: str) -> InflightTurn:
+        turn = InflightTurn(
+            scope_id=scope_id,
+            sender_id=sender_id,
+            text=text or "",
+            started_at=time.monotonic(),
+        )
+        with self._inflight_cond:
+            self._inflight_turns[(scope_id, sender_id)] = turn
+            self._inflight_cond.notify_all()
+        return turn
+
+    def finish_inflight_turn(self, turn: InflightTurn | None) -> None:
+        if turn is None:
+            return
+        key = (turn.scope_id, turn.sender_id)
+        with self._inflight_cond:
+            if self._inflight_turns.get(key) is turn:
+                self._inflight_turns.pop(key, None)
+            self._inflight_cond.notify_all()
+
+    def is_same_intent_inflight_followup(
+        self,
+        *,
+        scope_id: str,
+        sender_id: str,
+        text: str,
+    ) -> bool:
+        with self._inflight_cond:
+            cur = self._inflight_turns.get((scope_id, sender_id))
+            if cur is None:
+                return False
+            return is_same_intent_followup(cur.text, text)
 
     # --------------------------------------------------------- empty-@ fold
     def try_fold_into_empty_mention(
