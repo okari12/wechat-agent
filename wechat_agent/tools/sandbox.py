@@ -308,9 +308,10 @@ def _download_output_artifacts(
     output_files: list[str],
     media_dir: Path,
     existing_image_count: int,
-) -> tuple[list[OutboundItem], list[str]]:
+) -> tuple[list[OutboundItem], list[str], list[str]]:
     items: list[OutboundItem] = []
     rejected: list[str] = []
+    missing: list[str] = []
     img_count = existing_image_count
     file_count = 0
     video_count = 0
@@ -326,10 +327,13 @@ def _download_output_artifacts(
             rejected.append(Path(rel).name)
             continue
         if is_img and img_count >= MAX_IMAGES:
+            missing.append(rel)
             continue
         if is_vid and video_count >= MAX_VIDEOS:
+            missing.append(rel)
             continue
         if is_file and file_count >= MAX_FILES:
+            missing.append(rel)
             continue
         try:
             resp = client.get(
@@ -339,25 +343,29 @@ def _download_output_artifacts(
                 timeout=30.0,
             )
             if resp.status_code != 200:
+                missing.append(rel)
                 continue
+            item: OutboundItem | None = None
             if is_img:
                 item = _save_image_bytes(media_dir, resp.content, ext=ext)
                 if item is not None:
-                    items.append(item)
                     img_count += 1
             elif is_vid:
                 item = _save_video_bytes(media_dir, resp.content, original_name=Path(rel).name)
                 if item is not None:
-                    items.append(item)
                     video_count += 1
             else:
                 item = _save_file_bytes(media_dir, resp.content, original_name=Path(rel).name)
                 if item is not None:
-                    items.append(item)
                     file_count += 1
+            if item is None:
+                missing.append(rel)
+            else:
+                items.append(item)
         except Exception:
+            missing.append(rel)
             continue
-    return items, rejected
+    return items, rejected, missing
 
 
 def _exec_once(
@@ -563,10 +571,11 @@ def _h_run_code(
 
         outbound_media: list[OutboundItem] = []
         rejected_files: list[str] = []
+        missing_files: list[str] = []
         if language == "python":
             outbound_media.extend(_extract_ipython_images(payload, cfg.media_dir))
         if output_files:
-            extra_items, rejected_files = _download_output_artifacts(
+            extra_items, rejected_files, missing_files = _download_output_artifacts(
                 client,
                 base_url=base_url,
                 token=token,
@@ -591,18 +600,41 @@ def _h_run_code(
         if err_text:
             parts.append(f"错误：\n{err_text}")
         if img_items:
-            parts.append(f"已生成 {len(img_items)} 张图片并自动附带发送到聊天中。")
+            if missing_files:
+                parts.append(
+                    f"实际仅返回 {len(img_items)} 张图片并附带发送，但仍缺失请求的输出产物。"
+                )
+            else:
+                parts.append(f"已生成 {len(img_items)} 张图片并自动附带发送到聊天中。")
         if file_items:
             names = "、".join(it.media_file for it in file_items)
-            parts.append(f"已生成 {len(file_items)} 个文件（{names}）并自动作为附件发送到聊天中。")
+            if missing_files:
+                parts.append(
+                    f"实际仅返回 {len(file_items)} 个文件（{names}），但仍缺失请求的输出产物。"
+                )
+            else:
+                parts.append(
+                    f"已生成 {len(file_items)} 个文件（{names}）并自动作为附件发送到聊天中。"
+                )
+        if missing_files:
+            parts.append(f"未生成或未取回请求的输出文件：{'、'.join(missing_files)}。")
+            if not outbound_media:
+                parts.append("本次没有可发送的图片/文件产物，无法生成或未产出图片，请如实说明。")
         if rejected_files:
             parts.append(f"以下文件因安全后缀限制未发送：{', '.join(rejected_files)}")
         if not parts:
             parts.append("执行完成（无标准输出）。" if success else "执行失败（无错误详情）。")
 
+        ok = success and not missing_files
+        if not success:
+            error_code = err_text or "sandbox_execution_failed"
+        elif missing_files:
+            error_code = "output_artifacts_missing"
+        else:
+            error_code = None
         summary_text = "\n".join(parts)
         return ToolResult(
-            ok=success,
+            ok=ok,
             data={
                 "language": language,
                 "success": success,
@@ -610,12 +642,15 @@ def _h_run_code(
                 "execution_time_ms": exec_ms,
                 "output": out_text,
                 "error": err_text,
+                "degraded": bool(missing_files),
+                "missing_files": missing_files,
+                "requested_output_files": output_files,
                 "image_count": len(img_items),
                 "file_count": len(file_items),
             },
             display_text=summary_text,
             llm_summary=summary_text,
-            error=None if success else (err_text or "sandbox_execution_failed"),
+            error=error_code,
             outbound_media=tuple(outbound_media),
         )
     except httpx.TimeoutException:
