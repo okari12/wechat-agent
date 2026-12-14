@@ -417,15 +417,134 @@ def test_system_prompt_and_skill_require_real_media_artifact_for_generation_clai
     assert "才能声称生成成功" in instructions
     assert "无法生成" in instructions
     assert "脚本绘图" in instructions
+    assert "生成式图像" in instructions
+    assert "照着历史图片重画" in instructions
+    assert "普通图表" in instructions
+    assert "直接按要求绘制" in instructions
     assert "run_code" not in instructions
 
     persona_body = load_persona_text(REPO_ROOT / "personas", "klee")
     assert "媒体生成纪律" not in persona_body
     assert "媒体产物" not in persona_body
+    assert "脚本绘制" not in persona_body
 
     skill_body = (REPO_ROOT / "skills" / "code_sandbox.md").read_text(encoding="utf-8")
     assert "生成式图像" in skill_body
     assert "不等同于" in skill_body
     assert "媒体产物" in skill_body
     assert "不得宣称" in skill_body
+    assert "普通图表" in skill_body
+    assert "直接按要求绘制" in skill_body
+    lines = skill_body.splitlines()
+    assert any(line.startswith("6. 边界说明") for line in lines)
+    assert "\\n6." not in skill_body
     db.close()
+
+
+def test_all_invalid_output_paths_are_rejected_not_pseudo_success(tmp_path: Path) -> None:
+    _SANDBOX_POOL._entries.clear()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            return httpx.Response(201, json={"id": "sbx_invalid_paths"})
+        if request.url.path == "/v1/sandboxes/sbx_invalid_paths/python/exec":
+            return httpx.Response(200, json={"success": True, "output": "ok\n", "exit_code": 0})
+        if request.url.path.endswith("/filesystem/download"):
+            raise AssertionError("invalid output paths must not be downloaded")
+        raise AssertionError(f"Unexpected: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    ctx = _make_ctx(tmp_path, scope_id="group:synth-group-17")
+    res = _h_run_code(
+        ctx,
+        {
+            "language": "python",
+            "code": "print('ok')",
+            "output_files": ["../etc/passwd.png", "/abs/out.png"],
+        },
+        http_client=client,
+    )
+
+    assert res.ok is False
+    assert res.error == "output_artifacts_rejected"
+    assert res.data["degraded"] is True
+    assert len(res.data["rejected_files"]) == 2
+    assert any("../etc/passwd.png" in item for item in res.data["rejected_files"])
+    assert any("/abs/out.png" in item for item in res.data["rejected_files"])
+    assert res.outbound_media == ()
+    assert "../etc/passwd.png" in res.display_text
+    assert "未生成" in res.display_text
+    assert "已生成" not in res.display_text
+    assert "已发送" not in res.display_text
+
+
+def test_only_rejected_safe_suffix_output_files_are_not_success(tmp_path: Path) -> None:
+    _SANDBOX_POOL._entries.clear()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            return httpx.Response(201, json={"id": "sbx_rejected_only"})
+        if request.url.path == "/v1/sandboxes/sbx_rejected_only/python/exec":
+            return httpx.Response(200, json={"success": True, "output": "ok\n", "exit_code": 0})
+        if request.url.path.endswith("/filesystem/download"):
+            raise AssertionError("rejected suffix files must not be downloaded")
+        raise AssertionError(f"Unexpected: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    ctx = _make_ctx(tmp_path, scope_id="group:synth-group-17")
+    res = _h_run_code(
+        ctx,
+        {"code": "print('ok')", "output_files": ["malware.exe", "script.bat"]},
+        http_client=client,
+    )
+
+    assert res.ok is False
+    assert res.error == "output_artifacts_rejected"
+    assert res.data["degraded"] is True
+    assert res.data["rejected_files"] == ["malware.exe", "script.bat"]
+    assert res.outbound_media == ()
+    assert "malware.exe" in res.display_text and "script.bat" in res.display_text
+    assert "未生成" in res.display_text
+    assert "已生成" not in res.display_text
+    assert "已发送" not in res.display_text
+
+
+def test_python_success_with_empty_inline_images_is_degraded(tmp_path: Path) -> None:
+    _SANDBOX_POOL._entries.clear()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            return httpx.Response(201, json={"id": "sbx_empty_inline"})
+        if request.url.path == "/v1/sandboxes/sbx_empty_inline/python/exec":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "output": "plot done\n",
+                    "exit_code": 0,
+                    "data": {"output": {"text": "plot done\n", "images": []}},
+                },
+            )
+        raise AssertionError(f"Unexpected: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    ctx = _make_ctx(tmp_path, scope_id="group:synth-group-17")
+    res = _h_run_code(
+        ctx,
+        {
+            "language": "python",
+            "code": "import matplotlib.pyplot as plt\nplt.plot([1, 2, 3])\nplt.show()",
+        },
+        http_client=client,
+    )
+
+    assert res.ok is False
+    assert res.error == "output_artifacts_missing"
+    assert res.data["degraded"] is True
+    assert res.data["inline_image_missing"] is True
+    assert res.data["image_count"] == 0
+    assert res.outbound_media == ()
+    assert "未生成" in res.display_text
+    assert "无法生成" in res.display_text
+    assert "已生成" not in res.display_text
+    assert "已发送" not in res.display_text
