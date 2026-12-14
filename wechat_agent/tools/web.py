@@ -834,11 +834,21 @@ def build_auto_url_reply(
 
 WEB_SEARCH_MAX_ATTEMPTS = 2
 WEB_SEARCH_BACKOFF_S = 0.25
-_WEB_SEARCH_TIMEOUT_S = 12.0
+WEB_SEARCH_TOTAL_BUDGET_S = 10.0
+WEB_SEARCH_SUMMARY_TIMEOUT_S = 15.0
+_WEB_SEARCH_TIMEOUT_S = 3.0
 
 
 def _make_http_client(**kwargs: Any) -> httpx.Client:
     return httpx.Client(**kwargs)
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
 
 
 def _search_error_code(exc: Exception, provider: str) -> str:
@@ -904,21 +914,34 @@ def _duckduckgo_search_once(client: httpx.Client, *, query: str, max_results: in
     return (results, "") if results else ([], "duckduckgo_empty_or_challenge")
 
 
-def _search_web_with_fallback(query: str, *, max_results: int = 5) -> dict[str, Any]:
-    """Bounded retries across Tavily -> DuckDuckGo, returning structured diagnostics."""
+def _search_web_with_fallback(
+    query: str, *, max_results: int = 5, deadline_monotonic: float | None = None
+) -> dict[str, Any]:
+    """Bounded retries across Tavily -> DuckDuckGo within a total wall-clock budget."""
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
     providers = (["tavily"] if tavily_key else []) + ["duckduckgo"]
+    deadline = (
+        deadline_monotonic
+        if deadline_monotonic is not None
+        else _now() + WEB_SEARCH_TOTAL_BUDGET_S
+    )
     tried: list[str] = []
     errors: list[str] = []
     attempts = 0
     degraded = False
     for name in providers:
+        if deadline - _now() <= 0.05:
+            break
         tried.append(name)
         for idx in range(WEB_SEARCH_MAX_ATTEMPTS):
+            remaining = deadline - _now()
+            if remaining <= 0.05:
+                errors.append(f"{name}_deadline_exceeded")
+                break
             attempts += 1
             try:
                 with _make_http_client(
-                    timeout=_WEB_SEARCH_TIMEOUT_S,
+                    timeout=min(_WEB_SEARCH_TIMEOUT_S, remaining),
                     follow_redirects=(name == "duckduckgo"),
                 ) as client:
                     if name == "tavily":
@@ -937,7 +960,9 @@ def _search_web_with_fallback(query: str, *, max_results: int = 5) -> dict[str, 
             degraded = True
             errors.append(err or f"{name}_failed")
             if idx + 1 < WEB_SEARCH_MAX_ATTEMPTS and WEB_SEARCH_BACKOFF_S > 0:
-                time.sleep(WEB_SEARCH_BACKOFF_S)
+                sleep_s = min(WEB_SEARCH_BACKOFF_S, max(0.0, deadline - _now()))
+                if sleep_s > 0:
+                    _sleep(sleep_s)
     return {"ok": False, "snippets": [], "provider": "", "attempts": attempts,
             "providers_tried": tried, "degraded": True,
             "error": "; ".join(errors) or "web_search_unavailable"}
@@ -946,6 +971,7 @@ def _search_web_with_fallback(query: str, *, max_results: int = 5) -> dict[str, 
 def _search_web_snippets(query: str, *, max_results: int = 5) -> list[dict[str, str]]:
     """Search via Tavily (if `TAVILY_API_KEY` is set) or DuckDuckGo HTML fallback."""
     return list(_search_web_with_fallback(query, max_results=max_results)["snippets"])
+
 
 def _vision_summarize_share(
     provider: LLMProvider,
@@ -1029,20 +1055,36 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if not query:
         return ToolResult(ok=False, display_text="用法：/搜 <搜索问题>", llm_summary="缺少搜索关键词", error="empty_query")
 
-    result = _search_web_with_fallback(query, max_results=5)
+    now_m = _now()
+    turn_deadline = float(getattr(ctx, "deadline_monotonic", 0.0) or 0.0)
+    budget = WEB_SEARCH_TOTAL_BUDGET_S
+    if turn_deadline > 0:
+        budget = min(budget, max(0.0, turn_deadline - now_m - 1.0))
+    result = _search_web_with_fallback(
+        query, max_results=5, deadline_monotonic=now_m + budget
+    )
     attempts = int(result["attempts"])
     tried = list(result["providers_tried"])
+    snippets = list(result["snippets"])
+    provider_name = str(result["provider"])
 
-    def _degraded(error: str, provider: str = "") -> ToolResult:
-        msg = (
-            f"联网检索暂不可用：关于「{query}」没有取得可用结果"
-            f"（已尝试 {attempts} 次：{'、'.join(tried) or '无可用来源'}）。请稍后再试；"
-            "不要根据群聊传闻或猜测作答。"
-        )
+    def _degraded(error: str, *, stage: str = "search") -> ToolResult:
+        if stage == "summary":
+            msg = (
+                f"联网检索暂不可用：已从 {provider_name or '可用来源'} 取得 {len(snippets)} 条搜索结果，"
+                "但整理摘要失败。请稍后再试；不要根据群聊传闻或猜测作答。"
+            )
+        else:
+            msg = (
+                f"联网检索暂不可用：关于「{query}」没有取得可用结果"
+                f"（已尝试 {attempts} 次：{'、'.join(tried) or '无可用来源'}）。请稍后再试；"
+                "不要根据群聊传闻或猜测作答。"
+            )
         return ToolResult(
             ok=False,
-            data={"query": query, "provider": provider, "attempts": attempts,
-                  "providers_tried": tried, "degraded": True, "error": error},
+            data={"query": query, "provider": provider_name, "attempts": attempts,
+                  "providers_tried": tried, "degraded": True, "stage": stage,
+                  "error": error},
             display_text=msg,
             llm_summary=msg,
             error=error,
@@ -1050,12 +1092,13 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     if not result["ok"]:
         return _degraded(str(result["error"] or "web_search_unavailable"))
-    snippets = list(result["snippets"])
-    provider_name = str(result["provider"])
     context_lines = [
         f"{i}. {it['title']}\n   {it['snippet']}\n   {it['url']}"
         for i, it in enumerate(snippets, 1)
     ]
+    summary_timeout = WEB_SEARCH_SUMMARY_TIMEOUT_S
+    if turn_deadline > 0:
+        summary_timeout = min(summary_timeout, max(1.0, turn_deadline - _now() - 0.5))
     try:
         resp = ctx.provider.chat(
             instructions=(
@@ -1069,15 +1112,19 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 }
             ],
             tools=(),
-            timeout_s=30.0,
+            timeout_s=summary_timeout,
         )
-        answer = resp.content.strip() or "整理搜索结果失败。"
+        answer = resp.content.strip()
     except Exception:
-        return _degraded("summary_failed", provider_name)
+        return _degraded("summary_failed", stage="summary")
+    if not answer:
+        return _degraded("summary_failed", stage="summary")
     text = f"🔎 「{query}」\n{answer}"
     data = {"query": query, "provider": provider_name, "attempts": attempts,
-            "providers_tried": tried, "degraded": bool(result["degraded"]), "error": ""}
+            "providers_tried": tried, "degraded": bool(result["degraded"]),
+            "stage": "complete", "error": ""}
     return ToolResult(ok=True, data=data, display_text=text, llm_summary=text)
+
 
 def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if ctx.provider is None:
