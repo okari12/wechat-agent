@@ -832,42 +832,66 @@ def build_auto_url_reply(
     return summary, (), None
 
 
-def _search_web_snippets(query: str, *, max_results: int = 5) -> list[dict[str, str]]:
-    """Search via Tavily (if `TAVILY_API_KEY` is set) or DuckDuckGo HTML fallback."""
-    tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
-    if tavily_key:
-        with httpx.Client(timeout=12.0) as client:
-            r = client.post(
-                "https://api.tavily.com/search",
-                json={"api_key": tavily_key, "query": query, "max_results": max_results},
-            )
-            if r.status_code == 200:
-                items = r.json().get("results") or []
-                return [
-                    {
-                        "title": str(it.get("title") or ""),
-                        "url": str(it.get("url") or ""),
-                        "snippet": str(it.get("content") or "")[:300],
-                    }
-                    for it in items[:max_results]
-                ]
+WEB_SEARCH_MAX_ATTEMPTS = 2
+WEB_SEARCH_BACKOFF_S = 0.25
+_WEB_SEARCH_TIMEOUT_S = 12.0
 
-    # Public DuckDuckGo HTML fallback (zero API key required)
-    with httpx.Client(timeout=12.0, follow_redirects=True) as client:
+
+def _make_http_client(**kwargs: Any) -> httpx.Client:
+    return httpx.Client(**kwargs)
+
+
+def _search_error_code(exc: Exception, provider: str) -> str:
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{provider}_timeout"
+    if isinstance(exc, httpx.HTTPError):
+        return f"{provider}_network_error"
+    return f"{provider}_request_failed"
+
+
+def _tavily_search_once(client: httpx.Client, *, query: str, max_results: int, api_key: str) -> tuple[list[dict[str, str]], str]:
+    try:
+        r = client.post(
+            "https://api.tavily.com/search",
+            json={"api_key": api_key, "query": query, "max_results": max_results},
+        )
+    except Exception as exc:
+        return [], _search_error_code(exc, "tavily")
+    if r.status_code != 200:
+        return [], "tavily_http_error"
+    try:
+        items = (r.json().get("results") or [])[:max_results]
+        snippets = [
+            {
+                "title": str(it.get("title") or "").strip(),
+                "url": str(it.get("url") or "").strip(),
+                "snippet": str(it.get("content") or "").strip()[:300],
+            }
+            for it in items
+            if isinstance(it, dict)
+        ]
+        snippets = [s for s in snippets if s["title"] or s["url"] or s["snippet"]]
+    except Exception:
+        return [], "tavily_parse_error"
+    return (snippets, "") if snippets else ([], "tavily_empty_results")
+
+
+def _duckduckgo_search_once(client: httpx.Client, *, query: str, max_results: int) -> tuple[list[dict[str, str]], str]:
+    try:
         r = client.post(
             "https://html.duckduckgo.com/html/",
             data={"q": query},
             headers={"User-Agent": _UA},
         )
-        if r.status_code >= 400:
-            return []
-        body = r.text
-
+    except Exception as exc:
+        return [], _search_error_code(exc, "duckduckgo")
+    if r.status_code >= 400:
+        return [], "duckduckgo_http_error"
     results: list[dict[str, str]] = []
     for m in re.finditer(
         r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>.*?'
         r'<a[^>]+class="result__snippet"[^>]*>(.*?)</a>',
-        body,
+        r.text or "",
         re.S | re.I,
     ):
         href = html.unescape(m.group(1))
@@ -877,8 +901,51 @@ def _search_web_snippets(query: str, *, max_results: int = 5) -> list[dict[str, 
             results.append({"title": title, "url": href, "snippet": snip[:280]})
         if len(results) >= max_results:
             break
-    return results
+    return (results, "") if results else ([], "duckduckgo_empty_or_challenge")
 
+
+def _search_web_with_fallback(query: str, *, max_results: int = 5) -> dict[str, Any]:
+    """Bounded retries across Tavily -> DuckDuckGo, returning structured diagnostics."""
+    tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+    providers = (["tavily"] if tavily_key else []) + ["duckduckgo"]
+    tried: list[str] = []
+    errors: list[str] = []
+    attempts = 0
+    degraded = False
+    for name in providers:
+        tried.append(name)
+        for idx in range(WEB_SEARCH_MAX_ATTEMPTS):
+            attempts += 1
+            try:
+                with _make_http_client(
+                    timeout=_WEB_SEARCH_TIMEOUT_S,
+                    follow_redirects=(name == "duckduckgo"),
+                ) as client:
+                    if name == "tavily":
+                        snippets, err = _tavily_search_once(
+                            client, query=query, max_results=max_results, api_key=tavily_key
+                        )
+                    else:
+                        snippets, err = _duckduckgo_search_once(
+                            client, query=query, max_results=max_results
+                        )
+            except Exception as exc:
+                snippets, err = [], _search_error_code(exc, name)
+            if snippets:
+                return {"ok": True, "snippets": snippets, "provider": name, "attempts": attempts,
+                        "providers_tried": tried, "degraded": degraded, "error": ""}
+            degraded = True
+            errors.append(err or f"{name}_failed")
+            if idx + 1 < WEB_SEARCH_MAX_ATTEMPTS and WEB_SEARCH_BACKOFF_S > 0:
+                time.sleep(WEB_SEARCH_BACKOFF_S)
+    return {"ok": False, "snippets": [], "provider": "", "attempts": attempts,
+            "providers_tried": tried, "degraded": True,
+            "error": "; ".join(errors) or "web_search_unavailable"}
+
+
+def _search_web_snippets(query: str, *, max_results: int = 5) -> list[dict[str, str]]:
+    """Search via Tavily (if `TAVILY_API_KEY` is set) or DuckDuckGo HTML fallback."""
+    return list(_search_web_with_fallback(query, max_results=max_results)["snippets"])
 
 def _vision_summarize_share(
     provider: LLMProvider,
@@ -962,38 +1029,55 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if not query:
         return ToolResult(ok=False, display_text="用法：/搜 <搜索问题>", llm_summary="缺少搜索关键词", error="empty_query")
 
-    try:
-        snippets = _search_web_snippets(query, max_results=5)
-    except Exception as exc:
-        msg = f"联网检索失败：{exc}"
-        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error=str(exc))
+    result = _search_web_with_fallback(query, max_results=5)
+    attempts = int(result["attempts"])
+    tried = list(result["providers_tried"])
 
-    if not snippets:
-        msg = f"未检索到关于「{query}」的公开结果，请换个关键词试试。"
-        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="no_results")
+    def _degraded(error: str, provider: str = "") -> ToolResult:
+        msg = (
+            f"联网检索暂不可用：关于「{query}」没有取得可用结果"
+            f"（已尝试 {attempts} 次：{'、'.join(tried) or '无可用来源'}）。请稍后再试；"
+            "不要根据群聊传闻或猜测作答。"
+        )
+        return ToolResult(
+            ok=False,
+            data={"query": query, "provider": provider, "attempts": attempts,
+                  "providers_tried": tried, "degraded": True, "error": error},
+            display_text=msg,
+            llm_summary=msg,
+            error=error,
+        )
 
+    if not result["ok"]:
+        return _degraded(str(result["error"] or "web_search_unavailable"))
+    snippets = list(result["snippets"])
+    provider_name = str(result["provider"])
     context_lines = [
         f"{i}. {it['title']}\n   {it['snippet']}\n   {it['url']}"
         for i, it in enumerate(snippets, 1)
     ]
-    resp = ctx.provider.chat(
-        instructions=(
-            "你是简洁准确的中文搜索问答助手。请严格基于给定搜索摘要回答用户问题，"
-            "控制在 220 字以内，给出直接结论；如果信息不足请如实说明。"
-        ),
-        messages=[
-            {
-                "role": "user",
-                "content": f"问题：{query}\n\n搜索结果：\n" + "\n".join(context_lines),
-            }
-        ],
-        tools=(),
-        timeout_s=30.0,
-    )
-    answer = resp.content.strip() or "整理搜索结果失败。"
+    try:
+        resp = ctx.provider.chat(
+            instructions=(
+                "你是简洁准确的中文搜索问答助手。请严格基于给定搜索摘要回答用户问题，"
+                "控制在 220 字以内，给出直接结论；如果信息不足请如实说明。"
+            ),
+            messages=[
+                {
+                    "role": "user",
+                    "content": f"问题：{query}\n\n搜索结果：\n" + "\n".join(context_lines),
+                }
+            ],
+            tools=(),
+            timeout_s=30.0,
+        )
+        answer = resp.content.strip() or "整理搜索结果失败。"
+    except Exception:
+        return _degraded("summary_failed", provider_name)
     text = f"🔎 「{query}」\n{answer}"
-    return ToolResult(ok=True, display_text=text, llm_summary=text)
-
+    data = {"query": query, "provider": provider_name, "attempts": attempts,
+            "providers_tried": tried, "degraded": bool(result["degraded"]), "error": ""}
+    return ToolResult(ok=True, data=data, display_text=text, llm_summary=text)
 
 def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if ctx.provider is None:
