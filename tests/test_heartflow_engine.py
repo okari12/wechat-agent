@@ -776,3 +776,21 @@ def test_only_other_member_mention_signal_skips_followup_window_in_legacy_and_so
         )
         assert normal.session_action == "planner"
         assert normal.trigger == "active_dialog"
+
+
+def test_only_other_member_mention_gate_is_limited_to_followup_window() -> None:
+    for mode in ("legacy", "soft"):
+        engine, clock = _engine(
+            mode,
+            in_dialog_window_s=60.0,
+            dialog_half_life_s=60.0,
+        )
+        scope = f"group:synth-group-27-scope-{mode}"
+        # No prior bot reply -> outside the follow-up window. Free-reply semantics must stay intact.
+        decision = engine.observe(
+            scope,
+            _arrival("@合成成员乙 今晚有空吗", sender="u_synth_a", clock=clock),
+            GroupSignals(free_reply=True, mentions_other_only=True),
+        )
+        assert decision.session_action == "planner"
+        assert decision.trigger == "free_reply"
