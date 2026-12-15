@@ -1001,18 +1001,43 @@ def test_bilibili_sensitive_content_blocked_before_media_download_and_persists_r
     assert media == ()
     assert rec.get("nsfw_blocked") is True
     assert not any("playurl" in u for u in fetched_urls)
+    assert not (tmp_path / ".url_blocked_cache.json").exists()
 
-    # Simulate restart: in-memory cache cleared, still blocked without any network fetch.
+    # Cross-restart persistence lives in scope-isolated DB state, not the public media directory.
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.storage.db import Database
+
+    cfg = AgentConfig(data_dir=tmp_path / "data")
+    cfg.media_dir.mkdir(parents=True, exist_ok=True)
+    bili_url = "https://www.bilibili.com/video/BV1aa411c7mD"
     web_mod.clear_url_result_cache()
+    db = Database(cfg.db_path)
+    t1, m1, r1 = web_mod.build_auto_url_reply(
+        provider=_VisionCaptureProvider("不应调用"),
+        url=bili_url,
+        media_dir=cfg.media_dir,
+        db=db,
+        scope_id="group:synth-bili-31",
+    )
+    assert web_mod._NSFW_BLOCK_MESSAGE in t1 and m1 == () and r1 and r1.get("nsfw_blocked") is True
+    db.close()
+    web_mod.clear_url_result_cache()
+    db2 = Database(cfg.db_path)
     monkeypatch.setattr(
         web_mod,
         "_fetch_with_per_hop_ssrf_guard",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must use persisted blocked state")),
     )
-    parsed_again = web_mod.parse_bilibili_rich("https://www.bilibili.com/video/BV1aa411c7mD", tmp_path)
-    assert parsed_again is not None
-    text2, media2, rec2 = parsed_again
-    assert web_mod._NSFW_BLOCK_MESSAGE in text2 and media2 == () and rec2.get("nsfw_blocked") is True
+    t2, m2, r2 = web_mod.build_auto_url_reply(
+        provider=_VisionCaptureProvider("不应调用"),
+        url=bili_url,
+        media_dir=cfg.media_dir,
+        db=db2,
+        scope_id="group:synth-bili-31",
+    )
+    assert web_mod._NSFW_BLOCK_MESSAGE in t2 and m2 == () and r2 and r2.get("nsfw_blocked") is True
+    assert not any(p.name == ".url_blocked_cache.json" for p in cfg.media_dir.iterdir())
+    db2.close()
 
 
 def test_x_unmarked_adult_text_with_media_blocked_before_download(
@@ -1109,10 +1134,19 @@ def test_generic_web_sensitive_page_blocked_before_model_and_persists_recent_sha
     assert sensitive_phrase not in res.display_text
     assert res.data.get("nsfw_blocked") is True
     assert prov.calls == []
+    assert not (cfg.media_dir / ".url_blocked_cache.json").exists()
 
-    # Restart: brand-new DB connection + cleared in-memory cache; recent-share summary still blocked.
+    # Restart: brand-new DB connection + cleared in-memory cache; direct URL + recent-share summary stay blocked.
     db.close()
     web_mod.clear_url_result_cache()
+    fetch_calls = 0
+
+    def fail_fetch(url: str, **kw: Any) -> dict[str, Any]:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        raise AssertionError("persisted blocked URL must not be fetched again")
+
+    monkeypatch.setattr(web_mod, "fetch_url_text", fail_fetch)
     db2 = Database(cfg.db_path)
     prov2 = _VisionCaptureProvider("模型不应被调用")
     ctx2 = ToolContext(
@@ -1127,11 +1161,45 @@ def test_generic_web_sensitive_page_blocked_before_model_and_persists_recent_sha
     )
     rec = web_mod.load_last_share(db2, "group:synth-group-31")
     assert rec is not None and rec.get("nsfw_blocked") is True
+    res_direct = web_mod._h_url_summary(ctx2, {"url": sensitive_url})
+    assert res_direct.ok is True and web_mod._NSFW_BLOCK_MESSAGE in res_direct.display_text
+    assert fetch_calls == 0
     res2 = web_mod._h_summarize_recent_share(ctx2, {})
     assert res2.ok is True
     assert web_mod._NSFW_BLOCK_MESSAGE in res2.display_text
     assert prov2.calls == []
     db2.close()
+
+    # Scope isolation: another group must not inherit group A's blocked URL marker.
+    web_mod.clear_url_result_cache()
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_url_text",
+        lambda url, **kw: {"url": url, "title": "普通页面", "content": "正常正文", "image_urls": []},
+    )
+    db3 = Database(cfg.db_path)
+    scope_b = Scope(
+        scope_type="group",
+        scope_id="group:synth-group-31-b",
+        conversation_id="synth-group-31-b",
+        context_version=1,
+    )
+    prov3 = _VisionCaptureProvider("正常摘要")
+    ctx3 = ToolContext(
+        scope=scope_b,
+        actor=Actor(kind="user", user_id="u_synth_31b", display_name="TesterB"),
+        db=db3,
+        memory=ScopedMemory(db3, scope_b),
+        registry=ToolRegistry(),
+        source="llm_tool",
+        provider=prov3,
+        config=cfg,
+    )
+    res3 = web_mod._h_url_summary(ctx3, {"url": sensitive_url})
+    assert res3.ok is True
+    assert not res3.data.get("nsfw_blocked")
+    assert "正常摘要" in res3.display_text
+    db3.close()
 
 
 def test_allowed_external_text_neutralizes_at_mentions(tmp_path: Path, monkeypatch: Any) -> None:
@@ -1174,3 +1242,26 @@ def test_allowed_external_text_neutralizes_at_mentions(tmp_path: Path, monkeypat
     assert "@synth_member_31" not in summary
     assert "＠synth_member_31" in summary
     assert "合成普通网页" in summary
+
+
+def test_sensitive_gate_handles_ascii_boundaries_and_avoids_overblocking() -> None:
+    import wechat_agent.tools.web as web_mod
+
+    assert web_mod._is_nsfw_social_content(text="合成porn视频") is True
+    assert web_mod._is_nsfw_social_content(text="合成nsfw内容") is True
+    assert web_mod._is_nsfw_social_content(text="合成成人内容") is True
+    assert web_mod._is_nsfw_social_content(text="sex education course") is False
+    assert web_mod._is_nsfw_social_content(text="无遮挡海景房与普通介绍") is False
+    assert web_mod._is_nsfw_social_content(text="大尺度改革方案") is False
+
+
+def test_vision_summary_mentions_are_neutralized() -> None:
+    import wechat_agent.tools.web as web_mod
+
+    prov = _VisionCaptureProvider("图文总结：请联系 @synth_member_31 查看")
+    summary, attached = web_mod._vision_summarize_share(
+        prov, {"text": "普通分享正文", "image_paths": []}
+    )
+    assert attached == 0
+    assert "@synth_member_31" not in summary
+    assert "＠synth_member_31" in summary
