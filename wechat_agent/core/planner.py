@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal, Sequence
 
-from wechat_agent.providers.base import LLMProvider
+from wechat_agent.providers.base import CONNECTION_ERRORS, LLMProvider
 
 PlannerTrigger = Literal[
     "alias_hit",
@@ -33,6 +33,7 @@ class PlannerDecision:
     mood: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
+    connection_failed: bool = False
 
 
 PLANNER_SYSTEM_INSTRUCTIONS = """\
@@ -61,6 +62,7 @@ hint 只能写极简的聊天语气/接梗方向（≤35字），严禁在 hint 
 8. sticker_only 只能用于 group_repeater / ambient_bubble；alias_hit / active_dialog / free_reply 一律不得使用。mood 只写一个情绪/氛围词，严禁写句子、指令或工具调用。
 9. trigger=empty_mention：用户只@了机器人但没有附带文字或图片。若【近期群聊记录】里机器人刚刚已经回答过该用户同一个诉求（例如用户刚问过、机器人已回答），必须 skip；若该 @ 还没有被回应，可以 reply，用一句话自然确认或询问对方需要什么。绝不能因为空信号就一律 skip。
 10. trigger=queued_followup：用户的问题先到，机器人在处理期间又补发了一个纯空@，现在才轮到裁决。若【近期群聊记录】里机器人最新回复已经回应了该用户的诉求，必须 skip，不要再复读一遍；若机器人尚未回应或显然在等待补充，可以 reply，至多一次。
+11. 若当前消息明确 @ 了其他群友、未 @ 机器人、未引用机器人且不是斜杠指令，属于群友之间的对话，必须 skip，不要抢答，也不要臆测或改写 @ 对象身份。
 """
 
 
@@ -219,7 +221,10 @@ class ReplyPlanner:
                 session_key=f"planner:{scope_id}",
             )
         except Exception as exc:
-            return PlannerDecision(action="skip", reason=f"planner_error:{type(exc).__name__}")
+            return PlannerDecision(
+                action="skip", reason=f"planner_error:{type(exc).__name__}",
+                connection_failed=isinstance(exc, CONNECTION_ERRORS),
+            )
 
         decision = parse_planner_decision(resp.content)
         return PlannerDecision(
