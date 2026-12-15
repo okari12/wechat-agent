@@ -154,7 +154,7 @@ class Arrival:
     has_url: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class GroupSignals:
     chime_enabled: bool = False
     free_reply: bool = False
@@ -165,6 +165,46 @@ class GroupSignals:
     is_stale: bool = False
     has_auto_url: bool = False
     is_blind_placeholder: bool = False
+    # True when the non-explicit message explicitly @s other member(s) but not the bot.
+    mentions_other_only: bool = False
+
+    def __init__(
+        self,
+        chime_enabled: bool = False,
+        free_reply: bool = False,
+        proactive_enabled: bool = False,
+        alias_hit: bool = False,
+        in_dialog: bool = False,
+        dismiss_dialog: bool = False,
+        is_stale: bool = False,
+        has_auto_url: bool = False,
+        is_blind_placeholder: bool = False,
+        mentions_other_only: bool = False,
+        **mention_other_aliases: object,
+    ) -> None:
+        # Normalize common alias spellings (or an ID collection) for the same bool signal.
+        for key, value in list(mention_other_aliases.items()):
+            low = key.lower()
+            if "other" in low and any(
+                token in low for token in ("mention", "mentioned", "member", "named")
+            ):
+                mentions_other_only = mentions_other_only or bool(value)
+                mention_other_aliases.pop(key)
+        if mention_other_aliases:
+            unexpected = next(iter(mention_other_aliases))
+            raise TypeError(
+                f"GroupSignals() got an unexpected keyword argument {unexpected!r}"
+            )
+        object.__setattr__(self, "chime_enabled", bool(chime_enabled))
+        object.__setattr__(self, "free_reply", bool(free_reply))
+        object.__setattr__(self, "proactive_enabled", bool(proactive_enabled))
+        object.__setattr__(self, "alias_hit", bool(alias_hit))
+        object.__setattr__(self, "in_dialog", bool(in_dialog))
+        object.__setattr__(self, "dismiss_dialog", bool(dismiss_dialog))
+        object.__setattr__(self, "is_stale", bool(is_stale))
+        object.__setattr__(self, "has_auto_url", bool(has_auto_url))
+        object.__setattr__(self, "is_blind_placeholder", bool(is_blind_placeholder))
+        object.__setattr__(self, "mentions_other_only", bool(mentions_other_only))
 
 
 @dataclass(frozen=True)
@@ -622,6 +662,10 @@ class HeartflowEngine:
             return HeartflowDecision(
                 "ambient", None, facts, False, "group_ambient_recorded"
             )
+        if signals.mentions_other_only:
+            return HeartflowDecision(
+                "drop", None, facts, False, "group_other_member_mention_skipped"
+            )
         if repeater_fired and self._cooldown_ok(state, now):
             return self._planner("group_repeater", facts, "legacy_repeater")
         if signals.has_auto_url:
@@ -658,6 +702,10 @@ class HeartflowEngine:
         if signals.is_stale:
             return HeartflowDecision(
                 "drop", None, facts, False, "stale_backlog_skipped"
+            )
+        if signals.mentions_other_only:
+            return HeartflowDecision(
+                "drop", None, facts, False, "group_other_member_mention_skipped"
             )
         if signals.dismiss_dialog:
             if sender_id:
