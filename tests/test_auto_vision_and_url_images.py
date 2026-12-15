@@ -958,3 +958,219 @@ def test_auto_url_persistent_dedup_across_restart_shortlinks_and_bare_mention(
     )
     assert o5.reply_text == "总结回答"
     db.close()
+
+
+def test_bilibili_sensitive_content_blocked_before_media_download_and_persists_restart(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    web_mod.clear_url_result_cache()
+    fetched_urls: list[str] = []
+    sensitive_phrase = "合成成人内容标题"
+    payload = {
+        "data": {
+            "title": sensitive_phrase,
+            "desc": "未标记敏感简介",
+            "owner": {"name": "合成UP主"},
+            "stat": {"view": 1, "like": 2, "coin": 3, "favorite": 4},
+            "pic": "https://cdn.example.com/bili_cover.jpg",
+            "cid": 12345,
+            "duration": 30,
+        }
+    }
+
+    def fake_fetch(url: str, **kw: Any) -> tuple[str, str, bytes]:
+        fetched_urls.append(url)
+        assert "playurl" not in url and "bili_cover" not in url
+        return url, "application/json", json.dumps(payload).encode("utf-8")
+
+    def fail_media(*a: Any, **kw: Any) -> Any:
+        raise AssertionError("blocked bilibili link must not download media")
+
+    monkeypatch.setattr(web_mod, "_fetch_with_per_hop_ssrf_guard", fake_fetch)
+    monkeypatch.setattr(web_mod, "_download_video_to_file", fail_media)
+    monkeypatch.setattr(web_mod, "_download_image_bytes", fail_media)
+
+    parsed = web_mod.parse_bilibili_rich("https://www.bilibili.com/video/BV1aa411c7mD", tmp_path)
+    assert parsed is not None
+    text, media, rec = parsed
+    assert web_mod._NSFW_BLOCK_MESSAGE in text
+    assert sensitive_phrase not in text
+    assert sensitive_phrase not in json.dumps(rec, ensure_ascii=False)
+    assert media == ()
+    assert rec.get("nsfw_blocked") is True
+    assert not any("playurl" in u for u in fetched_urls)
+
+    # Simulate restart: in-memory cache cleared, still blocked without any network fetch.
+    web_mod.clear_url_result_cache()
+    monkeypatch.setattr(
+        web_mod,
+        "_fetch_with_per_hop_ssrf_guard",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must use persisted blocked state")),
+    )
+    parsed_again = web_mod.parse_bilibili_rich("https://www.bilibili.com/video/BV1aa411c7mD", tmp_path)
+    assert parsed_again is not None
+    text2, media2, rec2 = parsed_again
+    assert web_mod._NSFW_BLOCK_MESSAGE in text2 and media2 == () and rec2.get("nsfw_blocked") is True
+
+
+def test_x_unmarked_adult_text_with_media_blocked_before_download(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    web_mod.clear_url_result_cache()
+    sensitive_phrase = "合成未标记成人内容与福利视频"
+    fx_payload = {
+        "tweet": {
+            "text": sensitive_phrase,
+            "possibly_sensitive": False,
+            "author": {"name": "Synthetic User", "screen_name": "synth_user_31"},
+            "media": {
+                "photos": [{"url": "https://cdn.example.com/x_photo.jpg"}],
+                "videos": [{
+                    "url": "https://video.example.com/x_clip.mp4",
+                    "thumbnail_url": "https://cdn.example.com/x_thumb.jpg",
+                    "formats": [{"url": "https://video.example.com/x_clip.mp4", "container": "mp4"}],
+                }],
+            },
+        }
+    }
+    monkeypatch.setattr(
+        web_mod,
+        "_fetch_with_per_hop_ssrf_guard",
+        lambda url, **kw: (url, "application/json", json.dumps(fx_payload).encode("utf-8")),
+    )
+
+    def fail_media(*a: Any, **kw: Any) -> Any:
+        raise AssertionError("unmarked adult X post must not download media")
+
+    monkeypatch.setattr(web_mod, "_download_video_to_file", fail_media)
+    monkeypatch.setattr(web_mod, "_download_image_bytes", fail_media)
+
+    parsed = web_mod.parse_twitter_rich("https://x.com/synth_user_31/status/1234567890123", tmp_path)
+    assert parsed is not None
+    text, media, rec = parsed
+    assert web_mod._NSFW_BLOCK_MESSAGE in text
+    assert sensitive_phrase not in text
+    assert sensitive_phrase not in json.dumps(rec, ensure_ascii=False)
+    assert media == ()
+    assert rec.get("nsfw_blocked") is True
+
+
+def test_generic_web_sensitive_page_blocked_before_model_and_persists_recent_share(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import wechat_agent.tools.web as web_mod
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.core.tools import ToolContext, ToolRegistry
+    from wechat_agent.memory.service import ScopedMemory
+    from wechat_agent.storage.db import Database
+    from wechat_agent.types import Actor, Scope
+
+    web_mod.clear_url_result_cache()
+    sensitive_phrase = "合成成人内容网页正文"
+    sensitive_url = "https://example.com/posts/synth-31-sensitive"
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_url_text",
+        lambda url, **kw: {
+            "url": url,
+            "title": "合成页面标题",
+            "content": sensitive_phrase,
+            "image_urls": ["https://cdn.example.com/sensitive_pic.jpg"],
+        },
+    )
+    monkeypatch.setattr(
+        web_mod,
+        "_download_image_bytes",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("blocked page must not download images")),
+    )
+
+    cfg = AgentConfig(data_dir=tmp_path / "data")
+    cfg.media_dir.mkdir(parents=True, exist_ok=True)
+    db = Database(cfg.db_path)
+    scope = Scope(scope_type="group", scope_id="group:synth-group-31", conversation_id="synth-group-31", context_version=1)
+    prov = _VisionCaptureProvider("模型不应被调用")
+    ctx = ToolContext(
+        scope=scope,
+        actor=Actor(kind="user", user_id="u_synth_31", display_name="Tester"),
+        db=db,
+        memory=ScopedMemory(db, scope),
+        registry=ToolRegistry(),
+        source="llm_tool",
+        provider=prov,
+        config=cfg,
+    )
+    res = web_mod._h_url_summary(ctx, {"url": sensitive_url})
+    assert res.ok is True
+    assert web_mod._NSFW_BLOCK_MESSAGE in res.display_text
+    assert sensitive_phrase not in res.display_text
+    assert res.data.get("nsfw_blocked") is True
+    assert prov.calls == []
+
+    # Restart: brand-new DB connection + cleared in-memory cache; recent-share summary still blocked.
+    db.close()
+    web_mod.clear_url_result_cache()
+    db2 = Database(cfg.db_path)
+    prov2 = _VisionCaptureProvider("模型不应被调用")
+    ctx2 = ToolContext(
+        scope=Scope(scope_type="group", scope_id="group:synth-group-31", conversation_id="synth-group-31", context_version=1),
+        actor=Actor(kind="user", user_id="u_synth_31", display_name="Tester"),
+        db=db2,
+        memory=ScopedMemory(db2, Scope(scope_type="group", scope_id="group:synth-group-31", conversation_id="synth-group-31", context_version=1)),
+        registry=ToolRegistry(),
+        source="llm_tool",
+        provider=prov2,
+        config=cfg,
+    )
+    rec = web_mod.load_last_share(db2, "group:synth-group-31")
+    assert rec is not None and rec.get("nsfw_blocked") is True
+    res2 = web_mod._h_summarize_recent_share(ctx2, {})
+    assert res2.ok is True
+    assert web_mod._NSFW_BLOCK_MESSAGE in res2.display_text
+    assert prov2.calls == []
+    db2.close()
+
+
+def test_allowed_external_text_neutralizes_at_mentions(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    web_mod.clear_url_result_cache()
+    fx_payload = {
+        "tweet": {
+            "text": "Hello @synth_member_31 and @second_member_31",
+            "author": {"name": "Synthetic User", "screen_name": "synth_user_31"},
+        }
+    }
+    monkeypatch.setattr(
+        web_mod,
+        "_fetch_with_per_hop_ssrf_guard",
+        lambda url, **kw: (url, "application/json", json.dumps(fx_payload).encode("utf-8")),
+    )
+    parsed = web_mod.parse_twitter_rich("https://x.com/synth_user_31/status/2223334445556", tmp_path)
+    assert parsed is not None
+    text, _media, rec = parsed
+    assert "@synth_member_31" not in text
+    assert "@second_member_31" not in text
+    assert "＠synth_member_31" in text
+    assert "＠synth_member_31" in rec["text"]
+
+    # Generic web summary also neutralizes mention forms in model-rendered output.
+    web_mod.clear_url_result_cache()
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_url_text",
+        lambda url, **kw: {
+            "url": url,
+            "title": "合成普通网页",
+            "content": "普通正文内容",
+            "image_urls": [],
+        },
+    )
+    prov = _VisionCaptureProvider("摘要：请联系 @synth_member_31 查看")
+    summary = web_mod.summarize_url(prov, "https://example.com/posts/synth-31-normal", media_dir=tmp_path)
+    assert "@synth_member_31" not in summary
+    assert "＠synth_member_31" in summary
+    assert "合成普通网页" in summary

@@ -348,6 +348,8 @@ def summarize_url(
     media_dir: Path | None = None,
     allow_fallback_only: bool = True,
 ) -> str:
+    if _lookup_persisted_blocked_record(url, media_dir) is not None:
+        return _NSFW_BLOCK_MESSAGE
     try:
         page = fetch_url_text(url)
     except Exception:
@@ -356,6 +358,14 @@ def summarize_url(
         if not fallback_text.strip():
             raise
         page = {"url": url, "title": "", "content": fallback_text.strip()[:2000], "image_urls": []}
+
+    page_url = str(page.get("url") or url)
+    page_title = str(page.get("title") or "")
+    page_content = str(page.get("content") or "")
+    if _is_nsfw_social_content(title=page_title, text=page_content, url=page_url):
+        _persist_blocked_url(page_url, media_dir, "web")
+        _persist_blocked_url(url, media_dir, "web")
+        return _NSFW_BLOCK_MESSAGE
 
     img_data_urls = _build_url_vision_images(
         list(page.get("image_urls") or ()),
@@ -382,7 +392,7 @@ def summarize_url(
     )
     title_line = f"🔗 {page['title']}\n" if page["title"] else f"🔗 {page['url']}\n"
     img_note = "（已读图文）\n" if img_data_urls else ""
-    return title_line + img_note + (resp.content.strip() or "摘要生成为空。")
+    return _neutralize_external_mentions(title_line + img_note + (resp.content.strip() or "摘要生成为空。"))
 
 
 # ---------------------------------------------------------------------------
@@ -787,28 +797,39 @@ _NSFW_HANDLE_RE = re.compile(
     re.IGNORECASE,
 )
 _NSFW_TEXT_RE = re.compile(
-    r"(?:射到内内|内射|颜射|口爆|中出|约炮|裸聊|自慰|黄片|色情视频|成人视频|情色|色情|操逼|肏逼|逼里|肉棒|鸡巴|阴茎|奶子大|福利姬|av女优|换妻|人妻互换|绿帽|调教|乱伦|潮吹|高潮|无码|有码|里番|嫖娼|#nsfw|#r18|#porn|#hentai|#sm\b|onlyfans\.com)",
+    r"(?:射到内内|内射|颜射|口爆|中出|约炮|约啪|约p|裸聊|裸照|裸体|裸露|自慰|黄片|黄图|黄网|黄色网站|黄播|裸播|色情视频|色情片|色情网站|成人视频|成人内容|成人向|成人漫画|成人小说|成人网站|成人论坛|成人图片|成人片|情色|色情|擦边|涩涩|瑟瑟|艳照|做爱|性爱|性交|性服务|性交易|性暗示|操逼|肏逼|逼里|肉棒|鸡巴|阴茎|奶子大|福利姬|福利视频|福利图|私房照|av女优|换妻|人妻互换|绿帽|调教|乱伦|潮吹|高潮|无码|有码|里番|嫖娼|卖淫|招嫖|援交|包夜|楼凤|外围女|不雅视频|不雅照|大尺度|无遮挡|18禁|十八禁|18\+|毛片|骚逼|#nsfw|#r18|#porn|#hentai|#sm\b|onlyfans\.com|fansly\.com|pornhub\.com|xvideos\.com|xnxx\.com|redtube\.com|\b(?:nsfw|porn|pornography|hentai|r18|r-18|xxx|onlyfans|fansly|nudes?|naked|sex|sexy|sex\s+tape|adult\s+content|explicit\s+content|sensitive\s+content)\b)",
     re.IGNORECASE,
 )
 _NSFW_BLOCK_MESSAGE = "🛡️ 该链接包含成人/敏感内容，为保护群聊与微信号安全已自动跳过搬运。"
+_NSFW_BLOCK_TITLE = "敏感内容已拦截"
+_AT_MENTION_NEUTRALIZE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@(?=[^\s@])")
 
 
 def _is_nsfw_social_content(
     *,
     handle: str = "",
     author: str = "",
+    title: str = "",
     text: str = "",
+    url: str = "",
     possibly_sensitive: bool = False,
 ) -> bool:
-    """Detect explicit adult/NSFW social posts before downloading any image or video."""
+    """Detect explicit adult/NSFW content before downloading any media or calling a model."""
     if possibly_sensitive:
         return True
     if handle and _NSFW_HANDLE_RE.search(handle.strip()):
         return True
-    combined = f"{author}\n{text}"
+    combined = "\n".join(part for part in (author, title, text, url) if part)
     if combined.strip() and _NSFW_TEXT_RE.search(combined):
         return True
     return False
+
+
+def _neutralize_external_mentions(text: str) -> str:
+    """Break @mention tokens from external content so rendered text can't ping group members."""
+    if not text:
+        return ""
+    return _AT_MENTION_NEUTRALIZE_RE.sub("＠", text)
 
 
 def canonicalize_social_url(url: str) -> str:
@@ -838,6 +859,96 @@ def canonicalize_social_url(url: str) -> str:
     qs = urllib.parse.parse_qsl(p.query, keep_blank_values=False)
     filtered = [(k, v) for k, v in qs if k.lower() not in drop_keys]
     return urllib.parse.urlunparse((p.scheme.lower(), host + (f":{p.port}" if p.port else ""), p.path, "", urllib.parse.urlencode(filtered), ""))
+
+
+_URL_BLOCKED_CACHE_LOCK = threading.Lock()
+_URL_BLOCKED_CACHE_FILENAME = ".url_blocked_cache.json"
+_URL_BLOCKED_CACHE_TTL_S = 24 * 3600.0
+
+
+def _make_blocked_record(platform: str, url: str) -> dict[str, Any]:
+    now = time.time()
+    return {
+        "platform": platform,
+        "title": _NSFW_BLOCK_TITLE,
+        "author": "",
+        "url": url,
+        "text": _NSFW_BLOCK_MESSAGE,
+        "image_paths": [],
+        "nsfw_blocked": True,
+        "ts": now,
+        "saved_at": now,
+    }
+
+
+def _persist_blocked_url(url: str, media_dir: Path | None, platform: str = "web") -> None:
+    key = canonicalize_social_url(url) or (url or "").strip()
+    if not key or media_dir is None:
+        return
+    now = time.time()
+    cache_path = media_dir / _URL_BLOCKED_CACHE_FILENAME
+    with _URL_BLOCKED_CACHE_LOCK:
+        try:
+            media_dir.mkdir(parents=True, exist_ok=True)
+            data: dict[str, dict[str, Any]] = {}
+            if cache_path.is_file():
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if not isinstance(k, str):
+                            continue
+                        if isinstance(v, dict):
+                            ts = float(v.get("ts") or 0.0)
+                            plat = str(v.get("platform") or "")
+                        else:
+                            ts, plat = float(v or 0.0), ""
+                        if (now - ts) <= _URL_BLOCKED_CACHE_TTL_S:
+                            data[k] = {"ts": ts, "platform": plat}
+            data[key] = {"ts": now, "platform": platform}
+            if len(data) > 500:
+                data = dict(sorted(data.items(), key=lambda kv: kv[1]["ts"], reverse=True)[:500])
+            tmp_path = cache_path.with_name(cache_path.name + ".tmp")
+            tmp_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp_path.replace(cache_path)
+        except Exception:
+            pass
+
+
+def _lookup_persisted_blocked_record(url: str, media_dir: Path | None) -> dict[str, Any] | None:
+    key = canonicalize_social_url(url) or (url or "").strip()
+    if not key or media_dir is None:
+        return None
+    cache_path = media_dir / _URL_BLOCKED_CACHE_FILENAME
+    if not cache_path.is_file():
+        return None
+    now = time.time()
+    with _URL_BLOCKED_CACHE_LOCK:
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    if not isinstance(raw, dict):
+        return None
+    entry = raw.get(key)
+    if entry is None:
+        return None
+    if isinstance(entry, dict):
+        ts = float(entry.get("ts") or 0.0)
+        platform = str(entry.get("platform") or "web")
+    else:
+        ts, platform = float(entry or 0.0), "web"
+    if (now - ts) > _URL_BLOCKED_CACHE_TTL_S:
+        return None
+    return _make_blocked_record(platform or "web", url)
+
+
+def _persisted_blocked_result(
+    url: str, media_dir: Path | None
+) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
+    rec = _lookup_persisted_blocked_record(url, media_dir)
+    if rec is None:
+        return None
+    return _NSFW_BLOCK_MESSAGE, (), rec
 
 
 _URL_CACHE_LOCK = threading.Lock()
@@ -1109,6 +1220,9 @@ def parse_xiaohongshu_rich(
     max_video_duration_s: int = 480,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse Xiaohongshu / Rednote post into Mode A original text + individual original images."""
+    blocked = _persisted_blocked_result(url, media_dir)
+    if blocked is not None:
+        return blocked
     headers = {
         "User-Agent": _MOBILE_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -1143,18 +1257,10 @@ def parse_xiaohongshu_rich(
     comments = _fmt_count(interact.get("commentCount"))
     note_type = str(note.get("type") or "normal")
 
-    if _is_nsfw_social_content(author=author, text=f"{title}\n{desc}"):
-        rec = {
-            "platform": "xiaohongshu",
-            "title": title or desc[:60],
-            "author": author,
-            "url": final_url,
-            "text": _NSFW_BLOCK_MESSAGE,
-            "image_paths": [],
-            "nsfw_blocked": True,
-            "ts": time.time(),
-        }
-        return _NSFW_BLOCK_MESSAGE, (), rec
+    if _is_nsfw_social_content(author=author, title=title, text=desc, url=final_url):
+        _persist_blocked_url(final_url, media_dir, "xiaohongshu")
+        _persist_blocked_url(url, media_dir, "xiaohongshu")
+        return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("xiaohongshu", final_url)
 
     img_urls: list[str] = []
     for item in note.get("imageList") or ():
@@ -1289,7 +1395,7 @@ def parse_xiaohongshu_rich(
         else:
             extra_note = f"已发出全部 {len(img_paths)} 张原图"
         lines.append(f"🖼️ 共 {len(img_urls)} 张配图（{extra_note}；想看文字要点可直接说「可莉总结一下刚才那篇小红书」）")
-    text = "\n".join(lines)
+    text = _neutralize_external_mentions("\n".join(lines))
 
     vision_img_paths = [str(p) for p in img_paths]
     if keyframe_sheet is not None and keyframe_sheet.is_file() and str(keyframe_sheet) not in vision_img_paths:
@@ -1317,6 +1423,9 @@ def parse_bilibili_rich(
     max_duration_s: int = 300,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse Bilibili video link (bilibili.com / b23.tv) into metadata + short MP4 video (or cover image)."""
+    blocked = _persisted_blocked_result(url, media_dir)
+    if blocked is not None:
+        return blocked
     resolved = url
     if "b23.tv" in url.lower():
         resolved, _, _ = _fetch_with_per_hop_ssrf_guard(
@@ -1345,6 +1454,17 @@ def parse_bilibili_rich(
     cid = int(data.get("cid") or 0)
     dur = int(data.get("duration") or 0)
     dur_str = f"{dur // 60}:{dur % 60:02d}" if dur > 0 else ""
+
+    if _is_nsfw_social_content(
+        author=author,
+        title=title,
+        text=f"{desc}\n{data.get('dynamic') or ''}\n{data.get('tname') or ''}",
+        url=url,
+    ):
+        canonical = f"https://www.bilibili.com/video/{bvid}"
+        _persist_blocked_url(canonical, media_dir, "bilibili")
+        _persist_blocked_url(url, media_dir, "bilibili")
+        return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("bilibili", canonical)
 
     video_path: Path | None = None
     video_orig_bytes = 0
@@ -1443,7 +1563,7 @@ def parse_bilibili_rich(
     elif video_note:
         lines.append(video_note)
     lines.append(f"🔗 https://www.bilibili.com/video/{bvid}")
-    text = "\n".join(lines)
+    text = _neutralize_external_mentions("\n".join(lines))
 
     vision_img_paths = [str(p) for p in sheet_paths]
     if keyframe_sheet is not None and keyframe_sheet.is_file() and str(keyframe_sheet) not in vision_img_paths:
@@ -1526,18 +1646,13 @@ def parse_twitter_rich(
     if not m:
         return None
     user_handle, status_id = m.group(1), m.group(2)
+    blocked = _persisted_blocked_result(url, media_dir)
+    if blocked is not None:
+        return blocked
     # Fast handle-level NSFW gate before even hitting FxTwitter
     if _is_nsfw_social_content(handle=user_handle):
-        rec = {
-            "platform": "x",
-            "url": url,
-            "title": f"X推文 - {user_handle}",
-            "text": _NSFW_BLOCK_MESSAGE,
-            "image_paths": [],
-            "nsfw_blocked": True,
-            "saved_at": time.time(),
-        }
-        return _NSFW_BLOCK_MESSAGE, (), rec
+        _persist_blocked_url(url, media_dir, "x")
+        return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x", url)
 
     api_url = f"https://api.fxtwitter.com/{user_handle}/status/{status_id}"
     try:
@@ -1565,25 +1680,27 @@ def parse_twitter_rich(
 
     is_sensitive = bool(
         tweet.get("possibly_sensitive")
-        or (quote and quote.get("possibly_sensitive"))
         or tweet.get("sensitive")
+        or tweet.get("is_sensitive")
+        or (
+            quote
+            and (
+                quote.get("possibly_sensitive")
+                or quote.get("sensitive")
+                or quote.get("is_sensitive")
+            )
+        )
+        or (isinstance(data, dict) and data.get("possibly_sensitive"))
     )
     if _is_nsfw_social_content(
         handle=screen_name,
         author=author,
         text=body,
+        url=url,
         possibly_sensitive=is_sensitive,
     ):
-        rec = {
-            "platform": "x",
-            "url": url,
-            "title": f"X推文 - {author}",
-            "text": _NSFW_BLOCK_MESSAGE,
-            "image_paths": [],
-            "nsfw_blocked": True,
-            "saved_at": time.time(),
-        }
-        return _NSFW_BLOCK_MESSAGE, (), rec
+        _persist_blocked_url(url, media_dir, "x")
+        return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x", url)
 
     img_urls: list[str] = []
     video_objs: list[dict[str, Any]] = []
@@ -1704,7 +1821,7 @@ def parse_twitter_rich(
             meta_lines.append(f"🎬 已附带 {len(video_paths)} 段推文视频（共 {total_mb:.1f}MB）")
     elif video_notes:
         meta_lines.append(video_notes[0])
-    meta_text = "\n".join(meta_lines)
+    meta_text = _neutralize_external_mentions("\n".join(meta_lines))
     vision_img_paths = [str(p) for p in img_paths]
     for kf in keyframe_sheets:
         if str(kf) not in vision_img_paths:
@@ -1775,7 +1892,10 @@ def build_auto_url_reply(
     try:
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         res: tuple[str, tuple[OutboundItem, ...], dict[str, Any] | None] | None = None
-        if any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
+        persisted_blocked = _lookup_persisted_blocked_record(url, media_dir)
+        if persisted_blocked is not None:
+            res = (_NSFW_BLOCK_MESSAGE, (), persisted_blocked)
+        elif any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
             res = parse_xiaohongshu_rich(
                 url,
                 media_dir,
@@ -1809,7 +1929,10 @@ def build_auto_url_reply(
                 media_dir=media_dir,
                 allow_fallback_only=False,
             )
-            res = (summary, (), None)
+            if summary == _NSFW_BLOCK_MESSAGE:
+                res = (summary, (), _make_blocked_record("web", url))
+            else:
+                res = (summary, (), None)
 
         text_out, media_out, rec_out = res
         if cache_key and cache_ttl_s > 0 and (text_out or media_out):
@@ -2041,6 +2164,7 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 if attached
                 else f"📝 分享内容解读（仅文本，未获取到画面）：\n{vision_summary}"
             )
+            combined = _neutralize_external_mentions(combined)
             return ToolResult(
                 ok=True,
                 data={"attached_sheets": attached, "platform": cached_rec.get("platform", ""), "cache_hit": True},
@@ -2070,6 +2194,7 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         if rich_res is not None:
             meta_text, outbound_media, cache_rec = rich_res
             if cache_rec.get("nsfw_blocked"):
+                save_last_share(ctx.db, ctx.scope.scope_id, cache_rec)
                 return ToolResult(
                     ok=True,
                     data={"nsfw_blocked": True},
@@ -2081,6 +2206,7 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             # Never leak unbundled raw video files from a summary/read_url call
             safe_media = tuple(it for it in outbound_media if it.kind != "video")
             combined = f"{meta_text}\n\n📝 图文内容解读（已读 {attached} 张图）：\n{vision_summary}" if attached else f"{meta_text}\n\n{vision_summary}"
+            combined = _neutralize_external_mentions(combined)
             return ToolResult(
                 ok=True,
                 data={"attached_sheets": attached, "platform": cache_rec.get("platform", "")},
@@ -2090,6 +2216,15 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             )
 
         text = summarize_url(ctx.provider, url, media_dir=media_dir)
+        if text == _NSFW_BLOCK_MESSAGE:
+            rec = _make_blocked_record("web", url)
+            save_last_share(ctx.db, ctx.scope.scope_id, rec)
+            return ToolResult(
+                ok=True,
+                data={"nsfw_blocked": True},
+                display_text=_NSFW_BLOCK_MESSAGE,
+                llm_summary=_NSFW_BLOCK_MESSAGE,
+            )
         return ToolResult(ok=True, display_text=text, llm_summary=text)
     except Exception as exc:
         msg = f"摘要失败：{exc}"
@@ -2222,7 +2357,7 @@ def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolRes
     summary, attached = _vision_summarize_share(ctx.provider, rec, focus=focus)
     label = "关键帧/配图" if rec.get("keyframe_sheet") else "配图"
     header = f"📝 内容深度总结（已读 {attached} 张{label}）\n" if attached else "📝 分享内容总结（仅文本，未获取到画面）\n"
-    text = header + summary
+    text = _neutralize_external_mentions(header + summary)
     safe_media = tuple(it for it in outbound_media if it.kind != "video")
     return ToolResult(
         ok=True,
