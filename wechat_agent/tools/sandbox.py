@@ -15,6 +15,7 @@ Design & Security Invariants:
 
 from __future__ import annotations
 
+import ast
 import base64
 import posixpath
 import re
@@ -49,9 +50,166 @@ ALLOWED_FILE_EXTS = frozenset({
 
 # Python code that clearly expects an inline image artifact (plt.show()/savefig/PIL/cv2/turtle).
 _PY_IMAGE_CODE_RE = re.compile(
-    r"(?:matplotlib|pyplot|\bplt\s*\.|savefig\s*\(|\bPIL\b|Pillow|ImageDraw|Image\.open|"
-    r"imshow\s*\(|cv2\s*\.(?:imwrite|imshow)|turtle\b)"
+    r"(?:matplotlib|pyplot|seaborn|\bsns\s*\.|\bplt\s*\.|savefig\s*\(|\bPIL\b|Pillow|ImageDraw|Image\.open|"
+    r"imshow\s*\(|cv2\s*\.(?:imwrite|imshow|putText|imencode)|turtle\b)"
 )
+
+_CJK_TEXT_RE = re.compile(
+    r"[　-〿㐀-䶿一-鿿豈-﫿！-～"
+    r"‘’“”…—]"
+)
+CJK_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+)
+CJK_FONT_FAMILY_FALLBACKS = (
+    "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC",
+    "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback",
+    "PingFang SC", "Heiti SC", "Microsoft YaHei", "SimHei", "DejaVu Sans",
+)
+_CJK_FONT_MISSING_MARKER = "__WECHAT_CJK_FONT_MISSING__"
+_CJK_FONT_MISSING_RE = re.compile(
+    rf"{re.escape(_CJK_FONT_MISSING_MARKER)}|"
+    r"(?:未找到|缺少|缺失|没有).{0,10}(?:中文字体|可用字体)|"
+    r"(?:no\s+(?:available\s+)?cjk\s+font|cjk\s+font.{0,20}(?:not\s+found|missing|unavailable))",
+    re.IGNORECASE,
+)
+_CJK_FONT_BOOTSTRAP = r'''# __WECHAT_CJK_FONT_BOOTSTRAP__
+import os as _wc_os
+def _wc_find_font():
+    candidates = list(__CANDIDATES__)
+    for name in ("WECHAT_CJK_FONT_PATH", "CJK_FONT_PATH"):
+        if _wc_os.environ.get(name):
+            candidates.insert(0, _wc_os.environ[name])
+    for path in candidates:
+        if path and _wc_os.path.isfile(path):
+            return path
+    hints = ("cjk", "wqy", "wenquanyi", "microhei", "zenhei", "sourcehan", "simhei", "msyh",
+             "pingfang", "heiti", "droidsansfallback", "fallback", "uming", "ukai", "kaiti",
+             "songti", "fangsong", "yahei")
+    for root in ("/usr/share/fonts", "/usr/local/share/fonts", "/opt/fonts"):
+        if not _wc_os.path.isdir(root):
+            continue
+        for dirpath, _, files in _wc_os.walk(root):
+            for fname in sorted(files):
+                if fname.lower().endswith((".ttf", ".ttc", ".otf")) and any(
+                    h in fname.lower() for h in hints
+                ):
+                    return _wc_os.path.join(dirpath, fname)
+    return ""
+if not globals().get("_WECHAT_CJK_FONT_READY"):
+    _wc_font_path = _wc_find_font()
+    if not _wc_font_path:
+        print("__WECHAT_CJK_FONT_MISSING__: 沙箱中未找到可用的中文字体（Noto CJK / 文泉驿等），无法绘制中文。")
+        raise RuntimeError("__WECHAT_CJK_FONT_MISSING__: 未找到可用中文字体，请安装 Noto CJK 或文泉驿字体后重试")
+    for _key in ("WECHAT_CJK_FONT_PATH", "CJK_FONT_PATH"):
+        _wc_os.environ[_key] = _wc_font_path
+        globals()[_key] = _wc_font_path
+    globals()["CJK_FONT_FILE"] = _wc_font_path
+    try:
+        import matplotlib as _wc_mpl
+        from matplotlib import font_manager as _wc_fm
+        try:
+            _wc_fm.fontManager.addfont(_wc_font_path)
+        except Exception:
+            pass
+        try:
+            _wc_family = _wc_fm.FontProperties(fname=_wc_font_path).get_name()
+        except Exception:
+            _wc_family = ""
+        _wc_fallbacks = [_wc_family] if _wc_family and _wc_family != "DejaVu Sans" else []
+        _wc_fallbacks += [f for f in __FAMILIES__ if f not in _wc_fallbacks]
+        _wc_mpl.rcParams["font.family"] = "sans-serif"
+        _wc_mpl.rcParams["font.sans-serif"] = _wc_fallbacks
+        _wc_mpl.rcParams["axes.unicode_minus"] = False
+        globals()["WECHAT_CJK_FONT_FAMILY"] = _wc_family or _wc_fallbacks[0]
+    except Exception:
+        pass
+    try:
+        from PIL import ImageFont as _wc_if
+        _wc_orig_truetype, _wc_orig_default = _wc_if.truetype, _wc_if.load_default
+        _wc_latin = ("arial", "dejavu", "liberation", "helvetica", "times", "default")
+        def _wc_truetype(font=None, size=10, *args, **kwargs):
+            if not font or any(k in str(font).lower() for k in _wc_latin) or not _wc_os.path.exists(str(font)):
+                font = _wc_font_path
+            return _wc_orig_truetype(font, size, *args, **kwargs)
+        def _wc_load_default(size=10, *args, **kwargs):
+            try:
+                return _wc_orig_truetype(_wc_font_path, int(size or 10))
+            except Exception:
+                return _wc_orig_default(*args, **kwargs)
+        if not getattr(_wc_if, "_wechat_cjk_patched", False):
+            _wc_if.truetype, _wc_if.load_default = _wc_truetype, _wc_load_default
+            _wc_if._wechat_cjk_patched = True
+        globals()["CJK_FONT"] = _wc_load_default()
+    except Exception:
+        pass
+    globals()["_WECHAT_CJK_FONT_READY"] = True
+'''
+
+
+def _code_needs_cjk_font_setup(code: str) -> bool:
+    if not _PY_IMAGE_CODE_RE.search(code):
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return bool(_CJK_TEXT_RE.search(code))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and _CJK_TEXT_RE.search(node.value):
+            return True
+    return False
+
+
+def _inject_cjk_font_bootstrap(code: str) -> str:
+    bootstrap = _CJK_FONT_BOOTSTRAP.replace("__CANDIDATES__", repr(CJK_FONT_CANDIDATES)).replace(
+        "__FAMILIES__", repr(CJK_FONT_FAMILY_FALLBACKS)
+    )
+    lines = code.splitlines(keepends=True)
+    future_end = 0
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("from __future__ import"):
+            future_end = idx + 1
+            continue
+        break
+    prefix, suffix = "".join(lines[:future_end]), "".join(lines[future_end:])
+    return (prefix + ("\n" if prefix else "")) + bootstrap + "\n" + suffix
+
+
+def _reports_missing_cjk_font(output: str, error: str, *, injected: bool = False) -> bool:
+    text = f"{output}\n{error}"
+    if _CJK_FONT_MISSING_RE.search(text):
+        return True
+    if not injected:
+        return False
+    low = text.lower()
+    if ("font" in low or "字体" in text) and any(
+        marker in low for marker in ("not found", "missing", "unavailable", "cannot find", "cannot load")
+    ):
+        return True
+    return "字体" in text and any(m in text for m in ("未找到", "缺少", "缺失", "无法加载", "不可用"))
+
+
+def _cjk_font_missing_result(language: str = "python") -> ToolResult:
+    msg = (
+        "沙箱环境中未找到可用的中文字体（Noto CJK / 文泉驿等），无法正确绘制含中文的图片。"
+        "本次未生成或发送任何图片，请先在沙箱中安装中文字体后重试。"
+    )
+    return ToolResult(
+        ok=False,
+        data={"language": language, "success": False, "degraded": True, "font_missing": True,
+              "missing_cjk_font": True, "image_count": 0, "file_count": 0},
+        display_text=msg,
+        llm_summary=msg,
+        error="cjk_font_missing",
+        outbound_media=(),
+    )
 
 # Bound the whole sandbox call (exec + artifact downloads) inside the turn budget.
 SANDBOX_LOOP_HEADROOM_S = 1.5
@@ -147,6 +305,8 @@ class _ScopeSandboxPool:
         self._lock = threading.Lock()
         # scope_id -> (sandbox_id, expires_at_monotonic)
         self._entries: dict[str, tuple[str, float]] = {}
+        # scope_id -> (sandbox_id, "ready" | "missing") for on-demand CJK font bootstrap
+        self._cjk_states: dict[str, tuple[str, str]] = {}
 
     def get(self, scope_id: str) -> str | None:
         now = time.monotonic()
@@ -165,11 +325,24 @@ class _ScopeSandboxPool:
         exp = time.monotonic() + max(30, ttl_s - 30)
         with self._lock:
             self._entries[scope_id] = (sandbox_id, exp)
+            self._cjk_states.pop(scope_id, None)
 
     def clear(self, scope_id: str) -> str | None:
         with self._lock:
             entry = self._entries.pop(scope_id, None)
+            self._cjk_states.pop(scope_id, None)
             return entry[0] if entry else None
+
+    def get_cjk_state(self, scope_id: str, sandbox_id: str) -> str | None:
+        with self._lock:
+            entry = self._cjk_states.get(scope_id)
+            if entry and entry[0] == sandbox_id:
+                return entry[1]
+            return None
+
+    def set_cjk_state(self, scope_id: str, sandbox_id: str, state: str) -> None:
+        with self._lock:
+            self._cjk_states[scope_id] = (sandbox_id, state)
 
 
 _SANDBOX_POOL = _ScopeSandboxPool()
@@ -595,6 +768,18 @@ def _h_run_code(
     profile = cfg.sandbox_profile
     ttl_s = max(60, int(cfg.sandbox_ttl_s))
     scope_id = ctx.scope.scope_id
+    cjk_drawing = language == "python" and _code_needs_cjk_font_setup(code)
+
+    def _code_for_sandbox(sid: str) -> tuple[str, bool, bool]:
+        """Return (code_to_exec, injected, cached_missing) for this sandbox."""
+        if not cjk_drawing:
+            return code, False, False
+        state = _SANDBOX_POOL.get_cjk_state(scope_id, sid)
+        if state == "missing":
+            return code, False, True
+        if state == "ready":
+            return code, False, False
+        return _inject_cjk_font_bootstrap(code), True, False
 
     call_start = _now()
     turn_deadline = float(getattr(ctx, "deadline_monotonic", 0.0) or 0.0)
@@ -704,6 +889,10 @@ def _h_run_code(
             )
             _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
 
+        exec_code, cjk_injected, cjk_cached_missing = _code_for_sandbox(sandbox_id)
+        if cjk_cached_missing:
+            return _cjk_font_missing_result(language)
+
         uploaded_ws_path = ""
         if local_input_path is not None:
             try:
@@ -729,6 +918,7 @@ def _h_run_code(
                         timeout_s=min(30.0, max(0.1, _deadline_left(overall_deadline))),
                     )
                     _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
+                    exec_code, cjk_injected, _ = _code_for_sandbox(sandbox_id)
                     uploaded_ws_path = _upload_input_media(
                         client,
                         base_url=base_url,
@@ -750,7 +940,7 @@ def _h_run_code(
             token=token,
             sandbox_id=sandbox_id,
             language=language,
-            code=code,
+            code=exec_code,
             timeout_s=exec_timeout_s,
             http_timeout_s=exec_http_timeout,
         )
@@ -768,6 +958,7 @@ def _h_run_code(
                 timeout_s=min(30.0, max(0.1, _deadline_left(overall_deadline))),
             )
             _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
+            exec_code, cjk_injected, _ = _code_for_sandbox(sandbox_id)
             if local_input_path is not None:
                 uploaded_ws_path = _upload_input_media(
                     client,
@@ -787,7 +978,7 @@ def _h_run_code(
                 token=token,
                 sandbox_id=sandbox_id,
                 language=language,
-                code=code,
+                code=exec_code,
                 timeout_s=exec_timeout_s,
                 http_timeout_s=exec_http_timeout,
             )
@@ -798,6 +989,11 @@ def _h_run_code(
         success = bool(payload.get("success", False))
         raw_output = str(payload.get("output") or "")
         raw_error = str(payload.get("error") or "")
+        if cjk_injected and _reports_missing_cjk_font(raw_output, raw_error, injected=True):
+            _SANDBOX_POOL.set_cjk_state(scope_id, sandbox_id, "missing")
+            return _cjk_font_missing_result(language)
+        if cjk_injected:
+            _SANDBOX_POOL.set_cjk_state(scope_id, sandbox_id, "ready")
         exit_code = payload.get("exit_code")
         exec_ms = payload.get("execution_time_ms")
 
