@@ -71,21 +71,61 @@ CJK_FONT_FAMILY_FALLBACKS = (
     "PingFang SC", "Heiti SC", "Microsoft YaHei", "SimHei", "DejaVu Sans",
 )
 _CJK_FONT_MISSING_MARKER = "__WECHAT_CJK_FONT_MISSING__"
+_CJK_FONT_INIT_FAILED_MARKER = "__WECHAT_CJK_FONT_INIT_FAILED__"
 _CJK_FONT_MISSING_RE = re.compile(
-    rf"{re.escape(_CJK_FONT_MISSING_MARKER)}|"
-    r"(?:未找到|缺少|缺失|没有).{0,10}(?:中文字体|可用字体)|"
+    rf"{re.escape(_CJK_FONT_MISSING_MARKER)}|{re.escape(_CJK_FONT_INIT_FAILED_MARKER)}|"
+    r"(?:未找到|缺少|缺失|没有|无法找到).{0,12}(?:中文字体|可用字体|中文字形)|"
+    r"(?:中文字体|字体|font).{0,24}(?:配置失败|初始化失败|不可用|缺少.{0,4}字形|"
+    r"not\s+found|missing|unavailable|cannot\s+(?:find|load)|does\s+not\s+cover|no\s+(?:cjk\s+|chinese\s+)?glyph|"
+    r"lacks.{0,20}glyph|unsupported)|"
     r"(?:no\s+(?:available\s+)?cjk\s+font|cjk\s+font.{0,20}(?:not\s+found|missing|unavailable))",
     re.IGNORECASE,
 )
 _CJK_FONT_BOOTSTRAP = r'''# __WECHAT_CJK_FONT_BOOTSTRAP__
 import os as _wc_os
+
+def _wc_font_covers_cjk(path):
+    probe = "中文，。！？"
+    try:
+        from fontTools.ttLib import TTFont
+        try:
+            _font = TTFont(path, fontNumber=0, lazy=True)
+        except TypeError:
+            _font = TTFont(path)
+        try:
+            _cmap = _font.getBestCmap() or {}
+        finally:
+            try:
+                _font.close()
+            except Exception:
+                pass
+        if all(ord(ch) in _cmap for ch in probe):
+            return True
+    except Exception:
+        pass
+    try:
+        from matplotlib import font_manager as _wc_fm
+        _face = _wc_fm.get_font(path)
+        if all(_face.get_char_index(ord(ch)) for ch in probe):
+            return True
+    except Exception:
+        pass
+    try:
+        from matplotlib.ft2font import FT2Font
+        _face = FT2Font(path)
+        if all(_face.get_char_index(ord(ch)) for ch in probe):
+            return True
+    except Exception:
+        pass
+    return False
+
 def _wc_find_font():
     candidates = list(__CANDIDATES__)
     for name in ("WECHAT_CJK_FONT_PATH", "CJK_FONT_PATH"):
         if _wc_os.environ.get(name):
             candidates.insert(0, _wc_os.environ[name])
     for path in candidates:
-        if path and _wc_os.path.isfile(path):
+        if path and _wc_os.path.isfile(path) and _wc_font_covers_cjk(path):
             return path
     hints = ("cjk", "wqy", "wenquanyi", "microhei", "zenhei", "sourcehan", "simhei", "msyh",
              "pingfang", "heiti", "droidsansfallback", "fallback", "uming", "ukai", "kaiti",
@@ -98,55 +138,68 @@ def _wc_find_font():
                 if fname.lower().endswith((".ttf", ".ttc", ".otf")) and any(
                     h in fname.lower() for h in hints
                 ):
-                    return _wc_os.path.join(dirpath, fname)
+                    path = _wc_os.path.join(dirpath, fname)
+                    if _wc_font_covers_cjk(path):
+                        return path
     return ""
+
 if not globals().get("_WECHAT_CJK_FONT_READY"):
     _wc_font_path = _wc_find_font()
     if not _wc_font_path:
-        print("__WECHAT_CJK_FONT_MISSING__: 沙箱中未找到可用的中文字体（Noto CJK / 文泉驿等），无法绘制中文。")
-        raise RuntimeError("__WECHAT_CJK_FONT_MISSING__: 未找到可用中文字体，请安装 Noto CJK 或文泉驿字体后重试")
-    for _key in ("WECHAT_CJK_FONT_PATH", "CJK_FONT_PATH"):
-        _wc_os.environ[_key] = _wc_font_path
-        globals()[_key] = _wc_font_path
-    globals()["CJK_FONT_FILE"] = _wc_font_path
+        print("__WECHAT_CJK_FONT_MISSING__: 沙箱中未找到覆盖中文字形的可用字体（Noto CJK / 文泉驿等），无法绘制中文。")
+        raise RuntimeError("__WECHAT_CJK_FONT_MISSING__: 未找到覆盖中文字形的可用中文字体，请安装 Noto CJK 或文泉驿字体后重试")
+    _wc_configured = []
     try:
         import matplotlib as _wc_mpl
         from matplotlib import font_manager as _wc_fm
-        try:
-            _wc_fm.fontManager.addfont(_wc_font_path)
-        except Exception:
-            pass
-        try:
-            _wc_family = _wc_fm.FontProperties(fname=_wc_font_path).get_name()
-        except Exception:
-            _wc_family = ""
+        _wc_fm.fontManager.addfont(_wc_font_path)
+        _wc_family = _wc_fm.FontProperties(fname=_wc_font_path).get_name()
         _wc_fallbacks = [_wc_family] if _wc_family and _wc_family != "DejaVu Sans" else []
         _wc_fallbacks += [f for f in __FAMILIES__ if f not in _wc_fallbacks]
         _wc_mpl.rcParams["font.family"] = "sans-serif"
         _wc_mpl.rcParams["font.sans-serif"] = _wc_fallbacks
         _wc_mpl.rcParams["axes.unicode_minus"] = False
-        globals()["WECHAT_CJK_FONT_FAMILY"] = _wc_family or _wc_fallbacks[0]
+        if (_wc_mpl.rcParams.get("font.family") == "sans-serif"
+                and list(_wc_mpl.rcParams.get("font.sans-serif") or []) == _wc_fallbacks
+                and _wc_mpl.rcParams.get("axes.unicode_minus") is False):
+            _wc_configured.append("matplotlib")
+            globals()["WECHAT_CJK_FONT_FAMILY"] = _wc_family or _wc_fallbacks[0]
     except Exception:
         pass
     try:
         from PIL import ImageFont as _wc_if
         _wc_orig_truetype, _wc_orig_default = _wc_if.truetype, _wc_if.load_default
-        _wc_latin = ("arial", "dejavu", "liberation", "helvetica", "times", "default")
+        _wc_font_cache = {}
+        def _wc_covers(path):
+            key = str(path)
+            if key not in _wc_font_cache:
+                _wc_font_cache[key] = bool(path) and _wc_os.path.isfile(key) and _wc_font_covers_cjk(key)
+            return _wc_font_cache[key]
         def _wc_truetype(font=None, size=10, *args, **kwargs):
-            if not font or any(k in str(font).lower() for k in _wc_latin) or not _wc_os.path.exists(str(font)):
-                font = _wc_font_path
-            return _wc_orig_truetype(font, size, *args, **kwargs)
+            target = font
+            if not target or not _wc_os.path.isfile(str(target)) or not _wc_covers(str(target)):
+                target = _wc_font_path
+            return _wc_orig_truetype(target, size, *args, **kwargs)
         def _wc_load_default(size=10, *args, **kwargs):
             try:
                 return _wc_orig_truetype(_wc_font_path, int(size or 10))
             except Exception:
                 return _wc_orig_default(*args, **kwargs)
-        if not getattr(_wc_if, "_wechat_cjk_patched", False):
+        _wc_probe_font = _wc_orig_truetype(_wc_font_path, 12)
+        if _wc_probe_font is not None:
             _wc_if.truetype, _wc_if.load_default = _wc_truetype, _wc_load_default
             _wc_if._wechat_cjk_patched = True
-        globals()["CJK_FONT"] = _wc_load_default()
+            _wc_configured.append("pillow")
+            globals()["CJK_FONT"] = _wc_load_default()
     except Exception:
         pass
+    if not _wc_configured:
+        print("__WECHAT_CJK_FONT_INIT_FAILED__: 已找到中文字体，但绘图库配置失败，无法保证中文正常显示。")
+        raise RuntimeError("__WECHAT_CJK_FONT_INIT_FAILED__: 中文字体配置失败，无法绘制中文图片")
+    for _key in ("WECHAT_CJK_FONT_PATH", "CJK_FONT_PATH"):
+        _wc_os.environ[_key] = _wc_font_path
+        globals()[_key] = _wc_font_path
+    globals()["CJK_FONT_FILE"] = _wc_font_path
     globals()["_WECHAT_CJK_FONT_READY"] = True
 '''
 
@@ -169,16 +222,39 @@ def _inject_cjk_font_bootstrap(code: str) -> str:
         "__FAMILIES__", repr(CJK_FONT_FAMILY_FALLBACKS)
     )
     lines = code.splitlines(keepends=True)
-    future_end = 0
-    for idx, line in enumerate(lines):
-        stripped = line.lstrip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("from __future__ import"):
-            future_end = idx + 1
-            continue
-        break
-    prefix, suffix = "".join(lines[:future_end]), "".join(lines[future_end:])
+    header_end = 0
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        body = tree.body
+        idx = 0
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            header_end = int(getattr(body[0], "end_lineno", 1) or 1)
+            idx = 1
+        while idx < len(body):
+            node = body[idx]
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                header_end = max(header_end, int(getattr(node, "end_lineno", 0) or 0))
+                idx += 1
+                continue
+            break
+    else:
+        for idx, line in enumerate(lines):
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("from __future__ import"):
+                header_end = idx + 1
+                continue
+            break
+    prefix, suffix = "".join(lines[:header_end]), "".join(lines[header_end:])
     return (prefix + ("\n" if prefix else "")) + bootstrap + "\n" + suffix
 
 
@@ -190,16 +266,20 @@ def _reports_missing_cjk_font(output: str, error: str, *, injected: bool = False
         return False
     low = text.lower()
     if ("font" in low or "字体" in text) and any(
-        marker in low for marker in ("not found", "missing", "unavailable", "cannot find", "cannot load")
+        marker in low for marker in (
+            "not found", "missing", "unavailable", "cannot find", "cannot load",
+            "does not cover", "no cjk", "no glyph", "no chinese glyph", "lacks",
+            "unsupported", "init failed", "not configured",
+        )
     ):
         return True
-    return "字体" in text and any(m in text for m in ("未找到", "缺少", "缺失", "无法加载", "不可用"))
+    return "字体" in text and any(m in text for m in ("未找到", "缺少", "缺失", "无法加载", "不可用", "配置失败", "初始化失败"))
 
 
 def _cjk_font_missing_result(language: str = "python") -> ToolResult:
     msg = (
-        "沙箱环境中未找到可用的中文字体（Noto CJK / 文泉驿等），无法正确绘制含中文的图片。"
-        "本次未生成或发送任何图片，请先在沙箱中安装中文字体后重试。"
+        "沙箱环境中未找到可用的中文字体，或中文字体初始化失败（Noto CJK / 文泉驿等），"
+        "无法正确绘制含中文的图片。本次未生成或发送任何图片，请先在沙箱中安装可用中文字体后重试。"
     )
     return ToolResult(
         ok=False,

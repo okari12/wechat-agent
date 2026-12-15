@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import os
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +124,8 @@ def test_cjk_font_setup_injected_once_per_sandbox_only_for_chinese_drawing(
     "error_text",
     [
         "RuntimeError: __WECHAT_CJK_FONT_MISSING__: 未找到可用的中文字体（Noto CJK / 文泉驿）",
+        "RuntimeError: __WECHAT_CJK_FONT_INIT_FAILED__: 中文字体配置失败，无法绘制中文图片",
+        "ValueError: CJK font does not cover Chinese glyphs",
         "未找到可用中文字体，仅检测到 DejaVu Sans",
     ],
 )
@@ -227,3 +233,221 @@ def test_code_sandbox_skill_documents_explicit_cjk_font_rules() -> None:
     # Existing skill contract and numbering used by earlier tests remain intact.
     assert "单次最多回传 9 张图片" in body
     assert any(line.startswith("6. 边界说明") for line in body.splitlines())
+
+def _write_font(path: Path, label: str) -> Path:
+    path.write_text(label, encoding="utf-8")
+    return path
+
+
+def _install_fake_font_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    font_chars: dict[str, str],
+    *,
+    fail_matplotlib: bool = False,
+    fail_pillow: bool = False,
+) -> dict[str, Any]:
+    """Install fake fontTools/matplotlib/PIL modules whose glyph coverage is data-driven."""
+    calls: dict[str, list[Any]] = {"addfont": [], "truetype": [], "load_default": []}
+
+    class FakeTTFont:
+        def __init__(self, path: str, *args: Any, **kwargs: Any) -> None:
+            self.path = str(path)
+
+        def getBestCmap(self) -> dict[int, str]:
+            return {ord(ch): ch for ch in font_chars.get(self.path, "")}
+
+        def close(self) -> None:
+            pass
+
+    fonttools = types.ModuleType("fontTools")
+    ttlib = types.ModuleType("fontTools.ttLib")
+    ttlib.TTFont = FakeTTFont
+    fonttools.ttLib = ttlib
+    monkeypatch.setitem(sys.modules, "fontTools", fonttools)
+    monkeypatch.setitem(sys.modules, "fontTools.ttLib", ttlib)
+
+    rc: dict[str, Any] = {}
+
+    class FakeFontManager:
+        def addfont(self, path: str) -> None:
+            if fail_matplotlib:
+                raise RuntimeError("addfont failed")
+            calls["addfont"].append(str(path))
+
+    class FakeFontProperties:
+        def __init__(self, fname: str | None = None, family: str | None = None) -> None:
+            self.fname = fname
+            self.family = family
+
+        def get_name(self) -> str:
+            return "Fake CJK Font" if self.fname else (self.family or "")
+
+    class FakeFace:
+        def __init__(self, path: str) -> None:
+            self.chars = font_chars.get(str(path), "")
+
+        def get_char_index(self, code: int) -> int:
+            return 1 if chr(code) in self.chars else 0
+
+    fm = types.ModuleType("matplotlib.font_manager")
+    fm.fontManager = FakeFontManager()
+    fm.FontProperties = FakeFontProperties
+    fm.get_font = lambda path: FakeFace(path)
+    mpl = types.ModuleType("matplotlib")
+    mpl.rcParams = rc
+    mpl.font_manager = fm
+    ft2 = types.ModuleType("matplotlib.ft2font")
+    ft2.FT2Font = FakeFace
+    monkeypatch.setitem(sys.modules, "matplotlib", mpl)
+    monkeypatch.setitem(sys.modules, "matplotlib.font_manager", fm)
+    monkeypatch.setitem(sys.modules, "matplotlib.ft2font", ft2)
+
+    class FakePILFont:
+        def __init__(self, path: str, size: int = 10) -> None:
+            self.path = path
+            self.size = size
+
+    def orig_truetype(font: str | None = None, size: int = 10, *args: Any, **kwargs: Any) -> Any:
+        if fail_pillow:
+            raise RuntimeError("pillow failed")
+        calls["truetype"].append((str(font), size))
+        return FakePILFont(str(font), size)
+
+    def orig_load_default(*args: Any, **kwargs: Any) -> Any:
+        calls["load_default"].append(args)
+        return FakePILFont("default", 10)
+
+    image_font = types.ModuleType("PIL.ImageFont")
+    image_font.truetype = orig_truetype
+    image_font.load_default = orig_load_default
+    image_font._wechat_cjk_patched = False
+    pil = types.ModuleType("PIL")
+    pil.ImageFont = image_font
+    monkeypatch.setitem(sys.modules, "PIL", pil)
+    monkeypatch.setitem(sys.modules, "PIL.ImageFont", image_font)
+
+    # Do not let host font directories leak into the isolated bootstrap run.
+    real_isdir = os.path.isdir
+    blocked = {"/usr/share/fonts", "/usr/local/share/fonts", "/opt/fonts"}
+    monkeypatch.setattr(os.path, "isdir", lambda p: False if str(p) in blocked else real_isdir(p))
+    for env_key in ("WECHAT_CJK_FONT_PATH", "CJK_FONT_PATH"):
+        monkeypatch.delenv(env_key, raising=False)
+    return {"calls": calls, "rc": rc, "image_font": image_font, "mpl": mpl}
+
+
+def _exec_injected_bootstrap() -> str:
+    return sandbox_mod._inject_cjk_font_bootstrap("user_code_ran = True")
+
+
+def test_injected_bootstrap_actually_configures_matplotlib_and_pillow_with_cjk_font(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    latin_noto = _write_font(tmp_path / "NotoSans-Regular.ttf", "LATIN")
+    latin_free = _write_font(tmp_path / "FreeSans.ttf", "LATIN")
+    cjk_font = _write_font(tmp_path / "CustomHan-Regular.otf", "CJK")
+    font_chars = {
+        str(latin_noto): "ASCII",
+        str(latin_free): "ASCII",
+        str(cjk_font): "中文，。！？",
+    }
+    fake = _install_fake_font_stack(monkeypatch, font_chars)
+    # The first existing file is Latin-only: selection must use glyph coverage, not existence/name.
+    monkeypatch.setattr(sandbox_mod, "CJK_FONT_CANDIDATES", (str(latin_noto), str(cjk_font)))
+    ns: dict[str, Any] = {}
+    exec(compile(_exec_injected_bootstrap(), "<injected-bootstrap>", "exec"), ns)
+
+    assert ns["_WECHAT_CJK_FONT_READY"] is True
+    assert ns["user_code_ran"] is True
+    assert ns["WECHAT_CJK_FONT_PATH"] == str(cjk_font)
+    assert ns["CJK_FONT_PATH"] == str(cjk_font)
+    assert os.environ["WECHAT_CJK_FONT_PATH"] == str(cjk_font)
+    assert fake["calls"]["addfont"] == [str(cjk_font)]
+    assert fake["rc"]["font.family"] == "sans-serif"
+    assert fake["rc"]["font.sans-serif"][0] == "Fake CJK Font"
+    assert "Noto Sans CJK SC" in fake["rc"]["font.sans-serif"]
+    assert fake["rc"]["axes.unicode_minus"] is False
+
+    image_font = fake["image_font"]
+    assert image_font._wechat_cjk_patched is True
+    # Existing Latin font files (including non-blacklisted names) must be replaced by a CJK-covering font.
+    for latin_path in (latin_noto, latin_free):
+        image_font.truetype(str(latin_path), 18)
+        assert fake["calls"]["truetype"][-1][0] == str(cjk_font)
+    # An explicit CJK font file is kept.
+    image_font.truetype(str(cjk_font), 18)
+    assert fake["calls"]["truetype"][-1][0] == str(cjk_font)
+    image_font.load_default(size=16)
+    assert fake["calls"]["truetype"][-1][0] == str(cjk_font)
+
+
+def test_injected_bootstrap_rejects_latin_only_environment_without_marking_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Name deliberately resembles a CJK font, but its glyph map only covers Latin.
+    latin_only = _write_font(tmp_path / "NotoSansCJK-Regular.ttc", "LATIN")
+    fake = _install_fake_font_stack(monkeypatch, {str(latin_only): "ASCII"})
+    monkeypatch.setattr(sandbox_mod, "CJK_FONT_CANDIDATES", (str(latin_only),))
+    ns: dict[str, Any] = {}
+    with pytest.raises(RuntimeError, match="__WECHAT_CJK_FONT_MISSING__"):
+        exec(compile(_exec_injected_bootstrap(), "<injected-bootstrap>", "exec"), ns)
+
+    assert ns.get("_WECHAT_CJK_FONT_READY") is not True
+    assert "user_code_ran" not in ns
+    assert "WECHAT_CJK_FONT_PATH" not in ns
+    assert fake["calls"]["addfont"] == []
+    assert "font.sans-serif" not in fake["rc"]
+    assert "__WECHAT_CJK_FONT_MISSING__" in capsys.readouterr().out
+
+
+def test_injected_bootstrap_requires_at_least_one_configured_drawing_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cjk_font = _write_font(tmp_path / "cjk.ttf", "CJK")
+    font_chars = {str(cjk_font): "中文，。！？"}
+    monkeypatch.setattr(sandbox_mod, "CJK_FONT_CANDIDATES", (str(cjk_font),))
+
+    # Matplotlib failure but Pillow succeeds: still ready because at least one path is configured.
+    partial = _install_fake_font_stack(monkeypatch, font_chars, fail_matplotlib=True)
+    partial_ns: dict[str, Any] = {}
+    exec(compile(_exec_injected_bootstrap(), "<injected-bootstrap>", "exec"), partial_ns)
+    assert partial_ns["_WECHAT_CJK_FONT_READY"] is True
+    assert partial["rc"] == {}
+    assert partial["image_font"]._wechat_cjk_patched is True
+
+    # Both drawing paths fail: must raise and must not mark ready.
+    both_fail = _install_fake_font_stack(
+        monkeypatch, font_chars, fail_matplotlib=True, fail_pillow=True
+    )
+    fail_ns: dict[str, Any] = {}
+    with pytest.raises(RuntimeError, match="__WECHAT_CJK_FONT_INIT_FAILED__"):
+        exec(compile(_exec_injected_bootstrap(), "<injected-bootstrap>", "exec"), fail_ns)
+    assert fail_ns.get("_WECHAT_CJK_FONT_READY") is not True
+    assert "user_code_ran" not in fail_ns
+    assert "WECHAT_CJK_FONT_PATH" not in fail_ns
+    assert both_fail["image_font"]._wechat_cjk_patched is False
+    assert both_fail["calls"]["addfont"] == []
+
+
+def test_inject_bootstrap_preserves_module_docstring_and_future_import_order() -> None:
+    code = (
+        '"""Module docstring for Chinese comic."""\n'
+        "from __future__ import annotations\n"
+        "import matplotlib.pyplot as plt\n"
+        'plt.title("中文标题")\n'
+        "plt.plot([1, 2], [2, 1])\n"
+        "plt.show()\n"
+    )
+    injected = sandbox_mod._inject_cjk_font_bootstrap(code)
+    tree = ast.parse(injected)
+    assert isinstance(tree.body[0], ast.Expr)
+    assert isinstance(tree.body[0].value, ast.Constant)
+    assert "Module docstring" in str(tree.body[0].value.value)
+    assert isinstance(tree.body[1], ast.ImportFrom)
+    assert tree.body[1].module == "__future__"
+    assert (
+        injected.index("Module docstring")
+        < injected.index("from __future__ import annotations")
+        < injected.index("_WECHAT_CJK_FONT_BOOTSTRAP")
+        < injected.index("import matplotlib.pyplot as plt")
+    )
+
