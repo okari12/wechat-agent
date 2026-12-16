@@ -22,10 +22,12 @@ from pathlib import Path
 from PIL import Image
 
 if __package__:
-    from .delivery import DeliveryJournal, allow_direct_fallback, attempt_fields, begin_delivery, build_id, login_state
+    from .delivery import (DeliveryJournal, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
+                           login_state, verified_forward_id)
     from .voice import VoiceChat, attach_voice, send_clips
 else:
-    from delivery import DeliveryJournal, allow_direct_fallback, attempt_fields, begin_delivery, build_id, login_state
+    from delivery import (DeliveryJournal, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
+                           login_state, verified_forward_id)
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
@@ -1023,7 +1025,7 @@ def _lookup_full_record_by_svrid(
     try:
         recent = db.get_messages(conv_id, limit=250)
         # Fast path: match exact create_time on a card message whose decompressed content already has <recorditem>
-        if ct and ct.isdigit():
+        if (not sv or sv == "0") and ct and ct.isdigit():
             ct_int = int(ct)
             for m in recent:
                 if int(m.get("create_time") or 0) != ct_int:
@@ -1600,11 +1602,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         if expanded_raw and expanded_raw != stripped_raw:
                             stripped_raw = expanded_raw
                         clean_text = parse_appmsg_xml(stripped_raw or raw_content, db=db, conv_id=conv_id)
-                        # If quoting a nested forward record that we expanded via DB, drop stub rawPayload so server keeps clean_text
-                        if "[嵌套聊天记录]" in clean_text or (
-                            "[转发聊天记录]" in clean_text and "<type>57</type>" in (stripped_raw or "")
-                        ):
-                            stripped_raw = ""
+                        # Preserve the original quote server id for strict scope-bound lookup.
                         if not clean_text and not stripped_raw:
                             continue
                     if not clean_text and not stripped_raw:
@@ -1736,10 +1734,6 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     if not text and not expanded_dm:
                         continue
                     dm_raw_payload = expanded_dm[:120000]
-                    if "[嵌套聊天记录]" in text or (
-                        "[转发聊天记录]" in text and "<type>57</type>" in expanded_dm
-                    ):
-                        dm_raw_payload = ""
                     payload = {**dm_base, "rawPayload": dm_raw_payload, "text": text or f"[{msg_type}]"}
                     attach_voice(payload, msg, db, downloader, http_json)
                     result = retry_json("POST", "/wechat/agent/events", payload, timeout=12, attempts=5)
@@ -1860,6 +1854,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     flush=True,
                 )
 
+                forward_server_id = ""
                 before_rows = db.get_messages(conversation_id, limit=1)
                 before_sort_seq = int(before_rows[0].get("sort_seq") or 0) if before_rows else 0
 
@@ -2168,6 +2163,9 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                 if _is_ok(response) and _verify_in_db(
                                     "forward", "", timeout_s=15.0 if local_videos else 8.0
                                 ):
+                                    forward_server_id = verified_forward_id(
+                                        db, conversation_id, before_sort_seq, _is_self_row, _decompress_db_content,
+                                    )
                                     response = {"status": "success", "message": "group_forward_bundle_verified"}
                                     direct_fallback = False
                                 else:
@@ -2436,7 +2434,10 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                 if _is_ok(response):
                     # Persist the receipt before ACK. If the network dies here, a retry of
                     # the same command id will ACK only and will never send WeChat twice.
-                    journal.remember(command_id, attempt_fields(command, INSTANCE_ID))
+                    fields = attempt_fields(command, INSTANCE_ID)
+                    if forward_server_id:
+                        fields["serverMsgId"] = forward_server_id
+                    journal.remember(command_id, fields)
                     print("[outbound:sent]", command_id, flush=True)
                     receipt_wake.set()
                 else:

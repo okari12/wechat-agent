@@ -11,7 +11,6 @@ Endpoints:
 
 from __future__ import annotations
 
-import base64
 import json
 import mimetypes
 import shutil
@@ -21,7 +20,6 @@ import time
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -34,7 +32,8 @@ from wechat_agent.providers.codex_responses import CodexResponsesProvider
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.all import register_all_tools
-from wechat_agent.types import InboundEvent, MediaAttachment
+from wechat_agent.gateway.attachments import receive_images
+from wechat_agent.types import InboundEvent
 
 
 def build_runtime(config: AgentConfig, db: Database | None = None, *, hooks: SessionHooks | None = None) -> SessionRuntime:
@@ -279,6 +278,7 @@ def make_http_server(
                 ok_flag = body["ok"]
                 err = str(body.get("error") or "")
                 found = runtime.ack_outbound(cid, ok=ok_flag, error=err,
+                                             server_msg_id=str(body.get("serverMsgId") or ""),
                                              attempt_id=str(body.get("attemptId") or ""),
                                              instance_id=str(body.get("instanceId") or ""))
                 self._send_json(HTTPStatus.OK, {"ok": found})
@@ -390,39 +390,7 @@ def make_http_server(
                     self._send_json(HTTPStatus.OK, {"ok": True, "created": False, "ambient": True, "reason": "group_not_enabled"})
                     return
 
-                media_list: list[MediaAttachment] = []
-                img_b64 = str(body.get("imageBase64") or "").strip()
-                if img_b64:
-                    mime = str(body.get("imageMime") or "image/jpeg")
-                    ext = ".png" if "png" in mime else ".jpg"
-                    try:
-                        img_bytes = base64.b64decode(img_b64)
-                        runtime.config.media_dir.mkdir(parents=True, exist_ok=True)
-                        media_id = ""
-                        img_path: Path | None = None
-                        for _ in range(4):
-                            cand_id = f"img_{uuid.uuid4().hex}"
-                            cand_path = runtime.config.media_dir / f"{cand_id}{ext}"
-                            try:
-                                with open(cand_path, "xb") as fh:
-                                    fh.write(img_bytes)
-                                media_id = cand_id
-                                img_path = cand_path
-                                break
-                            except FileExistsError:
-                                continue
-                        if img_path is not None:
-                            mkind = "sticker" if str(body.get("mediaKind") or "") == "sticker" else "image"
-                            media_list.append(
-                                MediaAttachment(
-                                    kind=mkind,
-                                    mime=mime,
-                                    local_path=str(img_path),
-                                    media_id=media_id,
-                                )
-                            )
-                    except Exception:
-                        pass
+                media_list = receive_images(body, runtime.config.media_dir)
 
                 raw_mentioned = body.get("mentionedUserIds")
                 mentioned_uids = (
@@ -459,7 +427,7 @@ def make_http_server(
                     text=str(body.get("text") or ""),
                     mentioned=bool(body.get("mentioned")),
                     group_name=str(body.get("groupName") or ""),
-                    media=tuple(media_list),
+                    media=media_list,
                     timestamp=time.time(),
                     mentioned_user_ids=mentioned_uids,
                     sender_aliases=sender_aliases,

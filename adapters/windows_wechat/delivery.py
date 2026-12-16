@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
+import time
 from pathlib import Path
 
 
@@ -61,8 +63,12 @@ class DeliveryJournal:
 
     @staticmethod
     def _ids(attempt):
-        return {k: str(attempt[k]) for k in ("attemptId", "instanceId")
-                if isinstance(attempt, dict) and attempt.get(k)}
+        fields = {k: str(attempt[k]) for k in ("attemptId", "instanceId")
+                  if isinstance(attempt, dict) and attempt.get(k)}
+        sid = str(attempt.get("serverMsgId") or "") if isinstance(attempt, dict) else ""
+        if re.fullmatch(r"[1-9][0-9]{0,19}", sid):
+            fields["serverMsgId"] = sid
+        return fields
 
     def _trim(self):
         while len(self._history) > self.limit:
@@ -118,6 +124,34 @@ class DeliveryJournal:
     def receipt(self, command_id):
         with self._lock:
             return {"commandId": command_id, "ok": True, **self._pending.get(command_id, {})}
+
+
+def verified_forward_id(db, room, before, is_self, decode, *, wait_s=1.5):
+    """Fail closed for absent or ambiguous records. This must never cause a resend."""
+    until = time.monotonic() + wait_s
+    try:
+        while True:
+            candidates = [row for row in db.get_messages(room, limit=16)
+                          if int(row.get("sort_seq") or 0) > before and is_self(row)
+                          and row.get("type") in ("文件/链接/卡片", "聊天记录")]
+            if len(candidates) != 1:
+                return ""
+            item = candidates[0]
+            lid = int(item.get("local_id") or 0)
+            row = (db.get_message_row(room, lid) or {}) if lid else {}
+            sid = str(row.get("server_id") or item.get("server_id") or "")
+            xml = decode(row.get("content") or item.get("content") or "")
+            if re.fullmatch(r"[1-9][0-9]{0,19}", sid):
+                app = xml[xml.find("<appmsg"):] if "<appmsg" in xml else ""
+                kind = re.search(r"<type>\s*(\d+)\s*</type>", app)
+                if kind and (kind[1] == "19" or (kind[1] == "40" and "<realinnertype>19</realinnertype>" in app)):
+                    return sid
+                return ""
+            if time.monotonic() >= until:
+                return ""
+            time.sleep(0.15)
+    except Exception:
+        return ""
 
 
 def attempt_fields(command, instance):

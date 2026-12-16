@@ -40,6 +40,7 @@ class ParsedInbound:
     refer_fallback: str = ""
     refer_sender_name: str = ""
     parse_status: str = "ok"
+    forward_images: int = 0
 
 
 def _xml_text(elem: ET.Element | None, path: str) -> str:
@@ -145,6 +146,7 @@ def _walk_recordinfo_elem(
             continue
 
         if dtype == "2":
+            budget[2] += 1
             body = "[图片]"
         elif dtype == "4":
             body = "[视频]"
@@ -170,22 +172,22 @@ def _walk_recordinfo_elem(
         budget[1] -= len(line)
 
 
-def _parse_recorditem_xml(record_xml: str) -> list[str]:
+def _parse_recorditem_xml(record_xml: str) -> tuple[list[str], int]:
     """Parse nested `recorditem` XML inside a type=19 forwarded chat log (recursive, bounded & safe)."""
     raw = html.unescape(record_xml or "").strip()
     start = raw.find("<recordinfo")
     if start < 0:
-        return []
+        return [], 0
     try:
         root = ET.fromstring(raw[start:])
     except Exception:
-        return []
+        return [], 0
 
     lines: list[str] = []
-    # budget = [remaining_items, remaining_chars]
-    budget = [MAX_FORWARD_ITEMS, MAX_FORWARD_CHARS]
+    # budget = [remaining_items, remaining_chars, image_count]
+    budget = [MAX_FORWARD_ITEMS, MAX_FORWARD_CHARS, 0]
     _walk_recordinfo_elem(root, lines=lines, budget=budget, depth=0)
-    return lines
+    return lines, budget[2]
 
 
 def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound | None:
@@ -252,7 +254,7 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
     # Type 19 (or Type 40 oversized wrapper for 19): Forwarded chat history (合并转发聊天记录)
     if app_type == "19" or (app_type == "40" and (_xml_text(appmsg, "realinnertype") or _tag_fallback(fragment, "realinnertype")) == "19"):
         recorditem = _xml_text(appmsg, "recorditem") or _tag_fallback(fragment, "recorditem")
-        items = _parse_recorditem_xml(recorditem) if recorditem else []
+        items, images = _parse_recorditem_xml(recorditem) if recorditem else ([], 0)
         header = f"[转发聊天记录（随本消息收到的外部内容）] {title}".strip()
         if items:
             body = "\n".join(items)
@@ -261,7 +263,8 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
         else:
             body = ""
         text = f"{header}\n{body}".strip() if body else header
-        return ParsedInbound(msg_type="forward", content=text)
+        # The adapter supplies local handles separately. Never use paths from forwarded content.
+        return ParsedInbound(msg_type="forward", content=text, forward_images=images if items else body.count("[图片]"))
 
     # Type 6: File attachment (文件)
     if app_type == "6":
@@ -365,6 +368,8 @@ def resolve_reference_in_scope(
     media_mime = str(row["media_mime"] or "")
     media_summary = str(row["media_summary"] or "").strip()
 
+    if str(row["msg_type"]) == "forward":
+        media_id = media_path = media_mime = ""
     if media_id:
         desc = f": {media_summary}" if media_summary else ""
         summary = f"{who}：[图片 #{media_id}{desc}]"

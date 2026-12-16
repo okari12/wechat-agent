@@ -6,6 +6,7 @@ import time
 import uuid
 from typing import Any
 
+from wechat_agent.core.forward_media import bind_receipt
 from wechat_agent.core.preprocess import resolve_safe_media_path
 from wechat_agent.core.adapter_status import claims_paused
 
@@ -131,7 +132,7 @@ class DeliveryQueue:
                          "WHERE command_id=?", (now + _lease_seconds(self.config, row["kind"]), now, command_id))
             return True
 
-    def acknowledge(self, allowed, command_id, *, ok, error, attempt_id, instance_id):
+    def acknowledge(self, allowed, command_id, *, ok, error, attempt_id, instance_id, server_msg_id=""):
         """Return (recognized, requeued). A durable positive receipt wins over late failures."""
         with self.db.transaction() as conn:
             now = time.time()
@@ -139,6 +140,8 @@ class DeliveryQueue:
                                (command_id, *_peers(allowed))).fetchone()
             if row is None:
                 return False, False
+            if ok and server_msg_id:
+                bind_receipt(conn, row, server_msg_id, attempt_id, instance_id)
             if row["status"] == "sent":
                 return True, False
             if ok:

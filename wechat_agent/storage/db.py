@@ -130,6 +130,12 @@ CREATE INDEX IF NOT EXISTS idx_norm_scope_svrid
 CREATE INDEX IF NOT EXISTS idx_norm_scope_media
     ON normalized_messages (scope_id, media_id);
 
+CREATE TABLE IF NOT EXISTS forward_media (
+    event_id    TEXT PRIMARY KEY REFERENCES normalized_messages(event_id) ON DELETE CASCADE,
+    expected    INTEGER NOT NULL,
+    handles     TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS forgotten_sources (
     scope_id        TEXT NOT NULL,
     source_event_id TEXT NOT NULL,
