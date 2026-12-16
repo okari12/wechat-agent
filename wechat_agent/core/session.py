@@ -35,7 +35,8 @@ from wechat_agent.config import AgentConfig
 from wechat_agent.core.link_jobs import LinkJobs
 from wechat_agent.core.media_jobs import MediaJobs
 from wechat_agent.core.outcome import ProcessOutcome
-from wechat_agent.storage.turns import allow_publish
+from wechat_agent.storage import turns
+from wechat_agent.core.turn import turn_work
 from wechat_agent.features import lesson_tools
 from wechat_agent.core.delivery import DeliveryQueue
 from wechat_agent.core import sticker_delivery
@@ -92,7 +93,7 @@ from wechat_agent.memory.context import (
 )
 from wechat_agent.memory.hot_context import build_hot_memory_section
 from wechat_agent.memory.service import ScopedHistory, ScopedMemory
-from wechat_agent.providers.base import CONNECTION_ERRORS, LLMProvider
+from wechat_agent.providers.base import LLMProvider
 from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
 from wechat_agent.rsi.lessons import (
     LessonStore,
@@ -510,7 +511,7 @@ class SessionRuntime:
                             )
         reclaimed = self.delivery.recover(self.allowed_peers) if startup else 0
         if reclaimed:
-            self._notify_outbound()
+            self._wake_on_commit()
 
         return {
             "ok": True,
@@ -677,7 +678,7 @@ class SessionRuntime:
         if items:
             with self.db.transaction() as conn:
                 self._enqueue_outbound_in_tx(conn, conversation_id=conversation_id, items=items)
-            self._notify_outbound()
+            self._wake_on_commit()
 
     def _load_member_capabilities(self, scope_id: str, user_id: str) -> frozenset[str]:
         if not scope_id.startswith("group:") or not user_id:
@@ -1040,7 +1041,7 @@ class SessionRuntime:
         replays: list[InboundEvent] = []
         with self.db.transaction() as conn:
             allowed = None if self.allowed_peers is None else json.dumps(list(self.allowed_peers))
-            # Sweep ancient orphaned pending tasks so they do not pile up forever
+            turns.release_on_startup(conn, allowed, now)
             conn.execute(
                 """
                 UPDATE inbox_tasks
@@ -1065,10 +1066,7 @@ class SessionRuntime:
                 (cutoff, allowed, allowed),
             ).fetchall()
             for r in rows:
-                try:
-                    payload = json.loads(str(r["payload_json"] or "{}"))
-                except Exception:
-                    payload = {}
+                payload = turns.payload(r["payload_json"])
                 scope_id = str(r["scope_id"] or "")
                 is_group = str(r["scope_type"] or "") == "group" or scope_id.startswith("group:")
                 conv_id = str(r["conversation_id"] or payload.get("conversation_id") or "")
@@ -1235,7 +1233,7 @@ class SessionRuntime:
                     conn, conversation_id=group_id,
                     items=(OutboundItem(kind="text", text="暂时连不上模型，请稍后再试。"),),
                 )
-            self._notify_outbound()
+            self._wake_on_commit()
         if alert:
             self.notify_admin("群聊服务连续多次连接模型失败，请检查网络和模型服务。")
 
@@ -1578,7 +1576,7 @@ class SessionRuntime:
                 report = self.billing.command(event.text)
                 ids = self._enqueue_outbound_in_tx(conn, conversation_id=scope.conversation_id,
                                                    items=(OutboundItem(text=report),))
-                self._notify_outbound()
+                self._wake_on_commit()
                 return ProcessOutcome(accepted=True, reply_text=report, outbound_ids=tuple(ids))
 
             if not is_voice and event.text.strip() == "/转文字":
@@ -1591,7 +1589,7 @@ class SessionRuntime:
                     items=(OutboundItem(text=voice_reply),))
                 self._record_bot_silver_in_tx(conn, scope=scope, event_id=event.event_id,
                                               persona=persona, text=voice_reply, outbound_ids=ids)
-                self._notify_outbound()
+                self._wake_on_commit()
                 return ProcessOutcome(accepted=True, reply_text=voice_reply, outbound_ids=tuple(ids))
             if scope.scope_type == "group" and event.media and parsed.msg_type != "forward":
                 enriched_media = tuple(
@@ -1891,10 +1889,7 @@ class SessionRuntime:
                 if self.coalescer.wait_for_inflight_outcome(inflight_turn):
                     with self.db.transaction() as conn:
                         events.link_follower(conn, inflight_turn.trace)
-                        conn.execute(
-                            "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
-                            ("coalesced_into_inflight_turn", time.time(), task_id),
-                        )
+                        turns.finish(conn, scope.scope_id, task_id, "coalesced_into_inflight_turn")
                     return ProcessOutcome(
                         accepted=True,
                         ambient_only=True,
@@ -1931,10 +1926,7 @@ class SessionRuntime:
             if not c_res.is_leader:
                 with self.db.transaction() as conn:
                     events.link_follower(conn, c_res.leader_trace)
-                    conn.execute(
-                        "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
-                        (c_res.done_reason, time.time(), task_id),
-                    )
+                    turns.finish(conn, scope.scope_id, task_id, c_res.done_reason)
                 return ProcessOutcome(accepted=True, ambient_only=True, reason=c_res.done_reason)
             empty_debounce_handled = True
             empty_debounce_no_content = c_res.empty_no_content
@@ -2006,10 +1998,7 @@ class SessionRuntime:
             if not c_res.is_leader:
                 with self.db.transaction() as conn:
                     events.link_follower(conn, c_res.leader_trace)
-                    conn.execute(
-                        "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
-                        (c_res.done_reason, time.time(), task_id),
-                    )
+                    turns.finish(conn, scope.scope_id, task_id, c_res.done_reason)
                 return ProcessOutcome(accepted=True, ambient_only=True, reason=c_res.done_reason)
             clean_text = c_res.merged_text
             coalesced_media = list(c_res.media)
@@ -2025,10 +2014,7 @@ class SessionRuntime:
         elif not empty_debounce_handled and prompt_dedup_eligible:
             if self._claim_or_dedup_group_prompt(scope.scope_id, actor.user_id, clean_text):
                 with self.db.transaction() as conn:
-                    conn.execute(
-                        "UPDATE inbox_tasks SET status = 'done', error = 'group_same_prompt_deduped', updated_at = ? WHERE task_id = ?",
-                        (time.time(), task_id),
-                    )
+                    turns.finish(conn, scope.scope_id, task_id, "group_same_prompt_deduped")
                 return ProcessOutcome(accepted=True, ambient_only=True, reason="group_same_prompt_deduped")
             claimed_group_prompt = True
             claimed_prompt_text = clean_text
@@ -2059,10 +2045,7 @@ class SessionRuntime:
             )
             if scope.scope_type == "group" and not enabled_now:
                 with self.db.transaction() as conn:
-                    conn.execute(
-                        "UPDATE inbox_tasks SET status = 'dropped', error = 'group_disabled_while_queued', updated_at = ? WHERE task_id = ?",
-                        (time.time(), task_id),
-                    )
+                    turns.finish(conn, scope.scope_id, task_id, "group_disabled_while_queued", status="dropped")
                 return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
 
             fresh_caps = self._load_member_capabilities(scope.scope_id, event.sender_id)
@@ -2115,10 +2098,7 @@ class SessionRuntime:
                     and (now_wall - last_empty_reply) < EMPTY_MENTION_REPLY_COOLDOWN_S
                 ):
                     with self.db.transaction() as conn:
-                        conn.execute(
-                            "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
-                            ("empty_mention_cooldown", now_wall, task_id),
-                        )
+                        turns.finish(conn, scope.scope_id, task_id, "empty_mention_cooldown")
                     self.heartflow.finish_turn(scope.scope_id, replied=False)
                     return ProcessOutcome(
                         accepted=True,
@@ -2154,10 +2134,7 @@ class SessionRuntime:
                     if claimed_group_prompt:
                         self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
                     with self.db.transaction() as conn:
-                        conn.execute(
-                            "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
-                            (rl_reason, time.time(), task_id),
-                        )
+                        turns.finish(conn, scope.scope_id, task_id, rl_reason, status="dropped")
                     return ProcessOutcome(accepted=True, rate_limited=True, reason=rl_reason)
 
             if auto_url is not None:
@@ -2187,11 +2164,8 @@ class SessionRuntime:
                                     conversation_id=scope.conversation_id,
                                     items=(OutboundItem(kind="text", text=reply_text),),
                                 )
-                                conn.execute(
-                                    "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
-                                    (time.time(), task_id),
-                                )
-                            self._notify_outbound()
+                                turns.finish(conn, scope.scope_id, task_id)
+                            self._wake_on_commit()
                             return ProcessOutcome(
                                 accepted=True,
                                 reply_text=reply_text,
@@ -2238,18 +2212,15 @@ class SessionRuntime:
                         )
 
                 with self.db.transaction() as conn:
-                    if not allow_publish(conn, scope, self.allowed_peers, task_id):
+                    if not turns.allow_publish(conn, scope, self.allowed_peers, task_id):
                         # A local console may still display the admin action's result.
                         return ProcessOutcome(accepted=ok, ambient_only=True, reason="group_disabled_while_queued",
                                               reply_text=reply_text if spec.name == "disable_group" else "")
                     out_ids = self._enqueue_outbound_in_tx(
                         conn, conversation_id=scope.conversation_id, items=outbound_items
                     )
-                    conn.execute(
-                        "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
-                        (time.time(), task_id),
-                    )
-                self._notify_outbound()
+                    turns.finish(conn, scope.scope_id, task_id)
+                self._wake_on_commit()
                 completion.event = CommandCommitted(
                     event.event_id, scope.scope_type, spec.name, ok, cmd_exec_ok, tuple(out_ids), time.time(),
                 )
@@ -2264,68 +2235,16 @@ class SessionRuntime:
                 )
 
             # Path B: AgentLoop turn for natural-language messages.
-            # Single-Flight Batch Drain: strictly SAME (scope_id, sender_id) & compatible payload
-            # (guarantees actor/capability/ownership isolation; followers stay 'claimed' until atomic commit)
-            batched_task_ids: list[str] = []
-            if scope.scope_type == "group" and matched is None:
-                with self.db.transaction() as conn:
-                    queued_rows = conn.execute(
-                        """
-                        SELECT task_id, payload_json
-                        FROM inbox_tasks
-                        WHERE scope_id = ? AND status = 'pending' AND task_id != ?
-                        ORDER BY created_at ASC
-                        LIMIT 6
-                        """,
-                        (scope.scope_id, task_id),
-                    ).fetchall()
-                    extra_lines: list[str] = []
-                    for qr in queued_rows:
-                        try:
-                            qp = json.loads(str(qr["payload_json"] or "{}"))
-                        except Exception:
-                            continue
-                        if (
-                            qp.get("is_command")
-                            or qp.get("is_special")
-                            or qp.get("empty_mention")
-                            or qp.get("has_media")
-                            or qp.get("has_refer")
-                            or bool(qp.get("allow_semantic_skip")) != bool(allow_semantic_skip)
-                            or str(qp.get("planner_trigger") or "") != str(planner_trigger or "")
-                        ):
-                            continue
-                        q_sid = str(qp.get("sender_id") or "")
-                        # Strict P0-1 identity invariant: NEVER merge distinct speakers into one tool-capable turn
-                        if q_sid != actor.user_id:
-                            continue
-                        q_txt = str(qp.get("text") or "").strip()
-                        batched_task_ids.append(str(qr["task_id"]))
-                        if q_txt and _normalize_dedup_text(q_txt) != _normalize_dedup_text(clean_text):
-                            extra_lines.append(q_txt)
-                    if batched_task_ids:
-                        events.link_batch(conn, batched_task_ids)
-                        now_b = time.time()
-                        for btid in batched_task_ids:
-                            conn.execute(
-                                "UPDATE inbox_tasks SET status = 'claimed', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
-                                (now_b, btid),
-                            )
-                    if extra_lines:
-                        clean_text = clean_text + "\n" + "\n".join(extra_lines)
-
-            # Issue #22: track this (scope, speaker) turn as in-flight while generating.
-            inflight_token = self.coalescer.begin_inflight_turn(
-                scope_id=scope.scope_id,
-                sender_id=actor.user_id,
-                text=clean_text,
-            )
-            inflight_handed_off = False
-
-            # Wrap ALL post-claim execution (ReplyPlanner + ContextBuilder + AgentLoop) in one rollback guard
-            planner_decision: PlannerDecision | None = None
-            planner_hint = ""
-            try:
+            with turn_work(
+                self, scope, actor, task_id, clean_text, account_id=event.account_id,
+                merge=scope.scope_type == "group" and matched is None,
+                semantic_skip=allow_semantic_skip, trigger=planner_trigger,
+                prompt=claimed_prompt_text if claimed_group_prompt else "",
+                alert_group=event.conversation_id if effective_mentioned and event.is_group else "",
+            ) as work:
+                clean_text = work.text
+                planner_decision: PlannerDecision | None = None
+                planner_hint = ""
                 # Stage 1 (Left-Brain ReplyPlanner): independent read-the-room gate for non-explicit group probes
                 if scope.scope_type == "group" and planner_trigger is not None and matched is None:
                     # Re-check proactive cooldown / soft readiness inside scope lock so concurrent
@@ -2346,19 +2265,7 @@ class SessionRuntime:
                                 < self.heartflow.config.view_floor
                             )
                     if proactive_blocked:
-                        if claimed_group_prompt:
-                            self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
-                        with self.db.transaction() as conn:
-                            now_d = time.time()
-                            conn.execute(
-                                "UPDATE inbox_tasks SET status = 'done', error = 'proactive_cooldown', updated_at = ? WHERE task_id = ?",
-                                (now_d, task_id),
-                            )
-                            for btid in batched_task_ids:
-                                conn.execute(
-                                    "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
-                                    (now_d, btid),
-                                )
+                        work.skip("proactive_cooldown")
                         self.heartflow.finish_turn(scope.scope_id, replied=False)
                         return ProcessOutcome(accepted=True, ambient_only=True, reason="proactive_cooldown")
 
@@ -2407,21 +2314,7 @@ class SessionRuntime:
                             window_s=STICKER_ANTI_REPEAT_WINDOW_S,
                         )
                         if sticker_selection is None:
-                            if claimed_group_prompt:
-                                self._release_group_prompt(
-                                    scope.scope_id, actor.user_id, claimed_prompt_text
-                                )
-                            with self.db.transaction() as conn:
-                                now_d = time.time()
-                                conn.execute(
-                                    "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
-                                    ("sticker_only_no_match", now_d, task_id),
-                                )
-                                for btid in batched_task_ids:
-                                    conn.execute(
-                                        "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
-                                        (now_d, btid),
-                                    )
+                            work.skip("sticker_only_no_match")
                             self.heartflow.finish_turn(scope.scope_id, replied=False)
                             return ProcessOutcome(
                                 accepted=True,
@@ -2437,21 +2330,7 @@ class SessionRuntime:
                                 scope.scope_id, actor, consume=True
                             )
                             if not allowed_rl2:
-                                if claimed_group_prompt:
-                                    self._release_group_prompt(
-                                        scope.scope_id, actor.user_id, claimed_prompt_text
-                                    )
-                                with self.db.transaction() as conn:
-                                    now_d = time.time()
-                                    conn.execute(
-                                        "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
-                                        (rl_reason2, now_d, task_id),
-                                    )
-                                    for btid in batched_task_ids:
-                                        conn.execute(
-                                            "UPDATE inbox_tasks SET status = 'pending', error = '', updated_at = ? WHERE task_id = ? AND status = 'claimed'",
-                                            (now_d, btid),
-                                        )
+                                work.skip(rl_reason2, limited=True)
                                 self.heartflow.finish_turn(scope.scope_id, replied=False)
                                 return ProcessOutcome(
                                     accepted=True,
@@ -2467,7 +2346,7 @@ class SessionRuntime:
                             or sticker_selection.path.stem
                         )
                         with self.db.transaction() as conn:
-                            if not allow_publish(conn, scope, self.allowed_peers, task_id, batched_task_ids):
+                            if not work.may_publish(conn):
                                 return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
                             sticker_item = make_sticker_item(sticker_selection, scope.scope_id, event.event_id)
                             out_ids = self._enqueue_outbound_in_tx(
@@ -2486,33 +2365,7 @@ class SessionRuntime:
                                 account_id=event.account_id,
                                 media_summary=sticker_summary,
                             )
-                            now_d = time.time()
-                            conn.execute(
-                                "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
-                                (now_d, task_id),
-                            )
-                            for btid in batched_task_ids:
-                                conn.execute(
-                                    "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
-                                    (now_d, btid),
-                                )
-                        now_done = time.time()
-                        self.heartflow.mark_reply(
-                            scope.scope_id,
-                            proactive=planner_trigger in ("group_repeater", "ambient_bubble"),
-                            sender_id=actor.user_id,
-                        )
-                        self.heartflow.finish_turn(scope.scope_id, replied=True)
-                        with self._rate_lock:
-                            self._last_bot_reply_at[scope.scope_id] = now_done
-                            self._ambient_since_probe[scope.scope_id] = 0
-                            if planner_trigger in ("group_repeater", "ambient_bubble"):
-                                self._last_proactive_reply_at[scope.scope_id] = now_done
-                            else:
-                                self._active_dialog_until[(scope.scope_id, actor.user_id)] = (
-                                    now_done + float(self.config.in_dialog_window_s)
-                                )
-                        self._notify_outbound()
+                            work.publish(conn, out_ids, planner_trigger)
                         return ProcessOutcome(
                             accepted=True,
                             outbound_ids=tuple(out_ids),
@@ -2527,19 +2380,7 @@ class SessionRuntime:
                             event.conversation_id if effective_mentioned and event.is_group else "",
                         )
                         skip_reason = "planner_connection_failed" if planner_decision.connection_failed else "planner_skip"
-                        if claimed_group_prompt:
-                            self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
-                        with self.db.transaction() as conn:
-                            now_d = time.time()
-                            conn.execute(
-                                "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
-                                (skip_reason, now_d, task_id),
-                            )
-                            for btid in batched_task_ids:
-                                conn.execute(
-                                    "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
-                                    (now_d, btid),
-                                )
+                        work.skip(skip_reason)
                         self.heartflow.finish_turn(scope.scope_id, replied=False)
                         return ProcessOutcome(
                             accepted=True,
@@ -2554,19 +2395,7 @@ class SessionRuntime:
                             scope.scope_id, actor, consume=True
                         )
                         if not allowed_rl2:
-                            if claimed_group_prompt:
-                                self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
-                            with self.db.transaction() as conn:
-                                now_d = time.time()
-                                conn.execute(
-                                    "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
-                                    (rl_reason2, now_d, task_id),
-                                )
-                                for btid in batched_task_ids:
-                                    conn.execute(
-                                        "UPDATE inbox_tasks SET status = 'pending', error = '', updated_at = ? WHERE task_id = ? AND status = 'claimed'",
-                                        (now_d, btid),
-                                    )
+                            work.skip(rl_reason2, limited=True)
                             self.heartflow.finish_turn(scope.scope_id, replied=False)
                             return ProcessOutcome(
                                 accepted=True,
@@ -2678,34 +2507,7 @@ class SessionRuntime:
                 )
                 self._record_connection(False)
                 loop_res = voice_delivery.explicit_fallback(loop_res, voice_plan, allowed_schemas)
-                inflight_handed_off = True
-            except Exception as exc:
-                # Release claimed followers, mark leader failed, and release prompt dedup lock on any crash
-                if claimed_group_prompt:
-                    self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
-                with self.db.transaction() as conn:
-                    now_r = time.time()
-                    conn.execute(
-                        "UPDATE inbox_tasks SET status = 'failed', error = ?, updated_at = ? WHERE task_id = ?",
-                        (str(exc)[:300], now_r, task_id),
-                    )
-                    for btid in batched_task_ids:
-                        conn.execute(
-                            "UPDATE inbox_tasks SET status = 'pending', error = '', updated_at = ? WHERE task_id = ? AND status = 'claimed'",
-                            (now_r, btid),
-                        )
-                if isinstance(exc, CONNECTION_ERRORS):
-                    self._record_connection(
-                        True, event.conversation_id if effective_mentioned and event.is_group else "",
-                    )
-                raise
-            finally:
-                if not inflight_handed_off:
-                    self.coalescer.finish_inflight_turn(inflight_token)
 
-            reply_committed = False
-            rendered = None
-            try:
                 original_text = loop_res.final_text
                 loop_res = render_reply(forward_ref.add_notice(loop_res))
                 total_in_tok = loop_res.input_tokens + (planner_decision.input_tokens if planner_decision else 0)
@@ -2726,17 +2528,7 @@ class SessionRuntime:
                         with self._rate_lock:
                             self._last_proactive_reply_at[scope.scope_id] = time.time()
                             self._ambient_since_probe[scope.scope_id] = 0
-                    with self.db.transaction() as conn:
-                        now_d = time.time()
-                        conn.execute(
-                            "UPDATE inbox_tasks SET status = 'done', error = 'outbound_deduped', updated_at = ? WHERE task_id = ?",
-                            (now_d, task_id),
-                        )
-                        for btid in batched_task_ids:
-                            conn.execute(
-                                "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
-                                (now_d, btid),
-                            )
+                    work.skip("outbound_deduped")
                     return ProcessOutcome(
                         accepted=True,
                         ambient_only=True,
@@ -2745,7 +2537,7 @@ class SessionRuntime:
                         output_tokens=total_out_tok,
                     )
 
-                rendered = RenderedReply(loop_res, voice_plan)
+                work.rendered = rendered = RenderedReply(loop_res, voice_plan)
                 rendered.prepare(
                     self, scope, actor, event.event_id, persona,
                     bubbles=(scope.scope_type == "group" and matched is None and not voice_plan.requested
@@ -2754,7 +2546,7 @@ class SessionRuntime:
 
                 # Single atomic transaction: persist turn + enqueue outbound + mark leader & followers done
                 with self.db.transaction() as conn:
-                    if not allow_publish(conn, scope, self.allowed_peers, task_id, batched_task_ids):
+                    if not work.may_publish(conn):
                         return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
                     loop_res, outbound_items = rendered.for_commit(self, scope, actor)
                     history.append_turn_in_tx(
@@ -2781,67 +2573,19 @@ class SessionRuntime:
                         outbound_items=outbound_items,
                         account_id=event.account_id,
                     )
-                    now_d = time.time()
-                    conn.execute(
-                        "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
-                        (now_d, task_id),
-                    )
-                    for btid in batched_task_ids:
-                        conn.execute(
-                            "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
-                            (now_d, btid),
-                        )
+                    work.publish(conn, out_ids, planner_trigger, loop_res.final_text, empty=empty_debounce_no_content)
 
-                reply_committed = bool(out_ids)
                 now_done = time.time()
                 completion.event = TurnCommitted(
                     event.event_id, f"turn-{event.event_id}", scope.scope_type, tuple(out_ids),
                     total_in_tok, total_out_tok, len(loop_res.tool_traces), now_done,
                 )
-                with self._rate_lock:
-                    self._last_bot_reply_at[scope.scope_id] = now_done
-                    if out_ids and empty_debounce_no_content:
-                        self._last_empty_mention_reply_at[scope.scope_id] = now_done
-
-                if scope.scope_type == "group":
-                    if loop_res.final_text:
-                        self._record_outbound_text(scope.scope_id, loop_res.final_text)
-                    is_proactive_turn = planner_trigger in ("group_repeater", "ambient_bubble")
-                    # A genuine text reply (even when initiated by ambient_bubble) means the bot
-                    # is now actively conversing with `actor.user_id`; refresh their dialog momentum
-                    # so an immediate follow-up is not silently dropped by proactive_cooldown.
-                    # Repeater chimes stay non-sticky.
-                    should_refresh_dialog = (
-                        (not is_proactive_turn)
-                        or (
-                            self.heartflow.mode == "soft"
-                            and planner_trigger == "ambient_bubble"
-                            and bool(loop_res.final_text)
-                        )
-                    )
-                    self.heartflow.mark_reply(
-                        scope.scope_id,
-                        proactive=is_proactive_turn,
-                        sender_id=actor.user_id,
-                        refresh_dialog=should_refresh_dialog,
-                    )
-                    self.heartflow.finish_turn(scope.scope_id, replied=True)
-                    with self._rate_lock:
-                        # Reset ambient bubble counter on any bot reply so it never fires right after speaking
-                        self._ambient_since_probe[scope.scope_id] = 0
-                        if is_proactive_turn:
-                            self._last_proactive_reply_at[scope.scope_id] = now_done
-                        if should_refresh_dialog:
-                            self._active_dialog_until[(scope.scope_id, actor.user_id)] = (
-                                now_done + float(self.config.in_dialog_window_s)
-                            )
 
                 reply_reason = (
                     "group_repeater"
                     if planner_trigger == "group_repeater"
                     else ("ambient_bubble" if planner_trigger == "ambient_bubble" else "agent_replied")
                 )
-                self._notify_outbound()
                 if self.hooks.collect_feedback:
                     self.db.after_commit(partial(
                         observe, "capture_feedback", self.feedback_tracker.capture, completion.feedback,
@@ -2859,16 +2603,9 @@ class SessionRuntime:
                     input_tokens=total_in_tok,
                     output_tokens=total_out_tok,
                 )
-            finally:
-                if rendered:
-                    rendered.cleanup(self.speech, reply_committed)
-                self.coalescer.finish_inflight_turn(
-                    inflight_token,
-                    reply_committed=reply_committed,
-                    done_reason=(
-                        "reply_committed" if reply_committed else "turn_not_committed"
-                    ),
-                )
+
+    def _wake_on_commit(self):
+        self.db.after_commit(partial(observe, "notify_outbound", self._notify_outbound))
 
     def _notify_outbound(self) -> None:
         with self._outbound_cond:
@@ -2905,7 +2642,7 @@ class SessionRuntime:
             server_msg_id=server_msg_id,
         )
         if requeued:
-            self._notify_outbound()
+            self._wake_on_commit()
         return found
 
     def notify_admin(self, text: str) -> dict[str, Any]:
@@ -2928,7 +2665,7 @@ class SessionRuntime:
                 conversation_id=admin_id,
                 items=(OutboundItem(kind="text", text=clean_text),),
             )
-        self._notify_outbound()
+        self._wake_on_commit()
         return {"ok": True, "commandId": out_ids[0] if out_ids else ""}
 
     def run_evolution_diagnosis(self, *, limit: int = 20) -> dict[str, Any]:
