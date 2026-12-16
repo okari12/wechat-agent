@@ -157,3 +157,34 @@ def test_wire_protocol_only_allows_lease_owner_and_permitted_peer(rt):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_heartbeat_only_records_operational_status_and_expires(rt):
+    from wechat_agent.core.adapter_status import read_status
+    raw = {"adapterVersion": "0123456789abcdef", "wechatLogin": "offline", "listenerActive": True,
+           "pendingReceipts": 6, "deliveryProtocol": 2, "receivingPaused": True,
+           "selfNick": "private", "selfUsername": "secret", "desktopState": "other"}
+    rt.sync_heartbeat(startup=True, adapter=raw)
+    with rt.db.read() as conn:
+        data = read_status(conn)
+        assert data["wechatLogin"] == "offline" and data["listenerActive"]
+        assert data["pendingReceipts"] == 6 and data["receivingPaused"]
+        assert data["desktopState"] == "unknown" and data["fresh"]
+        assert "private" not in str(data) and "secret" not in str(data)
+        stale = read_status(conn, now=time.time() + 60)
+        assert not stale["fresh"] and stale["wechatLogin"] == "unknown"
+    rt.sync_heartbeat(startup=False, adapter={})
+    with rt.db.read() as conn:
+        assert read_status(conn)["wechatLogin"] == "unknown"
+
+
+def test_maintenance_holds_leases_without_blocking_receipts_or_staying_paused(rt):
+    from wechat_agent.core.adapter_status import pause_claims
+    enqueue(rt)
+    enqueue(rt, "b")
+    assert rt.poll_next_outbound(0)["id"] == "a"
+    pause_claims(rt.db, 60)
+    assert rt.poll_next_outbound(0) is None
+    assert rt.ack_outbound("a", ok=True)
+    pause_claims(rt.db, 0)
+    assert rt.poll_next_outbound(0)["id"] == "b"

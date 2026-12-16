@@ -62,14 +62,15 @@ def test_single_attempt_even_if_unconfirmed(monkeypatch, confirmed):
     desktop.button.return_value.Click.assert_called_once()
     play.assert_called_once()
 
-def test_wechat_42053_voice_entry():
+@pytest.mark.parametrize("label", ["发语音", "发语音 ( 按住右 Alt )", "发语音(按住右Alt)"])
+def test_wechat_voice_entry_versions(label):
     from scripts.voice_auto_probe import FileHelper
     desktop = FileHelper.__new__(FileHelper)
     desktop.auto = Mock()
     desktop.window = Mock()
     desktop.messages = Mock()
     desktop.messages.BoundingRectangle = Mock(left=0, right=600, bottom=300)
-    entry = Mock(ControlTypeName="ButtonControl", Name="发语音", IsOffscreen=False,
+    entry = Mock(ControlTypeName="ButtonControl", Name=label, IsOffscreen=False,
                  IsEnabled=True, BoundingRectangle=Mock(top=310, left=500, right=540))
     desktop.auto.WalkControl.return_value = [(entry, 1)]
     desktop.check_target = Mock()

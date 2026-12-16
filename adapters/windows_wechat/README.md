@@ -14,9 +14,17 @@ Windows 10/11 desktop bridge client that connects WeChat PC (via `wechatauto`) t
 
 ## Voice messages
 
-Deploy `voice.py` next to `adapter.py`. Install VB-CABLE and the Windows dependencies below.
+Deploy `adapter.py`, `delivery.py`, `voice.py` and `managed.py` together. Install VB-CABLE and the Windows dependencies below.
 Keep the DashScope key on the Agent server. See [voice setup and verification](../../docs/voice_message.md).
 The adapter checks the server policy before extracting audio and requires exclusive access to the virtual input for playback.
+
+## Delivery and upgrades
+
+Upgrade the gateway first. An updated adapter requests a separate, single-use send permission after claiming a command. A failed permission request never triggers a WeChat action. A missing receipt after permission was issued leaves the command awaiting confirmation. The adapter retries the receipt independently. Switch to direct delivery only when the staging flow failed before submission.
+
+Keep the account journal in `%LOCALAPPDATA%\WeChatAgent\receipts` and its backward-compatible mirror in `.local`. Both must remain private. Keep the mirror during rollback. Never copy an account's journal to another account. The 2,000-entry history limit only applies to confirmed receipts.
+
+Before replacing files, pause claims with the gateway's local `pause_claims` helper, wait for in-flight commands and pending receipts to drain, then stop the sender. Keep the previous files together. Verify the new build ID, heartbeat, listener and login before resuming. The maintenance pause expires after at most five minutes.
 
 ## Setup (Windows)
 

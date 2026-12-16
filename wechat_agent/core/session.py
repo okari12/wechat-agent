@@ -32,6 +32,7 @@ from typing import Any, Sequence
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.video_limits import read_video_limits
 from wechat_agent.core.delivery import DeliveryQueue
+from wechat_agent.core.adapter_status import record_status
 from wechat_agent.billing import Billing, BudgetExceeded
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.providers.codex_responses import CodexResponsesProvider
@@ -535,12 +536,15 @@ class SessionRuntime:
         startup: bool,
         self_nick: str = "",
         groups: Sequence[dict[str, Any]] = (),
+        adapter: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self_nick:
             self._self_nick = self_nick.strip()
             self.bot_identity.global_nick = self._self_nick
         now = time.time()
         with self.db.transaction() as conn:
+            if adapter is not None:
+                record_status(conn, adapter, now)
             for g in groups:
                 cid = str(g.get("id") or "").strip()
                 if not cid or not cid.endswith("@chatroom"):

@@ -7,6 +7,7 @@ import uuid
 from typing import Any
 
 from wechat_agent.core.preprocess import resolve_safe_media_path
+from wechat_agent.core.adapter_status import claims_paused
 
 MAX_ATTEMPTS = 3
 RETRY_WINDOW_S = 900
@@ -92,7 +93,7 @@ class DeliveryQueue:
         peers = _peers(allowed)
         with self.db.transaction() as conn:
             now = time.time()
-            if not _claim_owner(conn, instance_id, now):
+            if claims_paused(conn, now) or not _claim_owner(conn, instance_id, now):
                 return None
             _, clean = _recover(conn, now, peers)
             row = conn.execute("SELECT * FROM outbound_commands WHERE status='pending' AND " + _ALLOWED +

@@ -1,0 +1,167 @@
+"""Portable delivery protocol and durable positive receipts. No GUI imports."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+from pathlib import Path
+
+
+class DeliveryJournal:
+    """Retain every unacknowledged command, plus a bounded history of completed ones."""
+
+    def __init__(self, path: Path, limit: int = 2000):
+        self.path = path
+        self._mirror = None
+        self.limit = limit
+        self._lock = threading.RLock()
+        try:
+            data = json.loads(path.read_text("utf8"))
+        except FileNotFoundError:
+            data = []
+        # Both older formats are valid. Fail closed on corrupt state instead
+        # of starting an empty journal and overwriting pending receipts.
+        if isinstance(data, list):
+            data = {"delivered": data}
+        if not isinstance(data, dict) or not isinstance(data.get("delivered"), list):
+            raise ValueError("Invalid delivery journal")
+        pending = data.get("pendingReceipts", [])
+        meta = data.get("receiptAttempts", {})
+        if not isinstance(pending, list) or not isinstance(meta, dict):
+            raise ValueError("Invalid pending receipts")
+        self._pending = {cid: self._ids(meta.get(cid)) for cid in pending if cid}
+        self._history = dict.fromkeys(cid for cid in data["delivered"] if cid and cid not in self._pending)
+        self._trim()
+
+    @classmethod
+    def for_account(cls, base, account, legacy):
+        """A separate account root survives a package swap. Keep the old reader usable."""
+        if not account:
+            raise ValueError("Missing WeChat account")
+        key = hashlib.sha256(account.encode("utf8")).hexdigest()
+        marker = legacy.with_name("delivery-account")
+        if marker.exists() and marker.read_text("ascii").strip() != key:
+            raise ValueError("Delivery journal belongs to another account")
+        current = cls(base / key / legacy.name)
+        old = cls(legacy)
+        for cid in old._history:
+            if cid not in current._pending:
+                current._history[cid] = None
+        for cid, attempt in old._pending.items():
+            current._pending.setdefault(cid, attempt)
+            current._history.pop(cid, None)
+        current._trim()
+        current._mirror = legacy
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        if not marker.exists():
+            marker.write_text(key, encoding="ascii")
+        current._persist_locked()
+        return current
+
+    @staticmethod
+    def _ids(attempt):
+        return {k: str(attempt[k]) for k in ("attemptId", "instanceId")
+                if isinstance(attempt, dict) and attempt.get(k)}
+
+    def _trim(self):
+        while len(self._history) > self.limit:
+            del self._history[next(iter(self._history))]
+
+    def _persist_locked(self):
+        self._write(self.path)
+        if self._mirror is not None:
+            self._write(self._mirror)
+
+    def _write(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        with temp.open("w", encoding="utf8") as f:
+            json.dump({"delivered": [*self._history, *self._pending],
+                       "pendingReceipts": list(self._pending),
+                       "receiptAttempts": self._pending}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        temp.replace(path)
+
+    def __len__(self):
+        with self._lock:
+            return len(self._pending) + len(self._history)
+
+    def contains(self, command_id):
+        with self._lock:
+            return command_id in self._pending or command_id in self._history
+
+    def remember(self, command_id, attempt=None):
+        with self._lock:
+            self._history.pop(command_id, None)
+            self._pending.setdefault(command_id, self._ids(attempt))
+            self._persist_locked()
+
+    def queue_receipt(self, command_id):
+        with self._lock:
+            if command_id in self._history:
+                self.remember(command_id)
+
+    def mark_acknowledged(self, command_id):
+        with self._lock:
+            if command_id in self._pending:
+                self._pending.pop(command_id)
+                self._history[command_id] = None
+                self._trim()
+                self._persist_locked()
+
+    def pending_receipts(self):
+        with self._lock:
+            return list(self._pending)
+
+    def receipt(self, command_id):
+        with self._lock:
+            return {"commandId": command_id, "ok": True, **self._pending.get(command_id, {})}
+
+
+def attempt_fields(command, instance):
+    if not command.get("requiresBegin"):
+        return {}
+    return {"attemptId": command["attemptId"], "instanceId": instance}
+
+
+def begin_delivery(command, journal, instance, request):
+    command_id = command["id"]
+    if journal.contains(command_id):
+        journal.queue_receipt(command_id)
+        return False
+    fields = attempt_fields(command, instance)
+    if not fields:
+        return True  # The previous gateway uses the one-step protocol.
+    result = request("POST", "/wechat/agent/begin", {"commandId": command_id, **fields}, timeout=10)
+    return result.get("ok") is True
+
+
+def allow_direct_fallback(response):
+    """Only staging and selection errors are provably before the final send."""
+    if not isinstance(response, dict) or response.get("status") != "error":
+        return False
+    code = str(response.get("message") or "").split(":", 1)[0]
+    return code.startswith(("staging_", "multiselect_")) or code in {
+        "bundle_too_small_for_merge", "uia_window_unavailable", "merge_forward_btn_not_found",
+        "forward_picker_not_opened", "forward_target_not_found",
+    }
+
+
+def login_state(classes):
+    main = "mmui::MainWindow" in classes
+    login = "mmui::LoginWindow" in classes
+    if main == login:
+        return "unknown"
+    return "online" if main else "offline"
+
+
+def build_id(folder):
+    """Fingerprint the exact runtime files once, before any subsequent upgrade."""
+    digest = hashlib.sha256()
+    for name in ("adapter.py", "delivery.py", "voice.py", "managed.py"):
+        path = folder / name
+        if path.is_file():
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()[:16]

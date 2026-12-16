@@ -257,6 +257,7 @@ def make_http_server(
                     startup=bool(body.get("startup")),
                     self_nick=str(body.get("selfNick") or ""),
                     groups=body.get("groups") or (),
+                    adapter=body,
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return
