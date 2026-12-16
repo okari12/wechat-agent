@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.memory.context import ContextSection
 from wechat_agent.memory.service import ScopedMemory
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
@@ -73,6 +74,8 @@ class ToolSpec:
     description: str = ""
     parameters_schema: dict[str, Any] | None = None
     arg_parser: ArgParser | None = None
+    # Optional, read-only continuity for a stateful skill in the current conversation.
+    active_context: Callable[[Database, str], ContextSection | None] | None = None
 
 
 def get_disabled_tools(db: Database | None, scope: Scope) -> set[str]:
@@ -166,6 +169,22 @@ class ToolRegistry:
                 return False, f"技能工具 {spec.name} 当前未激活。"
 
         return True, ""
+
+    def active_skill_sections(
+        self, *, scope: Scope, actor: Actor, db: Database,
+    ) -> dict[str, ContextSection]:
+        sections: dict[str, ContextSection] = {}
+        for spec in self._order:
+            if not spec.skill_scoped or spec.active_context is None:
+                continue
+            allowed, _ = self.check_authorized(
+                spec, scope=scope, actor=actor, source="llm", db=db, mounted_tools=frozenset({spec.name}),
+            )
+            if allowed:
+                section = spec.active_context(db, scope.scope_id)
+                if section is not None:
+                    sections[spec.name] = section
+        return sections
 
     def llm_tool_schemas(
         self,

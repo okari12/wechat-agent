@@ -337,12 +337,14 @@ class ContextBuilder:
         *,
         persona_prompts_dir: Path | None = None,
         skills_dir: Path | None = None,
+        optional_skills: tuple[str, ...] = (),
         max_turns: int = 12,
         max_chars: int = 12000,
     ) -> None:
         self._personas_dir = personas_dir
         self._persona_prompts_dir = persona_prompts_dir
         self._skills_dir = skills_dir
+        self._optional_skills = optional_skills
         self._max_turns = max_turns
         self._max_chars = max_chars
 
@@ -417,7 +419,7 @@ class ContextBuilder:
         if self._skills_dir is not None:
             from wechat_agent.core.skills import render_skill_catalog
 
-            skill_catalog = render_skill_catalog(self._skills_dir)
+            skill_catalog = render_skill_catalog(self._skills_dir, optional_skills=self._optional_skills)
             if skill_catalog:
                 sections.append(
                     ContextSection(

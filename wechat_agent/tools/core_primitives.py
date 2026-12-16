@@ -288,7 +288,7 @@ def _h_inspect_media(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 def _h_read_skill(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     skill_name = str(args.get("skill_name") or ctx.raw_args).strip()
     skills_dir = ctx.config.skills_dir if ctx.config is not None else Path("./skills")
-    specs = load_skills(skills_dir)
+    specs = load_skills(skills_dir, optional_skills=ctx.config.optional_skills if ctx.config else ())
     if not specs:
         msg = "当前尚未配置任何 Skills。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="no_skills")

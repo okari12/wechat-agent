@@ -114,6 +114,7 @@ class AgentConfig:
     voice_profiles: dict = field(default_factory=dict, compare=False)
     voice_chances: tuple[int, int] | None = None
     managed_console: bool = False
+    optional_skills: tuple[str, ...] = ()
 
     @property
     def db_path(self) -> Path:
@@ -178,6 +179,9 @@ class AgentConfig:
             data_dir=Path(os.getenv("AGENT_DATA_DIR", "./data")).expanduser(),
             personas_dir=Path(os.getenv("AGENT_PERSONAS_DIR", "./personas")).expanduser(),
             skills_dir=Path(os.getenv("AGENT_SKILLS_DIR", "./skills")).expanduser(),
+            optional_skills=tuple(
+                s.strip() for s in os.getenv("AGENT_OPTIONAL_SKILLS", "").split(",") if s.strip()
+            ),
             default_persona=os.getenv("AGENT_DEFAULT_PERSONA", "assistant").strip(),
             max_model_turns=int(os.getenv("AGENT_MAX_MODEL_TURNS", "8")),
             max_tool_calls=int(os.getenv("AGENT_MAX_TOOL_CALLS", "12")),

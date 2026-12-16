@@ -123,12 +123,10 @@ def serve():
         register_voice_tools(reg)
         if group:
             from wechat_agent.tools.builtin import register_builtin_tools
-            from wechat_agent.tools.games import register_game_tools
             available = ToolRegistry()
             register_builtin_tools(available, personas_dir=cfg.personas_dir, default_persona="klee")
             for name in ("help", "daily_fortune", "group_stats"):
                 reg.register(available.get(name))
-            register_game_tools(reg)
         provider = OpenAICompatProvider(base_url=cfg.openai_base_url, api_key=cfg.openai_api_key,
                                         model=cfg.openai_model)
         db = Database(cfg.db_path)

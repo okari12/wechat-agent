@@ -236,5 +236,6 @@ def register_game_tools(registry: ToolRegistry) -> None:
                 "additionalProperties": False,
             },
             handler=_h_turtle_soup,
+            active_context=build_soup_context_section,
         )
     )

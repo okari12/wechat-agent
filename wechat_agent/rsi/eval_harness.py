@@ -232,9 +232,11 @@ def _build_temp_runtime(
     admin_user_id: str = "wxid_admin",
     persona_name: str = "assistant",
     lessons_to_activate: Sequence[dict[str, Any]] = (),
+    optional_skills: tuple[str, ...] = (),
 ) -> tuple[SessionRuntime, list[ToolCallTrace]]:
     cfg = AgentConfig(
         data_dir=tmp_dir / "data",
+        optional_skills=optional_skills,
         personas_dir=personas_dir,
         admin_user_id=admin_user_id,
         default_persona=persona_name,
@@ -669,6 +671,7 @@ def run_l1_case(
             admin_user_id=str(case.setup.get("admin_user_id") or "wxid_admin"),
             persona_name=str(case.setup.get("persona") or persona_name),
             lessons_to_activate=lessons_to_activate,
+            optional_skills=("turtle_soup",) if case.setup.get("active_soup") else (),
         )
         try:
             _apply_case_setup(rt, case.setup)

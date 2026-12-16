@@ -33,13 +33,17 @@ class ScriptedProvider:
         return LLMResponse(content="搞定啦！")
 
 
-def _make_rt(tmp_path: Path, responses: Sequence[LLMResponse] = ()) -> tuple[SessionRuntime, ScriptedProvider]:
+def _make_rt(
+    tmp_path: Path, responses: Sequence[LLMResponse] = (), *, optional_skills: tuple[str, ...] = (),
+) -> tuple[SessionRuntime, ScriptedProvider]:
     pdir = tmp_path / "personas"
     pdir.mkdir()
     (pdir / "assistant.txt").write_text("测试助手", encoding="utf-8")
     cfg = AgentConfig(
         data_dir=tmp_path / "data",
         personas_dir=pdir,
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        optional_skills=optional_skills,
         admin_user_id="wxid_super",
         group_cooldown_s=0.0,
     )
@@ -182,9 +186,12 @@ def test_dynamic_feature_toggle_and_auto_self_memory_cap(tmp_path: Path) -> None
             ),
             LLMResponse(content="记住啦！"),
         ],
+        optional_skills=("turtle_soup",),
     )
     rt.set_group_enabled("g2@chatroom", True, display_name="功能群")
 
+    opened = rt.handle_event(InboundEvent("tf-0", "g2@chatroom", True, "wxid_xz", "小张", "/soup", True))
+    assert "海龟汤开局" in opened.reply_text
     rt.handle_event(InboundEvent("tf-1", "g2@chatroom", True, "wxid_super", "admin", "/功能开关 海龟汤 off", True))
     rt.handle_event(InboundEvent("tf-2", "g2@chatroom", True, "wxid_super", "admin", "/策略 自动记忆上限 2", True))
 
@@ -196,6 +203,7 @@ def test_dynamic_feature_toggle_and_auto_self_memory_cap(tmp_path: Path) -> None
     rt.handle_event(InboundEvent("tf-4", "g2@chatroom", True, "wxid_xz", "小张", "我爱喝美式、用Arch、晚上10点在线", True))
     member_llm_tools = {t["function"]["name"] for t in prov.calls[0]["tools"]}
     assert "turtle_soup" not in member_llm_tools
+    assert "当前会话有一局进行中的海龟汤" not in prov.calls[0]["instructions"]
     assert "memory" in member_llm_tools
 
     with rt.db.read() as conn:

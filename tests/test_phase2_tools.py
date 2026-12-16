@@ -43,7 +43,9 @@ class ScriptedProvider:
         return LLMResponse(content="OK")
 
 
-def _make_rt(tmp_path: Path, responses: Sequence[LLMResponse] = ()) -> tuple[SessionRuntime, ScriptedProvider]:
+def _make_rt(
+    tmp_path: Path, responses: Sequence[LLMResponse] = (), *, optional_skills: tuple[str, ...] = (),
+) -> tuple[SessionRuntime, ScriptedProvider]:
     pdir = tmp_path / "personas"
     pdir.mkdir()
     (pdir / "assistant.txt").write_text("测试助手", encoding="utf-8")
@@ -51,6 +53,8 @@ def _make_rt(tmp_path: Path, responses: Sequence[LLMResponse] = ()) -> tuple[Ses
     cfg = AgentConfig(
         data_dir=tmp_path / "data",
         personas_dir=pdir,
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        optional_skills=optional_skills,
         admin_user_id="wxid_admin",
         default_persona="klee",
         group_cooldown_s=0.0,
@@ -147,8 +151,70 @@ def test_ssrf_guard_blocks_loopback_private_and_tailscale() -> None:
             validate_public_url(bad)
 
 
+def test_default_runtime_omits_optional_game_and_never_reads_old_game(tmp_path: Path) -> None:
+    from wechat_agent.core.skills import collect_mounted_tools, load_skills
+
+    rt, provider = _make_rt(tmp_path)
+    group = "g1@chatroom"
+    rt.set_group_enabled(group, True)
+    statements: list[str] = []
+    try:
+        with rt.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO soup_games(scope_id,title,surface,truth,hint,started_at,updated_at) "
+                "VALUES ('group:g1@chatroom','旧谜题','题','底','提示',1,1)"
+            )
+            conn.set_trace_callback(statements.append)
+        rt.handle_event(InboundEvent("plain", group, True, "alice", "Alice", "你好", True))
+        assert not any("soup_games" in sql for sql in statements)
+        assert rt.registry.get("turtle_soup") is None
+        assert all(rt.registry.match_command(c) is None for c in ("/海龟汤", "/soup"))
+        assert "旧谜题" not in provider.calls[0]["instructions"]
+        assert "海龟汤" not in provider.calls[0]["instructions"]
+        assert "turtle_soup" not in load_skills(rt.config.skills_dir)
+        assert "turtle_soup" not in collect_mounted_tools(rt.config.skills_dir, "游戏 金句 海龟汤")
+        assert "save_quote" in collect_mounted_tools(rt.config.skills_dir, "金句")
+        help_text = rt.handle_event(InboundEvent("menu", group, True, "wxid_admin", "Admin", "/帮助", True))
+        assert "海龟汤" not in help_text.reply_text and "/金句" in help_text.reply_text
+        assert get_active_soup(rt.db, "group:" + group)["title"] == "旧谜题"
+    finally:
+        rt.db.close()
+
+
+def test_optional_game_requires_manifest_and_explicit_selection(tmp_path: Path, monkeypatch) -> None:
+    from dataclasses import replace
+    from wechat_agent.core.skills import collect_mounted_tools, render_skill_catalog
+
+    monkeypatch.setenv("AGENT_OPTIONAL_SKILLS", " turtle_soup , ,../other ")
+    cfg = AgentConfig.from_env(tmp_path / "no-env")
+    skills = Path(__file__).resolve().parents[1] / "skills"
+    selected = cfg.optional_skills
+    assert "turtle_soup" in render_skill_catalog(skills, optional_skills=selected)
+    assert collect_mounted_tools(skills, "海龟汤", optional_skills=selected) == {"turtle_soup"}
+    assert "turtle_soup" not in collect_mounted_tools(skills, "金句", optional_skills=selected)
+    missing = ToolRegistry()
+    register_all_tools(missing, config=replace(cfg, skills_dir=tmp_path / "no-skills"))
+    assert missing.get("turtle_soup") is None
+
+    response = LLMResponse(tool_calls=(ToolCall(
+        call_id="read", name="read_skill", arguments={"skill_name": "turtle_soup"},
+    ),), finish_reason="tool_calls")
+    for label, enabled in (("off", ()), ("on", selected)):
+        root = tmp_path / label
+        root.mkdir()
+        rt, provider = _make_rt(root, [response], optional_skills=enabled)
+        try:
+            rt.set_group_enabled("g1@chatroom", True)
+            rt.handle_event(InboundEvent("read", "g1@chatroom", True, "alice", "Alice", "看看玩法", True))
+            before, after = provider.calls
+            assert "turtle_soup" not in {t["function"]["name"] for t in before["tools"]}
+            assert ("turtle_soup" in {t["function"]["name"] for t in after["tools"]}) == bool(enabled)
+        finally:
+            rt.db.close()
+
+
 def test_turtle_soup_lifecycle_and_solve(tmp_path: Path) -> None:
-    rt, _ = _make_rt(
+    rt, provider = _make_rt(
         tmp_path,
         [
             LLMResponse(
@@ -172,6 +238,7 @@ def test_turtle_soup_lifecycle_and_solve(tmp_path: Path) -> None:
             LLMResponse(content="恭喜你答对核心真相啦！[[SOUP_SOLVED]]"),
             LLMResponse(content="🎉 汤底揭晓！恭喜答对！"),
         ],
+        optional_skills=("turtle_soup",),
     )
     rt.set_group_enabled("g1@chatroom", True, display_name="游戏群")
 
@@ -214,6 +281,8 @@ def test_turtle_soup_lifecycle_and_solve(tmp_path: Path) -> None:
         )
     )
     assert g1.reason == "agent_replied"
+    assert "当前会话有一局进行中的海龟汤" in provider.calls[0]["instructions"]
+    assert "turtle_soup" in {t["function"]["name"] for t in provider.calls[0]["tools"]}
     assert get_active_soup(rt.db, "group:g1@chatroom")["rounds"] == 1
 
     # Mid-game reminder MUST NOT be hijacked by active soup game

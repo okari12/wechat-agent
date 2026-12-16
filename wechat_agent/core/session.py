@@ -90,7 +90,6 @@ from wechat_agent.rsi.lessons import (
     detect_feedback_signal,
 )
 from wechat_agent.storage.db import Database
-from wechat_agent.tools.games import build_soup_context_section
 from wechat_agent.tools.stickers import (
     STICKER_ANTI_REPEAT_WINDOW_S,
     consume_pending_sticker_upload,
@@ -331,6 +330,7 @@ class SessionRuntime:
             config.personas_dir,
             persona_prompts_dir=config.data_dir / "persona_prompts",
             skills_dir=config.skills_dir,
+            optional_skills=config.optional_skills,
             max_turns=config.history_max_turns,
             max_chars=config.history_max_chars,
         )
@@ -2512,7 +2512,7 @@ class SessionRuntime:
                     reason="command_handled",
                 )
 
-            # Path B: AgentLoop turn (all natural-language messages — including soup guesses/end & other tools)
+            # Path B: AgentLoop turn for natural-language messages.
             # Single-Flight Batch Drain: strictly SAME (scope_id, sender_id) & compatible payload
             # (guarantees actor/capability/ownership isolation; followers stay 'claimed' until atomic commit)
             batched_task_ids: list[str] = []
@@ -2858,14 +2858,11 @@ class SessionRuntime:
                     sender_aliases=event.sender_aliases,
                 )
                 allow_turn_tools = planner_trigger not in ("group_repeater", "ambient_bubble")
-                soup_section = (
-                    build_soup_context_section(self.db, scope.scope_id)
-                    if allow_turn_tools
-                    else None
+                active_skills = (
+                    self.registry.active_skill_sections(scope=scope, actor=actor, db=self.db)
+                    if allow_turn_tools else {}
                 )
-                extra_sections_list: list[Any] = []
-                if soup_section is not None:
-                    extra_sections_list.append(soup_section)
+                extra_sections_list = list(active_skills.values())
                 hot_section = build_hot_memory_section(
                     self.db, scope.scope_id, actor.user_id, clean_text
                 )
@@ -2876,7 +2873,8 @@ class SessionRuntime:
                     collect_mounted_tools(
                         self.config.skills_dir,
                         clean_text,
-                        extra_tools=("turtle_soup",) if soup_section is not None else (),
+                        extra_tools=tuple(active_skills),
+                        optional_skills=self.config.optional_skills,
                     )
                     if allow_turn_tools
                     else frozenset()
