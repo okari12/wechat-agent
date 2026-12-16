@@ -66,11 +66,11 @@ from wechat_agent.core.ingress import (
     strip_bot_mentions,
 )
 from wechat_agent.core.loop import AgentLoop, TraceSink
-from wechat_agent.core.planner import PlannerDecision, ReplyPlanner
+from wechat_agent.core.planner import ReplyPlanner
+from wechat_agent.core.planning import Plan, plan_reply, revoked
 from wechat_agent.core.preprocess import (
     MAX_RAW_PAYLOAD_CHARS,
     PARSER_VERSION,
-    fold_ambient_messages_for_view,
     preprocess_inbound,
     resolve_reference_in_scope,
     resolve_safe_media_path,
@@ -80,7 +80,6 @@ from wechat_agent.core.tools import ToolContext, ToolRegistry
 from wechat_agent.memory.consolidator import run_memory_consolidation
 from wechat_agent.memory.context import (
     ContextBuilder, PersonaSource,
-    format_member_roster,
     list_available_personas,
     load_persona_meta,
 )
@@ -89,12 +88,7 @@ from wechat_agent.providers.base import LLMProvider
 from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
 from wechat_agent.rsi.lessons import LessonStore
 from wechat_agent.storage.db import Database
-from wechat_agent.tools.stickers import (
-    STICKER_ANTI_REPEAT_WINDOW_S,
-    consume_pending_sticker_upload,
-    resolve_sticker_selection,
-    sticker_item as make_sticker_item,
-)
+from wechat_agent.tools.stickers import consume_pending_sticker_upload
 from wechat_agent.tools.web import (
     build_auto_url_reply,
     canonicalize_social_url,
@@ -1880,6 +1874,10 @@ class SessionRuntime:
                         # A local console may still display the admin action's result.
                         return ProcessOutcome(accepted=ok, ambient_only=True, reason="group_disabled_while_queued",
                                               reply_text=reply_text if spec.name == "disable_group" else "")
+                    outbound_items, notice = sticker_delivery.command_items(self, scope, actor, outbound_items)
+                    if notice:
+                        reply_text = (reply_text + "\n" + notice).strip()
+                        cmd_exec_ok = False
                     out_ids = self._enqueue_outbound_in_tx(
                         conn, conversation_id=scope.conversation_id, items=outbound_items
                     )
@@ -1909,160 +1907,22 @@ class SessionRuntime:
                 clean_text = work.text
                 if base_role is None or base_role.name != persona:
                     base_role = PersonaSource.read(self.config.personas_dir, persona)
-                planner_decision: PlannerDecision | None = None
-                planner_hint = ""
-                # Stage 1 (Left-Brain ReplyPlanner): independent read-the-room gate for non-explicit group probes
+                plan = Plan()
                 if scope.scope_type == "group" and planner_trigger is not None and matched is None:
-                    if not self.heartflow.can_probe(scope.scope_id, planner_trigger, actor.user_id):
-                        work.skip("proactive_cooldown")
-                        self.heartflow.finish_turn(scope.scope_id, replied=False)
-                        return ProcessOutcome(accepted=True, ambient_only=True, reason="proactive_cooldown")
-
-                    bot_names = tuple(
-                        n for n in (self._self_nick, *base_role.aliases) if n and n.strip()
+                    plan = plan_reply(
+                        work, event, trigger=planner_trigger, memory=memory, history=history, persona=base_role,
+                        batch_size=heartflow_batch_size, batch_span_s=heartflow_batch_span_s,
+                        consume=defer_rate_consume, alert=effective_mentioned,
                     )
-                    roster_line = format_member_roster(memory)
-                    recent_ambient = history.load_recent_ambient(exclude_event_id=event.event_id, limit=40)
-                    folded_lines = fold_ambient_messages_for_view(recent_ambient, max_output=25)
-                    planner_facts = None
-                    if self.heartflow.mode == "soft":
-                        planner_facts = self.heartflow.snapshot(
-                            scope.scope_id,
-                            batch_size=heartflow_batch_size,
-                            batch_span_s=heartflow_batch_span_s,
-                            sender_id=actor.user_id,
-                        )
-                    planner_decision = self.reply_planner.decide(
-                        scope_id=scope.scope_id,
-                        group_name=scope.display_name or scope.conversation_id,
-                        bot_names=bot_names,
-                        member_roster=roster_line,
-                        ambient_lines=folded_lines,
-                        speaker_name=actor.display_name,
-                        message_text=clean_text,
-                        trigger=planner_trigger,
-                        timeout_s=min(15.0, float(self.config.turn_timeout_s)),
-                        facts=planner_facts,
-                    )
-                    # sticker_only is a Left-Brain action that bypasses ContextBuilder/AgentLoop
-                    # entirely: at most one image is dispatched, and only for proactive triggers.
-                    # Any other trigger (alias_hit/active_dialog/free_reply) is normalized back to a
-                    # normal text reply below, never silently dropped.
-                    if planner_decision.action == "sticker_only" and planner_trigger in (
-                        "group_repeater",
-                        "ambient_bubble",
-                    ):
-                        sticker_selection = resolve_sticker_selection(
-                            db=self.db,
-                            stickers_root=self.config.stickers_dir,
-                            persona=persona,
-                            scope_id=scope.scope_id,
-                            query=planner_decision.mood or planner_decision.hint or clean_text,
-                            now=time.time(),
-                            window_s=STICKER_ANTI_REPEAT_WINDOW_S,
-                        )
-                        if sticker_selection is None:
-                            work.skip("sticker_only_no_match")
-                            self.heartflow.finish_turn(scope.scope_id, replied=False)
-                            return ProcessOutcome(
-                                accepted=True,
-                                ambient_only=True,
-                                reason="sticker_only_no_match",
-                                input_tokens=planner_decision.input_tokens,
-                                output_tokens=planner_decision.output_tokens,
-                            )
-
-                        # Consume deferred group quota exactly once for the emitted image.
-                        if defer_rate_consume:
-                            allowed_rl2, rl_reason2 = self._check_group_rate_limit(
-                                scope.scope_id, actor, consume=True
-                            )
-                            if not allowed_rl2:
-                                work.skip(rl_reason2, limited=True)
-                                self.heartflow.finish_turn(scope.scope_id, replied=False)
-                                return ProcessOutcome(
-                                    accepted=True,
-                                    rate_limited=True,
-                                    reason=rl_reason2,
-                                    input_tokens=planner_decision.input_tokens,
-                                    output_tokens=planner_decision.output_tokens,
-                                )
-
-                        sticker_summary = (
-                            sticker_selection.caption
-                            or "、".join(sticker_selection.emotion_tags)
-                            or sticker_selection.path.stem
-                        )
-                        with self.db.transaction() as conn:
-                            if not work.may_publish(conn):
-                                return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
-                            sticker_item = make_sticker_item(sticker_selection, scope.scope_id, event.event_id)
-                            out_ids = self._enqueue_outbound_in_tx(
-                                conn,
-                                conversation_id=scope.conversation_id,
-                                items=(sticker_item,),
-                            )
-                            self._record_bot_silver_in_tx(
-                                conn,
-                                scope=scope,
-                                event_id=event.event_id,
-                                persona=persona,
-                                text="",
-                                outbound_ids=out_ids,
-                                outbound_items=(sticker_item,),
-                                account_id=event.account_id,
-                                media_summary=sticker_summary,
-                            )
-                            work.publish(conn, out_ids, planner_trigger)
-                        return ProcessOutcome(
-                            accepted=True,
-                            outbound_ids=tuple(out_ids),
-                            reason="sticker_only",
-                            input_tokens=planner_decision.input_tokens,
-                            output_tokens=planner_decision.output_tokens,
-                        )
-
-                    if planner_decision.action == "skip":
-                        self._record_connection(
-                            planner_decision.connection_failed,
-                            event.conversation_id if effective_mentioned and event.is_group else "",
-                        )
-                        skip_reason = "planner_connection_failed" if planner_decision.connection_failed else "planner_skip"
-                        work.skip(skip_reason)
-                        self.heartflow.finish_turn(scope.scope_id, replied=False)
-                        return ProcessOutcome(
-                            accepted=True,
-                            ambient_only=True,
-                            reason=skip_reason,
-                            input_tokens=planner_decision.input_tokens,
-                            output_tokens=planner_decision.output_tokens,
-                        )
-                    # Consume deferred group rate-limit quota ONLY after planner approves replying
-                    if defer_rate_consume:
-                        allowed_rl2, rl_reason2 = self._check_group_rate_limit(
-                            scope.scope_id, actor, consume=True
-                        )
-                        if not allowed_rl2:
-                            work.skip(rl_reason2, limited=True)
-                            self.heartflow.finish_turn(scope.scope_id, replied=False)
-                            return ProcessOutcome(
-                                accepted=True,
-                                rate_limited=True,
-                                reason=rl_reason2,
-                                input_tokens=planner_decision.input_tokens,
-                                output_tokens=planner_decision.output_tokens,
-                            )
-                    # Suppress untrusted planner_hint for privileged actors to block second-order tool steering
-                    planner_hint = (
-                        "" if (actor.is_admin or actor.capabilities) else planner_decision.hint
-                    )
+                    if plan.outcome is not None:
+                        return plan.outcome
 
                 model_input = model_event(
                     work, event, media=coalesced_media, mentioned=coalesced_mentioned,
                     reference=refer_media_att, forwarded=forward_ref, quoted=parsed.msg_type == "quote",
                 )
                 reply = generate_reply(
-                    work, model_input, persona=base_role, memory=memory, history=history, hint=planner_hint,
+                    work, model_input, persona=base_role, memory=memory, history=history, hint=plan.hint,
                     trigger=planner_trigger, incoming_voice=is_voice, forwarded=forward_ref,
                     single_sender=len(coalesced_co_senders) == 1,
                 )
@@ -2070,8 +1930,8 @@ class SessionRuntime:
 
                 original_text = loop_res.final_text
                 loop_res = render_reply(forward_ref.add_notice(loop_res))
-                total_in_tok = loop_res.input_tokens + (planner_decision.input_tokens if planner_decision else 0)
-                total_out_tok = loop_res.output_tokens + (planner_decision.output_tokens if planner_decision else 0)
+                total_in_tok = loop_res.input_tokens + plan.input_tokens
+                total_out_tok = loop_res.output_tokens + plan.output_tokens
 
                 # Output content deduplication for group plain-text LLM replies (never blocks tool/media replies)
                 if (
@@ -2105,6 +1965,11 @@ class SessionRuntime:
                 with self.db.transaction() as conn:
                     if not work.may_publish(conn):
                         return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
+                    if reason := revoked(self, scope.scope_id, planner_trigger):
+                        work.skip(reason)
+                        self.heartflow.finish_turn(scope.scope_id, replied=False)
+                        return ProcessOutcome(accepted=True, ambient_only=True, reason=reason,
+                                              input_tokens=total_in_tok, output_tokens=total_out_tok)
                     loop_res, outbound_items = rendered.for_commit(self, scope, actor)
                     history.append_turn_in_tx(
                         conn,

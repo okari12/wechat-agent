@@ -162,6 +162,7 @@ class RenderedReply:
     def for_commit(self, rt, scope, actor):
         if self.state == "pending" and not voice_delivery.permitted(rt, scope, actor, self.voice):
             self._text("disabled")
+        self.result, self.items = sticker_delivery.before_commit(rt, scope, actor, self.result, self.items)
         return self.result, self.items
 
     def record(self, conn, scope, event_id, commands):

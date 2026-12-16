@@ -6,6 +6,7 @@ import re
 from dataclasses import replace
 
 from wechat_agent.tools.stickers import record_sticker_usage_in_tx
+from wechat_agent.types import OutboundItem
 
 # Limit the fallback to standalone claims and clauses about a sticker. Never
 # replace a substring in a user's quotation, tracking update or unrelated answer.
@@ -19,6 +20,7 @@ _MESSAGES = {
     "sent": "表情包发送已确认",
     "failed": "表情包发送失败，未能发出",
     "uncertain": "表情包发送状态未确认",
+    "disabled": "本群已关闭表情包，未发送",
 }
 
 
@@ -38,6 +40,49 @@ def pending_reply(result, items):
     )
     return replace(result, final_text=_pending(result.final_text), outbound_items=items,
                    turn_messages=messages), items
+
+
+def permitted(rt, scope, actor, *, source):
+    spec = rt.registry.get("send_sticker")
+    if spec is None:
+        return False
+    with rt.registry.execution(spec, scope=scope, actor=actor, source=source, db=rt.db, args={}) as (current, _):
+        return current is not None
+
+
+def command_items(rt, scope, actor, items):
+    if not any(i.sticker for i in items) or permitted(rt, scope, actor, source="command"):
+        return items, ""
+    kept = tuple(i for i in items if not i.sticker)
+    notice = _MESSAGES["disabled"]
+    return (*kept, OutboundItem(text=notice)), notice
+
+
+def before_commit(rt, scope, actor, result, items):
+    refs = [item.sticker for item in items if item.sticker]
+    if not refs or permitted(rt, scope, actor, source="llm"):
+        return result, items
+    notice = _MESSAGES["disabled"]
+
+    def correct(text):
+        return _pending(text).replace(_PENDING, notice)
+
+    kept = [replace(i, text=correct(i.text)) if i.kind == "text" else i for i in items if not i.sticker]
+    messages = []
+    for msg in result.turn_messages:
+        if msg.get("role") == "assistant" and isinstance(msg.get("content"), str):
+            msg = dict(msg, content=correct(msg["content"]))
+        elif msg.get("role") == "tool":
+            msg = dict(msg)
+            for ref in refs:
+                _tool_result(msg, {"call_id": ref.call_id, "sticker_id": ref.sticker_id}, "disabled")
+        messages.append(msg)
+    final = correct(result.final_text)
+    if not any(i.kind == "text" and notice in i.text for i in kept):
+        kept.append(OutboundItem(text=notice))
+        messages.append({"role": "assistant", "content": notice})
+        final = (final + "\n" + notice).strip()
+    return replace(result, final_text=final, outbound_items=tuple(kept), turn_messages=tuple(messages)), tuple(kept)
 
 
 def reserve(conn, command_id, ref, now):

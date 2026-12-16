@@ -487,3 +487,123 @@ def test_delete_sticker_clears_index_and_usage_so_reupload_is_usable(tmp_path: P
     again = _h_send_sticker(_tool_ctx(db, cfg, scope), {"tag": "开心"})
     assert again.ok and len(again.outbound_media) == 1
     db.close()
+
+
+def _disable_sticker(rt):
+    with rt.db.transaction() as conn:
+        conn.execute("INSERT INTO group_settings(scope_id,conversation_id,disabled_tools_json,updated_at) "
+                     "VALUES (?,?,?,1) ON CONFLICT(scope_id) DO UPDATE SET disabled_tools_json=excluded.disabled_tools_json",
+                     ("group:g1@chatroom", "g1@chatroom", json.dumps(["send_sticker"])))
+
+
+def test_automatic_sticker_honors_group_policy_even_if_last_speaker_is_admin(tmp_path):
+    rt, reply, planner = _make_runtime(
+        tmp_path, planner_responses=[LLMResponse(content='{"action":"sticker_only","mood":"无语"}')],
+    )
+    _make_sticker(rt.config.stickers_dir, "assistant", "无语.png")
+    rt.set_group_enabled("g1@chatroom", True)
+    try:
+        rt.handle_event(InboundEvent("on", "g1@chatroom", True, "wxid_admin", "admin", "/插话 on", True))
+        _disable_sticker(rt)
+        for idx, user in enumerate(("u1", "u2", "wxid_admin")):
+            result = rt.handle_event(InboundEvent(f"wave{idx}", "g1@chatroom", True, user, "Alice", "一样的话"))
+        assert len(planner.calls) == 1 and not reply.calls
+        assert result.reason == "sticker_disabled" and not result.outbound_ids
+        with rt.db.read() as conn:
+            assert not conn.execute("SELECT 1 FROM sticker_usage").fetchone()
+            assert not conn.execute("SELECT 1 FROM outbound_commands WHERE kind='image'").fetchone()
+            assert conn.execute("SELECT status FROM inbox_tasks WHERE event_id='wave2'").fetchone()[0] == "done"
+    finally:
+        rt.db.close()
+
+
+def test_disabled_proactive_and_sticker_explain_their_skip_in_trace():
+    from wechat_agent.observability.events import code
+
+    for reason in ("proactive_disabled", "sticker_disabled"):
+        assert code(reason) == reason
+
+
+def test_sticker_command_policy_revoked_while_resolving_tag(tmp_path, monkeypatch):
+    from wechat_agent.tools import stickers
+
+    rt, reply, _ = _make_runtime(tmp_path)
+    _make_sticker(rt.config.stickers_dir, "assistant", "无语.png")
+    rt.set_group_enabled("g1@chatroom", True)
+    pick = stickers._pick_state
+
+    def disable(*args, **kwargs):
+        selected = pick(*args, **kwargs)
+        _disable_sticker(rt)
+        return selected
+
+    monkeypatch.setattr(stickers, "_pick_state", disable)
+    try:
+        result = rt.handle_event(InboundEvent("st", "g1@chatroom", True, "u1", "Alice", "/发表情 无语", True))
+        assert "本群已关闭" in result.reply_text and not reply.calls
+        with rt.db.read() as conn:
+            assert not conn.execute("SELECT 1 FROM sticker_usage").fetchone()
+            assert not conn.execute("SELECT 1 FROM outbound_commands WHERE kind='image'").fetchone()
+    finally:
+        rt.db.close()
+
+
+def test_proactive_switch_rechecked_after_planning_and_before_publication(tmp_path):
+    for stage in ("plan", "generate"):
+        rt, reply, planner = _make_runtime(
+            tmp_path / stage, planner_responses=[LLMResponse(content='{"action":"reply","hint":"简短"}')],
+            reply_responses=[LLMResponse(content="不应投递")],
+        )
+        rt.set_group_enabled("g1@chatroom", True)
+        target = planner if stage == "plan" else reply
+        call = target.chat
+
+        def disable(**kwargs):
+            with rt.db.transaction() as conn:
+                conn.execute("UPDATE group_settings SET chime_enabled=0 WHERE scope_id=?", ("group:g1@chatroom",))
+            return call(**kwargs)
+
+        target.chat = disable
+        try:
+            rt.handle_event(InboundEvent("on", "g1@chatroom", True, "wxid_admin", "admin", "/插话 on", True))
+            for idx in range(3):
+                result = rt.handle_event(InboundEvent(f"wave{idx}", "g1@chatroom", True, f"u{idx}", "Alice", "一样的话"))
+            assert result.reason == "proactive_disabled" and not result.outbound_ids
+            assert len(reply.calls) == int(stage == "generate")
+            with rt.db.read() as conn:
+                assert not conn.execute("SELECT 1 FROM turns").fetchone()
+                assert not conn.execute("SELECT 1 FROM normalized_messages WHERE event_id='bot:wave2'").fetchone()
+        finally:
+            rt.db.close()
+
+
+def test_sticker_revoked_after_selection_keeps_other_content_and_corrects_history(tmp_path):
+    from wechat_agent.types import ToolCall
+
+    rt, reply, _ = _make_runtime(tmp_path, reply_responses=[
+        LLMResponse(tool_calls=(ToolCall(call_id="st", name="send_sticker", arguments={"tag": "无语"}),),
+                    finish_reason="tool_calls"),
+        LLMResponse(content="这是其他答案。表情包已经发了。"),
+    ])
+    _make_sticker(rt.config.stickers_dir, "assistant", "无语.png")
+    rt.set_group_enabled("g1@chatroom", True)
+    call = reply.chat
+
+    def disable(**kwargs):
+        if reply.calls:
+            _disable_sticker(rt)
+        return call(**kwargs)
+
+    reply.chat = disable
+    try:
+        result = rt.handle_event(InboundEvent("ask", "g1@chatroom", True, "u1", "Alice", "发个表情吧", True))
+        assert result.tool_traces[0].ok
+        assert "这是其他答案" in result.reply_text
+        assert "本群已关闭" in result.reply_text and "已经发了" not in result.reply_text
+        with rt.db.read() as conn:
+            assert not conn.execute("SELECT 1 FROM sticker_usage").fetchone()
+            assert not conn.execute("SELECT 1 FROM outbound_commands WHERE kind='image'").fetchone()
+            history = conn.execute("SELECT messages_json FROM turns").fetchone()[0]
+            assert "sticker_delivery_disabled" in history and "表情正在发送" not in history
+    finally:
+        rt.db.close()
