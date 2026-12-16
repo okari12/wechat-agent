@@ -13,7 +13,6 @@ Responsibilities:
 
 from __future__ import annotations
 
-import base64
 import json
 import random
 import re
@@ -32,6 +31,7 @@ from typing import Any, Sequence
 
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.link_jobs import LinkJobs
+from wechat_agent.core.media_jobs import MediaJobs
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.storage.turns import allow_publish
 from wechat_agent.features import lesson_tools
@@ -74,7 +74,6 @@ from wechat_agent.core.planner import PlannerDecision, PlannerTrigger, ReplyPlan
 from wechat_agent.core.preprocess import (
     MAX_RAW_PAYLOAD_CHARS,
     PARSER_VERSION,
-    enforce_media_disk_quota,
     fold_ambient_messages_for_view,
     preprocess_inbound,
     resolve_reference_in_scope,
@@ -334,7 +333,7 @@ class SessionRuntime:
             max_turns=config.history_max_turns,
             max_chars=config.history_max_chars,
         )
-        self._media_ingest_count: int = 0
+        self.media_jobs = MediaJobs(self)
         self.agent_loop = AgentLoop(
             provider=provider,
             registry=registry,
@@ -367,7 +366,6 @@ class SessionRuntime:
         self.sender_account = ""
         self.sender_nickname = ""
         self._turn_slots = threading.BoundedSemaphore(3) if config.managed_console else nullcontext()
-        self._vision_sem = threading.Semaphore(3)
         self._inflight_lock = threading.Lock()
         self._inflight_cond = threading.Condition(self._inflight_lock)
         self._inflight_count: int = 0
@@ -1386,6 +1384,7 @@ class SessionRuntime:
     def drain(self, timeout_s=25.0):
         """Stop new scheduled jobs, then join URL workers before closing shared data."""
         self.scheduler.stop()
+        self.media_jobs.stop()
         drained = self.wait_for_inflight(timeout_s)
         self._url_executor.shutdown(wait=drained)
         drained = drained or self.wait_for_inflight(0)
@@ -1706,28 +1705,17 @@ class SessionRuntime:
                     )
                     for a in event.media
                 )
-                self._remember_group_media(
-                    scope_id=scope.scope_id,
-                    sender_id=actor.user_id,
-                    sender_name=actor.display_name,
-                    media=enriched_media,
-                    now=time.time(),
+                context = copy_context()
+                schedule = partial(
+                    self.media_jobs.ingest, scope_id=scope.scope_id, account_id=event.account_id or "",
+                    media_id=media_id, local_path=media_path, mime=media_mime,
+                    caption=self.config.auto_image_caption and first_att is not None and first_att.kind == "image",
                 )
-                if self.config.auto_image_caption and first_att is not None and first_att.kind == "image" and media_id and media_path:
-                    self._schedule_auto_image_caption(
-                        scope_id=scope.scope_id,
-                        media_id=media_id,
-                        local_path=media_path,
-                        mime=media_mime or "image/jpeg",
-                        sender_name=actor.display_name,
-                    )
-                self._media_ingest_count += 1
-                if self._media_ingest_count % 50 == 0:
-                    enforce_media_disk_quota(
-                        self.config.media_dir,
-                        max_bytes=self.config.media_max_bytes,
-                        max_age_s=self.config.media_max_age_s,
-                    )
+                self.db.after_commit(partial(
+                    observe, "remember_media", self._remember_group_media, scope_id=scope.scope_id,
+                    sender_id=actor.user_id, sender_name=actor.display_name, media=enriched_media, now=time.time(),
+                ))
+                self.db.after_commit(lambda: observe("media_jobs", context.run, schedule))
 
             clean_text = (
                 self._strip_mention(
@@ -3037,83 +3025,6 @@ class SessionRuntime:
                         "reply_committed" if reply_committed else "turn_not_committed"
                     ),
                 )
-
-    def _schedule_auto_image_caption(
-        self,
-        *,
-        scope_id: str,
-        media_id: str,
-        local_path: str,
-        mime: str,
-        sender_name: str,
-    ) -> None:
-        """Asynchronously caption an inbound group image via Vision and backfill `media_summary`."""
-        t = threading.Thread(
-            target=self.caption_image_sync,
-            kwargs={
-                "scope_id": scope_id,
-                "media_id": media_id,
-                "local_path": local_path,
-                "mime": mime,
-                "sender_name": sender_name,
-            },
-            name=f"auto-vision-{media_id[:10]}",
-            daemon=True,
-        )
-        t.start()
-
-    def caption_image_sync(
-        self,
-        *,
-        scope_id: str,
-        media_id: str,
-        local_path: str,
-        mime: str = "image/jpeg",
-        sender_name: str = "群友",
-    ) -> str:
-        """Caption a single stored image using Vision and atomically persist `media_summary`."""
-        with self._vision_sem:
-            try:
-                safe_path = resolve_safe_media_path(self.config.media_dir, local_path)
-                if safe_path is None:
-                    return ""
-                raw_bytes = safe_path.read_bytes()
-                if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
-                    return ""
-                b64 = base64.b64encode(raw_bytes).decode("ascii")
-                resp = self.planner_provider.chat(
-                    instructions="你是精准的群聊识图助手，只描述真实看到的画面主体、关键文字(OCR)、截图内容或梗，绝不编造。",
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": f"用不超过 100 字的客观中文概括这张由 {sender_name} 发的图片内容（如有重要文字/标题请读出来）。",
-                                },
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": f"data:{mime};base64,{b64}"},
-                                },
-                            ],
-                        }
-                    ],
-                    tools=(),
-                    timeout_s=30.0,
-                    session_key=f"vision:{scope_id}",
-                )
-                summary = " ".join((resp.content or "").split()).strip()[:120]
-                if not summary:
-                    return ""
-                with self.db.transaction() as conn:
-                    conn.execute(
-                        "UPDATE normalized_messages SET media_summary = ? WHERE scope_id = ? AND media_id = ? AND media_summary = ''",
-                        (summary, scope_id, media_id),
-                    )
-                return summary
-            except Exception as exc:
-                print(f"[auto-vision:err] {media_id} {exc!r}", flush=True)
-                return ""
 
     def _notify_outbound(self) -> None:
         with self._outbound_cond:

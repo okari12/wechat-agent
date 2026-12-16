@@ -482,19 +482,24 @@ def enforce_media_disk_quota(
     *,
     max_bytes: int = 500 * 1024 * 1024,
     max_age_s: float = 7 * 86400.0,
+    protected: set[str] | None = None,
+    min_age_s: float = 0.0,
 ) -> int:
     """Prune expired or over-quota media files (oldest first). Returns deleted file count."""
     if not media_dir.is_dir():
         return 0
     now = time.time()
     files: list[tuple[float, int, Path]] = []
-    deleted = 0
+    deleted = reserved = 0
     for p in media_dir.iterdir():
         if not p.is_file():
             continue
         try:
             st = p.stat()
         except OSError:
+            continue
+        if (protected and p.name in protected) or now - st.st_mtime < min_age_s:
+            reserved += st.st_size
             continue
         if max_age_s > 0 and (now - st.st_mtime) > max_age_s:
             try:
@@ -507,7 +512,7 @@ def enforce_media_disk_quota(
 
     if max_bytes > 0:
         files.sort(key=lambda item: item[0])  # oldest first
-        total = sum(sz for _, sz, _ in files)
+        total = reserved + sum(sz for _, sz, _ in files)
         for _, sz, p in files:
             if total <= max_bytes:
                 break

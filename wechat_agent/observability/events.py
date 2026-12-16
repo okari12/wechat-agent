@@ -14,12 +14,12 @@ from functools import wraps
 import httpx
 
 STAGES = frozenset("""
-ingress duplicate route context policy planner model request retry tool speech transcribe link
+ingress duplicate caption cleanup route context policy planner model request retry tool speech transcribe link
 cache fetch download transcode frames enqueue lease begin receipt expire turn_commit command_commit
 queue voice_ready merge render defer wait prompt assembly media charge
 """.split())
 LABELS = frozenset("""
-dm group text image sticker voice card quote file forward video system image_batch forward_bundle
+dm group text image media sticker voice card quote file forward video system image_batch forward_bundle
 codex openai_compat planner agent summary caption digest memory analysis unknown
 inspect_media read_skill read_url reminder search_history send_sticker web_search
 help new_session daily_fortune group_stats list_memories save_self_preference remember remember_member
@@ -31,7 +31,7 @@ run_code group_wordcloud save_quote random_quote send_voice group_summary member
 url_summary summarize_recent_share x xiaohongshu bilibili public_page web weibo asr tts transfer interpret
 """.split())
 REASONS = frozenset("""
-other timeout connection rejected budget_exceeded forbidden unauthorized unavailable disabled
+other queue_full timeout connection rejected budget_exceeded forbidden unauthorized unavailable disabled
 error invalid empty duplicate_event backfill_ingested admin_dm_only voice_skipped cooldown hourly_cap
 group_ambient_recorded group_other_member_mention_skipped stale_backlog_skipped coalesced_into_empty_mention coalesced_into_inflight_turn coalesced_into_burst coalesced_into_group_burst
 group_same_prompt_deduped batched_single_flight group_disabled_while_queued empty_mention_cooldown

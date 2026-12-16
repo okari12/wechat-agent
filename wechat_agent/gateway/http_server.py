@@ -160,6 +160,14 @@ def make_http_server(
             if not self._check_auth():
                 return
 
+            if parsed.path == "/wechat/agent/diagnostics":
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "media": runtime.media_jobs.stats(),
+                    "trace": runtime.telemetry.stats() if runtime.telemetry else None,
+                })
+                return
+
             if parsed.path == "/wechat/agent/next":
                 qs = parse_qs(parsed.query)
                 wait_s = min(30.0, max(0.0, float((qs.get("wait") or ["20"])[0])))
