@@ -48,11 +48,11 @@ python3 -I -B scripts/release_linux.py --repo "$SOURCE" \
 
 桌面端默认仍可运行原来的 `adapter.py`。需要自动切换时，沿用已登录桌面上的守护进程。它应只启动一个实例，并在子进程退出后重新拉起。先验证 Linux 端已部署支持交接的版本。
 
-在独立、可信的发布机准备 Ed25519 签名密钥。使用 OpenSSH 的签名功能，私钥只留在发布机。Windows 需要支持 `ssh-keygen -Y verify`，且应用目录只允许管理员和运行账号写入。验签文件只从已验证的管理通道安装，不能随升级包一起替换。
+在独立、可信的发布机准备 Ed25519 签名密钥。在发布机用 OpenSSL 3 或更高版本运行 `openssl genpkey -algorithm ED25519 -out release.pem` 生成私钥，随后运行 `openssl pkey -in release.pem -pubout -out release.pub` 导出公钥。密钥目录应位于项目外并限制为仅当前账号访问。私钥只留在发布机。Windows 端在适配器虚拟环境中安装 `cryptography`，应用目录只允许管理员和运行账号写入。验签文件只从已验证的管理通道安装，不能随升级包一起替换。
 
 首次安装时按以下顺序操作。
 
-1. 核对当前 Windows 环境和四个适配器文件。备份原目录、旧代码和回执，检查镜像和账号目录一致。将 `release_package.py`、`release_host.py` 放在原适配器目录。把受信公钥按一行 `wechat-agent ssh-ed25519 公钥内容` 写入 `.local/updates/allowed_signers`。
+1. 核对当前 Windows 环境和四个适配器文件。备份原目录、旧代码和回执，检查镜像和账号目录一致。将 `release_package.py`、`release_host.py` 放在原适配器目录。将核验过的公钥文件放到 `.local/updates/release.pub`。
 2. 在发布机从已核对的提交打包。首次设置 `PREVIOUS=0000000000000000`、`SERIAL=1`。以后使用当前 Windows 心跳的 16 位构建号和严格递增的序号。
 
 ```sh

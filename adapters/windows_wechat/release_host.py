@@ -33,8 +33,8 @@ def initialize(local, raw, target):
     home = local / "updates"
     if (home / "state.json").exists():
         raise FileExistsError("Desktop already initialized")
-    slot = package.stage(raw, home / "slots", home / "allowed_signers", target=target, previous="0"*16, after=0)
-    meta = package.verify(slot, home / "allowed_signers", target)
+    slot = package.stage(raw, home / "slots", home / "release.pub", target=target, previous="0"*16, after=0)
+    meta = package.verify(slot, home / "release.pub", target)
     (home / "inbox").mkdir(exist_ok=True)
     _write(home / "state.json", dict(active=target, serial=meta["serial"]))
 
@@ -63,7 +63,7 @@ class Host:
     def __init__(self, local):
         self.local_dir = local
         self.home = local / "updates"
-        self.allowed = self.home / "allowed_signers"
+        self.allowed = self.home / "release.pub"
         self.state = self.home / "state.json"
         self.slots = self.home / "slots"
         self.trial = False

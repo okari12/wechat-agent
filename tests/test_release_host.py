@@ -19,7 +19,7 @@ def install(tmp_path, monkeypatch):
     directory = root / "updates"
     directory.mkdir(parents=True)
     (directory / "inbox").mkdir()
-    (directory / "allowed_signers").write_bytes(allowed.read_bytes())
+    (directory / "release.pub").write_bytes(allowed.read_bytes())
     old = build_id(src)
     first = rp.pack(src, key, previous="0"*16, serial=1)
     rh.initialize(root, first, old)
@@ -220,7 +220,7 @@ def test_real_entry_loads_only_signed_slot_and_keeps_local_data(tmp_path):
     release.mkdir()
     (local / "updates").mkdir(parents=True)
     signing_key, trust = keys(tmp_path)
-    shutil.copyfile(trust, local / "updates/allowed_signers")
+    shutil.copyfile(trust, local / "updates/release.pub")
     for path in rp.FILES:
         (release / path).write_text("version = 'approved'")
     (release / "adapter.py").write_text(

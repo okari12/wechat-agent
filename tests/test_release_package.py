@@ -1,4 +1,4 @@
-"""Signed desktop releases. Exercise the platform's real OpenSSH verifier."""
+"""Signed desktop releases. Exercise the platform's real detached signature verifier."""
 import json
 from pathlib import Path
 import shutil
@@ -8,12 +8,12 @@ import pytest
 
 
 def keys(tmp_path, name="maintainer"):
-    if not shutil.which("ssh-keygen"):
-        pytest.skip("OpenSSH not installed")
+    if not shutil.which("openssl"):
+        pytest.skip("OpenSSL not installed on signing host")
     key = tmp_path / name
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", str(key)], check=True)
-    trusted = tmp_path / (name + ".allowed")
-    trusted.write_text("wechat-agent " + key.with_suffix(".pub").read_text())
+    trusted = tmp_path / (name + ".pub")
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key)], check=True)
+    subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(trusted)], check=True)
     return key, trusted
 
 
