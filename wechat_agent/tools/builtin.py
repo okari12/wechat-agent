@@ -10,6 +10,7 @@ from typing import Any
 
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.memory.context import list_available_personas
+from wechat_agent.storage.group_history import GroupHistory, TZ_CN, period_since
 from wechat_agent.types import ToolResult
 
 _FORTUNE_LEVELS = (
@@ -257,27 +258,8 @@ def _h_memory_unified(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
 def _h_group_stats(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     period = str(args.get("period") or ctx.raw_args or "今日").strip()
-    now = time.time()
-    if period in ("本周", "week", "7d"):
-        since = now - 7 * 86400
-        label = "近 7 天"
-    else:
-        today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        since = today_start
-        label = "今日"
-
-    with ctx.db.read() as conn:
-        rows = conn.execute(
-            """
-            SELECT sender_id, MAX(sender_name) AS name, COUNT(*) AS cnt
-            FROM group_messages
-            WHERE scope_id = ? AND is_bot = 0 AND created_at >= ?
-            GROUP BY sender_id
-            ORDER BY cnt DESC
-            LIMIT 10
-            """,
-            (ctx.scope.scope_id, since),
-        ).fetchall()
+    since, label = period_since(period)
+    rows = GroupHistory.for_request(ctx).ranking(since)
 
     if not rows:
         msg = f"{label}本群暂无发言统计。"
@@ -295,7 +277,7 @@ def _h_group_stats(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
 
 def _h_fortune(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.fromtimestamp(time.time(), TZ_CN).strftime("%Y-%m-%d")
     seed = f"{ctx.actor.user_id}:{today}".encode("utf-8")
     digest = hashlib.sha256(seed).digest()
     level, advice = _FORTUNE_LEVELS[digest[0] % len(_FORTUNE_LEVELS)]

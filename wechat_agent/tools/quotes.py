@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import random
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any
 
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
+from wechat_agent.storage.group_history import GroupHistory, TZ_CN
 from wechat_agent.types import ToolResult
-
-TZ_CN = timezone(timedelta(hours=8))
 
 
 def _h_save_quote(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
@@ -23,11 +22,12 @@ def _h_save_quote(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         author_name = ctx.actor.display_name
         content = raw
         if author_hint:
-            match, _ = ctx.memory.resolve_member(author_hint)
-            if match is not None:
-                author_id, author_name = match
-            else:
-                author_name = author_hint
+            match, candidates = ctx.memory.resolve_member(author_hint)
+            if match is None:
+                if len(candidates) > 1:
+                    return ToolResult(ok=False, error="ambiguous", display_text="本群有重名成员，请用更准确的名字。")
+                return ToolResult(ok=False, error="not_found", display_text="没有找到这位群友，请确认作者。")
+            author_id, author_name = match
         else:
             for sep in ("：", ":"):
                 if sep in raw:
@@ -39,19 +39,8 @@ def _h_save_quote(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                             content = right.strip()
                         break
     else:
-        # Zero-arg: capture the latest non-bot, non-command message in this group
-        with ctx.db.read() as conn:
-            row = conn.execute(
-                """
-                SELECT sender_id, sender_name, content
-                FROM group_messages
-                WHERE scope_id = ? AND is_bot = 0 AND event_id != ?
-                  AND content NOT LIKE '/%'
-                ORDER BY created_at DESC, id DESC
-                LIMIT 1
-                """,
-                (ctx.scope.scope_id, ctx.event_id),
-            ).fetchone()
+        rows = GroupHistory.for_request(ctx).recent(limit=1, quote=True)
+        row = rows[0] if rows else None
         if row is None or not str(row["content"]).strip():
             return ToolResult(
                 ok=False,
