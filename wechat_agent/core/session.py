@@ -38,7 +38,7 @@ from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.storage import turns
 from wechat_agent.core.turn import turn_work
 from wechat_agent.core.delivery import DeliveryQueue
-from wechat_agent.core import sticker_delivery
+from wechat_agent.core import digest, sticker_delivery
 from wechat_agent.observability import events
 from wechat_agent.core.hooks import CommandCommitted, Completion, SessionHooks, TurnCommitted, observe
 from wechat_agent.rsi.feedback import FeedbackRecorder, FeedbackTracker
@@ -550,46 +550,7 @@ class SessionRuntime:
         return dict(row) if row is not None else {}
 
     def run_daily_digest(self, scope_id: str, conversation_id: str, biz_date: str) -> None:
-        """System-triggered daily digest (explicitly non-admin `system` Actor)."""
-        scope, _, enabled = self.get_or_create_scope(conversation_id=conversation_id, is_group=True)
-        if not enabled:
-            return
-        sys_actor = Actor(kind="system", user_id="system", display_name="系统日报", is_admin=False)
-        memory = ScopedMemory(self.db, scope)
-        items: list[OutboundItem] = []
-
-        for tool_name in ("group_summary", "group_wordcloud"):
-            spec = self.registry.get(tool_name)
-            if spec is None:
-                continue
-            ok, _ = self.registry.check_authorized(
-                spec, scope=scope, actor=sys_actor, source="command", db=self.db
-            )
-            if not ok:
-                continue
-            ctx = ToolContext(
-                scope=scope,
-                actor=sys_actor,
-                memory=memory,
-                db=self.db,
-                registry=self.registry,
-                source="command",
-                config=self.config,
-                provider=self.provider,
-                event_id=f"digest:{conversation_id}:{biz_date}:{tool_name}",
-                raw_args="今日",
-            )
-            with self.billing.scope(scope.scope_id, event_id=ctx.event_id):
-                res = spec.handler(ctx, {})
-            if res.ok:
-                if res.display_text:
-                    items.append(OutboundItem(kind="text", text=wechat_text(res.display_text)))
-                items.extend(res.outbound_media)
-
-        if items:
-            with self.db.transaction() as conn:
-                self._enqueue_outbound_in_tx(conn, conversation_id=conversation_id, items=items)
-            self._wake_on_commit()
+        digest.run_daily_digest(self, scope_id, conversation_id, biz_date)
 
     def _load_member_capabilities(self, scope_id: str, user_id: str) -> frozenset[str]:
         if not scope_id.startswith("group:") or not user_id:

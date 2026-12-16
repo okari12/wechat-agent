@@ -8,6 +8,7 @@ Key reliability invariants (per Astra architecture review):
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
@@ -93,6 +94,7 @@ def claim_due_digests(db: Database, *, now_dt: datetime | None = None, allowed_p
     Returns list of `(scope_id, conversation_id, biz_date)`.
     """
     dt = now_dt or datetime.now(TZ_CN)
+    dt = dt.astimezone(TZ_CN) if dt.tzinfo else dt.replace(tzinfo=TZ_CN)
     today_str = dt.strftime("%Y-%m-%d")
     hhmm_now = dt.strftime("%H:%M")
     claimed: list[tuple[str, str, str]] = []
@@ -102,8 +104,9 @@ def claim_due_digests(db: Database, *, now_dt: datetime | None = None, allowed_p
             """
             SELECT gs.scope_id, gs.conversation_id, gs.digest_time, gs.digest_last_date
             FROM group_settings gs
-            JOIN scopes s ON s.scope_id = gs.scope_id
-            WHERE s.enabled = 1 AND gs.digest_time != '' AND gs.digest_last_date != ?
+            JOIN scopes s ON s.scope_id = gs.scope_id AND s.conversation_id = gs.conversation_id
+            WHERE s.enabled=1 AND s.scope_type='group' AND s.scope_id='group:' || s.conversation_id
+            AND gs.digest_time!='' AND gs.digest_last_date < ?
             """,
             (today_str,),
         ).fetchall()
@@ -111,7 +114,8 @@ def claim_due_digests(db: Database, *, now_dt: datetime | None = None, allowed_p
             if allowed_peers is not None and r["conversation_id"] not in allowed_peers:
                 continue
             target_hhmm = str(r["digest_time"]).strip()
-            if hhmm_now >= target_hhmm:
+            if (re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", target_hhmm)
+                    and hhmm_now >= target_hhmm):
                 conn.execute(
                     "UPDATE group_settings SET digest_last_date = ?, updated_at = ? WHERE scope_id = ?",
                     (today_str, dt.timestamp(), r["scope_id"]),
@@ -219,7 +223,7 @@ class BackgroundScheduler:
                 try:
                     self._on_digest_due(scope_id, conv_id, biz_date)
                 except Exception as exc:
-                    print(f"[scheduler:digest-err] {scope_id} {exc!r}", flush=True)
+                    print(f"[scheduler:digest-err] {type(exc).__name__}", flush=True)
         if self._on_diagnosis_due is not None and self._diagnosis_interval_s > 0:
             now_ts = time.time()
             if (now_ts - self._last_diagnosis_ts) >= self._diagnosis_interval_s:
