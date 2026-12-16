@@ -1,4 +1,4 @@
-"""Read one group's human conversation from the indexed transcript, in China time."""
+"""Scope-bound, bounded access to the current transcript and older group rows."""
 from __future__ import annotations
 
 import time
@@ -17,69 +17,121 @@ def period_since(value: str) -> tuple[float, str]:
     return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp(), "今日"
 
 
+_HUMAN = ("is_bot=0 AND trim(content, char(9,10,13,32,12288)) NOT LIKE '/%' "
+          "AND trim(content, char(9,10,13,32,12288))<>''")
+_NEWEST = "created_at DESC, current_copy DESC, id DESC"
+
+
 @dataclass(frozen=True)
-class GroupHistory:
+class Window:
+    source: str
+    params: tuple
+
+    def ranking(self, conn):
+        return conn.execute(
+            "WITH ranked AS (SELECT coalesce(nullif(sender_id,''),sender_name) AS uid, sender_name AS name, "
+            "count(*) OVER (PARTITION BY coalesce(nullif(sender_id,''),sender_name)) AS cnt, "
+            "row_number() OVER (PARTITION BY coalesce(nullif(sender_id,''),sender_name) ORDER BY "
+            + _NEWEST + ") AS pos FROM " + self.source + " WHERE " + _HUMAN +
+            ") SELECT name,cnt FROM ranked WHERE pos=1 ORDER BY cnt DESC,uid LIMIT 10", self.params,
+        ).fetchall()
+
+    def search(self, conn, *, query, sender_id, sender_name, limit):
+        clauses = ["1"]
+        params = list(self.params)
+        if query:
+            # Treat '%' and '_' in messages as literal text.
+            clauses.append("(instr(lower(content),lower(?)) OR instr(lower(refer_summary),lower(?)) "
+                           "OR instr(lower(media_summary),lower(?)))")
+            params.extend([query] * 3)
+        if sender_id:
+            clauses.append("is_bot=0 AND sender_id=?")
+            params.append(sender_id)
+        elif sender_name:
+            clauses.append("is_bot=0 AND instr(lower(sender_name),lower(?))")
+            params.append(sender_name)
+        sql = " FROM " + self.source + " WHERE " + " AND ".join(clauses)
+        total, earliest = conn.execute("SELECT COUNT(*),MIN(created_at)" + sql, params).fetchone()
+        selected = conn.execute(
+            "SELECT substr(sender_name,1,96) AS sender_name,is_bot,substr(content,1,220) AS content,"
+            "substr(refer_summary,1,120) AS refer_summary,substr(media_id,1,160) AS media_id,"
+            "substr(media_summary,1,1200) AS media_summary,created_at AS source_time"
+            + sql + " ORDER BY " + _NEWEST + " LIMIT ?", (*params, limit),
+        ).fetchall()
+        stats = self.ranking(conn) if not query and not sender_name else ()
+        return [dict(r) for r in reversed(selected)], total, earliest, [(r["name"], r["cnt"]) for r in stats]
+
+
+@dataclass(frozen=True)
+class Transcript:
     db: Database
     scope_id: str
     event_id: str = ""
 
+    def window(self, conn, *, since=0, quote=False):
+        # Use insertion ids as well as source time: backfills received during a
+        # turn must not change its history, even if the messages have old dates.
+        args = (self.scope_id, since, time.time())
+        live = ["scope_id=?", "source_time BETWEEN ? AND ?"]
+        older = ["scope_id=?", "created_at BETWEEN ? AND ?"]
+        current, legacy = list(args), list(args)
+        if self.event_id:
+            key = (self.scope_id, self.event_id)
+            anchor = conn.execute(
+                "SELECT id,account_id,msg_type,refer_event_id,refer_svrid,refer_summary "
+                "FROM normalized_messages WHERE scope_id=? AND event_id=?", key).fetchone()
+            previous = conn.execute("SELECT id FROM group_messages WHERE scope_id=? AND event_id=?", key).fetchone()
+            if previous:
+                older.append("g.id<?")
+                legacy.append(previous[0])
+            if anchor:
+                live.extend(["id<?", "account_id=?"])
+                current.extend([anchor["id"], anchor["account_id"]])
+                if anchor["account_id"]:
+                    older.append("0")  # legacy-only records have no provable account
+                if quote and (anchor["msg_type"] == "quote" or anchor["refer_event_id"]
+                              or anchor["refer_svrid"] or anchor["refer_summary"]):
+                    older.append("0")
+                    if anchor["refer_event_id"]:
+                        live.append("event_id=?")
+                        current.append(anchor["refer_event_id"])
+                    else:
+                        live.append("0")
+
+        # Prefer the normalized row even if its current contents no longer match
+        # a search term. A legacy mirror must not resurrect an old version.
+        source = (
+            "(SELECT id,1 AS current_copy,sender_id,sender_name,is_bot,source_time AS created_at,"
+            "coalesce(nullif(n.content,''),(SELECT content FROM group_messages g WHERE g.scope_id=n.scope_id "
+            "AND g.event_id=n.event_id),'') AS content,refer_summary,media_id,media_summary "
+            "FROM normalized_messages n WHERE " + " AND ".join(live) +
+            " UNION ALL SELECT id,0,sender_id,sender_name,is_bot,created_at,content,'','','' "
+            "FROM group_messages g WHERE " + " AND ".join(older) +
+            " AND NOT EXISTS (SELECT 1 FROM normalized_messages n "
+            "WHERE n.scope_id=g.scope_id AND n.event_id=g.event_id))"
+        )
+        return Window(source, (*current, *legacy))
+
+
+class GroupHistory(Transcript):
     @classmethod
     def for_request(cls, ctx):
         if ctx.scope.scope_type != "group":
             raise ValueError("group required")
         return cls(ctx.db, ctx.scope.scope_id, ctx.event_id)
 
-    def _query(self, conn, *, since=None, sender_id=None, quote=False):
-        # group_messages includes pre-migration rows and uses the original message
-        # time for created_at. The row id fences later arrivals, including backfills.
-        filters = ["g.scope_id=?", "g.is_bot=0", "g.created_at<=?",
-                   "trim(g.content, char(9,10,13,32,12288)) NOT LIKE '/%'",
-                   "trim(g.content, char(9,10,13,32,12288))<>''"]
-        params = [self.scope_id, time.time()]
-        if self.event_id:
-            anchor = conn.execute(
-                "SELECT g.id, n.account_id, n.msg_type, n.refer_event_id, n.refer_svrid, n.refer_summary "
-                "FROM group_messages g LEFT JOIN normalized_messages n "
-                "ON n.scope_id=g.scope_id AND n.event_id=g.event_id "
-                "WHERE g.scope_id=? AND g.event_id=?", (self.scope_id, self.event_id),
-            ).fetchone()
-            if anchor:
-                filters.append("g.id<?")
-                params.append(anchor["id"])
-                if anchor["account_id"]:
-                    filters.append("EXISTS (SELECT 1 FROM normalized_messages n WHERE n.scope_id=g.scope_id "
-                                   "AND n.event_id=g.event_id AND n.account_id=? AND n.is_bot=0)")
-                    params.append(anchor["account_id"])
-                if quote and (anchor["msg_type"] == "quote" or anchor["refer_event_id"]
-                              or anchor["refer_svrid"] or anchor["refer_summary"]):
-                    if not anchor["refer_event_id"]:
-                        filters.append("0")
-                    else:
-                        filters.append("g.event_id=?")
-                        params.append(anchor["refer_event_id"])
-        if since is not None:
-            filters.append("g.created_at>=?")
-            params.append(since)
-        if sender_id is not None:
-            filters.append("g.sender_id=?")
-            params.append(sender_id)
-        return " FROM group_messages g WHERE " + " AND ".join(filters), params
-
     def recent(self, *, since=None, sender_id=None, limit=200, quote=False):
         with self.db.read() as conn:
-            query, params = self._query(conn, since=since, sender_id=sender_id, quote=quote)
-            rows = conn.execute("SELECT sender_id, sender_name, content, created_at" + query
-                                + " ORDER BY created_at DESC, id DESC LIMIT ?",
-                                (*params, max(1, min(1500, int(limit))))).fetchall()
+            window = self.window(conn, since=since or 0, quote=quote)
+            sql = "SELECT sender_id,sender_name,content,created_at FROM " + window.source + " WHERE " + _HUMAN
+            args = list(window.params)
+            if sender_id is not None:
+                sql += " AND sender_id=?"
+                args.append(sender_id)
+            rows = conn.execute(sql + " ORDER BY " + _NEWEST + " LIMIT ?",
+                                (*args, max(1, min(1500, int(limit))))).fetchall()
         return list(reversed(rows))
 
     def ranking(self, since):
         with self.db.read() as conn:
-            query, params = self._query(conn, since=since)
-            return conn.execute(
-                "WITH ranked AS (SELECT sender_id, sender_name AS name, "
-                "count(*) OVER (PARTITION BY sender_id) AS cnt, "
-                "row_number() OVER (PARTITION BY sender_id ORDER BY created_at DESC, id DESC) AS pos"
-                + query + ") SELECT name, cnt FROM ranked WHERE pos=1 ORDER BY cnt DESC, sender_id LIMIT 10",
-                params,
-            ).fetchall()
+            return self.window(conn, since=since).ranking(conn)
