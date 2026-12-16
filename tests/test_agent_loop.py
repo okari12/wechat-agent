@@ -450,7 +450,7 @@ def test_loop_sandbox_headroom_provider_timeout_preserves_partial_media(
     media_items = [it for it in res.outbound_items if it.kind == "image"]
     assert len(media_items) == 2
     assert res.final_text
-    assert "已发出 2 张" in res.final_text
+    assert "已取回 2 张" in res.final_text
     assert "另有 2 张未取回/尚未尝试" in res.final_text
     assert "刚才处理超时了" not in res.final_text
     assert "请再发一次" not in res.final_text and "请重发" not in res.final_text

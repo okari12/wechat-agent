@@ -15,9 +15,6 @@ Design & Security Invariants:
 
 from __future__ import annotations
 
-import base64
-import posixpath
-import re
 import threading
 import time
 import uuid
@@ -28,6 +25,10 @@ import httpx
 
 from wechat_agent.core.preprocess import resolve_safe_media_path
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
+from wechat_agent.tools.sandbox_artifacts import (
+    ALLOWED_IMAGE_EXTS, MAX_FILES, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_VIDEOS, _extract_ipython_images,
+    requested_paths, retrieve, workspace_path,
+)
 from wechat_agent.tools.sandbox_cjk import (
     CJK_FONT_CANDIDATES, _code_needs_cjk_font_setup, _PY_IMAGE_CODE_RE, _reports_missing_cjk_font,
     drawing_backends, inject,
@@ -35,21 +36,7 @@ from wechat_agent.tools.sandbox_cjk import (
 from wechat_agent.types import OutboundItem, ToolResult
 
 MAX_OUTPUT_CHARS = 3500
-MAX_IMAGES = 9
-MAX_FILES = 3
-MAX_VIDEOS = 1
-MAX_IMAGE_BYTES = 8 * 1024 * 1024
-MAX_FILE_BYTES = 15 * 1024 * 1024
-MAX_VIDEO_BYTES = 50 * 1024 * 1024
-ALLOWED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
-ALLOWED_VIDEO_EXTS = frozenset({".mp4"})
-# Safe non-executable attachment extensions allowed to be sent as WeChat files.
-# Explicitly excludes Windows/OS executables (.exe/.bat/.cmd/.ps1/.vbs/.msi/.dll/.scr/.com/.sh/.lnk).
-ALLOWED_FILE_EXTS = frozenset({
-    ".html", ".htm", ".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml",
-    ".xml", ".py", ".js", ".ts", ".css", ".svg", ".sql", ".log", ".ini",
-    ".pdf", ".docx", ".xlsx", ".pptx", ".zip", ".tar", ".gz",
-})
+
 
 def _inject_cjk_font_bootstrap(code: str) -> str:
     return inject(code, CJK_FONT_CANDIDATES)
@@ -72,7 +59,6 @@ def _cjk_font_missing_result(language: str = "python") -> ToolResult:
 
 # Bound the whole sandbox call (exec + artifact downloads) inside the turn budget.
 SANDBOX_LOOP_HEADROOM_S = 1.5
-SANDBOX_DOWNLOAD_TIMEOUT_S = 15.0
 SANDBOX_OUTPUT_BUDGET_S = 15.0
 SANDBOX_HTTP_GRACE_S = 5.0
 SANDBOX_MIN_OP_S = 0.1
@@ -114,7 +100,7 @@ def _format_media_progress(
     )
     remaining = list(dict.fromkeys([*missing_files, *not_attempted_files]))
     all_requested_images = bool(output_files) and all(
-        Path(_validate_rel_workspace_path(p) or str(p)).suffix.lower() in ALLOWED_IMAGE_EXTS
+        Path(workspace_path(p) or str(p)).suffix.lower() in ALLOWED_IMAGE_EXTS
         for p in output_files
     )
     images_only = all_requested_images or (
@@ -126,12 +112,12 @@ def _format_media_progress(
     prefix = f"沙箱在{stage}阶段超出本轮时间预算：" if stage else ""
     if remaining:
         msg = (
-            f"{prefix}已发出 {sent_count} {unit}，另有 {len(remaining)} {unit}未取回/尚未尝试："
+            f"{prefix}已取回 {sent_count} {unit}，另有 {len(remaining)} {unit}未取回/尚未尝试："
             f"{'、'.join(remaining)}（共请求 {requested_count} {unit}）。"
         )
     else:
         msg = (
-            f"{prefix}已发出 {sent_count} {unit}，另有 "
+            f"{prefix}已取回 {sent_count} {unit}，另有 "
             f"{max(0, requested_count - sent_count)} {unit}未取回/尚未尝试"
             f"（共请求 {requested_count} {unit}）。"
         )
@@ -144,17 +130,6 @@ def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     if len(raw) <= limit:
         return raw
     return raw[:limit] + f"\n...(输出已截断，共 {len(raw)} 字)"
-
-
-def _validate_rel_workspace_path(path: str) -> str | None:
-    """Return a clean relative path under /workspace, or None if invalid/escaping."""
-    raw = str(path or "").strip().replace("\\", "/")
-    if not raw or "\x00" in raw or raw.startswith("/"):
-        return None
-    norm = posixpath.normpath(raw)
-    if norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
-        return None
-    return norm
 
 
 class _ScopeSandboxPool:
@@ -263,15 +238,25 @@ def _resolve_scope_media(ctx: ToolContext, media_id: str) -> Path | None:
     with ctx.db.read() as conn:
         row = conn.execute(
             """
-            SELECT media_path FROM normalized_messages
-            WHERE scope_id = ? AND media_id = ?
-            ORDER BY id DESC LIMIT 1
+            SELECT m.media_path FROM normalized_messages m
+            WHERE m.scope_id = ? AND m.media_id = ?
+              AND (?='' OR EXISTS (
+                SELECT 1 FROM normalized_messages req WHERE req.scope_id=m.scope_id AND req.event_id=?
+                AND m.account_id=req.account_id AND m.id<=req.id
+              ))
+            ORDER BY m.id DESC LIMIT 1
             """,
-            (ctx.scope.scope_id, media_id),
+            (ctx.scope.scope_id, media_id, ctx.event_id, ctx.event_id),
         ).fetchone()
     if not row or not row["media_path"]:
         return None
-    return resolve_safe_media_path(ctx.config.media_dir, str(row["media_path"]))
+    path = resolve_safe_media_path(ctx.config.media_dir, str(row["media_path"]))
+    try:
+        if path and path.suffix.lower() in ALLOWED_IMAGE_EXTS and 0 < path.stat().st_size <= MAX_IMAGE_BYTES:
+            return path
+    except OSError:
+        pass
+    return None
 
 
 def _upload_input_media(
@@ -297,215 +282,6 @@ def _upload_input_media(
         )
     resp.raise_for_status()
     return f"/workspace/{target_rel}"
-
-
-def _save_image_bytes(media_dir: Path, raw: bytes, ext: str = ".png") -> OutboundItem | None:
-    if not raw or len(raw) > MAX_IMAGE_BYTES:
-        return None
-    clean_ext = ext.lower() if ext.lower() in ALLOWED_IMAGE_EXTS else ".png"
-    media_dir.mkdir(parents=True, exist_ok=True)
-    fname = f"sandbox_{uuid.uuid4().hex[:12]}{clean_ext}"
-    out_path = media_dir / fname
-    out_path.write_bytes(raw)
-    return OutboundItem(
-        kind="image",
-        media_url=f"/wechat/agent/media/{fname}",
-        media_file=fname,
-    )
-
-
-def _sanitize_display_filename(name: str, ext: str) -> str:
-    stem = Path(name).stem
-    clean_stem = re.sub(r"[^a-zA-Z0-9._\-\u4e00-\u9fff]+", "_", stem).strip("._-")
-    if not clean_stem:
-        clean_stem = "attachment"
-    return f"{clean_stem[:60]}{ext.lower()}"
-
-
-def _save_file_bytes(media_dir: Path, raw: bytes, original_name: str) -> OutboundItem | None:
-    if not raw or len(raw) > MAX_FILE_BYTES:
-        return None
-    ext = Path(original_name).suffix.lower()
-    if ext not in ALLOWED_FILE_EXTS:
-        return None
-    display_name = _sanitize_display_filename(original_name, ext)
-    # Keep disk/URL filename strictly ASCII-safe & unique while preserving human display_name in media_file
-    ascii_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(display_name).stem).strip("_") or "file"
-    stored_name = f"sfile_{uuid.uuid4().hex[:10]}_{ascii_stem[:28]}{ext}"
-    media_dir.mkdir(parents=True, exist_ok=True)
-    out_path = media_dir / stored_name
-    out_path.write_bytes(raw)
-    return OutboundItem(
-        kind="file",
-        media_url=f"/wechat/agent/media/{stored_name}",
-        media_file=display_name,
-    )
-
-
-def _extract_ipython_images(
-    payload: dict[str, Any],
-    media_dir: Path,
-    overflow_names: list[str] | None = None,
-) -> list[OutboundItem]:
-    items: list[OutboundItem] = []
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        return items
-    output = data.get("output")
-    raw_images: Any = None
-    if isinstance(output, dict):
-        raw_images = output.get("images")
-    elif isinstance(data.get("images"), list):
-        raw_images = data.get("images")
-    if not isinstance(raw_images, list):
-        return items
-
-    for idx, entry in enumerate(raw_images):
-        if len(items) >= MAX_IMAGES:
-            if overflow_names is not None:
-                overflow_names.extend(
-                    f"inline_image_{j + 1}.png" for j in range(idx, len(raw_images))
-                )
-            break
-        b64_str = ""
-        ext = ".png"
-        if isinstance(entry, str):
-            b64_str = entry
-        elif isinstance(entry, dict):
-            for mime, candidate_ext in (
-                ("image/png", ".png"),
-                ("image/jpeg", ".jpg"),
-                ("image/gif", ".gif"),
-                ("image/webp", ".webp"),
-            ):
-                if isinstance(entry.get(mime), str) and entry[mime].strip():
-                    b64_str = entry[mime].strip()
-                    ext = candidate_ext
-                    break
-            if not b64_str and isinstance(entry.get("data"), str):
-                b64_str = entry["data"].strip()
-        if not b64_str:
-            continue
-        if "," in b64_str and b64_str.startswith("data:"):
-            b64_str = b64_str.split(",", 1)[1]
-        try:
-            raw = base64.b64decode(b64_str, validate=False)
-        except Exception:
-            continue
-        item = _save_image_bytes(media_dir, raw, ext=ext)
-        if item is not None:
-            items.append(item)
-    return items
-
-
-def _save_video_bytes(media_dir: Path, raw: bytes, original_name: str) -> OutboundItem | None:
-    if not raw or len(raw) > MAX_VIDEO_BYTES:
-        return None
-    ext = Path(original_name).suffix.lower()
-    if ext not in ALLOWED_VIDEO_EXTS:
-        return None
-    display_name = _sanitize_display_filename(original_name, ext)
-    ascii_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(display_name).stem).strip("_") or "video"
-    stored_name = f"svid_{uuid.uuid4().hex[:10]}_{ascii_stem[:24]}{ext}"
-    media_dir.mkdir(parents=True, exist_ok=True)
-    out_path = media_dir / stored_name
-    out_path.write_bytes(raw)
-    return OutboundItem(
-        kind="video",
-        media_url=f"/wechat/agent/media/{stored_name}",
-        media_file=display_name,
-    )
-
-
-def _download_output_artifacts(
-    client: httpx.Client,
-    *,
-    base_url: str,
-    token: str,
-    sandbox_id: str,
-    output_files: list[str],
-    media_dir: Path,
-    existing_image_count: int,
-    deadline_monotonic: float | None = None,
-) -> tuple[list[OutboundItem], list[str], list[str], list[str], bool]:
-    items: list[OutboundItem] = []
-    rejected: list[str] = []
-    missing: list[str] = []
-    not_attempted: list[str] = []
-    timed_out = False
-    img_count = existing_image_count
-    file_count = 0
-    video_count = 0
-    for idx, raw_path in enumerate(output_files):
-        rel = _validate_rel_workspace_path(raw_path)
-        if not rel:
-            rejected.append(str(raw_path).strip())
-            continue
-        ext = Path(rel).suffix.lower()
-        is_img = ext in ALLOWED_IMAGE_EXTS
-        is_vid = ext in ALLOWED_VIDEO_EXTS
-        is_file = ext in ALLOWED_FILE_EXTS
-        if not is_img and not is_vid and not is_file:
-            rejected.append(Path(rel).name)
-            continue
-        if is_img and img_count >= MAX_IMAGES:
-            not_attempted.append(rel)
-            continue
-        if is_vid and video_count >= MAX_VIDEOS:
-            not_attempted.append(rel)
-            continue
-        if is_file and file_count >= MAX_FILES:
-            not_attempted.append(rel)
-            continue
-        if deadline_monotonic is not None:
-            remaining = _deadline_left(deadline_monotonic)
-            if remaining <= SANDBOX_MIN_OP_S:
-                timed_out = True
-                for rest in output_files[idx:]:
-                    rest_rel = _validate_rel_workspace_path(rest)
-                    not_attempted.append(rest_rel or str(rest).strip())
-                break
-            dl_timeout = max(0.1, min(SANDBOX_DOWNLOAD_TIMEOUT_S, remaining))
-        else:
-            dl_timeout = SANDBOX_DOWNLOAD_TIMEOUT_S
-        try:
-            resp = client.get(
-                f"{base_url}/v1/sandboxes/{sandbox_id}/filesystem/download",
-                headers=_bay_headers(token),
-                params={"path": rel},
-                timeout=dl_timeout,
-            )
-            if resp.status_code != 200:
-                missing.append(rel)
-                continue
-            item: OutboundItem | None = None
-            if is_img:
-                item = _save_image_bytes(media_dir, resp.content, ext=ext)
-                if item is not None:
-                    img_count += 1
-            elif is_vid:
-                item = _save_video_bytes(media_dir, resp.content, original_name=Path(rel).name)
-                if item is not None:
-                    video_count += 1
-            else:
-                item = _save_file_bytes(media_dir, resp.content, original_name=Path(rel).name)
-                if item is not None:
-                    file_count += 1
-            if item is None:
-                missing.append(rel)
-            else:
-                items.append(item)
-        except httpx.TimeoutException:
-            missing.append(rel)
-            timed_out = True
-            for rest in output_files[idx + 1:]:
-                rest_rel = _validate_rel_workspace_path(rest)
-                not_attempted.append(rest_rel or str(rest).strip())
-            break
-        except Exception:
-            missing.append(rel)
-            continue
-    return items, rejected, missing, not_attempted, timed_out
 
 
 def _exec_once(
@@ -606,12 +382,7 @@ def _h_run_code(
 
     reset = bool(args.get("reset", False))
     input_media_id = str(args.get("input_media_id") or "").strip()
-    raw_out_files = args.get("output_files")
-    output_files = (
-        [str(x).strip() for x in raw_out_files if str(x).strip()]
-        if isinstance(raw_out_files, list)
-        else []
-    )
+    output_files = requested_paths(args.get("output_files"))
 
     local_input_path: Path | None = None
     if input_media_id:
@@ -655,8 +426,6 @@ def _h_run_code(
     rejected_files: list[str] = []
     missing_files: list[str] = []
     not_attempted_files: list[str] = []
-    output_items: list[OutboundItem] = []
-    timed_out = False
 
     def _timeout_result(stage: str) -> ToolResult:
         if output_files and not outbound_media and not missing_files and not not_attempted_files:
@@ -678,7 +447,7 @@ def _h_run_code(
                     "rejected_files": rejected_files,
                     "requested_output_files": [],
                     "requested_count": 0,
-                    "sent_count": 0,
+                    "sent_count": 0, "retrieved_count": 0, "retrieved_files": [], "video_count": 0, "failures": {},
                     "image_count": 0,
                     "file_count": 0,
                 },
@@ -711,7 +480,8 @@ def _h_run_code(
                 "rejected_files": rejected_files,
                 "requested_output_files": output_files,
                 "requested_count": requested_count,
-                "sent_count": sent_count,
+                "sent_count": sent_count, "retrieved_count": sent_count, "retrieved_files": [],
+                "video_count": 0, "failures": {p: "not_attempted" for p in remaining},
                 "image_count": sum(1 for it in outbound_media if it.kind == "image"),
                 "file_count": sum(1 for it in outbound_media if it.kind == "file"),
             },
@@ -859,34 +629,23 @@ def _h_run_code(
         exec_ms = payload.get("execution_time_ms")
 
         inline_overflow: list[str] = []
-        if language == "python":
+        if success and language == "python":
             outbound_media.extend(
                 _extract_ipython_images(payload, cfg.media_dir, inline_overflow)
             )
         inline_artifact_count = len(outbound_media)
         requested_total = len(output_files) + inline_artifact_count + len(inline_overflow)
-        if output_files:
-            (
-                extra_items,
-                rejected_files,
-                missing_files,
-                download_not_attempted,
-                timed_out,
-            ) = _download_output_artifacts(
-                client,
-                base_url=base_url,
-                token=token,
-                sandbox_id=sandbox_id,
-                output_files=output_files,
-                media_dir=cfg.media_dir,
-                existing_image_count=len(outbound_media),
-                deadline_monotonic=overall_deadline,
-            )
-            not_attempted_files = [*inline_overflow, *download_not_attempted]
-            output_items.extend(extra_items)
-            outbound_media.extend(extra_items)
-        else:
-            not_attempted_files = inline_overflow
+        batch = retrieve(
+            client, f"{base_url}/v1/sandboxes/{sandbox_id}/filesystem/download",
+            headers=_bay_headers(token), paths=output_files, media_dir=cfg.media_dir,
+            existing_images=len(outbound_media), remaining=lambda: _deadline_left(overall_deadline),
+            success=success,
+        )
+        outbound_media.extend(batch.items)
+        rejected_files = batch.rejected
+        missing_files = batch.missing
+        not_attempted_files = [*inline_overflow, *batch.skipped]
+        timed_out = batch.timed_out
 
         img_items = [it for it in outbound_media if it.kind == "image"]
         file_items = [it for it in outbound_media if it.kind == "file"]
@@ -898,7 +657,7 @@ def _h_run_code(
         )
         outputs_unavailable = (
             bool(output_files)
-            and not output_items
+            and not batch.items
             and bool(missing_files or rejected_files)
         )
         degraded_artifacts = bool(
@@ -928,47 +687,25 @@ def _h_run_code(
             parts.append(f"输出：\n{out_text}")
         if err_text:
             parts.append(f"错误：\n{err_text}")
+        if batch.retrieved:
+            parts.append("已取回文件：" + "、".join(batch.retrieved))
+        if inline_artifact_count:
+            parts.append(f"已取回 {inline_artifact_count} 张内联图片。")
         if timed_out or not_attempted_files:
             parts.append(progress_msg)
-            if not_attempted_files and not timed_out:
-                parts.append(
-                    f"单次最多回传 {MAX_IMAGES} 张图片 / {MAX_FILES} 个文件 / {MAX_VIDEOS} 个视频；"
-                    "剩余项可下次继续补发。"
-                )
-            if rejected_files:
-                parts.append(f"以下输出文件因安全后缀或路径限制未发送：{', '.join(rejected_files)}")
-        else:
-            if img_items:
-                if degraded_artifacts:
-                    parts.append(
-                        f"实际仅返回 {len(img_items)} 张图片并附带发送，但仍缺失或未产出请求的图片。"
-                    )
-                else:
-                    parts.append(f"已生成 {len(img_items)} 张图片并自动附带发送到聊天中。")
-            if file_items:
-                names = "、".join(it.media_file for it in file_items)
-                if degraded_artifacts:
-                    parts.append(
-                        f"实际仅返回 {len(file_items)} 个文件（{names}），但仍缺失或未产出请求的产物。"
-                    )
-                else:
-                    parts.append(
-                        f"已生成 {len(file_items)} 个文件（{names}）并自动作为附件发送到聊天中。"
-                    )
-            if missing_files:
-                parts.append(f"未生成或未取回请求的输出文件：{'、'.join(missing_files)}。")
-                if not outbound_media:
-                    parts.append("本次没有可发送的图片/文件产物，无法生成或未产出图片，请如实说明。")
-            if inline_image_missing:
-                parts.append(
-                    "未生成或未返回任何图片：代码执行成功但未产出内联图片，无法生成图片，请如实说明。"
-                )
-            if outputs_unavailable and not missing_files:
-                parts.append(
-                    "请求的输出文件均未生成或未能发送，本次没有可发送的图片/文件产物，无法生成或未产出图片，请如实说明。"
-                )
-            if rejected_files:
-                parts.append(f"以下输出文件因安全后缀或路径限制未发送：{', '.join(rejected_files)}")
+        if inline_overflow or "count_limit" in batch.failures.values():
+            parts.append(f"单次最多回传 {MAX_IMAGES} 张图片、{MAX_FILES} 个文件和 {MAX_VIDEOS} 个视频。")
+        if rejected_files:
+            parts.append("路径或格式不支持：" + "、".join(rejected_files))
+        if missing_files:
+            reasons = {"not_found": "文件不存在", "empty": "文件为空", "too_large": "文件过大",
+                       "save_failed": "保存失败", "timeout": "超时", "download_failed": "下载失败"}
+            details = "、".join(f"{p}（{reasons.get(batch.failures[p], '未取回')}）" for p in missing_files)
+            parts.append("未生成或未取回：" + details)
+        if outputs_unavailable and not missing_files:
+            parts.append("本次未生成可用的文件。")
+        if inline_image_missing:
+            parts.append("未生成内联图片，无法生成图片或未产出图片，请如实说明。")
         if not parts:
             parts.append("执行完成（无标准输出）。" if success else "执行失败（无错误详情）。")
 
@@ -1004,7 +741,11 @@ def _h_run_code(
                 "rejected_files": rejected_files,
                 "requested_output_files": output_files,
                 "requested_count": requested_count,
-                "sent_count": sent_count,
+                "sent_count": sent_count,  # Compatibility for previous clients counting prepared attachments.
+                "retrieved_count": len(outbound_media),
+                "retrieved_files": batch.retrieved,
+                "failures": {**batch.failures, **{name: "count_limit" for name in inline_overflow}},
+                "video_count": sum(it.kind == "video" for it in outbound_media),
                 "inline_image_missing": inline_image_missing,
                 "image_count": len(img_items),
                 "file_count": len(file_items),

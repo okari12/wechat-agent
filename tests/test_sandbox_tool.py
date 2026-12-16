@@ -604,7 +604,7 @@ def test_sandbox_deadline_bounds_downloads_and_preserves_partial_media(
     assert res.data["partial"] is True
     assert res.data["degraded"] is True
     assert res.data["timed_out"] is True
-    assert "已发出 2 张" in res.display_text
+    assert "已取回 2 张" in res.display_text
     assert "另有 2 张未取回/尚未尝试" in res.display_text
     assert "请重发" not in res.display_text and "再发一次" not in res.display_text
     assert download_timeouts == pytest.approx([2.5, 1.5, 0.5], abs=1e-6)
@@ -654,7 +654,7 @@ def test_sandbox_exec_timeout_returns_structured_progress(
     assert res.data["not_attempted_files"] == ["a.png", "b.png", "c.png", "d.png"]
     assert res.data["degraded"] is True
     assert res.data["timed_out"] is True
-    assert "已发出 0 张" in res.display_text
+    assert "已取回 0 张" in res.display_text
     assert "另有 4 张未取回/尚未尝试" in res.display_text
     assert "请重发" not in res.display_text and "再发一次" not in res.display_text
     assert seen and seen[0][0] <= 2.5 + 1e-6
@@ -692,7 +692,7 @@ def test_sandbox_over_image_limit_returns_remaining_batch_list(tmp_path: Path) -
     assert res.data["not_attempted_files"] == ["img10.png", "img11.png"]
     assert res.data["partial"] is True
     assert res.data["degraded"] is True
-    assert "已发出 9 张" in res.display_text
+    assert "已取回 9 张" in res.display_text
     assert "单次最多" in res.display_text
     assert "img10.png" in res.display_text and "img11.png" in res.display_text
     assert "全部" not in res.display_text
@@ -781,7 +781,7 @@ def test_sandbox_mixed_inline_and_output_counts_use_consistent_denominator(
     assert res.data["sent_count"] == 3
     assert res.data["requested_count"] == 4
     assert res.data["sent_count"] <= res.data["requested_count"]
-    assert "已发出 3 张" in res.display_text
+    assert "已取回 3 张" in res.display_text
     assert "另有 1 张未取回/尚未尝试" in res.display_text
     assert "共请求 4 张" in res.display_text
     assert "共请求 2 张" not in res.display_text
