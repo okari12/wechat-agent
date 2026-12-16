@@ -40,8 +40,8 @@ CJK_FONT_CANDIDATES = (
 URL_RE = re.compile(r"https?://[^\s<>'\"）)】，。！？]+", re.IGNORECASE)
 
 
-def find_cjk_font() -> str | None:
-    env_font = os.environ.get("WORDCLOUD_FONT_PATH", "").strip()
+def find_cjk_font(path: str | None = None) -> str | None:
+    env_font = os.environ.get("WORDCLOUD_FONT_PATH", "").strip() if path is None else path
     if env_font and Path(env_font).is_file():
         return env_font
     for cand in CJK_FONT_CANDIDATES:
@@ -54,13 +54,14 @@ def render_wordcloud_png(
     texts: list[str],
     output_dir: Path,
     title: str = "",
+    font_path: str | None = None,
 ) -> tuple[Path, list[tuple[str, int]]]:
     """Generate a Chinese wordcloud PNG and return `(png_path, top_words)`."""
     import jieba
     from PIL import Image, ImageDraw, ImageFont
     from wordcloud import WordCloud
 
-    font_path = find_cjk_font()
+    font_path = find_cjk_font(font_path)
     if not font_path:
         raise RuntimeError("未找到中文字体，请安装 fonts-wqy-microhei 或设置 WORDCLOUD_FONT_PATH")
 
@@ -164,6 +165,7 @@ def _h_wordcloud(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             [str(r["content"]) for r in rows],
             output_dir=media_dir,
             title=f"{gname} · {label}词云",
+            font_path=getattr(ctx.config, "wordcloud_font_path", None),
         )
     except ImportError:
         return ToolResult(

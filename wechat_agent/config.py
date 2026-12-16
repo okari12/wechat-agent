@@ -2,25 +2,116 @@
 
 from __future__ import annotations
 
+import math
 import os
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 DEFAULT_VIDEO_SEND_MAX_MB = 24
 
 
+def _dotenv_values(env_path: Path) -> dict[str, str]:
+    values = {}
+    if env_path.is_file():
+        for raw in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip():
+                values.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    return values
+
+
 def _load_dotenv(env_path: Path) -> None:
-    if not env_path.is_file():
-        return
-    for raw in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
+    """Explicit export for the standalone Windows test process only."""
+    for key, value in _dotenv_values(env_path).items():
+        os.environ.setdefault(key, value)
+
+
+# Service settings use AGENT_<FIELD> except for these established names.
+_ENV_NAMES = {
+    "dashscope_api_key": "DASHSCOPE_API_KEY",
+    "voice_input": "VOICE_INPUT_ENABLED",
+    "voice_output": "VOICE_OUTPUT_ENABLED",
+    "voice_group_all": "VOICE_GROUP_TRANSCRIBE_ALL",
+    "voice_max_duration": "VOICE_MAX_DURATION",
+    "voice_id": "VOICE_ID",
+    "codex_auth_path": "CODEX_AUTH_PATH",
+    "codex_model": "CODEX_MODEL",
+    "codex_reasoning_effort": "CODEX_REASONING_EFFORT",
+    "codex_url": "CODEX_URL",
+    "openai_base_url": "OPENAI_BASE_URL",
+    "openai_api_key": "OPENAI_API_KEY",
+    "openai_model": "OPENAI_MODEL",
+    "agent_token": "WECHAT_AGENT_TOKEN",
+    "admin_user_id": "WECHAT_ADMIN_ID",
+    "image_batch_enabled": "AGENT_IMAGE_BATCH",
+    "link_merge_forward_staging_chat": "AGENT_FORWARD_STAGING_CHAT",
+    "sandbox_bay_url": "SANDBOX_BAY_URL",
+    "sandbox_bay_token": "SANDBOX_BAY_TOKEN",
+    "sandbox_profile": "SANDBOX_PROFILE",
+    "sandbox_ttl_s": "SANDBOX_TTL_S",
+    "sandbox_timeout_s": "SANDBOX_TIMEOUT_S",
+    "deepseek_api_key": "DEEPSEEK_API_KEY",
+    "tavily_api_key": "TAVILY_API_KEY",
+    "wordcloud_font_path": "WORDCLOUD_FONT_PATH",
+}
+_RUNTIME_ONLY = frozenset(("voice_profiles", "voice_chances", "managed_console"))
+_BOUNDS = {
+    "voice_max_duration": (1, 30), "max_video_mb": (0, 200),
+    "video_target_mb": (0, 100), "video_send_max_mb": (1, 200),
+    "video_max_duration_s": (0, 3600), "bilibili_video_max_duration_s": (0, 1800),
+    "heartflow_talk_value": (0., 1.), "heartflow_view_floor": (0., 1.),
+    "url_cache_ttl_s": (0., None), "auto_url_dedup_window_s": (0., None),
+    "repeater_min_senders": (2, None), "ambient_probe_every_n": (2, None),
+    "diagnosis_first_lookback_messages": (1, None), "diagnosis_scan_max_messages": (1, None),
+    "diagnosis_max_turns_per_scope": (1, None), "double_reply_window_s": (0., None),
+    "sandbox_ttl_s": (60, None), "sandbox_timeout_s": (1, 60),
+}
+_PUBLIC = """
+provider default_persona max_model_turns max_tool_calls turn_timeout_s history_max_turns
+history_max_chars group_cooldown_s group_hourly_cap command_lease_s in_dialog_window_s
+proactive_cooldown_s ambient_probe_every_n auto_image_caption diagnosis_interval_s
+consolidation_interval_s heartflow_mode image_batch_enabled link_merge_forward max_video_mb
+video_target_mb video_send_max_mb video_max_duration_s bilibili_video_max_duration_s
+auto_url_async url_cache_ttl_s auto_url_dedup_window_s trace_enabled voice_input
+voice_output voice_group_all voice_max_duration
+""".split()
+
+
+def _parse(name, raw, default):
+    value = raw.strip()
+    if isinstance(default, bool):
+        if name in ("image_batch_enabled", "link_merge_forward", "auto_url_async", "auto_image_caption"):
+            return value.lower() not in ("0", "false", "off", "no")
+        return value.lower() in ("1", "true", "yes", "on")
+    if isinstance(default, Path):
+        return Path(raw).expanduser()
+    if name == "optional_skills":
+        return tuple(x.strip() for x in raw.split(",") if x.strip())
+    if isinstance(default, (int, float)):
+        number = type(default)(value)
+        if not math.isfinite(number) or (name == "port" and not 0 <= number <= 65535):
+            raise ValueError()
+        if name in _BOUNDS:
+            low, high = _BOUNDS[name]
+            number = max(low, number)
+            if high is not None:
+                number = min(high, number)
+        return number
+    if name in ("budget_daily", "budget_monthly", "group_budgets", "budget_holidays"):
+        return raw
+    if name == "heartflow_mode":
+        return value.lower() if value.lower() in ("legacy", "soft", "shadow") else default
+    if name == "provider":
+        return value.lower()
+    if name in ("openai_base_url", "sandbox_bay_url"):
+        return value.rstrip("/")
+    if name in ("voice_id", "sandbox_profile"):
+        return value or default
+    return value
 
 
 @dataclass(frozen=True)
@@ -29,19 +120,19 @@ class AgentConfig:
     codex_auth_path: Path = Path.home() / ".codex" / "auth.json"
     codex_model: str = "gpt-5.3-codex"
     codex_reasoning_effort: str = "low"
-    codex_url: str = "https://chatgpt.com/backend-api/codex/responses"
+    codex_url: str = field(default="https://chatgpt.com/backend-api/codex/responses", repr=False)
 
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_api_key: str = ""
+    openai_base_url: str = field(default="https://api.openai.com/v1", repr=False)
+    openai_api_key: str = field(default="", repr=False)
     openai_model: str = "gpt-4o-mini"
 
-    host: str = "127.0.0.1"
+    host: str = field(default="127.0.0.1", repr=False)
     port: int = 8787
-    agent_token: str = ""
-    admin_user_id: str = ""
+    agent_token: str = field(default="", repr=False)
+    admin_user_id: str = field(default="", repr=False)
     budget_daily: str = "5"
     budget_monthly: str = "50"
-    group_budgets: str = "{}"
+    group_budgets: str = field(default="{}", repr=False)
     budget_holidays: str = ""
 
     data_dir: Path = Path("./data")
@@ -79,8 +170,8 @@ class AgentConfig:
     double_reply_window_s: float = 10.0
     consolidation_interval_s: float = 21600.0
     consolidation_max_groups: int = 5
-    sandbox_bay_url: str = ""
-    sandbox_bay_token: str = ""
+    sandbox_bay_url: str = field(default="", repr=False)
+    sandbox_bay_token: str = field(default="", repr=False)
     sandbox_profile: str = "python-default"
     sandbox_ttl_s: int = 900
     sandbox_timeout_s: int = 20
@@ -96,7 +187,7 @@ class AgentConfig:
     # Outbound media delivery options (all parameter-driven, no hardcoded chat names).
     image_batch_enabled: bool = True
     link_merge_forward: bool = False
-    link_merge_forward_staging_chat: str = ""
+    link_merge_forward_staging_chat: str = field(default="", repr=False)
     max_video_mb: int = 100
     video_target_mb: int = 14
     video_send_max_mb: int = DEFAULT_VIDEO_SEND_MAX_MB
@@ -110,12 +201,18 @@ class AgentConfig:
     voice_output: bool = True
     voice_group_all: bool = False
     voice_max_duration: int = 30
-    voice_id: str = "longanyang"
-    voice_profiles: dict = field(default_factory=dict, compare=False)
+    voice_id: str = field(default="longanyang", repr=False)
+    voice_profiles: dict = field(default_factory=dict, compare=False, repr=False)
     voice_chances: tuple[int, int] | None = None
     managed_console: bool = False
     trace_enabled: bool = True
     optional_skills: tuple[str, ...] = ()
+
+    # None is reserved for legacy embedded callers that supply process-level overrides.
+    deepseek_api_key: str | None = field(default=None, repr=False, compare=False)
+    tavily_api_key: str | None = field(default=None, repr=False, compare=False)
+    wordcloud_font_path: str | None = field(default=None, repr=False, compare=False)
+    _sources: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
 
     @property
     def db_path(self) -> Path:
@@ -130,127 +227,51 @@ class AgentConfig:
         return self.data_dir / "media"
 
     @classmethod
-    def from_env(cls, env_file: Path | None = None) -> "AgentConfig":
-        if env_file is not None:
-            _load_dotenv(env_file)
-        else:
-            _load_dotenv(Path.cwd() / ".env")
-
-        heartflow_mode = os.getenv("AGENT_HEARTFLOW_MODE", "soft").strip().lower()
-        if heartflow_mode not in ("legacy", "shadow", "soft"):
-            heartflow_mode = "soft"
-        heartflow_talk_value = max(
-            0.0, min(1.0, float(os.getenv("AGENT_HEARTFLOW_TALK_VALUE", "0.85")))
-        )
-        heartflow_view_floor = max(
-            0.0, min(1.0, float(os.getenv("AGENT_HEARTFLOW_VIEW_FLOOR", "0.20")))
-        )
-        heartflow_silence_wake = os.getenv(
-            "AGENT_HEARTFLOW_SILENCE_WAKE", "0"
-        ).strip().lower() in ("1", "true", "on", "yes")
-
-        def flag(name, default):
-            return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
-
+    def service_defaults(cls) -> "AgentConfig":
+        """Production profile. Direct construction keeps the embedded/synchronous profile."""
         return cls(
-            dashscope_api_key=os.getenv("DASHSCOPE_API_KEY", "").strip(),
-            voice_input=flag("VOICE_INPUT_ENABLED", "1"),
-            voice_output=flag("VOICE_OUTPUT_ENABLED", "1"),
-            voice_group_all=flag("VOICE_GROUP_TRANSCRIBE_ALL", "0"),
-            voice_max_duration=max(1, min(30, int(os.getenv("VOICE_MAX_DURATION", "30")))),
-            voice_id=os.getenv("VOICE_ID", "longanyang").strip() or "longanyang",
-            provider=os.getenv("AGENT_PROVIDER", "codex").strip().lower(),
-            codex_auth_path=Path(os.getenv("CODEX_AUTH_PATH", "~/.codex/auth.json")).expanduser(),
-            codex_model=os.getenv("CODEX_MODEL", "gpt-5.3-codex").strip(),
-            codex_reasoning_effort=os.getenv("CODEX_REASONING_EFFORT", "low").strip(),
-            codex_url=os.getenv(
-                "CODEX_URL", "https://chatgpt.com/backend-api/codex/responses"
-            ).strip(),
-            openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/"),
-            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
-            openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip(),
-            host=os.getenv("AGENT_HOST", "127.0.0.1").strip(),
-            port=int(os.getenv("AGENT_PORT", "8787")),
-            agent_token=os.getenv("WECHAT_AGENT_TOKEN", "").strip(),
-            budget_daily=os.getenv("AGENT_BUDGET_DAILY", "5"),
-            budget_monthly=os.getenv("AGENT_BUDGET_MONTHLY", "50"),
-            group_budgets=os.getenv("AGENT_GROUP_BUDGETS", "{}"),
-            budget_holidays=os.getenv("AGENT_BUDGET_HOLIDAYS", ""),
-            admin_user_id=os.getenv("WECHAT_ADMIN_ID", "").strip(),
-            data_dir=Path(os.getenv("AGENT_DATA_DIR", "./data")).expanduser(),
-            personas_dir=Path(os.getenv("AGENT_PERSONAS_DIR", "./personas")).expanduser(),
-            skills_dir=Path(os.getenv("AGENT_SKILLS_DIR", "./skills")).expanduser(),
-            trace_enabled=flag("AGENT_TRACE_ENABLED", "1"),
-            optional_skills=tuple(
-                s.strip() for s in os.getenv("AGENT_OPTIONAL_SKILLS", "").split(",") if s.strip()
-            ),
-            default_persona=os.getenv("AGENT_DEFAULT_PERSONA", "assistant").strip(),
-            max_model_turns=int(os.getenv("AGENT_MAX_MODEL_TURNS", "8")),
-            max_tool_calls=int(os.getenv("AGENT_MAX_TOOL_CALLS", "12")),
-            turn_timeout_s=float(os.getenv("AGENT_TURN_TIMEOUT_S", "45")),
-            history_max_turns=int(os.getenv("AGENT_HISTORY_MAX_TURNS", "24")),
-            history_max_chars=int(os.getenv("AGENT_HISTORY_MAX_CHARS", "24000")),
-            group_cooldown_s=float(os.getenv("AGENT_GROUP_COOLDOWN_S", "6")),
-            group_hourly_cap=int(os.getenv("AGENT_GROUP_HOURLY_CAP", "40")),
-            command_lease_s=float(os.getenv("AGENT_COMMAND_LEASE_S", "25")),
-            burst_quiet_s=float(os.getenv("AGENT_BURST_QUIET_S", "0")),
-            burst_max_wait_s=float(os.getenv("AGENT_BURST_MAX_WAIT_S", "4")),
-            empty_mention_quiet_s=float(os.getenv("AGENT_EMPTY_MENTION_QUIET_S", "2.5")),
-            stale_event_s=float(os.getenv("AGENT_STALE_EVENT_S", "0")),
-            output_dedup_window_s=float(os.getenv("AGENT_OUTPUT_DEDUP_WINDOW_S", "45")),
-            group_prompt_dedup_window_s=float(os.getenv("AGENT_GROUP_PROMPT_DEDUP_WINDOW_S", "15")),
-            planner_model=os.getenv("AGENT_PLANNER_MODEL", "").strip(),
-            heartflow_mode=heartflow_mode,
-            heartflow_talk_value=heartflow_talk_value,
-            heartflow_view_floor=heartflow_view_floor,
-            heartflow_silence_wake=heartflow_silence_wake,
-            image_batch_enabled=os.getenv("AGENT_IMAGE_BATCH", "1").strip().lower()
-            not in ("0", "false", "off", "no"),
-            link_merge_forward=os.getenv("AGENT_LINK_MERGE_FORWARD", "1").strip().lower()
-            not in ("0", "false", "off", "no"),
-            link_merge_forward_staging_chat=os.getenv(
-                "AGENT_FORWARD_STAGING_CHAT", ""
-            ).strip(),
-            max_video_mb=max(0, min(200, int(os.getenv("AGENT_MAX_VIDEO_MB", "100")))),
-            video_target_mb=max(0, min(100, int(os.getenv("AGENT_VIDEO_TARGET_MB", "14")))),
-            video_send_max_mb=max(
-                1, min(200, int(os.getenv("AGENT_VIDEO_SEND_MAX_MB", str(DEFAULT_VIDEO_SEND_MAX_MB))))
-            ),
-            video_max_duration_s=max(0, min(3600, int(os.getenv("AGENT_VIDEO_MAX_DURATION_S", "480")))),
-            bilibili_video_max_duration_s=max(
-                0, min(1800, int(os.getenv("AGENT_BILIBILI_VIDEO_MAX_DURATION_S", "300")))
-            ),
-            auto_url_async=os.getenv("AGENT_AUTO_URL_ASYNC", "1").strip().lower()
-            not in ("0", "false", "off", "no"),
-            url_cache_ttl_s=max(0.0, float(os.getenv("AGENT_URL_CACHE_TTL_S", "3600"))),
-            auto_url_dedup_window_s=max(0.0, float(os.getenv("AGENT_AUTO_URL_DEDUP_WINDOW_S", "1800"))),
-            in_dialog_window_s=float(os.getenv("AGENT_IN_DIALOG_WINDOW_S", "120")),
-            proactive_cooldown_s=float(os.getenv("AGENT_PROACTIVE_COOLDOWN_S", "60")),
-            repeater_min_senders=max(2, int(os.getenv("AGENT_REPEATER_MIN_SENDERS", "3"))),
-            ambient_probe_every_n=max(2, int(os.getenv("AGENT_AMBIENT_PROBE_EVERY_N", "4"))),
-            media_max_bytes=int(os.getenv("AGENT_MEDIA_MAX_BYTES", str(500 * 1024 * 1024))),
-            media_max_age_s=float(os.getenv("AGENT_MEDIA_MAX_AGE_S", str(7 * 86400))),
-            auto_image_caption=os.getenv("AGENT_AUTO_IMAGE_CAPTION", "1").strip().lower() not in ("0", "false", "off", "no"),
-            diagnosis_interval_s=float(os.getenv("AGENT_DIAGNOSIS_INTERVAL_S", "3600")),
-            diagnosis_first_lookback_messages=max(
-                1, int(os.getenv("AGENT_DIAGNOSIS_FIRST_LOOKBACK_MESSAGES", "200"))
-            ),
-            diagnosis_scan_max_messages=max(
-                1, int(os.getenv("AGENT_DIAGNOSIS_SCAN_MAX_MESSAGES", "400"))
-            ),
-            diagnosis_max_turns_per_scope=max(
-                1, int(os.getenv("AGENT_DIAGNOSIS_MAX_TURNS_PER_SCOPE", "20"))
-            ),
-            double_reply_window_s=max(
-                0.0, float(os.getenv("AGENT_DOUBLE_REPLY_WINDOW_S", "10"))
-            ),
-            consolidation_interval_s=float(
-                os.getenv("AGENT_CONSOLIDATION_INTERVAL_S", "3600")
-            ),
-            consolidation_max_groups=int(os.getenv("AGENT_CONSOLIDATION_MAX_GROUPS", "5")),
-            sandbox_bay_url=os.getenv("SANDBOX_BAY_URL", "").strip().rstrip("/"),
-            sandbox_bay_token=os.getenv("SANDBOX_BAY_TOKEN", "").strip(),
-            sandbox_profile=os.getenv("SANDBOX_PROFILE", "python-default").strip() or "python-default",
-            sandbox_ttl_s=max(60, int(os.getenv("SANDBOX_TTL_S", "900"))),
-            sandbox_timeout_s=min(60, max(1, int(os.getenv("SANDBOX_TIMEOUT_S", "20")))),
+            max_model_turns=8, max_tool_calls=12, history_max_turns=24, history_max_chars=24000,
+            in_dialog_window_s=120., proactive_cooldown_s=60., ambient_probe_every_n=4,
+            auto_image_caption=True, diagnosis_interval_s=3600., consolidation_interval_s=3600.,
+            heartflow_mode="soft", link_merge_forward=True, auto_url_async=True,
+            deepseek_api_key="", tavily_api_key="", wordcloud_font_path="",
         )
+
+    @classmethod
+    def from_mapping(cls, values: Mapping[str, str]) -> "AgentConfig":
+        """Read a complete instance configuration without consulting other instances."""
+        return cls._resolve(dict(values), {})
+
+    @classmethod
+    def from_env(cls, env_file: Path | None = None) -> "AgentConfig":
+        local = _dotenv_values(env_file if env_file is not None else Path.cwd() / ".env")
+        environment = dict(os.environ)
+        sources = {key: "file" for key in local}
+        sources.update(dict.fromkeys(environment, "environment"))
+        return cls._resolve({**local, **environment}, sources)
+
+    @classmethod
+    def _resolve(cls, values, sources):
+        profile = cls.service_defaults()
+        settings = {}
+        used = []
+        for item in fields(profile):
+            name = item.name
+            if name.startswith("_") or name in _RUNTIME_ONLY:
+                continue
+            key = _ENV_NAMES.get(name, "AGENT_" + name.upper())
+            if key not in values:
+                continue
+            try:
+                settings[name] = _parse(name, values[key], getattr(profile, name))
+            except (TypeError, ValueError, OverflowError, AttributeError, RuntimeError):
+                raise ValueError(f"Invalid setting {key}") from None
+            if name in _PUBLIC:
+                used.append((name, sources.get(key, "mapping")))
+        return replace(profile, _sources=tuple(used), **settings)
+
+    def public_settings(self) -> dict:
+        """Only documented runtime controls. Never export the complete config."""
+        sources = dict(self._sources)
+        return {key: {"value": getattr(self, key), "source": sources.get(key, "default")}
+                for key in _PUBLIC}

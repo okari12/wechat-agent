@@ -556,10 +556,12 @@ def test_agent_loop_passes_deadline_and_preserves_headroom_for_final_reply(
     seen_deadlines: list[float] = []
     orig_fallback = web._search_web_with_fallback
 
-    def spy_fallback(query: str, *, max_results: int = 5, deadline_monotonic: float | None = None) -> dict[str, Any]:
+    def spy_fallback(query: str, *, max_results: int = 5, deadline_monotonic: float | None = None,
+                     tavily_key: str | None = None) -> dict[str, Any]:
         if deadline_monotonic is not None:
             seen_deadlines.append(deadline_monotonic)
-        return orig_fallback(query, max_results=max_results, deadline_monotonic=deadline_monotonic)
+        return orig_fallback(query, max_results=max_results, deadline_monotonic=deadline_monotonic,
+                             tavily_key=tavily_key)
 
     monkeypatch.setattr(web, "_search_web_with_fallback", spy_fallback)
 

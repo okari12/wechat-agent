@@ -2244,10 +2244,12 @@ def _bing_search_once(client: httpx.Client, *, query: str, max_results: int) -> 
 
 
 def _search_web_with_fallback(
-    query: str, *, max_results: int = 5, deadline_monotonic: float | None = None
+    query: str, *, max_results: int = 5, deadline_monotonic: float | None = None,
+    tavily_key: str | None = None,
 ) -> dict[str, Any]:
     """Keep the keyless path to two requests, using independent sources."""
-    tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+    if tavily_key is None:
+        tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
     providers = ["tavily", "duckduckgo"] if tavily_key else ["duckduckgo", "bing"]
     per_source = WEB_SEARCH_MAX_ATTEMPTS if tavily_key else 1
     deadline = (
@@ -2475,7 +2477,7 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if turn_deadline > 0:
         budget = min(budget, max(0.0, turn_deadline - now_m - WEB_SEARCH_LOOP_HEADROOM_S))
     result = _search_web_with_fallback(
-        query, max_results=5, deadline_monotonic=now_m + budget
+        query, max_results=5, deadline_monotonic=now_m + budget, tavily_key=getattr(ctx.config, "tavily_api_key", None),
     )
     attempts = int(result["attempts"])
     tried = list(result["providers_tried"])

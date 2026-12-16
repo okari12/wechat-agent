@@ -79,8 +79,6 @@ def remember_voice(voice, name):
 
 
 def options():
-    if not EXTERNAL_ADMIN:
-        os.environ.pop("WECHAT_ADMIN_ID", None)
     base = AgentConfig.from_env(ROOT / ".env")
     cfg = replace(base, data_dir=(ROOT / base.data_dir).resolve(), personas_dir=ROOT / base.personas_dir,
                   skills_dir=ROOT / base.skills_dir, agent_token=secrets.token_urlsafe(32))
@@ -131,8 +129,9 @@ def configured(base, settings):
             raise ValueError("请检查音色与语速")
     if settings["model"] != "environment":
         base = replace(base, provider="openai_compat", openai_base_url="https://api.deepseek.com/v1",
-                       openai_model=settings["model"], openai_api_key=os.getenv("DEEPSEEK_API_KEY", ""),
-                       planner_model="")
+                       openai_model=settings["model"], planner_model="",
+                       openai_api_key=base.deepseek_api_key if base.deepseek_api_key is not None
+                       else os.getenv("DEEPSEEK_API_KEY", ""))
     if settings.get("voiceEnabled", True) is not True:
         base = replace(base, voice_input=False, voice_output=False)
     cfg = replace(base, budget_daily=str(settings["daily"]),
