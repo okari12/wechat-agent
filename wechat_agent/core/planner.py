@@ -6,6 +6,8 @@ from "how should the persona reply?" (Right-Brain AgentLoop with full persona + 
 
 from __future__ import annotations
 
+from wechat_agent.observability import timed
+
 import json
 import re
 from dataclasses import dataclass
@@ -155,6 +157,7 @@ class ReplyPlanner:
     def __init__(self, provider: LLMProvider) -> None:
         self._provider = provider
 
+    @timed("planner")
     def decide(
         self,
         *,

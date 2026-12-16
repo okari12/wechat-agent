@@ -12,6 +12,8 @@ Design invariants:
 
 from __future__ import annotations
 
+from wechat_agent.observability import timed
+
 import json
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
@@ -21,7 +23,7 @@ from wechat_agent.memory.context import ContextSection
 from wechat_agent.memory.service import ScopedMemory
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
-from wechat_agent.types import Actor, Scope, ScopeType, ToolResult
+from wechat_agent.types import Actor, OutboundItem, Scope, ScopeType, ToolResult
 
 CommandLifecycle = Literal["side_channel", "agent_turn"]
 
@@ -45,8 +47,8 @@ class ToolContext:
     runtime: Any | None = None
     # LLM tool-call id (for precise per-command history reconciliation).
     tool_call_id: str = ""
-    # Defer sticker anti-repeat reservation to the same transaction that enqueues outbound.
-    defer_sticker_usage: bool = False
+    # When the runtime owns delivery, reserve media only in the enqueue transaction.
+    pending_media: tuple[OutboundItem, ...] | None = None
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], ToolResult]
@@ -190,6 +192,7 @@ class ToolRegistry:
                     sections[spec.name] = section
         return sections
 
+    @timed("policy")
     def llm_tool_schemas(
         self,
         *,

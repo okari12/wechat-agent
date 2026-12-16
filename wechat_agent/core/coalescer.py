@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 from wechat_agent.core.links import extract_urls
+from wechat_agent.observability.events import current_id
 from wechat_agent.core.planner import PlannerTrigger
 
 _DEDUP_STRIP_RE = re.compile(r"[\s，。！？、~～….,!?:;'\"()（）【】\[\]《》<>—\-_]+")
@@ -168,6 +169,7 @@ class EmptyMentionBuffer:
     media: list[Any] = field(default_factory=list)
     first_at: float = 0.0
     last_at: float = 0.0
+    trace: str = field(default_factory=current_id, compare=False)
 
 
 @dataclass
@@ -183,6 +185,7 @@ class BurstBuffer:
     co_senders: list[str] = field(default_factory=list)
     primary_norm: str = ""
     leader_privileged: bool = False
+    trace: str = field(default_factory=current_id, compare=False)
 
 
 @dataclass
@@ -195,6 +198,7 @@ class InflightTurn:
     resolved: bool = False
     reply_committed: bool = False
     done_reason: str = ""
+    trace: str = field(default_factory=current_id, compare=False)
 
 
 @dataclass(frozen=True)
@@ -213,6 +217,7 @@ class CoalesceOutcome:
     batch_span_s: float = 0.0
     empty_no_content: bool = False
     claimed_group_prompt: bool = False
+    leader_trace: str = ""
     claimed_prompt_text: str = ""
 
 
@@ -481,6 +486,7 @@ class TurnCoalescer:
         sender_id: str,
         text: str,
         media: Sequence[Any],
+        on_fold: Callable[[str], None] | None = None,
     ) -> bool:
         """Fold a non-explicit same-sender follow-up into an active bare-@ window."""
         with self.empty_mention_cond:
@@ -493,6 +499,8 @@ class TurnCoalescer:
                 buf.media.extend(media)
             buf.last_at = time.monotonic()
             self.empty_mention_cond.notify_all()
+            if on_fold is not None:
+                on_fold(buf.trace)
             return True
 
     def coalesce_empty_mention(
@@ -510,7 +518,8 @@ class TurnCoalescer:
             if existing is not None:
                 existing.last_at = t_mono
                 self.empty_mention_cond.notify_all()
-                return CoalesceOutcome(is_leader=False, done_reason="coalesced_into_empty_mention")
+                return CoalesceOutcome(is_leader=False, done_reason="coalesced_into_empty_mention",
+                                       leader_trace=existing.trace)
             self.empty_mention_buffers[bkey] = EmptyMentionBuffer(first_at=t_mono, last_at=t_mono)
 
         quiet_s, max_wait_s = plan_window_fn(t_mono, t_mono)
@@ -597,7 +606,8 @@ class TurnCoalescer:
                 if on_follower_arrival is not None:
                     on_follower_arrival()
                 self.burst_cond.notify_all()
-                return CoalesceOutcome(is_leader=False, done_reason="coalesced_into_burst")
+                return CoalesceOutcome(is_leader=False, done_reason="coalesced_into_burst",
+                                       leader_trace=existing.trace)
 
             peer_buf: BurstBuffer | None = None
             if prompt_dedup_eligible and not is_privileged_actor and len(norm_prompt) >= 2:
@@ -624,7 +634,8 @@ class TurnCoalescer:
                 if on_follower_arrival is not None:
                     on_follower_arrival()
                 self.burst_cond.notify_all()
-                return CoalesceOutcome(is_leader=False, done_reason="coalesced_into_group_burst")
+                return CoalesceOutcome(is_leader=False, done_reason="coalesced_into_group_burst",
+                                       leader_trace=peer_buf.trace)
 
             if prompt_dedup_eligible and self.claim_or_dedup_group_prompt(
                 scope_id, sender_id, clean_text

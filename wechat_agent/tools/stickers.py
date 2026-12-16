@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.storage.db import Database
-from wechat_agent.types import OutboundItem, ToolResult
+from wechat_agent.types import OutboundItem, StickerRef, ToolResult
 
 _IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 _IMG_MIME = {
@@ -410,36 +410,13 @@ def record_sticker_usage(
         return record_sticker_usage_in_tx(conn, sticker_id, scope_id, time.time() if now is None else float(now))
 
 
-def sticker_delivery_meta(
-    selection: StickerSelection,
-    *,
-    scope_id: str,
-    event_id: str,
-    previous_count: int,
-    previous_last_used_at: float,
-    recorded_at: float,
-    tag: str = "",
-    tool_call_id: str = "",
-    reserve_on_enqueue: bool = False,
-) -> dict[str, Any]:
-    """Delivery reconciliation snapshot carried from tool invocation to outbound ACK."""
-    meta: dict[str, Any] = {
-        "sticker_id": selection.sticker_id,
-        "scope_id": scope_id,
-        "event_id": event_id,
-        "tag": tag,
-        "pack": selection.pack,
-        "file": selection.path.name,
-        "media_url": f"/wechat/agent/stickers/{selection.pack}/{selection.path.name}",
-        "media_file": f"{selection.pack}_{selection.path.name}",
-        "previous_count": int(previous_count),
-        "previous_last_used_at": float(previous_last_used_at),
-        "recorded_at": float(recorded_at),
-        "tool_call_id": tool_call_id,
-    }
-    if reserve_on_enqueue:
-        meta["reserve_on_enqueue"] = True
-    return meta
+def sticker_item(selection, scope_id, event_id, *, call_id="", tag="", reserve=True):
+    return OutboundItem(
+        kind="image",
+        media_url=f"/wechat/agent/stickers/{selection.pack}/{selection.path.name}",
+        media_file=f"{selection.pack}_{selection.path.name}",
+        sticker=StickerRef(selection.sticker_id, scope_id, event_id, call_id, tag) if reserve else None,
+    )
 
 
 def sanitize_tag(tag: str) -> str:
@@ -603,12 +580,15 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 )
             else:
                 had_match = True
+    if selection and any(item.sticker and item.sticker.sticker_id == selection.sticker_id
+                         for item in ctx.pending_media or ()):
+        selection, had_match = None, True
     if selection is None:
         if had_match:
             return ToolResult(
                 ok=False,
-                display_text="这张表情包刚发过，换个情绪或等一会儿再发吧。",
-                llm_summary="该表情在 30 分钟内已经发过，请改发文字或换一个标签。",
+                display_text="这张表情包正在发送或刚使用过，换个情绪或等一会儿再发吧。",
+                llm_summary="该表情正在发送或刚使用过，请改发文字或换一个标签。",
                 error="sticker_recently_sent",
             )
         avail_note = f"；可用标签：{', '.join(avail)}" if avail else "（当前表情库为空）"
@@ -618,26 +598,10 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             llm_summary=f"未找到标签「{tag}」对应的表情包{avail_note}",
             error="sticker_not_found",
         )
-    if ctx.defer_sticker_usage:
-        prev_count, prev_last = 0, 0.0
-    else:
-        prev_count, prev_last = record_sticker_usage(ctx.db, selection.sticker_id, scope_id, now=now)
-    item = OutboundItem(
-        kind="image",
-        media_url=f"/wechat/agent/stickers/{selection.pack}/{selection.path.name}",
-        media_file=f"{selection.pack}_{selection.path.name}",
-        meta=sticker_delivery_meta(
-            selection,
-            scope_id=scope_id,
-            event_id=ctx.event_id,
-            previous_count=prev_count,
-            previous_last_used_at=prev_last,
-            recorded_at=now,
-            tag=tag,
-            tool_call_id=ctx.tool_call_id,
-            reserve_on_enqueue=ctx.defer_sticker_usage,
-        ),
-    )
+    if ctx.pending_media is None:
+        record_sticker_usage(ctx.db, selection.sticker_id, scope_id, now=now)
+    item = sticker_item(selection, scope_id, ctx.event_id, call_id=ctx.tool_call_id, tag=tag,
+                        reserve=ctx.pending_media is not None)
     return ToolResult(
         ok=True,
         data={
@@ -649,8 +613,8 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         },
         display_text="",
         llm_summary=(
-            f"「{tag}」表情包已加入发送队列（{selection.pack}/{selection.path.name}），送达尚未确认；"
-            "未确认前不得宣称发送完成、已经发出或对方已收到，只能说正在发送/等待确认。"
+            f"「{tag}」表情包已选好，发送尚未确认。"
+            "未确认前不得宣称已发出或对方已收到。"
         ),
         outbound_media=(item,),
     )

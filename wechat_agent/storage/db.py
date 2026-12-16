@@ -89,6 +89,8 @@ CREATE TABLE IF NOT EXISTS inbound_events (
     event_id        TEXT PRIMARY KEY,
     scope_id        TEXT NOT NULL,
     received_at     REAL NOT NULL,
+    trace_id        TEXT NOT NULL DEFAULT '',
+    leader_trace_id TEXT NOT NULL DEFAULT '',
     account_id      TEXT NOT NULL DEFAULT '',
     server_msg_id   TEXT NOT NULL DEFAULT '',
     source_time     REAL NOT NULL DEFAULT 0,
@@ -161,6 +163,7 @@ CREATE INDEX IF NOT EXISTS idx_inbox_status
 
 CREATE TABLE IF NOT EXISTS outbound_commands (
     command_id      TEXT PRIMARY KEY,
+    trace_id        TEXT NOT NULL DEFAULT '',
     conversation_id TEXT NOT NULL,
     kind            TEXT NOT NULL DEFAULT 'text',
     text            TEXT NOT NULL DEFAULT '',
@@ -382,6 +385,17 @@ CREATE TABLE IF NOT EXISTS sticker_usage (
     PRIMARY KEY (sticker_id, scope_id)
 );
 
+CREATE TABLE IF NOT EXISTS sticker_deliveries (
+    command_id       TEXT PRIMARY KEY REFERENCES outbound_commands(command_id) ON DELETE CASCADE,
+    scope_id         TEXT NOT NULL,
+    event_id         TEXT NOT NULL,
+    sticker_id       TEXT NOT NULL,
+    call_id          TEXT NOT NULL,
+    tag              TEXT NOT NULL,
+    previous_used_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sticker_delivery_event ON sticker_deliveries(scope_id,event_id);
+
 CREATE TABLE IF NOT EXISTS episode_summaries (
     id                      INTEGER PRIMARY KEY AUTOINCREMENT,
     scope_id                TEXT NOT NULL,
@@ -472,7 +486,8 @@ class Database:
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_link_jobs ON inbox_tasks(job_until) "
                                "WHERE status='running'")
             outbound_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(outbound_commands)")}
-            for name, column in (("attempt_id", "TEXT NOT NULL DEFAULT ''"),
+            for name, column in (("trace_id", "TEXT NOT NULL DEFAULT ''"),
+                                 ("attempt_id", "TEXT NOT NULL DEFAULT ''"),
                                  ("instance_id", "TEXT NOT NULL DEFAULT ''"),
                                  ("delivery_started", "INTEGER NOT NULL DEFAULT 1")):
                 # Older leases may already be in WeChat. Never infer a safe retry from missing data.
@@ -652,6 +667,8 @@ class Database:
                 for r in self._conn.execute("PRAGMA table_info(inbound_events)").fetchall()
             }
             ie_migrations = (
+                ("trace_id", "TEXT NOT NULL DEFAULT ''"),
+                ("leader_trace_id", "TEXT NOT NULL DEFAULT ''"),
                 ("account_id", "TEXT NOT NULL DEFAULT ''"),
                 ("server_msg_id", "TEXT NOT NULL DEFAULT ''"),
                 ("source_time", "REAL NOT NULL DEFAULT 0"),
@@ -669,6 +686,15 @@ class Database:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_inbound_scope_svrid ON inbound_events (scope_id, server_msg_id)"
             )
+
+            self._conn.executescript("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_inbound_trace
+                ON inbound_events(trace_id) WHERE trace_id!='';
+                CREATE INDEX IF NOT EXISTS idx_inbound_timeline
+                ON inbound_events(scope_id,received_at) WHERE trace_id!='';
+                CREATE INDEX IF NOT EXISTS idx_outbound_trace
+                ON outbound_commands(trace_id) WHERE trace_id!='';
+            """)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

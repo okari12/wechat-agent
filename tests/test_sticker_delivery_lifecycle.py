@@ -525,8 +525,9 @@ def test_multi_sticker_turn_failure_preserves_successful_sibling(tmp_path: Path)
     assert tool_payloads["multi-58-2"]["error"] == "sticker_delivery_failed"
     assert "失败" in tool_payloads["multi-58-2"]["summary"]
     assistants = [m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]
-    assert any(str(m.get("content") or "") == "两个表情都发出去啦" for m in assistants)
-    assert "两个表情都发出去啦" in str(norm["content"])
+    assert "发出去啦" not in str(assistants)
+    assert "发出去啦" not in str(norm["content"])
+    assert "发出去啦" not in _outbound_row(rt, text_id)["text"]
     assert str(norm["media_id"]) != ""
     assert any("难过" in str(r["text"]) and "失败" in str(r["text"]) for r in notices)
     assert not any("已发送" in str(r["text"]) or "已送达" in str(r["text"]) for r in notices)
@@ -582,4 +583,74 @@ def test_failure_feedback_and_tool_constraint_for_natural_phrasings(tmp_path: Pa
     assert all(str(r["media_id"]) == "" for r in norm)
     assert notices and any("发送失败" in str(r["text"]) and "未能发出" in str(r["text"]) for r in notices)
     assert not any("已发送" in str(r["text"]) or "已送达" in str(r["text"]) for r in notices)
+    rt.db.close()
+
+
+@pytest.mark.parametrize("previous", ["failed", "uncertain"])
+def test_late_receipt_restores_usage_and_cancels_unsent_warning(tmp_path, previous):
+    rt, *_ = _make_runtime(tmp_path, responses=[_sticker_tool_response("pending"), LLMResponse(content="发出去啦")])
+    sent = rt.handle_event(InboundEvent("st-late", DM_CONV, False, ADMIN, "admin", "发个表情"))
+    text, image = sent.outbound_ids
+    _ack_ok(rt, text)
+    if previous == "failed":
+        _fail_delivery(rt, image)
+    else:
+        _fail_delivery(rt, image, attempts=1, error="send_uncertain")
+    assert _outbound_row(rt, image)["status"] == previous
+    assert rt.ack_outbound(image, ok=True)
+    assert rt.ack_outbound(image, ok=True)
+    assert rt.poll_next_outbound(0) is None
+    assert _usage_rows(rt, DM_SCOPE)[0]["usage_count"] == 1
+    summary = _turn_summary_text(rt, DM_SCOPE)
+    assert "sticker_delivery_failed" not in summary and "sticker_delivery_uncertain" not in summary
+    assert "发送失败" not in summary and "发送状态未确认" not in summary
+    rt.db.close()
+
+
+def test_failure_in_disabled_group_does_not_post_a_new_notice(tmp_path):
+    rt, *_ = _make_runtime(tmp_path)
+    rt.set_group_enabled(GROUP, True)
+    result = rt.handle_event(InboundEvent("st-dis", GROUP, True, ADMIN, "admin", "/发表情 开心", True))
+    image = _send_image_id(rt, result.outbound_ids)
+    cmd = rt.poll_next_outbound(0)
+    rt.set_group_enabled(GROUP, False)
+    assert rt.ack_outbound(image, ok=False, error="managed_image_before_submit", attempt_id=cmd["attemptId"])
+    assert rt.poll_next_outbound(0) is None
+    assert not _usage_rows(rt, GROUP_SCOPE)
+    rt.db.close()
+
+
+def test_sticker_ack_cannot_rewrite_unrelated_text_and_preserves_history(tmp_path):
+    original = "快递已经发出了，请记得取件。"
+    rt, *_ = _make_runtime(tmp_path, responses=[
+        _sticker_tool_response("separate"), LLMResponse(content=original + "表情给你发啦")])
+    result = rt.handle_event(InboundEvent("mix", DM_CONV, False, ADMIN, "admin", "查快递，发个表情"))
+    assert original in result.reply_text
+    text, image = result.outbound_ids
+    _ack_ok(rt, text)
+    _fail_delivery(rt, image)
+    assert original in _turn_summary_text(rt, DM_SCOPE)
+    rt.db.close()
+
+
+def test_two_calls_for_the_same_file_reserve_it_once(tmp_path):
+    rt, *_ = _make_runtime(tmp_path, responses=[
+        _sticker_tool_response("st-a"), _sticker_tool_response("st-b"), LLMResponse(content="好耶")])
+    result = rt.handle_event(InboundEvent("dup-st", DM_CONV, False, ADMIN, "admin", "发个开心表情"))
+    assert _send_image_id(rt, result.outbound_ids)
+    assert _usage_rows(rt, DM_SCOPE)[0]["usage_count"] == 1
+    assert result.tool_traces[-1].error == "sticker_recently_sent"
+    rt.db.close()
+
+
+def test_group_ambient_sticker_failure_does_not_interrupt_with_a_warning(tmp_path):
+    rt, *_ = _make_runtime(tmp_path, planner_responses=[
+        LLMResponse(content='{"action":"sticker_only","reason":"冒泡","mood":"开心"}')])
+    rt.set_group_enabled(GROUP, True)
+    rt.handle_event(InboundEvent("on", GROUP, True, ADMIN, "admin", "/冒泡 on", True))
+    _ack_all_pending_ok(rt)
+    result = rt.handle_event(InboundEvent("ambient", GROUP, True, "u_synth_1", "甲", "今天真不错", False))
+    assert result.reason == "sticker_only"
+    _fail_delivery(rt, result.outbound_ids[0])
+    assert rt.poll_next_outbound(0) is None
     rt.db.close()

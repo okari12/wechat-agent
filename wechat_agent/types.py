@@ -118,12 +118,21 @@ class LLMResponse:
 
 
 @dataclass(frozen=True)
+class StickerRef:
+    sticker_id: str
+    scope_id: str
+    event_id: str
+    call_id: str = ""
+    tag: str = ""
+
+
+@dataclass(frozen=True)
 class OutboundItem:
     kind: Literal["text", "image", "file", "video", "voice", "image_batch", "forward_bundle"] = "text"
     text: str = ""
     media_url: str = ""
     media_file: str = ""
-    meta: dict[str, Any] = field(default_factory=dict)
+    sticker: StickerRef | None = None
 
 
 @dataclass(frozen=True)
