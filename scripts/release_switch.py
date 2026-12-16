@@ -183,7 +183,7 @@ class Layout:
             self._rollback(host, item)
         return True
 
-    def activate(self, candidate, target, host):
+    def activate(self, candidate, target, host, *, reuse=None):
         if self.pending.exists() or not self.current.is_symlink():
             raise StageError("unfinished_switch")
         before = (self.state / "deployed_sha").read_text("ascii").strip()
@@ -192,28 +192,39 @@ class Layout:
         meta = self.check(candidate, target)
         if old == candidate:
             return True
-        if not host.hold():
+        running = target
+        if reuse is not None:
+            if reuse.parent != self.base:
+                raise StageError("running_path")
+            running = json.loads((reuse / ".release.json").read_text("utf-8"))["sha"]
+            self.check(reuse, running)
+        elif not host.hold():
             self.status("deferred", target, active=before)
             return False
         item = dict(previous=old.name, before=before, target=target, pause=getattr(host, "pause", None))
         try:
             write(self.pending, json.dumps(item))
         except Exception:
-            host.resume()
+            if reuse is None:
+                host.resume()
             raise
         try:
             self.status("switching", target, previous=before)
             point(self.base / "previous", old)
-            host.stop()
+            if reuse is None:
+                host.stop()
             point(self.current, candidate)
-            host.start()
-            if not host.healthy(candidate):
+            if reuse is None:
+                host.start()
+            if not host.healthy(reuse or candidate):
                 raise StageError("health")
         except Exception:
             self._rollback(host, item)
             return False
-        self.status("active", target, active=target, previous=before, tests=meta["tests"], adapter=meta["adapter"])
+        self.status("active", target, active=target, previous=before, running=running,
+                    tests=meta["tests"], adapter=meta["adapter"])
         (self.state / "failed_sha").unlink(missing_ok=True)
         self._finish(target)
-        host.resume()
+        if reuse is None:
+            host.resume()
         return True

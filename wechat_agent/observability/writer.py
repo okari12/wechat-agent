@@ -1,7 +1,9 @@
 """A bounded nonblocking queue and a single SQLite writer independent of chat storage."""
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 import queue
 import re
 import sqlite3
@@ -58,10 +60,23 @@ def _policy(config):
     return int(token(repr(signature))[:7], 16) or 1
 
 
+def running_version(root, data_dir):
+    """A browser-only deployment can advance the active link without changing the running code."""
+    try:
+        if (root / "data").samefile(data_dir):
+            sha = json.loads((root / ".release.json").read_text("utf-8"))["sha"]
+            if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha):
+                return sha[:12]
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return ""
+
+
 class Recorder:
     def __init__(self, config, capacity=2048):
         self.path = config.data_dir / "traces.sqlite3"
         self._release = config.data_dir / "deploy_state" / "deployed_sha"
+        self._running = running_version(Path(__file__).resolve().parents[2], config.data_dir)
         self._queue = queue.Queue(maxsize=max(1, capacity))
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True, name="message-metrics")
@@ -113,6 +128,8 @@ class Recorder:
         self._thread.join(timeout)
 
     def _version(self):
+        if self._running:
+            return self._running
         try:
             with self._release.open(encoding="ascii") as f:
                 value = f.read(80).strip()
