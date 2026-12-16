@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
+import pytest
 from typing import Any, Sequence
 
 from wechat_agent.config import AgentConfig
@@ -333,4 +335,251 @@ def test_successful_send_records_once_enforces_window_and_isolates_scopes(tmp_pa
     assert len(_usage_rows(rt, DM_SCOPE)) == 1
     assert len(_usage_rows(rt, GROUP_SCOPE)) == 1
     assert _usage_rows(rt, GROUP_SCOPE)[0]["usage_count"] == 1
+    rt.db.close()
+
+
+def _sticker_id(rt: SessionRuntime, filename: str) -> str:
+    with rt.db.read() as conn:
+        row = conn.execute(
+            "SELECT sticker_id FROM sticker_index WHERE rel_path = ?",
+            (f"assistant/{filename}",),
+        ).fetchone()
+    assert row is not None
+    return str(row["sticker_id"])
+
+
+def _add_sticker(rt: SessionRuntime, filename: str) -> Path:
+    stamp = rt.config.stickers_dir / "assistant" / filename
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_bytes(PNG)
+    assert index_sticker(rt.db, rt.config.stickers_dir, pack="assistant", path=stamp)
+    return stamp
+
+
+def test_uncertain_delivery_keeps_reservation_and_reports_unconfirmed(tmp_path: Path) -> None:
+    rt, _reply, _planner = _make_runtime(
+        tmp_path,
+        responses=[_sticker_tool_response("st-58-u1"), LLMResponse(content="发出去啦")],
+    )
+    res = rt.handle_event(InboundEvent("un58-1", DM_CONV, False, ADMIN, "admin", "发个开心表情"))
+    image_id = _send_image_id(rt, res.outbound_ids)
+    text_id = next(cid for cid in res.outbound_ids if cid != image_id)
+    _ack_ok(rt, text_id)
+
+    leased = rt.poll_next_outbound(0, instance_id="inst-uncertain")
+    assert leased is not None and leased["id"] == image_id
+    assert rt.begin_outbound(leased["id"], leased["attemptId"], "inst-uncertain")
+    with rt.db.transaction() as conn:
+        conn.execute("UPDATE outbound_commands SET lease_until=1 WHERE command_id = ?", (image_id,))
+    recovered_notice = rt.poll_next_outbound(0, instance_id="inst-uncertain")
+    assert recovered_notice is None or recovered_notice["id"] != image_id
+    assert _outbound_row(rt, image_id)["status"] == "uncertain"
+
+    # Uncertain does not prove failure: keep the conservative anti-repeat reservation.
+    usage = _usage_rows(rt, DM_SCOPE)
+    assert len(usage) == 1 and usage[0]["usage_count"] == 1
+    dm_scope = Scope("dm", DM_SCOPE, DM_CONV)
+    again = _h_send_sticker(
+        ToolContext(
+            scope=dm_scope,
+            actor=Actor("user", ADMIN, "admin", True),
+            memory=ScopedMemory(rt.db, dm_scope),
+            db=rt.db,
+            registry=ToolRegistry(),
+            source="llm",
+            config=rt.config,
+            event_id="un58-direct",
+        ),
+        {"tag": "开心"},
+    )
+    assert not again.ok and again.error == "sticker_recently_sent"
+
+    with rt.db.read() as conn:
+        norm = conn.execute(
+            "SELECT content FROM normalized_messages WHERE scope_id = ? AND is_bot = 1",
+            (DM_SCOPE,),
+        ).fetchall()
+        notices = conn.execute(
+            "SELECT text FROM outbound_commands WHERE conversation_id = ? AND kind = 'text' "
+            "AND command_id NOT IN (?, ?)",
+            (DM_CONV, text_id, image_id),
+        ).fetchall()
+    history_text = "\n".join(str(r["content"]) for r in norm) + _turn_summary_text(rt, DM_SCOPE)
+    assert "未确认" in history_text
+    assert "发送失败" not in history_text and "未能发出" not in history_text
+    assert "已发送" not in history_text and "已送达" not in history_text
+    assert any("未确认" in str(r["text"]) for r in notices)
+    assert not any("发送失败" in str(r["text"]) for r in notices)
+    rt.db.close()
+
+
+def test_turn_failure_after_sticker_tool_does_not_leak_usage(tmp_path: Path, monkeypatch) -> None:
+    import wechat_agent.core.session as session_mod
+
+    rt, _reply, _planner = _make_runtime(
+        tmp_path,
+        responses=[
+            _sticker_tool_response("st-58-f1"),
+            LLMResponse(content="第一轮回复"),
+            _sticker_tool_response("st-58-f2"),
+            LLMResponse(content="第二轮可以发"),
+        ],
+    )
+    real_render = session_mod.render_reply
+
+    def _boom(_reply_result):
+        raise RuntimeError("render failed before enqueue")
+
+    monkeypatch.setattr(session_mod, "render_reply", _boom)
+    with pytest.raises(RuntimeError):
+        rt.handle_event(InboundEvent("tf58-1", DM_CONV, False, ADMIN, "admin", "发个开心表情"))
+    with rt.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM outbound_commands WHERE kind = 'image'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM sticker_usage").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM kv_state WHERE key LIKE 'sticker_delivery:%'").fetchone()[0] == 0
+
+    monkeypatch.setattr(session_mod, "render_reply", real_render)
+    retry = rt.handle_event(InboundEvent("tf58-2", DM_CONV, False, ADMIN, "admin", "再发个开心表情"))
+    assert retry.reason == "agent_replied"
+    _send_image_id(rt, retry.outbound_ids)
+    usage = _usage_rows(rt, DM_SCOPE)
+    assert len(usage) == 1 and usage[0]["usage_count"] == 1
+    rt.db.close()
+
+
+def test_multi_sticker_turn_failure_preserves_successful_sibling(tmp_path: Path) -> None:
+    rt, _reply, _planner = _make_runtime(
+        tmp_path,
+        responses=[
+            LLMResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(call_id="multi-58-1", name="send_sticker", arguments={"tag": "开心"}),
+                    ToolCall(call_id="multi-58-2", name="send_sticker", arguments={"tag": "难过"}),
+                ),
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(content="两个表情都发出去啦"),
+        ],
+    )
+    _add_sticker(rt, "难过.png")
+    res = rt.handle_event(InboundEvent("ms58-1", DM_CONV, False, ADMIN, "admin", "发两个表情"))
+    assert res.reason == "agent_replied"
+    with rt.db.read() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT command_id, kind, text, media_url FROM outbound_commands "
+                "WHERE command_id IN (%s) ORDER BY rowid" % ",".join("?" for _ in res.outbound_ids),
+                tuple(res.outbound_ids),
+            ).fetchall()
+        ]
+    kinds = [r["kind"] for r in rows]
+    assert kinds == ["text", "image", "image"]
+    happy_id = next(r["command_id"] for r in rows if "开心.png" in str(r["media_url"]))
+    sad_id = next(r["command_id"] for r in rows if "难过.png" in str(r["media_url"]))
+    text_id = next(r["command_id"] for r in rows if r["kind"] == "text")
+
+    _ack_ok(rt, text_id)
+    _ack_ok(rt, happy_id)
+    _fail_delivery(rt, sad_id, attempts=3)
+    assert _outbound_row(rt, happy_id)["status"] == "sent"
+    assert _outbound_row(rt, sad_id)["status"] == "failed"
+
+    happy_sid = _sticker_id(rt, "开心.png")
+    sad_sid = _sticker_id(rt, "难过.png")
+    with rt.db.read() as conn:
+        usage = {
+            str(r["sticker_id"]): int(r["usage_count"])
+            for r in conn.execute(
+                "SELECT sticker_id, usage_count FROM sticker_usage WHERE scope_id = ?",
+                (DM_SCOPE,),
+            ).fetchall()
+        }
+        norm = dict(
+            conn.execute(
+                "SELECT content, media_id, media_summary FROM normalized_messages "
+                "WHERE scope_id = ? AND is_bot = 1",
+                (DM_SCOPE,),
+            ).fetchone()
+        )
+        turn_row = conn.execute(
+            "SELECT messages_json FROM turns WHERE scope_id = ?", (DM_SCOPE,)
+        ).fetchone()
+        notices = conn.execute(
+            "SELECT text FROM outbound_commands WHERE conversation_id = ? AND kind = 'text' "
+            "AND command_id NOT IN (?, ?, ?)",
+            (DM_CONV, text_id, happy_id, sad_id),
+        ).fetchall()
+    assert usage.get(happy_sid) == 1
+    assert sad_sid not in usage
+
+    messages = json.loads(turn_row["messages_json"])
+    tool_payloads = {
+        str(m.get("tool_call_id")): json.loads(str(m.get("content") or "{}"))
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "tool"
+    }
+    assert tool_payloads["multi-58-1"]["ok"] is True
+    assert tool_payloads["multi-58-2"]["ok"] is False
+    assert tool_payloads["multi-58-2"]["error"] == "sticker_delivery_failed"
+    assert "失败" in tool_payloads["multi-58-2"]["summary"]
+    assistants = [m for m in messages if isinstance(m, dict) and m.get("role") == "assistant"]
+    assert any(str(m.get("content") or "") == "两个表情都发出去啦" for m in assistants)
+    assert "两个表情都发出去啦" in str(norm["content"])
+    assert str(norm["media_id"]) != ""
+    assert any("难过" in str(r["text"]) and "失败" in str(r["text"]) for r in notices)
+    assert not any("已发送" in str(r["text"]) or "已送达" in str(r["text"]) for r in notices)
+
+    dm_scope = Scope("dm", DM_SCOPE, DM_CONV)
+    direct_ctx = ToolContext(
+        scope=dm_scope,
+        actor=Actor("user", ADMIN, "admin", True),
+        memory=ScopedMemory(rt.db, dm_scope),
+        db=rt.db,
+        registry=ToolRegistry(),
+        source="llm",
+        config=rt.config,
+        event_id="ms58-direct",
+    )
+    assert _h_send_sticker(direct_ctx, {"tag": "难过"}).ok
+    rejected = _h_send_sticker(direct_ctx, {"tag": "开心"})
+    assert not rejected.ok and rejected.error == "sticker_recently_sent"
+    rt.db.close()
+
+
+@pytest.mark.parametrize("reply", ["发出去啦", "已经发出", "给你发了", "已经送达"])
+def test_failure_feedback_and_tool_constraint_for_natural_phrasings(tmp_path: Path, reply: str) -> None:
+    rt, reply_prov, _planner = _make_runtime(
+        tmp_path,
+        responses=[_sticker_tool_response("st-58-p1"), LLMResponse(content=reply)],
+    )
+    res = rt.handle_event(InboundEvent("ph58-1", DM_CONV, False, ADMIN, "admin", "发个开心表情"))
+    image_id = _send_image_id(rt, res.outbound_ids)
+    text_id = next(cid for cid in res.outbound_ids if cid != image_id)
+    assert reply not in res.reply_text
+    report = reply_prov.calls[0]
+    assert "未确认" in str(report["instructions"]) and "不得" in str(report["instructions"])
+    early = _turn_summary_text(rt, DM_SCOPE)
+    assert "未确认" in early and "不得" in early
+
+    _ack_ok(rt, text_id)
+    _fail_delivery(rt, image_id, attempts=3)
+    with rt.db.read() as conn:
+        norm = conn.execute(
+            "SELECT content, media_id FROM normalized_messages WHERE scope_id = ? AND is_bot = 1",
+            (DM_SCOPE,),
+        ).fetchall()
+        notices = conn.execute(
+            "SELECT text FROM outbound_commands WHERE conversation_id = ? AND kind = 'text' "
+            "AND command_id NOT IN (?, ?)",
+            (DM_CONV, text_id, image_id),
+        ).fetchall()
+    history_text = "\n".join(str(r["content"]) for r in norm) + _turn_summary_text(rt, DM_SCOPE)
+    assert reply not in history_text
+    assert "已发送" not in history_text and "已送达" not in history_text
+    assert "发送失败" in history_text or "未能发出" in history_text
+    assert all(str(r["media_id"]) == "" for r in norm)
+    assert notices and any("发送失败" in str(r["text"]) and "未能发出" in str(r["text"]) for r in notices)
+    assert not any("已发送" in str(r["text"]) or "已送达" in str(r["text"]) for r in notices)
     rt.db.close()

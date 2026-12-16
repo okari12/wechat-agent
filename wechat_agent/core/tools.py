@@ -43,6 +43,10 @@ class ToolContext:
     # Optional SessionRuntime injection for admin control-plane handlers that must reuse
     # the canonical runtime diagnosis/status paths instead of duplicating them.
     runtime: Any | None = None
+    # LLM tool-call id (for precise per-command history reconciliation).
+    tool_call_id: str = ""
+    # Defer sticker anti-repeat reservation to the same transaction that enqueues outbound.
+    defer_sticker_usage: bool = False
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], ToolResult]

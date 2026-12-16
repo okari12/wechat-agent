@@ -102,7 +102,7 @@ from wechat_agent.storage.db import Database
 from wechat_agent.tools.stickers import (
     STICKER_ANTI_REPEAT_WINDOW_S,
     consume_pending_sticker_upload,
-    record_sticker_usage,
+    record_sticker_usage_in_tx,
     resolve_sticker_selection,
     sticker_delivery_meta,
 )
@@ -285,7 +285,7 @@ def pack_outbound_items(
         img_run.clear()
 
     for item in items:
-        if item.kind == "image" and item.media_url:
+        if item.kind == "image" and item.media_url and not (item.meta or {}).get("sticker_id"):
             img_run.append(item)
         else:
             _flush_imgs()
@@ -979,7 +979,11 @@ class SessionRuntime:
         items: Sequence[OutboundItem],
     ) -> list[str]:
         staged: Sequence[OutboundItem] = items
-        if conversation_id.endswith("@chatroom") and self.config.link_merge_forward:
+        if (
+            conversation_id.endswith("@chatroom")
+            and self.config.link_merge_forward
+            and not any((it.meta or {}).get("sticker_id") for it in items)
+        ):
             staged = bundle_group_multi_media(
                 items,
                 enabled=True,
@@ -1015,7 +1019,17 @@ class SessionRuntime:
                     (cid, self.sender_account, self.sender_nickname, conversation_id),
                 )
             if item.meta and item.meta.get("sticker_id"):
-                save_sticker_delivery_meta(conn, cid, item.meta)
+                meta = dict(item.meta)
+                if meta.get("reserve_on_enqueue"):
+                    prev_count, prev_last = record_sticker_usage_in_tx(
+                        conn, str(meta["sticker_id"]), str(meta["scope_id"]), now
+                    )
+                    meta.pop("reserve_on_enqueue", None)
+                    meta["previous_count"] = prev_count
+                    meta["previous_last_used_at"] = prev_last
+                    meta["recorded_at"] = now
+                meta["command_id"] = cid
+                save_sticker_delivery_meta(conn, cid, meta)
             ids.append(cid)
         return ids
 
@@ -2322,6 +2336,7 @@ class SessionRuntime:
                         event_id=event.event_id,
                         raw_args=raw_args,
                         runtime=self,
+                        defer_sticker_usage=True,
                     )
                     res = spec.handler(ctx, parsed_args)
                     cmd_exec_ok = bool(res.ok)
@@ -2560,8 +2575,8 @@ class SessionRuntime:
                         )
                         with self.db.transaction() as conn:
                             usage_now = time.time()
-                            prev_count, prev_last = record_sticker_usage(
-                                self.db, sticker_selection.sticker_id, scope.scope_id, now=usage_now
+                            prev_count, prev_last = record_sticker_usage_in_tx(
+                                conn, sticker_selection.sticker_id, scope.scope_id, usage_now
                             )
                             sticker_item = OutboundItem(
                                 kind="image",
@@ -2906,7 +2921,10 @@ class SessionRuntime:
                             OutboundItem(kind="text", text=bubble) for bubble in bubbles
                         )
 
-                if any(bool((it.meta or {}).get("sticker_id")) for it in outbound_items):
+                sticker_outbound_count = sum(
+                    1 for it in outbound_items if bool((it.meta or {}).get("sticker_id"))
+                )
+                if sticker_outbound_count == 1:
                     # Delivery is asynchronous: never present an unconfirmed sticker send as delivered.
                     safe_final = neutralize_success_claims(loop_res.final_text)
                     safe_items = tuple(

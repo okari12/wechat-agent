@@ -293,6 +293,8 @@ class AgentLoop:
                                 provider=self._provider,
                                 event_id=event_id,
                                 deadline_monotonic=deadline,
+                                tool_call_id=tc.call_id,
+                                defer_sticker_usage=True,
                             )
                             try:
                                 executed = True

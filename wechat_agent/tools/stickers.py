@@ -374,6 +374,31 @@ def pick_sticker_semantic(
     return (selection.pack, selection.path) if selection is not None else None
 
 
+def record_sticker_usage_in_tx(
+    conn: Any,
+    sticker_id: str,
+    scope_id: str,
+    now: float,
+) -> tuple[int, float]:
+    """Reserve usage inside an existing transaction and return the previous snapshot."""
+    prev = conn.execute(
+        "SELECT usage_count, last_used_at FROM sticker_usage WHERE sticker_id = ? AND scope_id = ?",
+        (sticker_id, scope_id),
+    ).fetchone()
+    previous = (int(prev["usage_count"]), float(prev["last_used_at"])) if prev else (0, 0.0)
+    conn.execute(
+        """
+        INSERT INTO sticker_usage (sticker_id, scope_id, usage_count, last_used_at)
+        VALUES (?, ?, 1, ?)
+        ON CONFLICT(sticker_id, scope_id) DO UPDATE SET
+            usage_count = sticker_usage.usage_count + 1,
+            last_used_at = excluded.last_used_at
+        """,
+        (sticker_id, scope_id, float(now)),
+    )
+    return previous
+
+
 def record_sticker_usage(
     db: Database,
     sticker_id: str,
@@ -381,24 +406,8 @@ def record_sticker_usage(
     now: float | None = None,
 ) -> tuple[int, float]:
     """Reserve this scope's usage slot and return the previous (count, last_used_at)."""
-    now = time.time() if now is None else float(now)
     with db.transaction() as conn:
-        prev = conn.execute(
-            "SELECT usage_count, last_used_at FROM sticker_usage WHERE sticker_id = ? AND scope_id = ?",
-            (sticker_id, scope_id),
-        ).fetchone()
-        previous = (int(prev["usage_count"]), float(prev["last_used_at"])) if prev else (0, 0.0)
-        conn.execute(
-            """
-            INSERT INTO sticker_usage (sticker_id, scope_id, usage_count, last_used_at)
-            VALUES (?, ?, 1, ?)
-            ON CONFLICT(sticker_id, scope_id) DO UPDATE SET
-                usage_count = sticker_usage.usage_count + 1,
-                last_used_at = excluded.last_used_at
-            """,
-            (sticker_id, scope_id, now),
-        )
-    return previous
+        return record_sticker_usage_in_tx(conn, sticker_id, scope_id, time.time() if now is None else float(now))
 
 
 def sticker_delivery_meta(
@@ -410,9 +419,11 @@ def sticker_delivery_meta(
     previous_last_used_at: float,
     recorded_at: float,
     tag: str = "",
+    tool_call_id: str = "",
+    reserve_on_enqueue: bool = False,
 ) -> dict[str, Any]:
     """Delivery reconciliation snapshot carried from tool invocation to outbound ACK."""
-    return {
+    meta: dict[str, Any] = {
         "sticker_id": selection.sticker_id,
         "scope_id": scope_id,
         "event_id": event_id,
@@ -424,7 +435,11 @@ def sticker_delivery_meta(
         "previous_count": int(previous_count),
         "previous_last_used_at": float(previous_last_used_at),
         "recorded_at": float(recorded_at),
+        "tool_call_id": tool_call_id,
     }
+    if reserve_on_enqueue:
+        meta["reserve_on_enqueue"] = True
+    return meta
 
 
 def sanitize_tag(tag: str) -> str:
@@ -603,7 +618,10 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             llm_summary=f"未找到标签「{tag}」对应的表情包{avail_note}",
             error="sticker_not_found",
         )
-    prev_count, prev_last = record_sticker_usage(ctx.db, selection.sticker_id, scope_id, now=now)
+    if ctx.defer_sticker_usage:
+        prev_count, prev_last = 0, 0.0
+    else:
+        prev_count, prev_last = record_sticker_usage(ctx.db, selection.sticker_id, scope_id, now=now)
     item = OutboundItem(
         kind="image",
         media_url=f"/wechat/agent/stickers/{selection.pack}/{selection.path.name}",
@@ -616,6 +634,8 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             previous_last_used_at=prev_last,
             recorded_at=now,
             tag=tag,
+            tool_call_id=ctx.tool_call_id,
+            reserve_on_enqueue=ctx.defer_sticker_usage,
         ),
     )
     return ToolResult(
@@ -628,7 +648,10 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             "tags": list(selection.emotion_tags),
         },
         display_text="",
-        llm_summary=f"准备发送「{tag}」表情包（{selection.pack}/{selection.path.name}），等待发送结果确认",
+        llm_summary=(
+            f"「{tag}」表情包已加入发送队列（{selection.pack}/{selection.path.name}），送达尚未确认；"
+            "未确认前不得宣称发送完成、已经发出或对方已收到，只能说正在发送/等待确认。"
+        ),
         outbound_media=(item,),
     )
 
@@ -708,7 +731,7 @@ def register_sticker_tools(registry: ToolRegistry) -> None:
             help_group="表情包",
             help_usage="/发表情 <标签>",
             help_desc="发送指定标签的表情包",
-            description="在回复中附带发送当前人设的表情包（不传 tag 或未命中时会返回可用标签列表）。",
+            description="在回复中附带发送当前人设的表情包（异步送达；确认前不得宣称发送完成或已经发出）。",
             parameters_schema={
                 "type": "object",
                 "properties": {"tag": {"type": "string", "description": "可选：表情包标签，如 开心、害羞、惊讶；留空返回可用标签"}},
