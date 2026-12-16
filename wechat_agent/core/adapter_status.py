@@ -1,9 +1,26 @@
 """Bounded, authenticated heartbeat facts. Old senders leave unavailable signals unknown."""
+import hashlib
 import json
 import re
 import time
 
 FRESH_SECONDS = 45
+PROTOCOLS = (1, 2)
+
+
+def protocol_info(raw):
+    # Before negotiation existed there was no field. An explicit bad value
+    # must never be downgraded to the one-step protocol.
+    version = raw.get("deliveryProtocol", 1)
+    compatible = type(version) is int and version in PROTOCOLS
+    return {"deliveryProtocol": version if type(version) is int and 0 < version < 10000 else 0,
+            "protocolCompatible": compatible}
+
+
+def _tag(instance):
+    if not isinstance(instance, str) or not instance.isalnum() or len(instance) > 64:
+        return ""
+    return hashlib.sha256(instance.encode("utf-8")).hexdigest()[:12]
 
 
 def _flags(raw):
@@ -11,7 +28,7 @@ def _flags(raw):
     pending = raw.get("pendingReceipts")
     return {
         "adapterVersion": version if re.fullmatch(r"[0-9a-f]{16}", version) else "",
-        "deliveryProtocol": 2 if raw.get("deliveryProtocol") == 2 else 1,
+        **protocol_info(raw),
         "pendingReceipts": pending if type(pending) is int and 0 <= pending <= 10_000_000 else None,
         "wechatLogin": raw.get("wechatLogin") if raw.get("wechatLogin") in ("online", "offline") else "unknown",
         "listenerActive": raw.get("listenerActive") if type(raw.get("listenerActive")) is bool else None,
@@ -22,7 +39,7 @@ def _flags(raw):
 
 def record_status(conn, raw, now):
     conn.execute("INSERT OR REPLACE INTO kv_state(key,value,updated_at) VALUES('adapter:status',?,?)",
-                 (json.dumps(_flags(raw)), now))
+                 (json.dumps(dict(_flags(raw), instanceTag=_tag(raw.get("instanceId")))), now))
 
 
 def read_status(conn, *, now=None):
@@ -34,11 +51,29 @@ def read_status(conn, *, now=None):
             raw = json.loads(row[0])
         except (TypeError, ValueError):
             pass
-    data = _flags(raw if isinstance(raw, dict) else {})
+    if not isinstance(raw, dict):
+        raw = {}
+    data = _flags(raw)
+    tag = raw.get("instanceTag")
+    data["instanceTag"] = tag if isinstance(tag, str) and re.fullmatch("[0-9a-f]{12}", tag) else ""
     fresh = bool(row and 0 <= now - row[1] <= FRESH_SECONDS)
     if not fresh:
         data.update(wechatLogin="unknown", desktopState="unknown", listenerActive=None)
     return dict(data, fresh=fresh, lastHeartbeat=row[1] if row else None)
+
+
+def sender_blocked(conn, instance_id, now):
+    """Gate new work only. A sender must still be able to settle a delivery."""
+    if claims_paused(conn, now):
+        return True
+    state = read_status(conn, now=now)
+    if not state["protocolCompatible"]:
+        return True
+    if not state["fresh"]:
+        return False
+    if state["wechatLogin"] == "offline" or state["receivingPaused"]:
+        return True
+    return bool(state["instanceTag"] and state["instanceTag"] != _tag(instance_id))
 
 
 def pause_claims(db, seconds):

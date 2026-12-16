@@ -10,7 +10,7 @@ from wechat_agent.core.forward_media import bind_receipt
 from wechat_agent.core import sticker_delivery, voice_delivery
 from wechat_agent.observability.events import delivered
 from wechat_agent.core.preprocess import resolve_safe_media_path
-from wechat_agent.core.adapter_status import claims_paused
+from wechat_agent.core.adapter_status import sender_blocked
 
 MAX_ATTEMPTS = 3
 RETRY_WINDOW_S = 900
@@ -122,7 +122,7 @@ class DeliveryQueue:
         peers = _peers(allowed)
         with self.db.transaction() as conn:
             now = time.time()
-            if claims_paused(conn, now) or not _claim_owner(conn, instance_id, now):
+            if sender_blocked(conn, instance_id, now) or not _claim_owner(conn, instance_id, now):
                 return None
             _, clean = _recover(conn, now, peers, self.db, self.telemetry)
             while True:
@@ -160,7 +160,8 @@ class DeliveryQueue:
                 "attempt_id=? AND instance_id=? AND delivery_started=0 AND lease_until>? AND " + _ALLOWED,
                 (command_id, attempt_id, instance_id, now, *_peers(allowed)),
             ).fetchone()
-            if not row or not _claim_owner(conn, instance_id, now) or _cancel_disabled_output(conn, row, now, self.db, self.speech):
+            if (not row or sender_blocked(conn, instance_id, now) or not _claim_owner(conn, instance_id, now)
+                    or _cancel_disabled_output(conn, row, now, self.db, self.speech)):
                 return False
             conn.execute("UPDATE outbound_commands SET delivery_started=1,lease_until=?,updated_at=? "
                          "WHERE command_id=?", (now + _lease_seconds(self.config, row["kind"]), now, command_id))

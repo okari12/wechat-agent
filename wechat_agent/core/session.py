@@ -43,7 +43,7 @@ from wechat_agent.observability import events
 from wechat_agent.core.hooks import CommandCommitted, Completion, SessionHooks, TurnCommitted, observe
 from wechat_agent.rsi.feedback import FeedbackRecorder, FeedbackTracker
 from wechat_agent.core.routing import arrival, build_dynamic_candidate_terms, matches_candidate_terms, route_message
-from wechat_agent.core.adapter_status import record_status
+from wechat_agent.core.adapter_status import PROTOCOLS, protocol_info, record_status
 from wechat_agent.billing import Billing, BudgetExceeded
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.providers.codex_responses import CodexResponsesProvider
@@ -432,6 +432,8 @@ class SessionRuntime:
             "ok": True,
             "enabledGroups": self.enabled_group_ids(),
             "reclaimed": reclaimed,
+            "deliveryProtocols": list(PROTOCOLS),
+            **protocol_info(adapter or {}),
         }
 
     def _self_mention_names(

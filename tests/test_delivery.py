@@ -193,3 +193,71 @@ def test_maintenance_holds_leases_without_blocking_receipts_or_staying_paused(rt
     assert rt.ack_outbound("a", ok=True)
     pause_claims(rt.db, 0)
     assert rt.poll_next_outbound(0)["id"] == "b"
+
+
+@pytest.mark.parametrize("version", [0, 3, "2", None, True, 2.0, [], {}])
+def test_unrecognized_sender_cannot_lease_or_begin_but_can_settle(rt, version):
+    from wechat_agent.core.adapter_status import read_status
+    enqueue(rt)
+    enqueue(rt, "b")
+    enqueue(rt, "c")
+    first = rt.poll_next_outbound(0, instance_id="one")
+    assert rt.begin_outbound("a", first["attemptId"], "one")
+    second = rt.poll_next_outbound(0, instance_id="one")
+    heartbeat = {"deliveryProtocol": version, "instanceId": "one", "wechatLogin": "online"}
+    reply = rt.sync_heartbeat(startup=True, adapter=heartbeat)
+    with rt.db.read() as conn:
+        status = read_status(conn)
+        assert status["protocolCompatible"] is False
+        assert status["deliveryProtocol"] not in (1, 2)
+    assert reply["deliveryProtocols"] == [1, 2] and reply["protocolCompatible"] is False
+    assert rt.poll_next_outbound(0, instance_id="one") is None
+    assert not rt.begin_outbound("b", second["attemptId"], "one")
+    assert row(rt, "c")["attempts"] == 0
+    assert rt.ack_outbound("a", ok=True, instance_id="one", attempt_id=first["attemptId"])
+    assert row(rt)["status"] == "sent"
+    reply = rt.sync_heartbeat(startup=True, adapter={**heartbeat, "deliveryProtocol": 2})
+    assert reply["protocolCompatible"] is True
+    assert rt.begin_outbound("b", second["attemptId"], "one")
+    assert rt.poll_next_outbound(0, instance_id="one")["id"] == "c"
+
+
+@pytest.mark.parametrize("extra", [{"wechatLogin": "offline"}, {"receivingPaused": True}])
+def test_offline_or_paused_sender_cannot_consume_attempts(rt, extra):
+    enqueue(rt)
+    rt.sync_heartbeat(startup=True, adapter={"deliveryProtocol": 2, "instanceId": "one", **extra})
+    assert rt.poll_next_outbound(0, instance_id="one") is None
+    assert row(rt)["attempts"] == 0
+    # A fully legacy sender has neither the protocol field nor an instance.
+    rt.sync_heartbeat(startup=True, adapter={})
+    assert not rt.poll_next_outbound(0)["requiresBegin"]
+
+
+def test_sender_identity_is_redacted_and_checked_before_lease(rt):
+    from wechat_agent.core.adapter_status import read_status
+    enqueue(rt)
+    instance = "sensitiveName"
+    rt.sync_heartbeat(startup=True, adapter={"deliveryProtocol": 2, "instanceId": instance})
+    with rt.db.read() as conn:
+        status = read_status(conn)
+        assert len(status["instanceTag"]) == 12 and instance not in str(status)
+        assert status["protocolCompatible"] is True
+    assert rt.poll_next_outbound(0, instance_id="other") is None
+    assert rt.poll_next_outbound(0) is None
+    assert rt.poll_next_outbound(0, instance_id=instance)["id"] == "a"
+
+
+def test_pause_exclusion_starts_before_submit_and_survives_old_heartbeat(rt):
+    from wechat_agent.core.adapter_status import pause_claims
+    enqueue(rt)
+    cmd = rt.poll_next_outbound(0, instance_id="one")
+    pause_claims(rt.db, 60)
+    assert not rt.begin_outbound("a", cmd["attemptId"], "one")
+    assert row(rt)["delivery_started"] == 0
+    pause_claims(rt.db, 0)
+    rt.sync_heartbeat(startup=False, adapter={"deliveryProtocol": 99, "instanceId": "one"})
+    with rt.db.transaction() as c:
+        c.execute("UPDATE kv_state SET updated_at=0 WHERE key='adapter:status'")
+    assert not rt.begin_outbound("a", cmd["attemptId"], "one")
+    rt.sync_heartbeat(startup=False, adapter={"deliveryProtocol": 2, "instanceId": "one"})
+    assert rt.begin_outbound("a", cmd["attemptId"], "one")
