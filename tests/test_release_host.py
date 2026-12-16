@@ -236,3 +236,31 @@ def test_real_entry_loads_only_signed_slot_and_keeps_local_data(tmp_path):
         subprocess.run([sys.executable, "-B", str(root / "adapter.py")], check=True, cwd=root)
         assert (local / "probe").read_text() == "approved"
         assert not (local / "updates/slots" / build_id(release) / "__pycache__").exists()
+
+
+def test_late_message_declines_switch_even_if_drained_by_next_heartbeat(install):
+    import queue
+    import threading
+    from unittest.mock import Mock
+    from adapters.windows_wechat.delivery import UpdateHandoff
+    from adapters.windows_wechat.release_host import Host
+
+    root, old, new, _ = install
+    inbox, stop, journal = queue.Queue(), threading.Event(), Mock()
+    journal.pending_receipts.return_value = []
+    handoff = UpdateHandoff(Host(root), inbox, journal, stop)
+    handoff.apply(reply(new))
+    assert handoff.fields()["updateState"] == "staged"
+    inbox.put("late")
+    inbox.get()
+    handoff.apply(reply(new, "switch"))
+    inbox.task_done()
+    assert not stop.is_set() and Host(root).slot.name == old
+    assert handoff.wait_time(15) <= 3
+    assert handoff.fields()["updateDeferred"] is True
+    assert handoff.fields()["updateDeferred"] is True
+    handoff.apply(reply(new, "wait"))
+    assert not handoff.fields().get("updateDeferred")
+    assert handoff.wait_time(15) == 15
+    handoff.apply(reply(new, "switch"))
+    assert stop.is_set() and Host(root).slot.name == new

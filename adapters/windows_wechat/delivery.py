@@ -209,18 +209,28 @@ class UpdateHandoff:
         self.journal = journal
         self.stop = stop
         self.confirming = False
+        self.deferred = False
 
     def _busy(self):
         with self.inbound.mutex:
             return bool(self.inbound.unfinished_tasks) or bool(self.journal.pending_receipts())
 
     def fields(self):
-        return self.host.fields(busy=self._busy())
+        fields = self.host.fields(busy=self._busy())
+        if self.deferred:
+            fields["updateDeferred"] = True
+        return fields
 
     def apply(self, reply):
         self.confirming = self.host.trial
         if self.host.on_heartbeat(reply, busy=self._busy()):
             self.stop.set()
+            return
+        # A message may arrive while waiting for the gateway. Tell it to
+        # resume the old sender even if that message is already processed.
+        offer = reply.get("adapterUpdate")
+        if isinstance(offer, dict) and reply.get("ok") is True and reply.get("protocolCompatible") is True:
+            self.deferred = offer.get("action") == "switch" and not self.host.trial
 
     def wait_time(self, default):
-        return 3 if self.host.trial or self.confirming else default
+        return 3 if self.host.trial or self.confirming or self.deferred else default

@@ -126,3 +126,53 @@ def test_uncertified_trial_cannot_claim_after_expiry(rt):
     beat(rt, updateState="trial", adapterVersion=NEW)
     send_fixture(rt)
     assert rt.poll_next_outbound(0, instance_id="sender") is None
+
+
+@pytest.mark.parametrize("busy", [dict(updateState="waiting"), dict(pendingReceipts=1), {}, dict(updateState="invalid")])
+def test_deferred_switch_releases_only_the_old_update_pause(rt, busy):
+    assert beat(rt)["action"] == "switch"
+    send_fixture(rt)
+    assert beat(rt, updateDeferred=True, **busy)["action"] == "wait"
+    assert not held(rt)
+    assert rt.poll_next_outbound(0, instance_id="sender")["id"] == "demo"
+    assert beat(rt).get("action") != "switch"
+
+
+def test_stale_defer_cannot_clear_another_hold_or_interrupt_trial(rt):
+    assert beat(rt)["action"] == "switch"
+    beat(rt, updateDeferred=True, instanceId="other")
+    beat(rt, updateDeferred=True, updateBuild="a"*16)
+    assert held(rt)
+    assert beat(rt, instanceId="trial", adapterVersion=NEW, updateState="trial")["action"] == "confirm"
+    beat(rt, updateDeferred=True)
+    assert held(rt)
+
+
+def test_maintenance_not_released_by_deferred_switch(rt):
+    assert beat(rt)["action"] == "switch"
+    pause_claims(rt.db, 220)
+    assert beat(rt, updateDeferred=True)["action"] == "wait"
+    assert held(rt, 200)
+
+
+def test_lost_response_does_not_reissue_switch_into_new_work(rt):
+    assert beat(rt)["action"] == "switch"
+    send_fixture(rt)
+    assert beat(rt)["action"] == "wait"
+    assert not held(rt)
+    assert rt.poll_next_outbound(0, instance_id="sender")["id"] == "demo"
+
+
+def test_lost_switch_never_overrides_a_new_maintenance_window(rt):
+    assert beat(rt)["action"] == "switch"
+    pause_claims(rt.db, 240)
+    assert beat(rt)["action"] != "switch"
+    assert held(rt, 200)
+
+
+def test_retry_reporting_a_decline_does_not_start_a_new_handoff(rt):
+    assert beat(rt)["action"] == "switch"
+    for _ in range(2):
+        assert beat(rt, updateDeferred=True)["action"] == "wait"
+        assert not held(rt)
+    assert beat(rt)["action"] == "switch"
