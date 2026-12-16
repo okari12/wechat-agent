@@ -83,6 +83,7 @@ class AgentLoop:
         max_tool_calls: int = 6,
         turn_timeout_s: float = 45.0,
         trace_sink: TraceSink | None = None,
+        session_bound: bool = False,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -92,6 +93,7 @@ class AgentLoop:
         self._max_tool_calls = max(0, int(max_tool_calls))
         self._turn_timeout_s = max(5.0, float(turn_timeout_s))
         self._trace_sink = trace_sink
+        self._session_bound = session_bound
 
     def run(
         self,
@@ -107,6 +109,7 @@ class AgentLoop:
         allow_tools: bool = True,
         mounted_tools: frozenset[str] = frozenset(),
         voice_input: bool = False,
+        initial_schemas: Sequence[dict[str, Any]] | None = None,
     ) -> LoopResult:
         deadline = time.monotonic() + self._turn_timeout_s
         working_messages: list[dict[str, Any]] = list(messages)
@@ -116,16 +119,11 @@ class AgentLoop:
         active_sink = trace_sink or self._trace_sink
         active_mounted: set[str] = set(mounted_tools)
 
-        allowed_schemas = (
-            self._registry.llm_tool_schemas(
-                scope=scope,
-                actor=actor,
-                db=self._db,
-                mounted_tools=frozenset(active_mounted),
+        allowed_schemas = ()
+        if allow_tools:
+            allowed_schemas = initial_schemas if initial_schemas is not None else self._registry.llm_tool_schemas(
+                scope=scope, actor=actor, db=self._db, mounted_tools=frozenset(active_mounted),
             )
-            if allow_tools
-            else ()
-        )
         model_turns = 0
         tool_calls_used = 0
         total_input_tokens = 0
@@ -269,42 +267,39 @@ class AgentLoop:
                                 db=self._db,
                                 mounted_tools=frozenset(active_mounted),
                             )
-                        ok, reason = self._registry.check_authorized(
-                            spec,
-                            scope=scope,
-                            actor=actor,
-                            source="llm",
-                            db=self._db,
-                            mounted_tools=frozenset(active_mounted),
-                        )
-                        if not ok:
-                            deny_reason = reason
-                            call_error = reason
-                            payload = {"ok": False, "error": reason}
-                        else:
-                            authorized = True
-                            tool_calls_used += 1
-                            ctx = ToolContext(
-                                scope=scope,
-                                actor=actor,
-                                memory=memory,
-                                db=self._db,
-                                registry=self._registry,
-                                source="llm",
-                                config=self._config,
-                                provider=self._provider,
-                                event_id=event_id,
-                                deadline_monotonic=deadline,
-                                tool_call_id=tc.call_id,
-                                pending_media=tuple(collected_media),
-                            )
-                            try:
-                                executed = True
-                                with span("tool", name=tc.name) as stats:
-                                    result = spec.handler(ctx, dict(tc.arguments))
-                                    call_ok = bool(result.ok)
-                                    if not call_ok:
-                                        stats.update(status="failed", reason="tool_error")
+                        try:
+                            with self._registry.execution(
+                                spec, scope=scope, actor=actor, source="llm", db=self._db,
+                                args=tc.arguments, mounted_tools=frozenset(active_mounted),
+                                require_scope=self._session_bound,
+                            ) as (current, reason):
+                                if current is None:
+                                    deny_reason = call_error = reason
+                                    payload = {"ok": False, "error": reason}
+                                else:
+                                    authorized = True
+                                    tool_calls_used += 1
+                                    ctx = ToolContext(
+                                        scope=scope,
+                                        actor=current,
+                                        memory=memory,
+                                        db=self._db,
+                                        registry=self._registry,
+                                        source="llm",
+                                        config=self._config,
+                                        provider=self._provider,
+                                        event_id=event_id,
+                                        deadline_monotonic=deadline,
+                                        tool_call_id=tc.call_id,
+                                        pending_media=tuple(collected_media),
+                                    )
+                                    executed = True
+                                    with span("tool", name=tc.name) as stats:
+                                        result = spec.handler(ctx, dict(tc.arguments))
+                                        call_ok = bool(result.ok)
+                                        if not call_ok:
+                                            stats.update(status="failed", reason="tool_error")
+                            if executed:
                                 result_summary = result.llm_summary or result.display_text
                                 if result_summary:
                                     last_tool_summary = result_summary
@@ -332,7 +327,7 @@ class AgentLoop:
                                         if added:
                                             allowed_schemas = self._registry.llm_tool_schemas(
                                                 scope=scope,
-                                                actor=actor,
+                                                actor=current,
                                                 db=self._db,
                                                 mounted_tools=frozenset(active_mounted),
                                             )
@@ -344,10 +339,10 @@ class AgentLoop:
                                 if not result.ok and result.error:
                                     call_error = result.error
                                     payload["error"] = result.error
-                            except Exception as exc:
-                                call_ok = False
-                                call_error = f"tool_exception:{exc}"
-                                payload = {"ok": False, "error": call_error}
+                        except Exception as exc:
+                            call_ok = False
+                            call_error = f"tool_exception:{exc}"
+                            payload = {"ok": False, "error": call_error}
 
                 trace = ToolCallTrace(
                     call_id=tc.call_id,

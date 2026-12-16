@@ -16,6 +16,7 @@ from typing import Any
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec, get_disabled_tools
 from wechat_agent.rsi.diagnosis import collect_known_runtime_names, scrub_sensitive_text
 from wechat_agent.types import ToolResult
+from wechat_agent.features import FEATURE_ALIASES
 
 MAX_UPGRADE_REQUEST_CHARS = 500
 
@@ -44,41 +45,6 @@ CAPABILITY_LABELS: dict[str, str] = {
     "no_cooldown": "免冷却限流",
     "group_mod": "群小管（含金句/记忆/重复提醒/免冷却，不可转授）",
 }
-
-FEATURE_ALIASES: dict[str, str] = {
-    "词云": "group_wordcloud",
-    "group_wordcloud": "group_wordcloud",
-    "总结": "group_summary",
-    "group_summary": "group_summary",
-    "榜单": "group_stats",
-    "group_stats": "group_stats",
-    "画像": "member_profile",
-    "member_profile": "member_profile",
-    "金句": "random_quote",
-    "录金句": "save_quote",
-    "save_quote": "save_quote",
-    "运势": "daily_fortune",
-    "daily_fortune": "daily_fortune",
-    "海龟汤": "turtle_soup",
-    "turtle_soup": "turtle_soup",
-    "摘要": "read_url",
-    "网页摘要": "read_url",
-    "read_url": "read_url",
-    "url_summary": "read_url",
-    "搜索": "web_search",
-    "联网搜索": "web_search",
-    "web_search": "web_search",
-    "自动记忆": "memory",
-    "记忆": "memory",
-    "memory": "memory",
-    "save_self_preference": "memory",
-    "提醒": "reminder",
-    "reminder": "reminder",
-    "add_reminder": "reminder",
-    "表情包": "send_sticker",
-    "send_sticker": "send_sticker",
-}
-
 
 def _normalize_capability(raw: str) -> str | None:
     s = raw.strip()
@@ -319,15 +285,14 @@ def _h_toggle_group_feature(ctx: ToolContext, args: dict[str, Any]) -> ToolResul
             error="unknown_feature",
         )
 
-    disabled = get_disabled_tools(ctx.db, ctx.scope)
-    if bool(enabled_val):
-        disabled.discard(tool_name)
-        verb = "开启"
-    else:
-        disabled.add(tool_name)
-        verb = "关闭"
-
     with ctx.db.transaction() as conn:
+        disabled = get_disabled_tools(ctx.db, ctx.scope)
+        if bool(enabled_val):
+            disabled.discard(tool_name)
+            verb = "开启"
+        else:
+            disabled.add(tool_name)
+            verb = "关闭"
         conn.execute(
             "UPDATE group_settings SET disabled_tools_json = ?, updated_at = ? WHERE scope_id = ?",
             (json.dumps(sorted(disabled), ensure_ascii=False), time.time(), ctx.scope.scope_id),

@@ -232,6 +232,10 @@ CREATE TABLE IF NOT EXISTS reminders (
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reminder_requests (
+    request_key TEXT PRIMARY KEY,
+    reminder_id INTEGER NOT NULL REFERENCES reminders(id) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS idx_reminders_due
     ON reminders (status, trigger_at ASC);
 
@@ -608,18 +612,8 @@ class Database:
         """Idempotently migrate retired tool names to canonical 8-verb names across persisted tables."""
         import json as _json
 
-        rename_map = {
-            "save_self_preference": "memory",
-            "list_memories": "memory",
-            "remember_member": "memory",
-            "remember_group": "memory",
-            "add_reminder": "reminder",
-            "list_reminders": "reminder",
-            "delete_reminder": "reminder",
-            "url_summary": "read_url",
-            "summarize_recent_share": "read_url",
-            "list_stickers": "send_sticker",
-        }
+        from wechat_agent.features import LEGACY_TOOLS as rename_map
+
         # 1. group_settings.disabled_tools_json
         rows = self._conn.execute(
             "SELECT scope_id, disabled_tools_json FROM group_settings WHERE disabled_tools_json != '[]'"

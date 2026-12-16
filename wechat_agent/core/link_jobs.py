@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from wechat_agent.core.hooks import observe
+from wechat_agent.features import disabled_features
 from wechat_agent.observability import events
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.core.video_limits import read_video_limits
@@ -32,6 +33,7 @@ class LinkJob:
     text: str
     key: str
     owner: str
+    explicit: bool = False
 
 
 def _skip(reason):
@@ -55,8 +57,7 @@ def _enabled(conn, job, allowed):
     ).fetchone()
     if not row:
         return None
-    disabled = json.loads(row["disabled_tools_json"] or "[]")
-    if not isinstance(disabled, list) or {"read_url", "url_summary"}.intersection(disabled):
+    if "read_url" in disabled_features(row["disabled_tools_json"]):
         return None
     return row["persona"]
 
@@ -116,9 +117,45 @@ class LinkJobs:
     def __init__(self, runtime):
         self.rt = runtime
 
-    def start(self, scope, event, task_id, url, text, parser):
+    def duplicate(self, scope, event, task_id, key, *, explicit):
+        """An explicit re-share gets one text receipt, without another model or media request."""
+        rt = self.rt
+        job = LinkJob(task_id, event.event_id, scope, event.account_id, key, "", key, "", explicit)
+        with rt.db.transaction() as conn:
+            persona = _enabled(conn, job, rt.allowed_peers) if explicit else None
+            seen = explicit and key in rt._load_persisted_scope_urls(
+                scope.scope_id, now=time.time(), window_s=rt.config.auto_url_dedup_window_s,
+            )
+            return self._duplicate_in_tx(conn, job, persona, seen)
+
+    def _duplicate_in_tx(self, conn, job, persona, seen):
+        rt = self.rt
+        reply = job.explicit and persona is not None
+        reason = "auto_url_duplicate_replied" if reply else "auto_url_duplicate_skipped"
+        if job.owner:
+            changed = self._finish(conn, job, "done", reason)
+        else:
+            changed = conn.execute(
+                "UPDATE inbox_tasks SET status='done',error=?,updated_at=? "
+                "WHERE task_id=? AND scope_id=? AND status='pending'",
+                (reason, time.time(), job.task_id, job.scope.scope_id),
+            ).rowcount
+        if not changed:
+            return _skip("auto_url_superseded")
+        if not reply:
+            return _skip(reason)
+        text = "这条链接刚才解析过了，想了解哪一部分可以直接问我。" if seen else "这条链接还在解析中，稍等一下。"
+        ids = rt._enqueue_outbound_in_tx(
+            conn, conversation_id=job.scope.conversation_id, items=(OutboundItem(text=text),),
+        )
+        rt._record_bot_silver_in_tx(conn, scope=job.scope, event_id=job.event_id, persona=persona,
+                                   text=text, outbound_ids=ids, account_id=job.account_id)
+        rt.db.after_commit(lambda: observe("link_notify", rt._notify_outbound))
+        return ProcessOutcome(accepted=True, reply_text=text, outbound_ids=tuple(ids), reason=reason)
+
+    def start(self, scope, event, task_id, url, text, parser, *, explicit=False):
         job = LinkJob(task_id, event.event_id, scope, event.account_id, url, text,
-                      canonicalize_social_url(url) or url, uuid.uuid4().hex)
+                      canonicalize_social_url(url) or url, uuid.uuid4().hex, explicit)
         now = time.time()
         with self.rt.db.transaction() as conn:
             changed = conn.execute(
@@ -219,7 +256,7 @@ class LinkJobs:
                 media, share = _publish_files(work, cfg.media_dir, media, share, published)
             with rt._scope_lock(job.scope.scope_id):
                 result = self._commit(job, text, media, share)
-                committed = bool(result.outbound_ids)
+                committed = result.reason == "auto_url_summary" and bool(result.outbound_ids)
                 return result
         except Exception:
             return self._drop(job, "auto_url_skipped")
@@ -235,7 +272,7 @@ class LinkJobs:
         rt = self.rt
         scope = job.scope
         resolved = (share or {}).get("url") or ""
-        resolved = canonicalize_social_url(resolved) if resolved else ""
+        resolved = canonicalize_social_url(resolved) or resolved
         keys = [job.key] + ([resolved] if resolved and resolved != job.key else [])
         items = _outbound(rt.config, text, media)
         with rt.db.transaction() as conn:
@@ -251,7 +288,14 @@ class LinkJobs:
             duplicate = job.key in seen or (
                 len(keys) > 1 and rt._is_scope_url_seen(scope.scope_id, resolved, now=now)
             )
-            if not duplicate:
+            if duplicate:
+                # An alternative short link inherits the original expiry. Never mark
+                # a still-running target successful if only its reservation exists.
+                stamp = seen.get(job.key, seen.get(resolved))
+                if stamp is not None and job.key not in seen:
+                    observe("link_cache", rt._persist_scope_url_seen, scope.scope_id, [job.key], now=stamp)
+                outcome = self._duplicate_in_tx(conn, job, persona, stamp is not None)
+            else:
                 if share is not None:
                     save_last_share(rt.db, scope.scope_id, share)
                 ids = rt._enqueue_outbound_in_tx(conn, conversation_id=scope.conversation_id, items=items)
@@ -259,16 +303,19 @@ class LinkJobs:
                     conn, scope=scope, event_id=job.event_id, persona=persona, text=text,
                     outbound_ids=ids, outbound_items=items, account_id=job.account_id,
                 )
-            self._finish(conn, job, "done", "auto_url_duplicate_skipped" if duplicate else "")
-            # Write the success key in the same transaction as the send command.
-            observe("link_cache", rt._persist_scope_url_seen, scope.scope_id, keys, now=now)
-        if not duplicate:
-            observe("link_notify", rt._notify_outbound)
+                self._finish(conn, job, "done", "")
+                observe("link_cache", rt._persist_scope_url_seen, scope.scope_id, keys, now=now)
+        if duplicate:
+            with rt._rate_lock:
+                if stamp is None:
+                    rt._recent_scope_urls.pop((scope.scope_id, job.key), None)
+                else:
+                    rt._recent_scope_urls[(scope.scope_id, job.key)] = stamp
+            return outcome
+        observe("link_notify", rt._notify_outbound)
         with rt._rate_lock:
             for key in keys:
                 rt._recent_scope_urls[(scope.scope_id, key)] = now
-        if duplicate:
-            return _skip("auto_url_duplicate_skipped")
         return ProcessOutcome(accepted=True, reply_text=text, outbound_ids=tuple(ids), reason="auto_url_summary")
 
     def recover(self, parser):
@@ -302,7 +349,8 @@ class LinkJobs:
                 conn.execute("UPDATE inbox_tasks SET job_owner=?,job_until=?,job_attempts=job_attempts+1,"
                              "updated_at=? WHERE task_id=?", (owner, now + LEASE_S, now, row["task_id"]))
                 job = LinkJob(row["task_id"], row["event_id"], scope, row["account_id"] or "",
-                              url, payload["text"], canonicalize_social_url(url) or url, owner)
+                              url, payload["text"], canonicalize_social_url(url) or url, owner,
+                              bool(payload.get("explicit")))
                 jobs.append((job, row["trace_id"]))
         for job, trace in jobs:
             with events.resume(rt.telemetry, trace, job.scope.conversation_id):

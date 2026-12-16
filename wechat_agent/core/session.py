@@ -13,7 +13,6 @@ Responsibilities:
 
 from __future__ import annotations
 
-import base64
 import json
 import random
 import re
@@ -32,7 +31,10 @@ from typing import Any, Sequence
 
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.link_jobs import LinkJobs
+from wechat_agent.core.media_jobs import MediaJobs
 from wechat_agent.core.outcome import ProcessOutcome
+from wechat_agent.storage.turns import allow_publish
+from wechat_agent.features import lesson_tools
 from wechat_agent.core.delivery import DeliveryQueue
 from wechat_agent.core import sticker_delivery
 from wechat_agent.observability import events
@@ -72,7 +74,6 @@ from wechat_agent.core.planner import PlannerDecision, PlannerTrigger, ReplyPlan
 from wechat_agent.core.preprocess import (
     MAX_RAW_PAYLOAD_CHARS,
     PARSER_VERSION,
-    enforce_media_disk_quota,
     fold_ambient_messages_for_view,
     preprocess_inbound,
     resolve_reference_in_scope,
@@ -332,7 +333,7 @@ class SessionRuntime:
             max_turns=config.history_max_turns,
             max_chars=config.history_max_chars,
         )
-        self._media_ingest_count: int = 0
+        self.media_jobs = MediaJobs(self)
         self.agent_loop = AgentLoop(
             provider=provider,
             registry=registry,
@@ -342,10 +343,12 @@ class SessionRuntime:
             max_tool_calls=config.max_tool_calls,
             turn_timeout_s=config.turn_timeout_s,
             trace_sink=trace_sink,
+            session_bound=True,
         )
         self.link_jobs = LinkJobs(self)
         self.scheduler = BackgroundScheduler(
             on_recover_links=lambda: self.link_jobs.recover(build_auto_url_reply),
+            admin_user_id=config.admin_user_id,
             db=db,
             on_outbound_added=self._notify_outbound,
             on_digest_due=self.run_daily_digest,
@@ -363,7 +366,6 @@ class SessionRuntime:
         self.sender_account = ""
         self.sender_nickname = ""
         self._turn_slots = threading.BoundedSemaphore(3) if config.managed_console else nullcontext()
-        self._vision_sem = threading.Semaphore(3)
         self._inflight_lock = threading.Lock()
         self._inflight_cond = threading.Condition(self._inflight_lock)
         self._inflight_count: int = 0
@@ -1382,6 +1384,7 @@ class SessionRuntime:
     def drain(self, timeout_s=25.0):
         """Stop new scheduled jobs, then join URL workers before closing shared data."""
         self.scheduler.stop()
+        self.media_jobs.stop()
         drained = self.wait_for_inflight(timeout_s)
         self._url_executor.shutdown(wait=drained)
         drained = drained or self.wait_for_inflight(0)
@@ -1702,28 +1705,17 @@ class SessionRuntime:
                     )
                     for a in event.media
                 )
-                self._remember_group_media(
-                    scope_id=scope.scope_id,
-                    sender_id=actor.user_id,
-                    sender_name=actor.display_name,
-                    media=enriched_media,
-                    now=time.time(),
+                context = copy_context()
+                schedule = partial(
+                    self.media_jobs.ingest, scope_id=scope.scope_id, account_id=event.account_id or "",
+                    media_id=media_id, local_path=media_path, mime=media_mime,
+                    caption=self.config.auto_image_caption and first_att is not None and first_att.kind == "image",
                 )
-                if self.config.auto_image_caption and first_att is not None and first_att.kind == "image" and media_id and media_path:
-                    self._schedule_auto_image_caption(
-                        scope_id=scope.scope_id,
-                        media_id=media_id,
-                        local_path=media_path,
-                        mime=media_mime or "image/jpeg",
-                        sender_name=actor.display_name,
-                    )
-                self._media_ingest_count += 1
-                if self._media_ingest_count % 50 == 0:
-                    enforce_media_disk_quota(
-                        self.config.media_dir,
-                        max_bytes=self.config.media_max_bytes,
-                        max_age_s=self.config.media_max_age_s,
-                    )
+                self.db.after_commit(partial(
+                    observe, "remember_media", self._remember_group_media, scope_id=scope.scope_id,
+                    sender_id=actor.user_id, sender_name=actor.display_name, media=enriched_media, now=time.time(),
+                ))
+                self.db.after_commit(lambda: observe("media_jobs", context.run, schedule))
 
             clean_text = (
                 self._strip_mention(
@@ -2240,40 +2232,9 @@ class SessionRuntime:
             if auto_url is not None:
                 url_key = canonicalize_social_url(auto_url) or auto_url
                 if self._claim_scope_url_or_dedup(scope.scope_id, url_key):
-                    if effective_mentioned:
-                        # Explicit @bot resend of a deduped link must not be dropped silently.
-                        # Leave the dedup timestamp untouched and handle this message as a
-                        # normal direct conversation turn (the read_url cache avoids re-fetching).
-                        auto_url = None
-                        with self.db.transaction() as conn:
-                            row = conn.execute(
-                                "SELECT payload_json FROM inbox_tasks WHERE task_id = ?", (task_id,)
-                            ).fetchone()
-                            payload: dict[str, Any] = {}
-                            if row is not None:
-                                try:
-                                    task_payload = json.loads(str(row["payload_json"] or "{}"))
-                                    if isinstance(task_payload, dict):
-                                        payload = task_payload
-                                except (TypeError, ValueError):
-                                    payload = {}
-                            payload["auto_url"] = None
-                            payload["is_special"] = False
-                            conn.execute(
-                                "UPDATE inbox_tasks SET payload_json = ?, updated_at = ? WHERE task_id = ?",
-                                (json.dumps(payload, ensure_ascii=False), time.time(), task_id),
-                            )
-                    else:
-                        with self.db.transaction() as conn:
-                            conn.execute(
-                                "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_duplicate_skipped', updated_at = ? WHERE task_id = ?",
-                                (time.time(), task_id),
-                            )
-                        return ProcessOutcome(
-                            accepted=True,
-                            ambient_only=True,
-                            reason="auto_url_duplicate_skipped",
-                        )
+                    return self.link_jobs.duplicate(
+                        scope, event, task_id, url_key, explicit=effective_mentioned,
+                    )
 
             # Rate-limit check BEFORE expensive command or LLM execution.
             # For planner-gated probes, check read-only here and consume quota ONLY if planner approves.
@@ -2301,7 +2262,9 @@ class SessionRuntime:
                     return ProcessOutcome(accepted=True, rate_limited=True, reason=rl_reason)
 
             if auto_url is not None:
-                return self.link_jobs.start(scope, event, task_id, auto_url, clean_text, build_auto_url_reply)
+                return self.link_jobs.start(
+                    scope, event, task_id, auto_url, clean_text, build_auto_url_reply, explicit=effective_mentioned,
+                )
 
             # In-chat sticker upload capture in DM when admin armed `/存表情 <tag>`
             if scope.scope_type == "dm" and actor.is_admin and event.media:
@@ -2341,40 +2304,45 @@ class SessionRuntime:
             if matched is not None and matched[0].lifecycle == "side_channel":
                 spec, raw_args = matched
                 cmd_exec_ok = False
-                ok, reason = self.registry.check_authorized(
-                    spec, scope=scope, actor=actor, source="command", db=self.db
-                )
-                if not ok:
-                    outbound_items = (OutboundItem(kind="text", text=reason),)
-                    reply_text = reason
-                else:
-                    parsed_args = spec.arg_parser(raw_args) if spec.arg_parser else {}
-                    ctx = ToolContext(
-                        scope=scope,
-                        actor=actor,
-                        memory=memory,
-                        db=self.db,
-                        registry=self.registry,
-                        source="command",
-                        config=self.config,
-                        provider=self.provider,
-                        event_id=event.event_id,
-                        raw_args=raw_args,
-                        runtime=self,
-                        pending_media=(),
-                    )
-                    res = spec.handler(ctx, parsed_args)
-                    cmd_exec_ok = bool(res.ok)
-                    reply_text = res.display_text or ("" if res.outbound_media else (res.error or "已处理。"))
-                    if spec.name in {"group_summary", "member_profile", "summarize_recent_share", "url_summary", "web_search"}:
-                        reply_text = wechat_text(reply_text)
-                    outbound_items = (
-                        (OutboundItem(kind="text", text=reply_text),) + res.outbound_media
-                        if reply_text
-                        else res.outbound_media
-                    )
+                with self.registry.execution(
+                    spec, scope=scope, actor=actor, source="command", db=self.db, args={}
+                ) as (current, reason):
+                    ok = current is not None
+                    if not ok:
+                        outbound_items = (OutboundItem(kind="text", text=reason),)
+                        reply_text = reason
+                    else:
+                        parsed_args = spec.arg_parser(raw_args) if spec.arg_parser else {}
+                        ctx = ToolContext(
+                            scope=scope,
+                            actor=current,
+                            memory=memory,
+                            db=self.db,
+                            registry=self.registry,
+                            source="command",
+                            config=self.config,
+                            provider=self.provider,
+                            event_id=event.event_id,
+                            raw_args=raw_args,
+                            runtime=self,
+                            pending_media=(),
+                        )
+                        res = spec.handler(ctx, parsed_args)
+                        cmd_exec_ok = bool(res.ok)
+                        reply_text = res.display_text or ("" if res.outbound_media else (res.error or "已处理。"))
+                        if spec.name in {"group_summary", "member_profile", "summarize_recent_share", "url_summary", "web_search"}:
+                            reply_text = wechat_text(reply_text)
+                        outbound_items = (
+                            (OutboundItem(kind="text", text=reply_text),) + res.outbound_media
+                            if reply_text
+                            else res.outbound_media
+                        )
 
                 with self.db.transaction() as conn:
+                    if not allow_publish(conn, scope, self.allowed_peers, task_id):
+                        # A local console may still display the admin action's result.
+                        return ProcessOutcome(accepted=ok, ambient_only=True, reason="group_disabled_while_queued",
+                                              reply_text=reply_text if spec.name == "disable_group" else "")
                     out_ids = self._enqueue_outbound_in_tx(
                         conn, conversation_id=scope.conversation_id, items=outbound_items
                     )
@@ -2600,6 +2568,8 @@ class SessionRuntime:
                             or sticker_selection.path.stem
                         )
                         with self.db.transaction() as conn:
+                            if not allow_publish(conn, scope, self.allowed_peers, task_id, batched_task_ids):
+                                return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
                             sticker_item = make_sticker_item(sticker_selection, scope.scope_id, event.event_id)
                             out_ids = self._enqueue_outbound_in_tx(
                                 conn,
@@ -2787,9 +2757,7 @@ class SessionRuntime:
                     if allow_turn_tools
                     else ()
                 )
-                allowed_tool_names = {
-                    str((t.get("function") or {}).get("name") or "") for t in allowed_schemas
-                }
+                allowed_tool_names = set(lesson_tools(allowed_schemas))
                 active_lessons = self.lesson_store.select_active_for_turn(
                     scope_id=scope.scope_id,
                     allowed_tool_names=allowed_tool_names,
@@ -2820,6 +2788,7 @@ class SessionRuntime:
                     event_id=event.event_id,
                     trace_sink=self._trace_sink,
                     allow_tools=allow_turn_tools,
+                    initial_schemas=allowed_schemas,
                     mounted_tools=mounted_tools,
                 )
                 self._record_connection(False)
@@ -2935,6 +2904,8 @@ class SessionRuntime:
 
                 # Single atomic transaction: persist turn + enqueue outbound + mark leader & followers done
                 with self.db.transaction() as conn:
+                    if not allow_publish(conn, scope, self.allowed_peers, task_id, batched_task_ids):
+                        return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
                     history.append_turn_in_tx(
                         conn,
                         turn_id=f"turn-{event.event_id}",
@@ -3049,83 +3020,6 @@ class SessionRuntime:
                         "reply_committed" if reply_committed else "turn_not_committed"
                     ),
                 )
-
-    def _schedule_auto_image_caption(
-        self,
-        *,
-        scope_id: str,
-        media_id: str,
-        local_path: str,
-        mime: str,
-        sender_name: str,
-    ) -> None:
-        """Asynchronously caption an inbound group image via Vision and backfill `media_summary`."""
-        t = threading.Thread(
-            target=self.caption_image_sync,
-            kwargs={
-                "scope_id": scope_id,
-                "media_id": media_id,
-                "local_path": local_path,
-                "mime": mime,
-                "sender_name": sender_name,
-            },
-            name=f"auto-vision-{media_id[:10]}",
-            daemon=True,
-        )
-        t.start()
-
-    def caption_image_sync(
-        self,
-        *,
-        scope_id: str,
-        media_id: str,
-        local_path: str,
-        mime: str = "image/jpeg",
-        sender_name: str = "群友",
-    ) -> str:
-        """Caption a single stored image using Vision and atomically persist `media_summary`."""
-        with self._vision_sem:
-            try:
-                safe_path = resolve_safe_media_path(self.config.media_dir, local_path)
-                if safe_path is None:
-                    return ""
-                raw_bytes = safe_path.read_bytes()
-                if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
-                    return ""
-                b64 = base64.b64encode(raw_bytes).decode("ascii")
-                resp = self.planner_provider.chat(
-                    instructions="你是精准的群聊识图助手，只描述真实看到的画面主体、关键文字(OCR)、截图内容或梗，绝不编造。",
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": f"用不超过 100 字的客观中文概括这张由 {sender_name} 发的图片内容（如有重要文字/标题请读出来）。",
-                                },
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": f"data:{mime};base64,{b64}"},
-                                },
-                            ],
-                        }
-                    ],
-                    tools=(),
-                    timeout_s=30.0,
-                    session_key=f"vision:{scope_id}",
-                )
-                summary = " ".join((resp.content or "").split()).strip()[:120]
-                if not summary:
-                    return ""
-                with self.db.transaction() as conn:
-                    conn.execute(
-                        "UPDATE normalized_messages SET media_summary = ? WHERE scope_id = ? AND media_id = ? AND media_summary = ''",
-                        (summary, scope_id, media_id),
-                    )
-                return summary
-            except Exception as exc:
-                print(f"[auto-vision:err] {media_id} {exc!r}", flush=True)
-                return ""
 
     def _notify_outbound(self) -> None:
         with self._outbound_cond:
