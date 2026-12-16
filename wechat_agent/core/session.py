@@ -19,6 +19,7 @@ import random
 import re
 import threading
 from contextlib import nullcontext
+from contextvars import copy_context
 import time
 import uuid
 from collections import deque
@@ -33,6 +34,7 @@ from wechat_agent.config import AgentConfig
 from wechat_agent.core.link_jobs import LinkJobs
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.core.delivery import DeliveryQueue
+from wechat_agent.observability import events
 from wechat_agent.core.hooks import CommandCommitted, Completion, SessionHooks, TurnCommitted, observe
 from wechat_agent.rsi.feedback import Feedback, FeedbackRecorder, FeedbackTracker
 from wechat_agent.core.adapter_status import record_status
@@ -305,6 +307,7 @@ class SessionRuntime:
         self.billing = Billing(db, config, self.notify_admin)
         self.speech = Speech(config, db, self.billing)
         self.delivery = DeliveryQueue(db, config, self.speech)
+        self.telemetry = None
         for client in (provider, planner_provider):
             if isinstance(client, (OpenAICompatProvider, CodexResponsesProvider)):
                 client.billing = self.billing
@@ -536,6 +539,8 @@ class SessionRuntime:
         with self.db.transaction() as conn:
             if adapter is not None:
                 record_status(conn, adapter, now)
+                if self.telemetry is not None:
+                    self.telemetry.adapter = adapter.get("adapterVersion")
             for g in groups:
                 cid = str(g.get("id") or "").strip()
                 if not cid or not cid.endswith("@chatroom"):
@@ -977,8 +982,8 @@ class SessionRuntime:
             conn.execute(
                 """
                 INSERT INTO outbound_commands
-                    (command_id, conversation_id, kind, text, media_url, media_file, status, attempts, lease_until, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)
+                    (command_id, conversation_id, kind, text, media_url, media_file, status, attempts, lease_until, created_at, updated_at, trace_id)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -989,8 +994,10 @@ class SessionRuntime:
                     item.media_file,
                     now,
                     now,
+                    events.trace_id(conversation_id),
                 ),
             )
+            events.queued(self.db, conversation_id, cid, item.kind)
             if self.config.managed_console:
                 conn.execute(
                     "INSERT INTO outbound_senders(command_id,account_id,nickname,persona) "
@@ -1327,6 +1334,13 @@ class SessionRuntime:
     def handle_event(self, event: InboundEvent) -> ProcessOutcome:
         """Process one inbound event synchronously (safe to run inside worker or directly in CLI/tests)."""
         self._begin_work()
+        try:
+            return self._run_event(event)
+        finally:
+            self._end_work()
+
+    @events.traced
+    def _run_event(self, event: InboundEvent) -> ProcessOutcome:
         result = None
         completion = Completion()
         try:
@@ -1339,16 +1353,14 @@ class SessionRuntime:
             result = ProcessOutcome(accepted=True, ambient_only=True, rate_limited=True, reason="budget_exceeded")
             return result
         finally:
-            try:
-                if result is not None and (completion.event or completion.feedback):
-                    self.db.after_commit(lambda: completion.flush(self.hooks, self.feedback_recorder))
-                if result is None or result.reason != "auto_url_async_dispatched":
-                    stage = "生成失败" if result is None else ("等待发送" if result.outbound_ids else "无需回复")
-                    if result and result.reason in ("auto_url_dispatch_failed", "auto_url_skipped"):
-                        stage = "解析失败"
-                    observe("progress", self.progress, event.event_id, stage, result.outbound_ids if result else ())
-            finally:
-                self._end_work()
+            if result is not None and (completion.event or completion.feedback):
+                context = copy_context()
+                self.db.after_commit(lambda: context.run(completion.flush, self.hooks, self.feedback_recorder))
+            if result is None or result.reason != "auto_url_async_dispatched":
+                stage = "生成失败" if result is None else ("等待发送" if result.outbound_ids else "无需回复")
+                if result and result.reason in ("auto_url_dispatch_failed", "auto_url_skipped"):
+                    stage = "解析失败"
+                observe("progress", self.progress, event.event_id, stage, result.outbound_ids if result else ())
 
     def _begin_work(self):
         with self._inflight_cond:
@@ -1365,7 +1377,10 @@ class SessionRuntime:
         self.scheduler.stop()
         drained = self.wait_for_inflight(timeout_s)
         self._url_executor.shutdown(wait=drained)
-        return drained or self.wait_for_inflight(0)
+        drained = drained or self.wait_for_inflight(0)
+        if drained and self.telemetry is not None:
+            self.telemetry.close()
+        return drained
 
     def _handle_event_inner(self, event: InboundEvent, completion: Completion) -> ProcessOutcome:
         scope, persona, enabled = self.get_or_create_scope(
@@ -1424,14 +1439,17 @@ class SessionRuntime:
         # Step 1: Atomic Bronze (Raw) + Silver (normalized_messages) persistence + routing prefilter
         with self.db.transaction() as conn:
             dup = conn.execute(
-                "SELECT 1 FROM inbound_events WHERE event_id = ?", (event.event_id,)
+                "SELECT trace_id,scope_id,account_id FROM inbound_events WHERE event_id = ?", (event.event_id,)
             ).fetchone()
             if dup is None and event.server_msg_id:
                 dup = conn.execute(
-                    "SELECT 1 FROM inbound_events WHERE account_id = ? AND scope_id = ? AND server_msg_id = ?",
+                    "SELECT trace_id,scope_id,account_id FROM inbound_events "
+                    "WHERE account_id = ? AND scope_id = ? AND server_msg_id = ?",
                     (event.account_id or "", scope.scope_id, event.server_msg_id),
                 ).fetchone()
             if dup is not None:
+                if dup["scope_id"] == scope.scope_id and dup["account_id"] == (event.account_id or ""):
+                    self.db.after_commit(lambda: events.record(self.telemetry, dup["trace_id"], "duplicate"))
                 return ProcessOutcome(accepted=False, duplicate=True, reason="duplicate_event")
 
             raw_source = event.raw_payload if event.raw_payload else event.text
@@ -1532,9 +1550,9 @@ class SessionRuntime:
                 """
                 INSERT INTO inbound_events (
                     event_id, scope_id, received_at, account_id, server_msg_id,
-                    source_time, ingest_mode, raw_msg_type, raw_payload, parse_status, parser_version
+                    source_time, ingest_mode, raw_msg_type, raw_payload, parse_status, parser_version, trace_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event.event_id,
@@ -1548,8 +1566,10 @@ class SessionRuntime:
                     raw_payload,
                     parse_status,
                     PARSER_VERSION,
+                    events.trace_id(event.conversation_id),
                 ),
             )
+            events.received(self.db, parsed.msg_type)
 
             normalized_event_text = event.text if is_voice else (parsed.content or event.text)
             # A stale WeChat mention may omit the status suffix on the current display name.
@@ -1786,6 +1806,7 @@ class SessionRuntime:
                     sender_id=actor.user_id,
                     text=clean_text,
                     media=enriched_media,
+                    on_fold=lambda leader: events.link_follower(conn, leader),
                 ):
                     self.heartflow.note_arrival(
                         scope.scope_id,
@@ -1971,6 +1992,7 @@ class SessionRuntime:
                 self.coalescer.register_inflight_waiter(inflight_turn, task_id)
                 if self.coalescer.wait_for_inflight_outcome(inflight_turn):
                     with self.db.transaction() as conn:
+                        events.link_follower(conn, inflight_turn.trace)
                         conn.execute(
                             "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
                             ("coalesced_into_inflight_turn", time.time(), task_id),
@@ -2010,6 +2032,7 @@ class SessionRuntime:
             )
             if not c_res.is_leader:
                 with self.db.transaction() as conn:
+                    events.link_follower(conn, c_res.leader_trace)
                     conn.execute(
                         "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
                         (c_res.done_reason, time.time(), task_id),
@@ -2084,6 +2107,7 @@ class SessionRuntime:
             )
             if not c_res.is_leader:
                 with self.db.transaction() as conn:
+                    events.link_follower(conn, c_res.leader_trace)
                     conn.execute(
                         "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
                         (c_res.done_reason, time.time(), task_id),
@@ -2112,7 +2136,10 @@ class SessionRuntime:
             claimed_prompt_text = clean_text
 
         # Step 2: Execute under per-scope lock so turns in the same scope remain strictly ordered
+        waiting = time.monotonic()
         with self._scope_lock(scope.scope_id), self._turn_slots:
+            waited = time.monotonic() - waiting
+            events.point("queue", duration=waited * 1000, started=time.time() - waited)
             # Single-Flight guard: if another turn already drained and answered this task while waiting, exit cleanly
             with self.db.read() as conn:
                 trow = conn.execute(
@@ -2378,6 +2405,7 @@ class SessionRuntime:
                         if q_txt and _normalize_dedup_text(q_txt) != _normalize_dedup_text(clean_text):
                             extra_lines.append(q_txt)
                     if batched_task_ids:
+                        events.link_batch(conn, batched_task_ids)
                         now_b = time.time()
                         for btid in batched_task_ids:
                             conn.execute(

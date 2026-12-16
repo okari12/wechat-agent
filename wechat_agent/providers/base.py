@@ -7,6 +7,8 @@ from functools import wraps
 
 import httpx
 
+from wechat_agent.observability import span
+
 from typing import Any, Protocol, Sequence
 
 from wechat_agent.types import LLMResponse
@@ -35,13 +37,15 @@ def retry_connection(chat):
     def wrapped(self, *, timeout_s=40.0, **kwargs):
         deadline = time.monotonic() + timeout_s
         remaining = timeout_s
-        for delay in (0.3, 0.9, None):
+        for attempt, delay in enumerate((0.3, 0.9, None), 1):
             try:
-                return chat(self, timeout_s=remaining, **kwargs)
+                with span("request", count=attempt):
+                    return chat(self, timeout_s=remaining, **kwargs)
             except CONNECTION_ERRORS:
                 if delay is None or deadline - time.monotonic() <= delay:
                     raise
-                time.sleep(delay)
+                with span("retry", status="retry", count=attempt):
+                    time.sleep(delay)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise

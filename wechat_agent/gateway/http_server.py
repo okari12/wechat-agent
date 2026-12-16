@@ -40,6 +40,7 @@ def build_runtime(config: AgentConfig, db: Database | None = None, *, hooks: Ses
     config.data_dir.mkdir(parents=True, exist_ok=True)
     config.media_dir.mkdir(parents=True, exist_ok=True)
     config.stickers_dir.mkdir(parents=True, exist_ok=True)
+    owns_db = db is None
     db = db if db is not None else Database(config.db_path)
 
     planner_provider: Any = None
@@ -72,7 +73,7 @@ def build_runtime(config: AgentConfig, db: Database | None = None, *, hooks: Ses
 
     registry = ToolRegistry()
     register_all_tools(registry, config=config)
-    return SessionRuntime(
+    runtime = SessionRuntime(
         config=config,
         db=db,
         provider=provider,
@@ -80,6 +81,11 @@ def build_runtime(config: AgentConfig, db: Database | None = None, *, hooks: Ses
         hooks=hooks,
         registry=registry,
     )
+    if config.trace_enabled and (owns_db or config.managed_console):
+        from wechat_agent.observability import enable
+        from wechat_agent.core.hooks import observe
+        observe("diagnostics", enable, runtime)
+    return runtime
 
 
 def make_http_server(

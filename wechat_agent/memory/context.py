@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from wechat_agent.observability import timed
+
 import base64
 from dataclasses import dataclass
 from datetime import datetime
@@ -374,6 +376,7 @@ class ContextBuilder:
                 pass
         return load_persona_text(self._personas_dir, name)
 
+    @timed("context")
     def build_context(
         self,
         *,

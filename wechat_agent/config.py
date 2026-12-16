@@ -114,6 +114,7 @@ class AgentConfig:
     voice_profiles: dict = field(default_factory=dict, compare=False)
     voice_chances: tuple[int, int] | None = None
     managed_console: bool = False
+    trace_enabled: bool = True
     optional_skills: tuple[str, ...] = ()
 
     @property
@@ -179,6 +180,7 @@ class AgentConfig:
             data_dir=Path(os.getenv("AGENT_DATA_DIR", "./data")).expanduser(),
             personas_dir=Path(os.getenv("AGENT_PERSONAS_DIR", "./personas")).expanduser(),
             skills_dir=Path(os.getenv("AGENT_SKILLS_DIR", "./skills")).expanduser(),
+            trace_enabled=flag("AGENT_TRACE_ENABLED", "1"),
             optional_skills=tuple(
                 s.strip() for s in os.getenv("AGENT_OPTIONAL_SKILLS", "").split(",") if s.strip()
             ),

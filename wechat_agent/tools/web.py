@@ -27,6 +27,7 @@ import httpx
 
 from wechat_agent.config import DEFAULT_VIDEO_SEND_MAX_MB
 from wechat_agent.core.links import extract_urls
+from wechat_agent.observability import point, span, timed
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
@@ -225,6 +226,7 @@ def extract_html_image_urls(raw_html: str, base_url: str, *, max_images: int = 4
     return out
 
 
+@timed("fetch", name="web")
 def fetch_url_text(url: str, *, max_chars: int = 6000, timeout: float = 12.0) -> dict[str, Any]:
     parsed = validate_public_url(url)
     host_l = (parsed.hostname or "").lower()
@@ -348,6 +350,7 @@ def _card_only(caption: str, target: str) -> str:
     return f"{_UNAVAILABLE}\n{target}"
 
 
+@timed("fetch", name="public_page")
 def _public_record(target: str, *, deadline: float = 0) -> dict[str, Any] | None:
     remaining = deadline - time.monotonic() - 2.0 if deadline else 22.0
     if remaining <= 1:
@@ -450,6 +453,14 @@ def _fmt_count(val: Any) -> str:
 
 
 def _share_video(url, media_dir, **kw):
+    with span("download", name="interpret" if budget.active() else "transfer") as stats:
+        path, error = _fetch_video(url, media_dir, **kw)
+        if not path:
+            stats.update(status="failed", reason=error or "download_failed")
+        return path, error
+
+
+def _fetch_video(url, media_dir, **kw):
     read = budget.active()
     if not read:
         return _download_video_to_file(url, media_dir, **kw)
@@ -589,6 +600,7 @@ def _probe_video_meta(path: Path) -> tuple[float, int, int, str]:
         return 0.0, 0, 0, ""
 
 
+@timed("transcode", name="video")
 def _compress_video_for_wechat(
     src_path: Path,
     *,
@@ -737,6 +749,7 @@ def _compress_video_for_wechat(
     return src_path, orig_size, orig_size
 
 
+@timed("frames", name="video")
 def _extract_video_keyframes_grid(
     src_path: Path,
     output_dir: Path,
@@ -817,7 +830,18 @@ def _video_send_limit_note(limit_bytes: int) -> str:
     return f"🎬 视频超过卡片发送上限 {limit_bytes / (1024 * 1024):g}MB，可打开原链接观看"
 
 
-def _prepare_video_for_delivery(
+def _prepare_video_for_delivery(vp, media_dir, **limits):
+    with span("media", name="interpret" if budget.active() else "transfer") as stats:
+        result = _prepare_clip(vp, media_dir, **limits)
+        ready, original, size, _, reason, _ = result
+        # Log a power-of-two MiB bucket only, not a fingerprint of the file.
+        mib = max(1, math.ceil((size or original) / 1048576))
+        stats.update(reason=reason, status="ok" if ready or reason == "preview" else "skipped",
+                     count=1 << (mib - 1).bit_length())
+        return result
+
+
+def _prepare_clip(
     vp: Path,
     media_dir: Path,
     *,
@@ -1116,6 +1140,12 @@ def _materialize_cached_media(media_dir: Path, specs: list[dict[str, str]]) -> t
 
 
 def lookup_cached_url_record(url: str, *, ttl_s: float = 3600.0) -> dict[str, Any] | None:
+    record = _cached_record(url, ttl_s)
+    point("cache", name=(record or {}).get("platform", "interpret"), reason="hit" if record else "miss")
+    return record
+
+
+def _cached_record(url, ttl_s):
     """Return cached `cache_rec` (text + image/keyframe paths) for a recently parsed URL, if fresh."""
     key = canonicalize_social_url(url)
     if not key or ttl_s <= 0:
@@ -1276,6 +1306,7 @@ def _save_original_images(
     return saved
 
 
+@timed("fetch", name="xiaohongshu")
 def parse_xiaohongshu_rich(
     url: str,
     media_dir: Path,
@@ -1475,6 +1506,7 @@ def parse_xiaohongshu_rich(
     return text, outbound_media, cache_record
 
 
+@timed("fetch", name="bilibili")
 def parse_bilibili_rich(
     url: str,
     media_dir: Path,
@@ -1710,6 +1742,7 @@ def _extract_twitter_video_candidates(video_obj: dict[str, Any]) -> list[str]:
     return out
 
 
+@timed("fetch", name="x")
 def parse_twitter_rich(
     url: str,
     media_dir: Path,
@@ -1972,6 +2005,9 @@ def build_auto_url_reply(
                     and now - float(cached.get("ts") or 0.0) <= cache_ttl_s):
                 mat = _materialize_cached_media(media_dir, cached.get("media_specs") or [])
                 if mat is not None:
+                    point("cache", name="transfer", reason="hit")
+                    if any(item.kind == "video" for item in mat):
+                        point("media", name="transfer", reason="hit")
                     return str(cached.get("text") or ""), mat, (
                         dict(cached["cache_rec"]) if isinstance(cached.get("cache_rec"), dict) else None
                     )
@@ -1984,17 +2020,22 @@ def build_auto_url_reply(
                 is_owner = True
 
     if inflight_entry is not None and not is_owner:
-        inflight_entry["event"].wait(timeout=120.0)
+        with span("wait", name="transfer"):
+            inflight_entry["event"].wait(timeout=120.0)
         with _URL_CACHE_LOCK:
             cached = _URL_RESULT_CACHE.get(cache_key)
             if (cached and cached.get("video_policy") == video_policy
                     and time.time() - float(cached.get("ts") or 0.0) <= cache_ttl_s):
                 mat = _materialize_cached_media(media_dir, cached.get("media_specs") or [])
                 if mat is not None:
+                    point("cache", name="transfer", reason="hit")
+                    if any(item.kind == "video" for item in mat):
+                        point("media", name="transfer", reason="hit")
                     return str(cached.get("text") or ""), mat, (
                         dict(cached["cache_rec"]) if isinstance(cached.get("cache_rec"), dict) else None
                     )
 
+    point("cache", name="transfer", reason="miss" if cache_ttl_s else "disabled")
     try:
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         res: tuple[str, tuple[OutboundItem, ...], dict[str, Any] | None] | None = None

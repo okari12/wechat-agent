@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from wechat_agent.core.hooks import observe
+from wechat_agent.observability import events
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.core.video_limits import read_video_limits
 from wechat_agent.core.wechat_text import wechat_text
@@ -179,6 +180,14 @@ class LinkJobs:
         ).rowcount
 
     def _run(self, job, parser):
+        with events.span("link", name="url_summary") as stage:
+            outcome = self._parse_and_commit(job, parser)
+            stage.update(reason=outcome.reason, count=len(outcome.outbound_ids),
+                         status="queued" if outcome.outbound_ids else
+                         "failed" if outcome.reason == "auto_url_skipped" else "skipped")
+            return outcome
+
+    def _parse_and_commit(self, job, parser):
         rt = self.rt
         cfg = rt.config
         published = []
@@ -270,7 +279,7 @@ class LinkJobs:
         allowed = None if rt.allowed_peers is None else json.dumps(list(rt.allowed_peers))
         with rt.db.transaction() as conn:
             rows = conn.execute(
-                "SELECT t.*,s.conversation_id,s.context_version,e.account_id FROM inbox_tasks t "
+                "SELECT t.*,s.conversation_id,s.context_version,e.account_id,e.trace_id FROM inbox_tasks t "
                 "JOIN scopes s ON s.scope_id=t.scope_id LEFT JOIN inbound_events e ON e.event_id=t.event_id "
                 "WHERE t.status='running' AND s.scope_type='group' AND t.job_until<=? "
                 "AND (? IS NULL OR s.conversation_id IN "
@@ -292,8 +301,10 @@ class LinkJobs:
                 owner = uuid.uuid4().hex
                 conn.execute("UPDATE inbox_tasks SET job_owner=?,job_until=?,job_attempts=job_attempts+1,"
                              "updated_at=? WHERE task_id=?", (owner, now + LEASE_S, now, row["task_id"]))
-                jobs.append(LinkJob(row["task_id"], row["event_id"], scope, row["account_id"] or "",
-                                    url, payload["text"], canonicalize_social_url(url) or url, owner))
-        for job in jobs:
-            self._submit(job, parser)
+                job = LinkJob(row["task_id"], row["event_id"], scope, row["account_id"] or "",
+                              url, payload["text"], canonicalize_social_url(url) or url, owner)
+                jobs.append((job, row["trace_id"]))
+        for job, trace in jobs:
+            with events.resume(rt.telemetry, trace, job.scope.conversation_id):
+                self._submit(job, parser)
         return len(jobs)

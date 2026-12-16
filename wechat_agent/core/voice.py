@@ -12,6 +12,7 @@ from threading import Lock
 import httpx
 
 from wechat_agent.core.tools import ToolSpec
+from wechat_agent.observability import span
 from wechat_agent.core.voice_profile import EMOTIONS, infer_emotion, load_profile
 from wechat_agent.providers.dashscope_voice import DashScopeVoice, VoiceError
 from wechat_agent.providers.tls import client_verify
@@ -116,6 +117,29 @@ def wav_seconds(data):
         return src.getnframes() / src.getframerate()
 
 
+def _voice_failure(exc):
+    # Match fixed internal codes only. Provider responses may contain private data.
+    if type(exc).__name__ == "BudgetExceeded":
+        return "voice_budget_failed"
+    if isinstance(exc, httpx.RequestError):
+        return "voice_network_failed"
+    if isinstance(exc, OSError):
+        return "voice_storage_failed"
+    if isinstance(exc, VoiceError):
+        code = str(exc)
+        if code == "Reply too long":
+            return "voice_too_long"
+        if code.startswith(("Missing DASHSCOPE", "Invalid workspace", "HTTP 401", "HTTP 403")):
+            return "voice_not_configured"
+        if code.startswith(("Invalid audio", "Unexpected audio")):
+            return "voice_download_failed"
+        if code in {"ReadTimeout", "ConnectTimeout", "PoolTimeout", "ConnectError", "ReadError", "WriteError"}:
+            return "voice_network_failed"
+        if code not in {"Missing audio", "Invalid duration", "Invalid WAV", "Incomplete PCM frames"}:
+            return "voice_provider_failed"
+    return "voice_audio_invalid"
+
+
 class Speech:
     def __init__(self, config, db, billing=None):
         self.billing = billing
@@ -142,13 +166,20 @@ class Speech:
 
     def transcribe(self, event, scope):
         """Return enriched event and optional direct response. Never store audio."""
+        with span("transcribe", name="asr") as stats:
+            return self._transcribe(event, scope, stats)
+
+    def _transcribe(self, event, scope, stats):
         ref = event.voice_reference
         direct = not event.is_group or event.mentioned or bool(ref)
         if not self.enabled(scope.scope_id, "input"):
+            stats.update(status="skipped", reason="disabled" if self.config.dashscope_api_key else "voice_not_configured")
             return event, "当前未开启语音识别。" if direct else ""
         if not direct and not self.enabled(scope.scope_id, "all"):
+            stats.update(status="skipped", reason="disabled")
             return event, ""
         if ref and event.is_group and not event.mentioned and not event.text.startswith("/转文字"):
+            stats.update(status="skipped", reason="skipped")
             return event, ""
         ident = ref or event.server_msg_id or event.event_id
         key = (scope.scope_id, event.account_id, ident)
@@ -161,8 +192,10 @@ class Speech:
                     "AND (server_msg_id=? OR event_id=?) AND msg_type='voice' LIMIT 1",
                     (*key, ident)).fetchone()
             if recent and recent[0] == key and recent[1] > time.monotonic():
+                stats.update(reason="hit")
                 caption = recent[2]
             elif cached and cached[0].startswith("[语音消息"):
+                stats.update(reason="hit")
                 caption = cached[0]
             else:
                 try:
@@ -180,7 +213,8 @@ class Speech:
                         raise VoiceError("Empty transcript")
                     caption = f"[语音消息，{seconds:.1f}秒] {text}"
                     self.recent[slot] = (key, time.monotonic() + 60, caption)
-                except (ValueError, VoiceError, wave.Error, EOFError, KeyError, IndexError, TypeError):
+                except (ValueError, VoiceError, wave.Error, EOFError, KeyError, IndexError, TypeError) as exc:
+                    stats.update(status="failed", reason=_voice_failure(exc))
                     if ref:
                         return event, "没有取得这条语音，请重新引用一条可播放的语音。"
                     return event, "这条语音没听清，可以再发一次吗？" if direct else ""
@@ -191,6 +225,14 @@ class Speech:
         return replace(event, text=caption, voice_b64=""), None
 
     def synthesize(self, item, persona, scope_id="", *, limit=30):
+        with span("speech", name="tts") as stats:
+            try:
+                return self._synthesize(item, persona, scope_id, limit)
+            except Exception as exc:
+                stats.update(reason=_voice_failure(exc))
+                raise
+
+    def _synthesize(self, item, persona, scope_id, limit):
         profile = load_profile(self.config, persona)
         mood = infer_emotion(item.media_file, item.text)
         key = f"voice:mood:{scope_id}:{persona}"

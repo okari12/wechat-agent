@@ -7,6 +7,7 @@ import uuid
 from typing import Any
 
 from wechat_agent.core.forward_media import bind_receipt
+from wechat_agent.observability.events import delivered
 from wechat_agent.core.preprocess import resolve_safe_media_path
 from wechat_agent.core.adapter_status import claims_paused
 
@@ -56,7 +57,7 @@ def _claim_owner(conn, instance_id, now):
     return True
 
 
-def _recover(conn, now, peers):
+def _recover(conn, now, peers, db, telemetry):
     rows = conn.execute(
         "SELECT * FROM outbound_commands WHERE ((status='inflight' AND lease_until<=?) "
         "OR (status='pending' AND attempts>0 AND (attempts>=? OR created_at<=?))) AND " + _ALLOWED,
@@ -72,6 +73,7 @@ def _recover(conn, now, peers):
             reason = "retry_limit" if status == "failed" else "expired_before_submit"
         conn.execute("UPDATE outbound_commands SET status=?,lease_until=0,last_error=?,updated_at=? "
                      "WHERE command_id=?", (status, reason, now, row["command_id"]))
+        delivered(db, telemetry, row, "expire", status=status, reason=reason, attempt=row["attempt_id"])
         if status == "pending":
             reclaimed += 1
         elif row["kind"] == "voice":
@@ -82,10 +84,11 @@ def _recover(conn, now, peers):
 class DeliveryQueue:
     def __init__(self, db, config, speech):
         self.db, self.config, self.speech = db, config, speech
+        self.telemetry = None
 
     def recover(self, allowed):
         with self.db.transaction() as conn:
-            count, clean = _recover(conn, time.time(), _peers(allowed))
+            count, clean = _recover(conn, time.time(), _peers(allowed), self.db, self.telemetry)
         for manifest in clean:
             self.speech.cleanup(manifest)
         return count
@@ -96,7 +99,7 @@ class DeliveryQueue:
             now = time.time()
             if claims_paused(conn, now) or not _claim_owner(conn, instance_id, now):
                 return None
-            _, clean = _recover(conn, now, peers)
+            _, clean = _recover(conn, now, peers, self.db, self.telemetry)
             row = conn.execute("SELECT * FROM outbound_commands WHERE status='pending' AND " + _ALLOWED +
                                " ORDER BY created_at,rowid LIMIT 1", peers).fetchone()
             if row:
@@ -107,6 +110,9 @@ class DeliveryQueue:
                 conn.execute("UPDATE outbound_commands SET status='inflight',attempts=attempts+1,lease_until=?,"
                              "updated_at=?,attempt_id=?,instance_id=?,delivery_started=? WHERE command_id=?",
                              (now + lease, now, attempt, instance_id, int(not instance_id), row["command_id"]))
+                delivered(self.db, self.telemetry, row, "lease", attempt=attempt,
+                          count=row["attempts"] + 1, status="inflight",
+                          duration=(now - row["updated_at"]) * 1000)
         for manifest in clean:
             self.speech.cleanup(manifest)
         if not row:
@@ -122,7 +128,7 @@ class DeliveryQueue:
         with self.db.transaction() as conn:
             now = time.time()
             row = conn.execute(
-                "SELECT kind FROM outbound_commands WHERE command_id=? AND status='inflight' AND "
+                "SELECT * FROM outbound_commands WHERE command_id=? AND status='inflight' AND "
                 "attempt_id=? AND instance_id=? AND delivery_started=0 AND lease_until>? AND " + _ALLOWED,
                 (command_id, attempt_id, instance_id, now, *_peers(allowed)),
             ).fetchone()
@@ -130,6 +136,8 @@ class DeliveryQueue:
                 return False
             conn.execute("UPDATE outbound_commands SET delivery_started=1,lease_until=?,updated_at=? "
                          "WHERE command_id=?", (now + _lease_seconds(self.config, row["kind"]), now, command_id))
+            delivered(self.db, self.telemetry, row, "begin", attempt=attempt_id, status="inflight",
+                      duration=(now - row["updated_at"]) * 1000)
             return True
 
     def acknowledge(self, allowed, command_id, *, ok, error, attempt_id, instance_id, server_msg_id=""):
@@ -165,6 +173,10 @@ class DeliveryQueue:
                     status = _failure_status(row, error, now)
             conn.execute("UPDATE outbound_commands SET status=?,lease_until=0,last_error=?,updated_at=? "
                          "WHERE command_id=?", (status, error[:500], now, command_id))
+            late = ok and (row["status"] != "inflight" or (attempt_id and attempt_id != row["attempt_id"]))
+            delivered(self.db, self.telemetry, row, "receipt", attempt=attempt_id or row["attempt_id"],
+                      status=status, reason="late_ack" if late else error,
+                      duration=0 if late else (now - row["updated_at"]) * 1000)
         if row["kind"] == "voice":
             self.speech.cleanup(row["media_file"])
         if ok and row["kind"] in ("video", "forward_bundle"):

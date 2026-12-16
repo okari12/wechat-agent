@@ -16,6 +16,7 @@ from typing import Any, Callable, Sequence
 import httpx
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.observability import point, span
 from wechat_agent.core.tools import ToolContext, ToolRegistry
 from wechat_agent.memory.service import ScopedMemory
 from wechat_agent.providers.base import LLMProvider
@@ -156,13 +157,14 @@ class AgentLoop:
             if findings and remaining < synthesis_reserve_s:
                 tools_for_call = ()
             try:
-                resp = self._provider.chat(
-                    instructions=instructions,
-                    messages=working_messages,
-                    tools=tools_for_call,
-                    timeout_s=min(remaining, 35.0),
-                    session_key=scope.scope_id,
-                )
+                with span("model", name=getattr(self._config, "provider", ""), count=model_turns + 1):
+                    resp = self._provider.chat(
+                        instructions=instructions,
+                        messages=working_messages,
+                        tools=tools_for_call,
+                        timeout_s=min(remaining, 35.0),
+                        session_key=scope.scope_id,
+                    )
             except Exception as exc:
                 if findings and not collected_media and isinstance(exc, (TimeoutError, httpx.TimeoutException)):
                     final_text = partial_reply()
@@ -296,8 +298,11 @@ class AgentLoop:
                             )
                             try:
                                 executed = True
-                                result = spec.handler(ctx, dict(tc.arguments))
-                                call_ok = bool(result.ok)
+                                with span("tool", name=tc.name) as stats:
+                                    result = spec.handler(ctx, dict(tc.arguments))
+                                    call_ok = bool(result.ok)
+                                    if not call_ok:
+                                        stats.update(status="failed", reason="tool_error")
                                 result_summary = result.llm_summary or result.display_text
                                 if result_summary:
                                     last_tool_summary = result_summary
@@ -356,6 +361,9 @@ class AgentLoop:
                     duration_ms=(time.monotonic() - t0) * 1000.0,
                 )
                 traces.append(trace)
+                if not executed:
+                    point("tool", name=tc.name, status="rejected", reason=deny_reason or "permission_denied",
+                          started=time.time() - trace.duration_ms / 1000, duration=trace.duration_ms)
                 if active_sink is not None:
                     try:
                         active_sink(trace)

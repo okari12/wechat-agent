@@ -12,6 +12,8 @@ Design invariants:
 
 from __future__ import annotations
 
+from wechat_agent.observability import timed
+
 import json
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
@@ -186,6 +188,7 @@ class ToolRegistry:
                     sections[spec.name] = section
         return sections
 
+    @timed("policy")
     def llm_tool_schemas(
         self,
         *,
