@@ -781,7 +781,7 @@ def _prepare_video_for_delivery(
 
     if hard_max_bytes > 0:
         target_bytes = min(target_bytes, hard_max_bytes)
-    if target_bytes > 0 and orig_size > target_bytes and max_duration_s > 0 and duration > max_duration_s:
+    if max_duration_s > 0 and duration > max_duration_s:
         try:
             vp.unlink(missing_ok=True)
         except OSError:
