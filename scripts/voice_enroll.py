@@ -21,7 +21,7 @@ def main():
     actions.add_argument("--bind", metavar="VOICE_ID", help="绑定已有的百炼复刻音色")
     actions.add_argument("--reset", action="store_true", help="恢复人设文件中的音色")
     actions.add_argument("--delete", metavar="VOICE_ID", help="永久删除指定云端复刻音色")
-    parser.add_argument("--persona", help="绑定到指定人设，如 klee")
+    parser.add_argument("--persona", help="绑定到指定人设，填写人设文件名（不含扩展名）")
     parser.add_argument("--confirm-delete", action="store_true")
     parser.add_argument("--authorized", action="store_true",
                         help="Confirm permission to upload this voice to Alibaba Cloud for cloning")

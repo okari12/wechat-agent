@@ -7,7 +7,8 @@ document.body.classList.toggle('dark',localStorage.dark==='1');
 const tabs=['运行概览','会话管理','人设与音色','模拟聊天','费用与预算','运行记录','系统设置','权限管理'];
 const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M4 17V5h16v12H9l-5 4zM8 9h8M8 13h5','M3 10v4M7 6v12M12 3v18M17 6v12M21 10v4','M9 3h6M12 3v4M4 7h16v13H4zM8 12v2M16 12v2M1 12v4M23 12v4','M4 3v18h17M9 15V9M14 15V4M19 15v-4','M4 3h16v18H4zM8 8h8M8 12h8M8 16h4','M3 6h8m4 0h6M3 12h3m4 0h11M3 18h10m4 0h4M11 4v4h4V4zM6 10v4h4v-4zM13 16v4h4v-4z'];
 const states={stopped:'已停止',running:'运行中',starting:'正在连接',stopping:'正在停止',pausing:'正在暂停',paused:'已暂停'};
-const names={klee:'可莉',keqing:'刻晴',assistant:'助手'}, labels={longhuhu_v3:'龙呼呼 · 童声',longanhuan:'龙安欢 · 元气女声',longanyang:'龙安洋 · 阳光男声'};
+let names=Object.create(null);
+const labels={longhuhu_v3:'龙呼呼 · 童声',longanhuan:'龙安欢 · 元气女声',longanyang:'龙安洋 · 阳光男声'};
 icons.push('M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 11l3 3 5-6');
 let tab=0,cfg,info,clones,dirty=false,selected,results={},timer,loading=false;
 let people={},library={},drafts={},creating=false,logPages=[null],selectedDate,logPeer='';
@@ -45,8 +46,9 @@ async function load(){
  }
  cfg=d.settings;info=d.summary;clones=d.clones;dirty=false;
  people=d.people||{};library=d.library||{};
- for(const [key,person] of Object.entries(people))names[key]=person.name;
- if(!cfg.profiles[selected])selected=cfg.profiles.klee?'klee':Object.keys(cfg.profiles)[0];
+ names=Object.create(null);
+ for(const [key,p] of Object.entries(people))names[key]=p.name||key;
+ if(!cfg.profiles[selected])selected=cfg.profiles[d.defaultPersona]?d.defaultPersona:Object.keys(cfg.profiles)[0];
  render();
 }
 function header(){
@@ -101,13 +103,13 @@ function voiceLabel(voice){
 function voices(){
  if(!people[selected])return card('<h2>当前后台仍在使用旧版</h2><p>更新人设和音色管理需要重新启动控制台。请在方便时停止回复、退出控制台，再打开管理页面。</p>'+picker()+line('当前音色',voiceLabel(clones[selected]||cfg.profiles[selected].voice_id))+row(['日常','开心','委屈','惊讶'].map((n,i)=>btn('preview'+i,n+' ▷')).join(''))+'<div id="player"></div>');
  const p=cfg.profiles[selected],path='profiles.'+selected+'.';
- const bound=!!clones[selected],locked=['klee','keqing'].includes(selected);
+ const bound=!!clones[selected],locked=people[selected].hasSample;
  const source=bound||locked?line('当前音色',voiceLabel(clones[selected]||p.voice_id)):
   select('默认音色',path+'voice_id',p.voice_id,{[p.voice_id]:p.voice_id,...labels})+
   (p.voice_id==='longhuhu_v3'?select('声音角色',path+'voice_role',p.voice_role,{'':'默认','可爱孩童':'可爱孩童','元气少女':'元气少女','傲娇公主':'傲娇公主','机器人':'机器人'}):'');
  const key=creating?'new':selected;
  const editor=card(between('<h2>'+(creating?'新增人设':'人设提示词')+'</h2>',chip(creating?'新角色':names[selected]))+
- (creating?'<label>人设名称<input id="newName" maxlength="32" value="'+esc(drafts.name||'')+'" placeholder="例如 旅行者"></label>':'')+
+ (creating?'<label>人设名称<input id="newName" maxlength="32" value="'+esc(drafts.name||'')+'" placeholder="输入显示名称"></label>':'')+
  '<label>系统提示词（Prompt）<textarea id="prompt" maxlength="30000" placeholder="描述身份、性格、表达方式和对话示例">'+esc(drafts[key]??(creating?'':people[selected].prompt))+'</textarea></label>'+
  between('<small>保存后用于模拟聊天和后续回复</small>',row(btn('discardPrompt',creating?'取消创建':'还原编辑')+btn('savePrompt',creating?'创建人设':'保存提示词','primary'))));
  return card(between(picker(),row(btn('newPersona','新增人设')+btn('newVoice','添加音色','primary'))),'studio-head')+
@@ -121,7 +123,7 @@ function voices(){
  (Object.keys(library).length?select('从音色库选择','library','',{'':'选择已保存音色',...library}):'')+
  '<div class="fields"><label>音色名称<input id="voiceName" maxlength="60" placeholder="为音色取个名字"></label><label>复刻音色 ID<input id="voiceid" placeholder="粘贴已有 ID 或上传样本生成"></label></div>'+
  row(btn('register','保存到音色库')+btn('bind','检查并绑定','primary')+(bound?btn('reset','恢复默认音色'):''))
- +(['klee','keqing'].includes(selected)?'<h3>'+esc(names[selected])+' · D 版录音样本</h3>'+row('<a download href="/samples/'+selected+'-D.wav">下载 WAV</a>'+btn('cloneD','复刻并绑定 D 版','primary'))+'<small>请确认有权使用样本。将使用本机配置的百炼账号创建独立音色。</small>':'')
+ + (locked?'<h3>'+esc(names[selected])+' · D 版录音样本</h3>'+row('<a download href="/samples/'+selected+'-D.wav">下载 WAV</a>'+btn('cloneD','复刻并绑定 D 版','primary'))+'<small>请确认有权使用样本。将使用本机配置的百炼账号创建独立音色。</small>':'')
  +'<h3>从录音复刻</h3><input id="file" type="file" accept=".wav"><label class="check"><input id="authorized" type="checkbox">我有权使用此声音并同意上传至百炼</label>'+btn('enroll','创建复刻音色')+'<small>上传不超过 10 MB 的 WAV。创建后加入音色库，检查并绑定后才改变当前人设。</small></div></details>');
 }
 function simulate(){return card(between('<h2>独立单轮模拟</h2>'+picker())+'<p>全部工具可用。联网、模型和语音调用可能产生费用。权限、记忆和提醒仅在本轮临时库生效，消息不会发到微信。</p><div class="fields"><label>场景<select id="simScope"><option value="dm">私聊</option><option value="group">群聊</option></select></label><label class="check"><input type="checkbox" id="simAdmin">模拟超级管理员</label></div><textarea id="message" maxlength="1000" placeholder="试试：用语音告诉我，今天最开心的事是什么？"></textarea>'+row(btn('simulate','生成回复','primary')+btn('clear','清空'))+'<div id="player" class="stack"></div>')}

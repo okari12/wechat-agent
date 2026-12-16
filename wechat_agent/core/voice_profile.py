@@ -3,11 +3,14 @@ import re
 import uuid
 from dataclasses import dataclass
 
-from wechat_agent.memory.context import parse_persona_frontmatter
+from wechat_agent.memory.context import parse_persona_frontmatter, persona_display_name
 from wechat_agent.providers.dashscope_voice import VoiceError
 
 EMOTIONS = ("neutral", "happy", "sad", "surprised", "angry", "fearful", "disgusted")
 SYSTEM_VOICES = {"longhuhu_v3", "longanhuan", "longanyang"}
+# Only these packaged samples may be served. A bound sample never silently
+# switches to a system voice, even when a provider returns a 400 or 404.
+SAMPLE_PERSONAS = ("klee", "keqing")
 
 
 def infer_emotion(hint, text=""):
@@ -53,6 +56,7 @@ class Profile:
     role: str
     style: str
     locked: bool = False
+    display_name: str = ""
 
     def instruction(self, emotion):
         if self.voice not in SYSTEM_VOICES:
@@ -81,6 +85,7 @@ def load_profile(config, persona):
         if path.is_file() and path.resolve().parent == config.personas_dir.resolve():
             fields, _ = parse_persona_frontmatter(path.read_text("utf-8"))
             break
+    display_name = persona_display_name(fields, persona)
     fields.update(config.voice_profiles.get(persona, {}))
     try:
         rate = float(fields.get("voice_rate") or 1)
@@ -95,4 +100,5 @@ def load_profile(config, persona):
     style = "，".join(filter(None, (fields.get("voice_style"), fields.get("voice_pitch"))))
     return Profile(voice, default if voice != default else fields.get("voice_fallback", ""),
                    rate if 0.5 <= rate <= 2 else 1.0, fields.get("voice_role", ""), style,
-                   locked=persona in ("klee", "keqing") and voice != default)
+                   locked=persona in SAMPLE_PERSONAS and voice != default,
+                   display_name=display_name)

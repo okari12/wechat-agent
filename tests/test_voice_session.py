@@ -134,6 +134,20 @@ def test_voice_choice_respects_intent(rt, prompt, kind):
     assert rt.poll_next_outbound(0)["kind"] == kind
 
 
+@pytest.mark.parametrize("persona", ["klee", "keqing", "assistant", "custom"])
+@pytest.mark.parametrize("failed", [False, True])
+def test_voice_recovery_is_role_neutral_and_also_works_as_text(rt, persona, failed):
+    rt.config = replace(rt.config, default_persona=persona)
+    rt.provider.chat.return_value = LLMResponse(content="我无法发送语音")
+    if failed:
+        DashScopeVoice.synthesize.side_effect = VoiceError("offline")
+    result = rt.handle_event(message(raw_msg_type="文本", text="给我发语音", voice_b64=""))
+    packet = rt.poll_next_outbound(0)
+    assert packet["kind"] == ("text" if failed else "voice")
+    assert packet["text"] == result.reply_text == "我在呢。"
+    assert DashScopeVoice.synthesize.call_args.args[0] == packet["text"]
+
+
 def test_voice_choice_respects_mute(rt):
     voice_allowed(rt.db, "dm:admin", "admin", "半小时不要发语音", rt.db.now())
     rt.handle_event(message(raw_msg_type="文本", text="给我发语音", voice_b64=""))

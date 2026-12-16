@@ -76,6 +76,17 @@ def test_console_access(panel, monkeypatch):
         assert c.post("/api/start", json={}).status_code == 400
 
 
+def test_persona_metadata_drives_console_and_preview(panel):
+    (panel.cfg.personas_dir / "custom.md").write_text("---\nname: 云朵\n---\n你好。", "utf8")
+    panel.settings["profiles"]["custom"] = dict(voice_id="longanhuan", voice_rate=1, voice_role="")
+    data = panel.dispatch("load", {})
+    assert data["defaultPersona"] == "klee"
+    assert data["people"]["custom"]["name"] == ui.load_profile(panel.cfg, "custom").display_name == "云朵"
+    assert not data["people"]["custom"]["hasSample"]
+    assert all(data["people"][key]["hasSample"] for key in ("klee", "keqing"))
+    assert ui.load_profile(panel.cfg, "missing").display_name == "missing"
+
+
 def test_whitelist_and_save(panel):
     settings = deepcopy(panel.settings)
     settings["peers"] = [dict(id="123@chatroom", name="模拟群", persona="klee", enabled=True,

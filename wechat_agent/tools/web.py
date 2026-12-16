@@ -1387,6 +1387,7 @@ def parse_xiaohongshu_rich(
                 raw_imgs.append(b)
 
     img_paths = _save_original_images(raw_imgs, media_dir, prefix="xhs") if raw_imgs else []
+    original_count = len(img_paths)
     if video_path is None and keyframe_sheet is not None and keyframe_sheet.is_file():
         img_paths.append(keyframe_sheet)
     outbound_list: list[OutboundItem] = [
@@ -1420,12 +1421,9 @@ def parse_xiaohongshu_rich(
         lines.append(f"🎬 视频直链：{video_url}")
         if video_note:
             lines.append(video_note)
-    if img_paths:
-        if len(img_urls) > len(img_paths):
-            extra_note = f"已发出前 {len(img_paths)} 张原图"
-        else:
-            extra_note = f"已发出全部 {len(img_paths)} 张原图"
-        lines.append(f"🖼️ 共 {len(img_urls)} 张配图（{extra_note}；想看文字要点可直接说「可莉总结一下刚才那篇小红书」）")
+    if original_count:
+        qualifier = "全部 " if original_count == len(img_urls) else " "
+        lines.append(f"🖼️ 共 {len(img_urls)} 张配图（已附{qualifier}{original_count} 张原图）")
     text = _neutralize_external_mentions("\n".join(lines))
 
     vision_img_paths = [str(p) for p in img_paths]
@@ -1631,9 +1629,19 @@ def load_last_share(db: Database, scope_id: str) -> dict[str, Any] | None:
     if row is None:
         return None
     try:
-        return json.loads(str(row["value"]))
-    except Exception:
+        record = json.loads(str(row["value"]))
+    except ValueError:
         return None
+    if not isinstance(record, dict):
+        return None
+    # Pre-upgrade cards persisted a persona-specific hint. Only trim the generated
+    # footer at the end of these cards, never edit the post or rewrite history.
+    if record.get("platform") == "xiaohongshu" and isinstance(record.get("text"), str):
+        record["text"] = re.sub(
+            r"(\n🖼️ 共 \d+ 张配图（已发出(?:前|全部) \d+ 张原图)；想看文字要点可直接说「[^\n」]*总结一下刚才那篇小红书」）\Z",
+            r"\1）", record["text"],
+        )
+    return record
 
 
 def _extract_twitter_video_candidates(video_obj: dict[str, Any]) -> list[str]:

@@ -107,6 +107,11 @@ def parse_persona_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     return meta, body
 
 
+def persona_display_name(meta: dict[str, Any], fallback: str = "") -> str:
+    name = meta.get("name")
+    return name.strip() if isinstance(name, str) and name.strip() else fallback
+
+
 def load_persona_meta(personas_dir: Path, persona_name: str) -> tuple[tuple[str, ...], str]:
     """Return `(aliases, clean_body)` for the requested persona (fallback to `assistant`)."""
     for name in (persona_name, "assistant"):
@@ -115,7 +120,7 @@ def load_persona_meta(personas_dir: Path, persona_name: str) -> tuple[tuple[str,
             if candidate.is_file():
                 meta, body = parse_persona_frontmatter(candidate.read_text(encoding="utf-8"))
                 aliases: list[str] = []
-                raw_name = str(meta.get("name") or "").strip()
+                raw_name = persona_display_name(meta)
                 if raw_name:
                     aliases.append(raw_name)
                 raw_aliases = meta.get("aliases")

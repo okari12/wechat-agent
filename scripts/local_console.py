@@ -24,8 +24,8 @@ sys.path.insert(0, str(ROOT))
 from wechat_agent.billing import BEIJING, Billing, BudgetExceeded, YUAN
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.video_limits import video_settings
-from wechat_agent.core.voice_profile import binding_path, bind_voice, load_profile
-from wechat_agent.memory.context import parse_persona_frontmatter
+from wechat_agent.core.voice_profile import SAMPLE_PERSONAS, binding_path, bind_voice, load_profile
+from wechat_agent.memory.context import parse_persona_frontmatter, persona_display_name
 from wechat_agent.gateway.http_server import build_runtime, make_http_server
 from wechat_agent.providers.dashscope_voice import DashScopeVoice, VoiceError
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
@@ -61,7 +61,8 @@ def persona_source(cfg, key):
         raise ValueError("无效的人设路径")
     raw = path.read_text("utf8")
     meta, prompt = parse_persona_frontmatter(raw)
-    return path, raw, dict(name=str(meta.get("name") or key), prompt=prompt)
+    return path, raw, dict(name=persona_display_name(meta, key),
+                           prompt=prompt, hasSample=key in SAMPLE_PERSONAS)
 
 
 def voice_library():
@@ -97,11 +98,11 @@ def options():
         stored = json.loads(path.read_text("utf8"))
         profiles.update(stored.pop("profiles", {}))
         settings.update(stored)
-    if "klee" in profiles and "keqing" in profiles:
-        cfg = replace(cfg, default_persona="klee")
+    if all(key in profiles for key in SAMPLE_PERSONAS):
+        cfg = replace(cfg, default_persona=SAMPLE_PERSONAS[0])
         if not any(peer.get("persona") == "assistant" for peer in settings["peers"]):
             profiles.pop("assistant", None)
-        settings["profiles"] = {"klee": profiles["klee"], "keqing": profiles["keqing"], **profiles}
+        settings["profiles"] = {key: profiles[key] for key in (*SAMPLE_PERSONAS, *profiles)}
     return cfg, settings
 
 
@@ -684,6 +685,7 @@ class Panel:
                         clones[name] = path.read_text("utf8").strip()
                 people = {k: persona_source(self.cfg, k)[2] for k in self.settings["profiles"]}
                 return dict(settings=self.settings, clones=clones, people=people, library=voice_library(),
+                            defaultPersona=self.cfg.default_persona,
                             summary=self.summary())
             if action in ("start", "pause", "stop"):
                 self.control(action)
@@ -854,7 +856,7 @@ def make_server(panel, secret, port=8790):
         def do_GET(self):
             assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
                       "/style.css": ("style.css", "text/css")}
-            for role in ("klee", "keqing"):
+            for role in SAMPLE_PERSONAS:
                 assets[f"/samples/{role}-D.wav"] = (ROOT / "personas" / "samples" / f"{role}-D.wav", "audio/wav")
             if not self.local() or self.path not in assets:
                 return self.reply({}, 404)

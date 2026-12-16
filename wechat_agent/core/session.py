@@ -2951,7 +2951,7 @@ class SessionRuntime:
                         and any(t.get("function", {}).get("name") == "send_voice" for t in allowed_schemas)
                         and len(loop_res.outbound_items) == 1 and loop_res.outbound_items[0].kind == "text"
                         and 0 < len(loop_res.final_text) <= 120):
-                    spoken = spoken_reply(loop_res.final_text, persona)
+                    spoken = spoken_reply(loop_res.final_text)
                     voice = request_voice(None, {"text": spoken})
                     if voice.ok:
                         loop_res = replace(loop_res, final_text=spoken, outbound_items=voice.outbound_media,
