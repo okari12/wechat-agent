@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -22,8 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from wechat_agent.billing import BEIJING, Billing, BudgetExceeded, YUAN
 from wechat_agent.config import AgentConfig
-from wechat_agent.core.voice_profile import binding_path, bind_voice, load_profile
-from wechat_agent.memory.context import parse_persona_frontmatter
+from wechat_agent.core.video_limits import video_settings
+from wechat_agent.core.voice_profile import SAMPLE_PERSONAS, binding_path, bind_voice, load_profile
+from wechat_agent.memory.context import parse_persona_frontmatter, persona_display_name
 from wechat_agent.gateway.http_server import build_runtime, make_http_server
 from wechat_agent.providers.dashscope_voice import DashScopeVoice, VoiceError
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
@@ -59,7 +61,8 @@ def persona_source(cfg, key):
         raise ValueError("无效的人设路径")
     raw = path.read_text("utf8")
     meta, prompt = parse_persona_frontmatter(raw)
-    return path, raw, dict(name=str(meta.get("name") or key), prompt=prompt)
+    return path, raw, dict(name=persona_display_name(meta, key),
+                           prompt=prompt, hasSample=key in SAMPLE_PERSONAS)
 
 
 def voice_library():
@@ -95,11 +98,11 @@ def options():
         stored = json.loads(path.read_text("utf8"))
         profiles.update(stored.pop("profiles", {}))
         settings.update(stored)
-    if "klee" in profiles and "keqing" in profiles:
-        cfg = replace(cfg, default_persona="klee")
+    if all(key in profiles for key in SAMPLE_PERSONAS):
+        cfg = replace(cfg, default_persona=SAMPLE_PERSONAS[0])
         if not any(peer.get("persona") == "assistant" for peer in settings["peers"]):
             profiles.pop("assistant", None)
-        settings["profiles"] = {"klee": profiles["klee"], "keqing": profiles["keqing"], **profiles}
+        settings["profiles"] = {key: profiles[key] for key in (*SAMPLE_PERSONAS, *profiles)}
     return cfg, settings
 
 
@@ -339,10 +342,11 @@ def worker():
                         stage = "微信桌面控制未就绪，请打开并解锁微信主窗口后再启动"
                         raise
             finally:
-                rt.scheduler.stop()
                 server.shutdown()
                 server.server_close()
-                rt.wait_for_inflight(timeout_s=45)
+                if not rt.drain(timeout_s=45):
+                    while not rt.wait_for_inflight(5):
+                        write_file(status, "正在等待在途任务完成")
                 close_providers(rt)
     except BaseException:
         write_file(status, stage)
@@ -522,7 +526,8 @@ class Panel:
                     event["steps"].append([activity["desktop"] if activity["desktop"] != "已连接" else "正在发送", time.time()])
                 elif rows and not states.intersection({"inflight", "pending"}):
                     end = max(row[1] for row in rows)
-                    event["steps"].append(["发送成功" if states == {"sent"} else "发送异常", end])
+                    outcome = "发送成功" if states == {"sent"} else "待核对" if "uncertain" in states else "发送异常"
+                    event["steps"].append([outcome, end])
                     if states == {"sent"}:
                         elapsed.append(end - event["start"])
             activity["average"] = sum(elapsed)/len(elapsed) if elapsed else None
@@ -539,6 +544,8 @@ class Panel:
             if date.startswith(day[:7]):
                 breakdown[kind] = breakdown.get(kind, 0) + nano/YUAN
         reasons = {"managed_expired": "超过发送时限", "managed_target_unavailable": "未能确认微信会话",
+                   "delivery_unconfirmed": "发送结果待核对，未重发",
+                   "retry_limit": "已达到重试次数或时限",
                    "managed_recording_unresolved": "录音未确认关闭，已暂停发送",
                    "managed_paused": "桌面发送已暂停",
                    "voice_delivery_uncertain": "语音已点击发送，结果待确认，未重发",
@@ -667,6 +674,9 @@ class Panel:
             self.refresh()
             if action in ("state", "load"):
                 self.sync_peers()
+            if action == "video":
+                with self.db.transaction() as conn:
+                    return video_settings(conn, self.cfg, args)
             if action == "permissions":
                 return self.permissions(args)
             if action == "state":
@@ -679,6 +689,7 @@ class Panel:
                         clones[name] = path.read_text("utf8").strip()
                 people = {k: persona_source(self.cfg, k)[2] for k in self.settings["profiles"]}
                 return dict(settings=self.settings, clones=clones, people=people, library=voice_library(),
+                            defaultPersona=self.cfg.default_persona,
                             summary=self.summary())
             if action in ("start", "pause", "stop"):
                 self.control(action)
@@ -807,6 +818,23 @@ class Panel:
             raise ValueError("未知操作")
 
 
+class VideoPanel:
+    """Only the video settings of an existing agent. Never starts or stops a worker."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def dispatch(self, action, args):
+        if action == "load":
+            return {"videoOnly": True}
+        if action != "video":
+            raise ValueError("此控制台仅管理链接视频")
+        # Do not initialize a new database or run migrations on a live service.
+        uri = self.cfg.db_path.resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True)) as conn, conn:
+            return video_settings(conn, self.cfg, args)
+
+
 def make_server(panel, secret, port=8790):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -832,13 +860,19 @@ def make_server(panel, secret, port=8790):
         def do_GET(self):
             assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
                       "/style.css": ("style.css", "text/css")}
+            for role in SAMPLE_PERSONAS:
+                assets[f"/samples/{role}-D.wav"] = (ROOT / "personas" / "samples" / f"{role}-D.wav", "audio/wav")
             if not self.local() or self.path not in assets:
                 return self.reply({}, 404)
             path, mime = assets[self.path]
-            self.reply((STATIC / path).read_bytes(), mime=mime)
+            file = STATIC / path
+            if not file.is_file():
+                return self.reply({}, 404)
+            self.reply(file.read_bytes(), mime=mime)
 
         def do_POST(self):
-            if (not self.local() or self.headers.get("Origin", URL) != URL
+            origin = f"http://127.0.0.1:{self.server.server_port}"
+            if (not self.local() or self.headers.get("Origin", origin) != origin
                     or not secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + secret)):
                 return self.reply({"error": "请双击管理面板启动文件重新登录"}, 403)
             try:
@@ -848,10 +882,12 @@ def make_server(panel, secret, port=8790):
                 args = json.loads(self.rfile.read(length))
                 action = self.path[5:]
                 if action == "exit":
-                    with panel.lock:
-                        panel.control("stop")
+                    if isinstance(panel, Panel):
+                        with panel.lock:
+                            panel.control("stop")
+                    self.reply({})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
-                    return self.reply({})
+                    return
                 self.reply(panel.dispatch(action, args))
             except BudgetExceeded:
                 self.reply({"error": "预算不足，本次请求已拦截"}, 409)
@@ -869,8 +905,32 @@ def make_server(panel, secret, port=8790):
     return ConsoleServer(("127.0.0.1", port), Handler)
 
 
+def serve_video_panel():
+    panel = VideoPanel(AgentConfig.from_env(ROOT / ".env"))
+    panel.dispatch("video", {})  # Fail early if the running agent's database is missing.
+    key = secrets.token_urlsafe(32)
+    with make_server(panel, key, port=8791) as server:
+        login = f"http://127.0.0.1:{server.server_port}/#{key}"
+        if "--no-open" in sys.argv:
+            # An SSH launcher consumes the login URL and keeps stdin open for its lifetime.
+            print(login, flush=True)
+
+            def watch_client():
+                while os.read(0, 1):
+                    pass
+                server.shutdown()
+
+            threading.Thread(target=watch_client, daemon=True).start()
+        else:
+            webbrowser.open(login)
+        server.serve_forever()
+
+
 def main():
     os.chdir(ROOT)
+    if "--video-only" in sys.argv:
+        serve_video_panel()
+        return
     if "--worker" in sys.argv:
         worker()
         return

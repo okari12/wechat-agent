@@ -11,7 +11,6 @@ Endpoints:
 
 from __future__ import annotations
 
-import base64
 import json
 import mimetypes
 import shutil
@@ -21,11 +20,11 @@ import time
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.hooks import SessionHooks
 from wechat_agent.core.preprocess import resolve_safe_media_path
 from wechat_agent.core.session import SessionRuntime
 from wechat_agent.core.tools import ToolRegistry
@@ -33,10 +32,11 @@ from wechat_agent.providers.codex_responses import CodexResponsesProvider
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.all import register_all_tools
-from wechat_agent.types import InboundEvent, MediaAttachment
+from wechat_agent.gateway.attachments import receive_images
+from wechat_agent.types import InboundEvent
 
 
-def build_runtime(config: AgentConfig, db: Database | None = None) -> SessionRuntime:
+def build_runtime(config: AgentConfig, db: Database | None = None, *, hooks: SessionHooks | None = None) -> SessionRuntime:
     config.data_dir.mkdir(parents=True, exist_ok=True)
     config.media_dir.mkdir(parents=True, exist_ok=True)
     config.stickers_dir.mkdir(parents=True, exist_ok=True)
@@ -77,6 +77,7 @@ def build_runtime(config: AgentConfig, db: Database | None = None) -> SessionRun
         db=db,
         provider=provider,
         planner_provider=planner_provider,
+        hooks=hooks,
         registry=registry,
     )
 
@@ -92,6 +93,14 @@ def make_http_server(
     bind_host = host if host is not None else runtime.config.host
     bind_port = port if port is not None else runtime.config.port
     expected_token = runtime.config.agent_token
+    # Limit delivery as well as ingress even if the caller only supplies the
+    # restriction here. Never broaden an existing runtime whitelist.
+    peers = frozenset({test_peer}) if test_peer else allowed_peers
+    if peers is not None:
+        if runtime.allowed_peers is not None and peers is not runtime.allowed_peers:
+            peers = frozenset(peers).intersection(runtime.allowed_peers)
+        runtime.allowed_peers = peers
+        runtime.scheduler.allowed_peers = peers
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -148,7 +157,11 @@ def make_http_server(
             if parsed.path == "/wechat/agent/next":
                 qs = parse_qs(parsed.query)
                 wait_s = min(30.0, max(0.0, float((qs.get("wait") or ["20"])[0])))
-                cmd = runtime.poll_next_outbound(wait_seconds=wait_s)
+                instance_id = (qs.get("instanceId") or [""])[0]
+                if len(instance_id) > 64 or (instance_id and not instance_id.isalnum()):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_instance"})
+                    return
+                cmd = runtime.poll_next_outbound(wait_seconds=wait_s, instance_id=instance_id)
                 self._send_json(HTTPStatus.OK, {"ok": True, "command": cmd})
                 return
 
@@ -222,10 +235,10 @@ def make_http_server(
 
             if test_peer or allowed_peers is not None:
                 peer = body.get("conversationId")
-                allowed = parsed.path == "/wechat/agent/result" or (
+                allowed = parsed.path in ("/wechat/agent/result", "/wechat/agent/begin") or (
                     parsed.path in ("/wechat/agent/events", "/wechat/agent/voice-policy")
                     and isinstance(peer, str) and bool(peer)
-                    and (peer == test_peer if test_peer else peer in allowed_peers)
+                    and peer in peers
                     and (
                         (peer.endswith("@chatroom") and (
                             parsed.path.endswith("voice-policy")
@@ -245,15 +258,29 @@ def make_http_server(
                     startup=bool(body.get("startup")),
                     self_nick=str(body.get("selfNick") or ""),
                     groups=body.get("groups") or (),
+                    adapter=body,
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return
 
+            if parsed.path == "/wechat/agent/begin":
+                accepted = runtime.begin_outbound(str(body.get("commandId") or ""),
+                                                  str(body.get("attemptId") or ""),
+                                                  str(body.get("instanceId") or ""))
+                self._send_json(HTTPStatus.OK, {"ok": accepted})
+                return
+
             if parsed.path == "/wechat/agent/result":
                 cid = str(body.get("commandId") or "").strip()
-                ok_flag = bool(body.get("ok"))
+                if not isinstance(body.get("ok"), bool):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_result"})
+                    return
+                ok_flag = body["ok"]
                 err = str(body.get("error") or "")
-                found = runtime.ack_outbound(cid, ok=ok_flag, error=err)
+                found = runtime.ack_outbound(cid, ok=ok_flag, error=err,
+                                             server_msg_id=str(body.get("serverMsgId") or ""),
+                                             attempt_id=str(body.get("attemptId") or ""),
+                                             instance_id=str(body.get("instanceId") or ""))
                 self._send_json(HTTPStatus.OK, {"ok": found})
                 return
 
@@ -363,39 +390,7 @@ def make_http_server(
                     self._send_json(HTTPStatus.OK, {"ok": True, "created": False, "ambient": True, "reason": "group_not_enabled"})
                     return
 
-                media_list: list[MediaAttachment] = []
-                img_b64 = str(body.get("imageBase64") or "").strip()
-                if img_b64:
-                    mime = str(body.get("imageMime") or "image/jpeg")
-                    ext = ".png" if "png" in mime else ".jpg"
-                    try:
-                        img_bytes = base64.b64decode(img_b64)
-                        runtime.config.media_dir.mkdir(parents=True, exist_ok=True)
-                        media_id = ""
-                        img_path: Path | None = None
-                        for _ in range(4):
-                            cand_id = f"img_{uuid.uuid4().hex}"
-                            cand_path = runtime.config.media_dir / f"{cand_id}{ext}"
-                            try:
-                                with open(cand_path, "xb") as fh:
-                                    fh.write(img_bytes)
-                                media_id = cand_id
-                                img_path = cand_path
-                                break
-                            except FileExistsError:
-                                continue
-                        if img_path is not None:
-                            mkind = "sticker" if str(body.get("mediaKind") or "") == "sticker" else "image"
-                            media_list.append(
-                                MediaAttachment(
-                                    kind=mkind,
-                                    mime=mime,
-                                    local_path=str(img_path),
-                                    media_id=media_id,
-                                )
-                            )
-                    except Exception:
-                        pass
+                media_list = receive_images(body, runtime.config.media_dir)
 
                 raw_mentioned = body.get("mentionedUserIds")
                 mentioned_uids = (
@@ -432,7 +427,7 @@ def make_http_server(
                     text=str(body.get("text") or ""),
                     mentioned=bool(body.get("mentioned")),
                     group_name=str(body.get("groupName") or ""),
-                    media=tuple(media_list),
+                    media=media_list,
                     timestamp=time.time(),
                     mentioned_user_ids=mentioned_uids,
                     sender_aliases=sender_aliases,
@@ -487,12 +482,11 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        drained = runtime.wait_for_inflight(timeout_s=25.0)
-        if not drained:
-            print("[wechat-agent] shutdown drain timed out; closing anyway", flush=True)
-        runtime.scheduler.stop()
         server.server_close()
-        runtime.db.close()
+        if runtime.drain(timeout_s=25.0):
+            runtime.db.close()
+        else:
+            print("[wechat-agent] drain timed out, leaving active DB handles to process cleanup", flush=True)
 
 
 if __name__ == "__main__":

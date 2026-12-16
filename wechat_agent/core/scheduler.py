@@ -120,6 +120,7 @@ class BackgroundScheduler:
         *,
         db: Database,
         on_outbound_added: Callable[[], None],
+        on_recover_links: Callable[[], None] | None = None,
         on_digest_due: Callable[[str, str, str], None] | None = None,
         on_diagnosis_due: Callable[[], None] | None = None,
         on_consolidation_due: Callable[[], None] | None = None,
@@ -131,6 +132,7 @@ class BackgroundScheduler:
         self.allowed_peers = None
         self._db = db
         self._on_outbound_added = on_outbound_added
+        self._on_recover_links = on_recover_links
         self._on_digest_due = on_digest_due
         self._on_diagnosis_due = on_diagnosis_due
         self._diagnosis_interval_s = max(0.0, float(diagnosis_interval_s))
@@ -197,6 +199,11 @@ class BackgroundScheduler:
         fired = fire_due_reminders(self._db, allowed_peers=self.allowed_peers)
         if fired:
             self._on_outbound_added()
+        if self._on_recover_links and not self.stopping:
+            try:
+                self._on_recover_links()
+            except Exception as exc:
+                print(f"[scheduler:link-recovery] {type(exc).__name__}", flush=True)
         if self._on_digest_due is not None:
             for scope_id, conv_id, biz_date in claim_due_digests(self._db, allowed_peers=self.allowed_peers):
                 try:

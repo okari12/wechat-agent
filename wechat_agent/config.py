@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DEFAULT_VIDEO_SEND_MAX_MB = 24
+
 
 def _load_dotenv(env_path: Path) -> None:
     if not env_path.is_file():
@@ -97,6 +99,7 @@ class AgentConfig:
     link_merge_forward_staging_chat: str = ""
     max_video_mb: int = 100
     video_target_mb: int = 14
+    video_send_max_mb: int = DEFAULT_VIDEO_SEND_MAX_MB
     video_max_duration_s: int = 480
     bilibili_video_max_duration_s: int = 300
     auto_url_async: bool = False
@@ -111,6 +114,7 @@ class AgentConfig:
     voice_profiles: dict = field(default_factory=dict, compare=False)
     voice_chances: tuple[int, int] | None = None
     managed_console: bool = False
+    optional_skills: tuple[str, ...] = ()
 
     @property
     def db_path(self) -> Path:
@@ -175,6 +179,9 @@ class AgentConfig:
             data_dir=Path(os.getenv("AGENT_DATA_DIR", "./data")).expanduser(),
             personas_dir=Path(os.getenv("AGENT_PERSONAS_DIR", "./personas")).expanduser(),
             skills_dir=Path(os.getenv("AGENT_SKILLS_DIR", "./skills")).expanduser(),
+            optional_skills=tuple(
+                s.strip() for s in os.getenv("AGENT_OPTIONAL_SKILLS", "").split(",") if s.strip()
+            ),
             default_persona=os.getenv("AGENT_DEFAULT_PERSONA", "assistant").strip(),
             max_model_turns=int(os.getenv("AGENT_MAX_MODEL_TURNS", "8")),
             max_tool_calls=int(os.getenv("AGENT_MAX_TOOL_CALLS", "12")),
@@ -204,6 +211,9 @@ class AgentConfig:
             ).strip(),
             max_video_mb=max(0, min(200, int(os.getenv("AGENT_MAX_VIDEO_MB", "100")))),
             video_target_mb=max(0, min(100, int(os.getenv("AGENT_VIDEO_TARGET_MB", "14")))),
+            video_send_max_mb=max(
+                1, min(200, int(os.getenv("AGENT_VIDEO_SEND_MAX_MB", str(DEFAULT_VIDEO_SEND_MAX_MB))))
+            ),
             video_max_duration_s=max(0, min(3600, int(os.getenv("AGENT_VIDEO_MAX_DURATION_S", "480")))),
             bilibili_video_max_duration_s=max(
                 0, min(1800, int(os.getenv("AGENT_BILIBILI_VIDEO_MAX_DURATION_S", "300")))

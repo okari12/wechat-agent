@@ -85,6 +85,15 @@ def test_round_trip(rt):
     assert rt.poll_next_outbound(0) is None
 
 
+def test_voice_companion_and_speech_use_plain_text(rt):
+    rt.provider.chat.return_value = LLMResponse(tool_calls=(ToolCall("say", "send_voice", {
+        "text": "**在的**", "companion": "点[这里](https://example.org/test)"}),))
+    result = rt.handle_event(message())
+    assert len(result.outbound_ids) == 2
+    assert [rt.poll_next_outbound(0)["text"] for _ in range(2)] == ["在的", "点这里 https://example.org/test"]
+    assert DashScopeVoice.synthesize.call_args.args[0] == "在的"
+
+
 def test_mute_scope_and_expiry(rt):
     allowed = lambda uid, text, t: voice_allowed(rt.db, "group:g", uid, text, t)
     assert not allowed("a", "以后别发语音了", 100)
@@ -123,6 +132,20 @@ def test_voice_choice_respects_intent(rt, prompt, kind):
     rt.provider.chat.return_value = LLMResponse(content="听得见吗？")
     rt.handle_event(message(raw_msg_type="文本", text=prompt, voice_b64=""))
     assert rt.poll_next_outbound(0)["kind"] == kind
+
+
+@pytest.mark.parametrize("persona", ["klee", "keqing", "assistant", "custom"])
+@pytest.mark.parametrize("failed", [False, True])
+def test_voice_recovery_is_role_neutral_and_also_works_as_text(rt, persona, failed):
+    rt.config = replace(rt.config, default_persona=persona)
+    rt.provider.chat.return_value = LLMResponse(content="我无法发送语音")
+    if failed:
+        DashScopeVoice.synthesize.side_effect = VoiceError("offline")
+    result = rt.handle_event(message(raw_msg_type="文本", text="给我发语音", voice_b64=""))
+    packet = rt.poll_next_outbound(0)
+    assert packet["kind"] == ("text" if failed else "voice")
+    assert packet["text"] == result.reply_text == "我在呢。"
+    assert DashScopeVoice.synthesize.call_args.args[0] == packet["text"]
 
 
 def test_voice_choice_respects_mute(rt):

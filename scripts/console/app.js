@@ -7,7 +7,8 @@ document.body.classList.toggle('dark',localStorage.dark==='1');
 const tabs=['运行概览','会话管理','人设与音色','模拟聊天','费用与预算','运行记录','系统设置','权限管理'];
 const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M4 17V5h16v12H9l-5 4zM8 9h8M8 13h5','M3 10v4M7 6v12M12 3v18M17 6v12M21 10v4','M9 3h6M12 3v4M4 7h16v13H4zM8 12v2M16 12v2M1 12v4M23 12v4','M4 3v18h17M9 15V9M14 15V4M19 15v-4','M4 3h16v18H4zM8 8h8M8 12h8M8 16h4','M3 6h8m4 0h6M3 12h3m4 0h11M3 18h10m4 0h4M11 4v4h4V4zM6 10v4h4v-4zM13 16v4h4v-4z'];
 const states={stopped:'已停止',running:'运行中',starting:'正在连接',stopping:'正在停止',pausing:'正在暂停',paused:'已暂停'};
-const names={klee:'可莉',keqing:'刻晴',assistant:'助手'}, labels={longhuhu_v3:'龙呼呼 · 童声',longanhuan:'龙安欢 · 元气女声',longanyang:'龙安洋 · 阳光男声'};
+let names=Object.create(null);
+const labels={longhuhu_v3:'龙呼呼 · 童声',longanhuan:'龙安欢 · 元气女声',longanyang:'龙安洋 · 阳光男声'};
 icons.push('M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 11l3 3 5-6');
 let tab=0,cfg,info,clones,dirty=false,selected,results={},timer,loading=false;
 let people={},library={},drafts={},creating=false,logPages=[null],selectedDate,logPeer='';
@@ -31,23 +32,37 @@ async function api(action,args={}){
  const data=await r.json();if(!r.ok)throw Error(data.error||'请求失败');return data;
 }
 async function load(){
- const d=await api('load'); cfg=d.settings;info=d.summary;clones=d.clones;dirty=false;
+ const d=await api('load');
+ if(d.videoOnly){
+  videoOnly=true;
+  document.body.classList.add('video-only');
+  document.title='微信 Agent · 视频设置';
+  $('#crumb').textContent='微信 Agent · 服务端控制台';
+  $('h1').textContent='视频设置';
+  $('#status').replaceWith($('#exit'));
+  $('aside').remove();
+  page.innerHTML=videoBox;
+  return videoSettings();
+ }
+ cfg=d.settings;info=d.summary;clones=d.clones;dirty=false;
  people=d.people||{};library=d.library||{};
- for(const [key,person] of Object.entries(people))names[key]=person.name;
- if(!cfg.profiles[selected])selected=cfg.profiles.klee?'klee':Object.keys(cfg.profiles)[0];
+ names=Object.create(null);
+ for(const [key,p] of Object.entries(people))names[key]=p.name||key;
+ if(!cfg.profiles[selected])selected=cfg.profiles[d.defaultPersona]?d.defaultPersona:Object.keys(cfg.profiles)[0];
  render();
 }
 function header(){
  $('#status').innerHTML='<i></i>'+states[info.state];$('#status').className='badge '+(info.state==='running'?'on':'');
  const warning=info.activity?.desktop;
  if(warning?.includes('请检查')){$('#notice').textContent=warning;$('#notice').hidden=false;$('#save').hidden=!dirty;return}
- $('#save').hidden=!dirty;$('#notice').textContent=info.error||(!idle()&&[1,2,4,6].includes(tab)?'配置修改需暂停自动回复后保存。':'');$('#notice').hidden=!$('#notice').textContent;
+ $('#save').hidden=!dirty;$('#notice').textContent=info.error||(!idle()&&tab===6?'视频设置可直接应用，修改其他配置需先暂停自动回复。':!idle()&&[1,2,4].includes(tab)?'配置修改需暂停自动回复后保存。':'');$('#notice').hidden=!$('#notice').textContent;
 }
 function render(){
  header();$('h1').textContent=tabs[tab];
  $('nav').innerHTML=tabs.map((s,i)=>'<button data-act="tab'+i+'" class="'+(i===tab?'active':'')+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="'+icons[i]+'"/></svg>'+s+'</button>').join('');
  page.innerHTML=[overview,peers,voices,simulate,costs,logs,settings,permissions][tab]();
  if(tab===0||tab===5)page.insertAdjacentHTML(tab===0?'beforeend':'afterbegin',activity());
+ if(tab===6)videoSettings().catch(e=>toast(e.message));
  if(tab===7)refreshPermissions().catch(e=>toast(e.message));
  if(tab===4)report().catch(e=>toast(e.message));
  if(tab===5)refreshRecords().catch(e=>toast(e.message));
@@ -88,13 +103,13 @@ function voiceLabel(voice){
 function voices(){
  if(!people[selected])return card('<h2>当前后台仍在使用旧版</h2><p>更新人设和音色管理需要重新启动控制台。请在方便时停止回复、退出控制台，再打开管理页面。</p>'+picker()+line('当前音色',voiceLabel(clones[selected]||cfg.profiles[selected].voice_id))+row(['日常','开心','委屈','惊讶'].map((n,i)=>btn('preview'+i,n+' ▷')).join(''))+'<div id="player"></div>');
  const p=cfg.profiles[selected],path='profiles.'+selected+'.';
- const bound=!!clones[selected],locked=['klee','keqing'].includes(selected);
+ const bound=!!clones[selected],locked=people[selected].hasSample;
  const source=bound||locked?line('当前音色',voiceLabel(clones[selected]||p.voice_id)):
   select('默认音色',path+'voice_id',p.voice_id,{[p.voice_id]:p.voice_id,...labels})+
   (p.voice_id==='longhuhu_v3'?select('声音角色',path+'voice_role',p.voice_role,{'':'默认','可爱孩童':'可爱孩童','元气少女':'元气少女','傲娇公主':'傲娇公主','机器人':'机器人'}):'');
  const key=creating?'new':selected;
  const editor=card(between('<h2>'+(creating?'新增人设':'人设提示词')+'</h2>',chip(creating?'新角色':names[selected]))+
- (creating?'<label>人设名称<input id="newName" maxlength="32" value="'+esc(drafts.name||'')+'" placeholder="例如 旅行者"></label>':'')+
+ (creating?'<label>人设名称<input id="newName" maxlength="32" value="'+esc(drafts.name||'')+'" placeholder="输入显示名称"></label>':'')+
  '<label>系统提示词（Prompt）<textarea id="prompt" maxlength="30000" placeholder="描述身份、性格、表达方式和对话示例">'+esc(drafts[key]??(creating?'':people[selected].prompt))+'</textarea></label>'+
  between('<small>保存后用于模拟聊天和后续回复</small>',row(btn('discardPrompt',creating?'取消创建':'还原编辑')+btn('savePrompt',creating?'创建人设':'保存提示词','primary'))));
  return card(between(picker(),row(btn('newPersona','新增人设')+btn('newVoice','添加音色','primary'))),'studio-head')+
@@ -108,6 +123,7 @@ function voices(){
  (Object.keys(library).length?select('从音色库选择','library','',{'':'选择已保存音色',...library}):'')+
  '<div class="fields"><label>音色名称<input id="voiceName" maxlength="60" placeholder="为音色取个名字"></label><label>复刻音色 ID<input id="voiceid" placeholder="粘贴已有 ID 或上传样本生成"></label></div>'+
  row(btn('register','保存到音色库')+btn('bind','检查并绑定','primary')+(bound?btn('reset','恢复默认音色'):''))
+ + (locked?'<h3>'+esc(names[selected])+' · D 版录音样本</h3>'+row('<a download href="/samples/'+selected+'-D.wav">下载 WAV</a>'+btn('cloneD','复刻并绑定 D 版','primary'))+'<small>请确认有权使用样本。将使用本机配置的百炼账号创建独立音色。</small>':'')
  +'<h3>从录音复刻</h3><input id="file" type="file" accept=".wav"><label class="check"><input id="authorized" type="checkbox">我有权使用此声音并同意上传至百炼</label>'+btn('enroll','创建复刻音色')+'<small>上传不超过 10 MB 的 WAV。创建后加入音色库，检查并绑定后才改变当前人设。</small></div></details>');
 }
 function simulate(){return card(between('<h2>独立单轮模拟</h2>'+picker())+'<p>全部工具可用。联网、模型和语音调用可能产生费用。权限、记忆和提醒仅在本轮临时库生效，消息不会发到微信。</p><div class="fields"><label>场景<select id="simScope"><option value="dm">私聊</option><option value="group">群聊</option></select></label><label class="check"><input type="checkbox" id="simAdmin">模拟超级管理员</label></div><textarea id="message" maxlength="1000" placeholder="试试：用语音告诉我，今天最开心的事是什么？"></textarea>'+row(btn('simulate','生成回复','primary')+btn('clear','清空'))+'<div id="player" class="stack"></div>')}
@@ -142,7 +158,7 @@ function logs(){
 function records(){
  const entries=info.recent.map(r=>{
   const received=r.direction==='in',peer=cfg.peers.find(p=>p.id===r.conversation_id);
-  const status=({received:'收到',sent:'已发送',failed:'发送失败',pending:'待发',inflight:'发送中'})[r.status]||r.status;
+  const status=({received:'收到',sent:'已发送',failed:'发送失败',pending:'待发',inflight:'发送中',uncertain:'待核对'})[r.status]||r.status;
   const label=status+' · '+(r.kind==='voice'?(received?'语音转写':'语音朗读稿'):'文字');
   if(!('text' in r))return line(new Date(r.created_at*1000).toLocaleString(),label+' '+(r.reason||''));
   const who=received?(r.sender_name||r.sender_id||'未知发送人'):
@@ -187,8 +203,50 @@ async function refreshPermissions(refresh=false){
  $('#grantList').innerHTML=(idle()&&Object.keys(members).length?'<div class="fields"><label>群成员<select id="permUser">'+optionsHtml(members)+'</select></label><label>权限<select id="permCap">'+optionsHtml(d.caps)+'</select></label></div>'+row(btn('grantMember','授予权限','primary')):'')+
  (grants.map((g,i)=>between('<span>'+esc(members[g.user_id]||g.user_id)+' · '+esc(d.caps[g.capability]||g.capability)+'</span>',idle()?btn('revokeGrant'+i,'收回','danger'):'')).join('')||'<p>暂无授权</p>')
 }
+let videoOnly=false;
+const videoBox='<div id="videoSettings" class="card stack">正在读取视频设置…</div>';
+async function videoSettings(action='read'){
+ const box=$('#videoSettings');
+ if(!box||box.getAttribute('aria-busy')==='true')return;
+ const args={};
+ if(action==='save'){
+  const limits={};
+  for(const input of box.querySelectorAll('input')){
+   if(!input.reportValidity())return;
+   const key=input.dataset.video;
+   limits[key]=(limits[key]||0)+input.valueAsNumber*Number(input.dataset.factor);
+  }
+  if(limits.bilibili_video_max_duration_s>1800||limits.video_max_duration_s>3600)
+   throw Error('B 站最长可设 30 分钟，X 和小红书最长可设 60 分钟');
+  args.limits=limits;
+ }
+ if(action==='reset'){
+  if(!await ask('恢复视频默认值？','所有群的新链接将重新使用服务启动时的环境配置。'))return;
+  args.reset=true;
+ }
+ box.setAttribute('aria-busy','true');
+ try{
+  const {limits,overridden}=await api('video',args);
+  const input=(key,name,value,min,max,factor=1)=>'<label>'+name+'<input required type="number" data-video="'+key+'" data-factor="'+factor+'" min="'+min+'" max="'+max+'" step="1" value="'+esc(value)+'"></label>';
+  const duration=(key,name,max)=>'<div class="stack compact"><h3>'+name+' <small>最多 '+max+' 分钟</small></h3><div class="fields">'+
+   input(key,name+' · 分',Math.floor(limits[key]/60),0,max,60)+input(key,name+' · 秒',limits[key]%60,0,59)+'</div></div>';
+  box.innerHTML=between('<h2>链接卡片视频</h2>',chip(overridden?'控制台设置':'环境默认值'))+
+   '<p>对所有群的新链接生效，无需暂停自动回复。已生成的卡片不会重发。</p>'+
+   '<div class="fields">'+duration('bilibili_video_max_duration_s','B 站',30)+duration('video_max_duration_s','X 和小红书',60)+'</div>'+
+   '<small>填 0 分 0 秒可取消该平台的时长限制。超过时长或大小上限时，卡片保留原链接和可用预览。</small>'+
+   '<div class="cards">'+input('max_video_mb','下载上限（MB）',limits.max_video_mb,0,200)+
+   input('video_target_mb','压缩目标（MB）',limits.video_target_mb,0,100)+
+   input('video_send_max_mb','发送上限（MB）',limits.video_send_max_mb,1,200)+'</div>'+
+   '<small>下载上限 0–200 MB，填 0 关闭视频下载。压缩目标 0–100 MB，填 0 跳过压缩。发送上限 1–200 MB，始终限制单个成品。</small>'+
+   row(btn('applyVideo','应用视频设置','primary')+btn('readVideo','重新读取')+btn('resetVideo','恢复视频默认值'));
+  if(action!=='read')toast('视频设置已生效');
+ }catch(e){
+  if(!box.querySelector('input'))box.innerHTML='<p>无法读取视频设置</p>'+row(btn('readVideo','重试'));
+  throw e;
+ }finally{box.removeAttribute('aria-busy')}
+}
 function settings(){
- return card('<h2>模型服务</h2>'+select('对话模型','model',cfg.model,{'deepseek-flash':'DeepSeek Flash','deepseek-v4-pro':'DeepSeek V4 Pro',environment:'沿用原版 .env（含规划模型）'})+
+ return videoBox+card('<h2>模型服务</h2>'+select('对话模型','model',cfg.model,{'deepseek-flash':'DeepSeek Flash','deepseek-v4-pro':'DeepSeek V4 Pro',environment:'沿用原版 .env（含规划模型）'})+
  check('启用语音收发（同时受环境配置和会话开关限制）','voiceEnabled',cfg.voiceEnabled!==false)+'<div>'+line('语音识别','Qwen3 ASR Flash')+line('语音合成','CosyVoice V3 Flash')+'</div><small>密钥由本机 .env 提供，不会发送到浏览器。点击重新加载可读取本地配置。</small>'+
  '<div class="fields">'+field('私聊主动语音概率（%）','dm',cfg.dm,'type="number" min="0" max="100"')+field('群聊主动语音概率（%）','group',cfg.group,'type="number" min="0" max="100"')+'</div>')+
  card('<h2>启动与外观</h2>'+check('登录 Windows 后启动本机控制台','autostart',cfg.autostart)+check('登录后同时启动白名单自动回复','autoReply',cfg.autoReply)+check('深色模式','dark',document.body.classList.contains('dark'))+row(btn('reload','重新加载')+btn('export','导出设置')+btn('import','导入设置')+'<input type="file" accept=".json" hidden id="importfile">')+'<small>导出仅包含人设音色、模型、语音概率和全局预算，不含好友、群聊、密钥和聊天内容。</small>');
@@ -212,6 +270,10 @@ function showAudio(d,el){
  el.insertAdjacentHTML('beforeend','<small>'+esc(voiceLabel(d.voice))+(d.dropped?' · 指令未生效':'')+(d.cost!=null?' · 费用 '+money(d.cost):'')+'</small>');
 }
 async function act(id){
+ if(id==='applyVideo')return videoSettings('save');
+ if(id==='readVideo')return videoSettings();
+ if(id==='resetVideo')return videoSettings('reset');
+ if(videoOnly&&id==='exit'){await api('exit');$('#exit').hidden=true;page.textContent='已退出控制台，自动回复不受影响。';return}
  if(id==='refreshRoster'||id==='refreshGrants')return refreshPermissions(id==='refreshRoster');
  if(id==='findAdmin'){
   if(dirty)throw Error('请先保存设置');
@@ -298,6 +360,27 @@ async function act(id){
   if(tab===2&&selected===persona)render();
   toast('音色已更新');return
  }
+ if(id==='cloneD'){
+  const persona=selected,name=names[persona]+' D 版';
+  if(!idle()||dirty)throw Error('请先暂停服务并保存设置');
+  if(!await ask('确认有权使用并上传样本？',name+' 录音将上传至百炼，可能产生费用。就绪后会替换当前绑定。'))return;
+  const response=await fetch('/samples/'+persona+'-D.wav');
+  if(!response.ok)throw Error('未找到 D 版 WAV 文件');
+  const blob=await response.blob(),reader=new FileReader();
+  const sample=await new Promise((ok,bad)=>{reader.onload=()=>ok(reader.result.split(',')[1]);reader.onerror=bad;reader.readAsDataURL(blob)});
+  const {id:voice}=await api('enroll',{persona,name,sample,authorized:true});
+  library[voice]=name;
+  toast('音色已加入音色库，正在等待百炼就绪');
+  for(let i=0;i<20;i++){
+   if(i)await new Promise(resolve=>setTimeout(resolve,3000));
+   if(tab!==2||selected!==persona||!idle())break;
+   try{await api('bind',{persona,id:voice})}
+   catch(e){if(e.message.includes('尚未就绪'))continue;throw e}
+   clones[persona]=voice;if(tab===2&&selected===persona)render();
+   toast(name+' 已绑定');return
+  }
+  toast('已保存在音色库，稍后可检查并绑定，无需重复上传');return
+ }
  if(id==='enroll'){
   const name=$('#voiceName').value.trim();if(!name)throw Error('请先填写音色名称');
   const file=$('#file').files[0],field=$('#voiceid');if(!file||file.size>10000000||!$('#authorized').checked)throw Error('请确认授权并选择 10 MB 以内的 WAV 文件');
@@ -349,7 +432,7 @@ async function poll(){
  }
  catch(e){$('#status').textContent='未连接';$('#notice').hidden=false;$('#notice').textContent=e.message}finally{loading=false}
 }
-load().catch(e=>{page.textContent=e.message;$('#status').textContent='未连接'});
+load().catch(e=>{if(videoOnly)toast(e.message);else{page.textContent=e.message;$('#status').textContent='未连接'}});
 setInterval(poll,5000);
 setInterval(()=>{if(info?.state==='running'&&(tab===0||tab===5))poll()},750);
 setInterval(()=>{if(['starting','pausing','stopping'].includes(info?.state))poll()},350);

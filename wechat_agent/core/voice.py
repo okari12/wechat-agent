@@ -55,9 +55,10 @@ def explicit_voice(text):
         r"语音(?:回复|回答|说|回我)|朗读给我听)", text))
 
 
-def spoken_reply(text, persona):
+def spoken_reply(text):
+    """A recovery line may also reach the user as text if synthesis fails."""
     if re.search(r"(?:发不了|不能发|没法发|无法发|不支持|不会发|没法用|无法使用|不能用).{0,8}语音", text):
-        return "可莉来啦，听得见我的声音吗？" if persona == "klee" else "我在呢，听得见我的声音吗？"
+        return "我在呢。"
     return text
 
 

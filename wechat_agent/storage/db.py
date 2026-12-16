@@ -7,7 +7,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 
 SCHEMA_SQL = """
@@ -130,6 +130,12 @@ CREATE INDEX IF NOT EXISTS idx_norm_scope_svrid
 CREATE INDEX IF NOT EXISTS idx_norm_scope_media
     ON normalized_messages (scope_id, media_id);
 
+CREATE TABLE IF NOT EXISTS forward_media (
+    event_id    TEXT PRIMARY KEY REFERENCES normalized_messages(event_id) ON DELETE CASCADE,
+    expected    INTEGER NOT NULL,
+    handles     TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS forgotten_sources (
     scope_id        TEXT NOT NULL,
     source_event_id TEXT NOT NULL,
@@ -144,6 +150,9 @@ CREATE TABLE IF NOT EXISTS inbox_tasks (
     payload_json    TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'pending',
     error           TEXT NOT NULL DEFAULT '',
+    job_owner       TEXT NOT NULL DEFAULT '',
+    job_until       REAL NOT NULL DEFAULT 0,
+    job_attempts    INTEGER NOT NULL DEFAULT 0,
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
 );
@@ -160,6 +169,9 @@ CREATE TABLE IF NOT EXISTS outbound_commands (
     status          TEXT NOT NULL DEFAULT 'pending',
     attempts        INTEGER NOT NULL DEFAULT 0,
     lease_until     REAL NOT NULL DEFAULT 0,
+    attempt_id      TEXT NOT NULL DEFAULT '',
+    instance_id     TEXT NOT NULL DEFAULT '',
+    delivery_started INTEGER NOT NULL DEFAULT 1,
     last_error      TEXT NOT NULL DEFAULT '',
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
@@ -437,6 +449,7 @@ class Database:
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._after_commit: list[Callable[[], None]] = []
         self._conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
@@ -450,6 +463,21 @@ class Database:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
             # Safe idempotent migrations for existing databases
+            task_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(inbox_tasks)")}
+            for name, column in (("job_owner", "TEXT NOT NULL DEFAULT ''"),
+                                 ("job_until", "REAL NOT NULL DEFAULT 0"),
+                                 ("job_attempts", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in task_cols:
+                    self._conn.execute(f"ALTER TABLE inbox_tasks ADD COLUMN {name} {column}")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_link_jobs ON inbox_tasks(job_until) "
+                               "WHERE status='running'")
+            outbound_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(outbound_commands)")}
+            for name, column in (("attempt_id", "TEXT NOT NULL DEFAULT ''"),
+                                 ("instance_id", "TEXT NOT NULL DEFAULT ''"),
+                                 ("delivery_started", "INTEGER NOT NULL DEFAULT 1")):
+                # Older leases may already be in WeChat. Never infer a safe retry from missing data.
+                if name not in outbound_cols:
+                    self._conn.execute(f"ALTER TABLE outbound_commands ADD COLUMN {name} {column}")
             gs_cols = {
                 str(r["name"])
                 for r in self._conn.execute("PRAGMA table_info(group_settings)").fetchall()
@@ -645,6 +673,7 @@ class Database:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Acquire lock and run an atomic IMMEDIATE SQLite transaction."""
+        committed = []
         with self._lock:
             in_tx = self._conn.in_transaction
             if not in_tx:
@@ -653,10 +682,23 @@ class Database:
                 yield self._conn
                 if not in_tx:
                     self._conn.execute("COMMIT")
-            except Exception:
+                    committed, self._after_commit = self._after_commit, []
+            except BaseException:
+                if not in_tx:
+                    self._after_commit.clear()
                 if not in_tx and self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
+        for callback in committed:
+            callback()
+
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        """Defer until the outermost transaction succeeds, outside the DB lock."""
+        with self._lock:
+            if self._conn.in_transaction:
+                self._after_commit.append(callback)
+                return
+        callback()
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

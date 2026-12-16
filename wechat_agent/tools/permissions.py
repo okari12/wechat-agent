@@ -308,13 +308,13 @@ def _h_toggle_group_feature(ctx: ToolContext, args: dict[str, Any]) -> ToolResul
             feat_raw = parts[0].strip()
             enabled_val = parts[1].strip().lower() in ("on", "开", "开启", "true", "1")
     if not feat_raw or enabled_val is None:
-        return ToolResult(ok=False, display_text="用法：`/功能开关 <功能名> on|off`（如 `/功能开关 海龟汤 off`）", error="invalid_args")
+        return ToolResult(ok=False, display_text="用法：`/功能开关 <功能名> on|off`（如 `/功能开关 词云 off`）", error="invalid_args")
 
     tool_name = FEATURE_ALIASES.get(feat_raw) or FEATURE_ALIASES.get(feat_raw.lower())
-    if not tool_name:
+    if not tool_name or ctx.registry.get(tool_name) is None:
         return ToolResult(
             ok=False,
-            display_text=f"未找到可开关的功能「{feat_raw}」，支持：词云、总结、榜单、画像、金句、运势、海龟汤、摘要、搜索、提醒、表情包。",
+            display_text=f"未找到已启用且可开关的功能「{feat_raw}」。请用 /帮助 查看已启用的功能。",
             llm_summary=f"未识别功能：{feat_raw}",
             error="unknown_feature",
         )
@@ -712,12 +712,12 @@ def register_permission_tools(registry: ToolRegistry) -> None:
             allow_llm_for_admin=False,
             help_group="管理",
             help_usage="/功能开关 <功能名> on|off",
-            help_desc="按群开启或关闭指定功能（如词云/海龟汤/搜索）",
-            description="超级管理员专用：在本群动态开启或关闭某项功能（如词云、总结、榜单、画像、金句、运势、海龟汤、摘要、搜索、提醒、表情包）。",
+            help_desc="按群开启或关闭指定功能（如词云/搜索）",
+            description="超级管理员在本群开启或关闭已安装的功能。",
             parameters_schema={
                 "type": "object",
                 "properties": {
-                    "feature": {"type": "string", "description": "功能名，如 海龟汤 / 词云 / 搜索 / 提醒"},
+                    "feature": {"type": "string", "description": "功能名，如 词云 / 搜索 / 提醒"},
                     "enabled": {"type": "boolean", "description": "true 开启，false 关闭"},
                 },
                 "required": ["feature", "enabled"],

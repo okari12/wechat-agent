@@ -85,6 +85,7 @@ def serve():
     from wechat_agent.core.session import SessionRuntime
     from wechat_agent.core.tools import ToolRegistry
     from wechat_agent.core.voice import register_voice_tools
+    from wechat_agent.core.voice_profile import SAMPLE_PERSONAS
     from wechat_agent.providers.openai_compat import OpenAICompatProvider
     from wechat_agent.storage.db import Database
 
@@ -108,7 +109,7 @@ def serve():
                 raise ValueError("Test group unavailable or ambiguous")
             peer = rooms[0]
             os.environ.update(WECHAT_TEST_GROUP=group, WECHAT_VOICE_TEST_PEER=peer, WECHAT_TARGET=peer)
-            cfg = replace(cfg, default_persona="klee",
+            cfg = replace(cfg, default_persona=SAMPLE_PERSONAS[0],
                           group_cooldown_s=0, group_prompt_dedup_window_s=0,
                           output_dedup_window_s=0, data_dir=DATA / "group")
             cfg.data_dir.mkdir(exist_ok=True)
@@ -123,12 +124,10 @@ def serve():
         register_voice_tools(reg)
         if group:
             from wechat_agent.tools.builtin import register_builtin_tools
-            from wechat_agent.tools.games import register_game_tools
             available = ToolRegistry()
-            register_builtin_tools(available, personas_dir=cfg.personas_dir, default_persona="klee")
+            register_builtin_tools(available, personas_dir=cfg.personas_dir, default_persona=cfg.default_persona)
             for name in ("help", "daily_fortune", "group_stats"):
                 reg.register(available.get(name))
-            register_game_tools(reg)
         provider = OpenAICompatProvider(base_url=cfg.openai_base_url, api_key=cfg.openai_api_key,
                                         model=cfg.openai_model)
         db = Database(cfg.db_path)

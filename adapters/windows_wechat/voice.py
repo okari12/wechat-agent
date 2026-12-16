@@ -135,6 +135,12 @@ def record_once(desktop, play):
             raise RecordingUnresolved("无法确认录音已关闭，请检查微信录音状态") from exc
 
 
+def _voice_button_label(name):
+    # WeChat 4.2.1.52 appends the right Alt shortcut to the voice entry.
+    name = name.strip()
+    return "发语音" if re.fullmatch(r"发语音\s*\(\s*按住右\s*Alt\s*\)", name) else name
+
+
 class VoiceChat:
     def __init__(self, ui, target):
         import uiautomation as auto
@@ -165,7 +171,7 @@ class VoiceChat:
         area = self.messages.BoundingRectangle
         matches = []
         for control, _ in self.auto.WalkControl(self.window):
-            if control.ControlTypeName != "ButtonControl" or control.Name.strip() not in names:
+            if control.ControlTypeName != "ButtonControl" or _voice_button_label(control.Name) not in names:
                 continue
             rect = control.BoundingRectangle
             if (control.IsEnabled and not control.IsOffscreen and rect.top >= area.bottom
@@ -222,7 +228,7 @@ class VoiceChat:
         for attempt in range(8):
             self.check_target()
             controls = self.buttons({"发语音", "发送语音", "取消"})
-            names = [b.Name.strip() for b in controls]
+            names = [_voice_button_label(b.Name) for b in controls]
             if names == ["发语音"]:
                 return
             if attempt == 2 and "取消" in names and not self.cancel_clicked:

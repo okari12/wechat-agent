@@ -13,6 +13,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
+from wechat_agent.core.links import extract_urls
 from wechat_agent.core.planner import PlannerTrigger
 
 _DEDUP_STRIP_RE = re.compile(r"[\s，。！？、~～….,!?:;'\"()（）【】\[\]《》<>—\-_]+")
@@ -96,6 +97,15 @@ def is_same_intent_followup(primary_text: str, followup_text: str) -> bool:
         return False
     if _NON_RETRY_ACK_RE.fullmatch(f_raw):
         return False
+    primary_urls = extract_urls(primary_text)
+    if primary_urls:
+        repeats = extract_urls(followup_text)
+        if repeats and repeats != primary_urls:
+            return False
+        if len(primary_urls) == 1 and _strip_mentions_for_intent(followup_text).strip() == primary_urls[0]:
+            return True
+        if re.fullmatch(r"(?:链接|视频|帖子|网页)?(?:解析|读|看|总结)(?:好|完|出来)(?:了没|没有|了吗|了么)", f_raw):
+            return True
     if p_raw == f_raw:
         return True
     if _URGENT_FOLLOWUP_RE.fullmatch(f_raw):

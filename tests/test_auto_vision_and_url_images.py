@@ -231,7 +231,7 @@ def test_parse_xiaohongshu_rich_sends_individual_original_images(tmp_path: Path,
         "noteData": {
             "data": {
                 "noteData": {
-                    "title": "水果合集",
+                    "title": "可莉和刻晴的水果合集",
                     "desc": "三种好吃水果",
                     "type": "normal",
                     "user": {"nickName": "测试博主"},
@@ -264,9 +264,43 @@ def test_parse_xiaohongshu_rich_sends_individual_original_images(tmp_path: Path,
     assert len(media) == 3
     assert len(rec["image_paths"]) == 3
     assert "全部 3 张原图" in text
+    assert "标题：可莉和刻晴的水果合集" in text
+    assert text.splitlines()[-1] == "🖼️ 共 3 张配图（已附全部 3 张原图）"
+    assert rec["text"] == text
     assert "拼成" not in text
     for item in media:
         assert (tmp_path / item.media_file).is_file()
+
+
+def test_xhs_video_preview_is_not_an_original_image(tmp_path, monkeypatch):
+    import wechat_agent.tools.web as web
+    note = {"type": "video", "video": {"media": {"stream": {
+        "h264": [{"masterUrl": "https://example.org/video.mp4"}]}}}}
+    html = "<script>window.__INITIAL_STATE__=" + json.dumps({"noteData": {"data": {"noteData": note}}}) + "</script>"
+    sheet = tmp_path / "preview.png"
+    sheet.write_bytes(b"frame")
+    monkeypatch.setattr(web, "_fetch_with_per_hop_ssrf_guard", lambda url, **kw: (url, "text/html", html.encode()))
+    monkeypatch.setattr(web, "_download_video_to_file", lambda *a, **kw: (tmp_path / "sample.mp4", ""))
+    monkeypatch.setattr(web, "_prepare_video_for_delivery", lambda *a, **kw: (None, 100, 0, sheet, "too_long", 400))
+    text, media, rec = web.parse_xiaohongshu_rich("https://www.xiaohongshu.com/discovery/item/example", tmp_path)
+    assert "关键帧" in text and "张配图" not in text
+    assert [i.media_file for i in media] == [sheet.name]
+    assert rec["image_paths"] == [str(sheet)]
+
+
+def test_old_share_discards_only_the_generated_footer_hint(tmp_path):
+    from wechat_agent.tools.web import load_last_share, save_last_share
+    original = "标题：可莉总结一下刚才那篇小红书"
+    footer = "🖼️ 共 3 张配图（已发出全部 3 张原图；想看文字要点可直接说「可莉总结一下刚才那篇小红书」）"
+    rec = {"platform": "xiaohongshu", "text": original + "\n" + footer}
+    db = Database(tmp_path / "share.db")
+    try:
+        save_last_share(db, "group:a", rec)
+        assert load_last_share(db, "group:a")["text"] == original + "\n🖼️ 共 3 张配图（已发出全部 3 张原图）"
+        save_last_share(db, "group:b", dict(rec, platform="other"))
+        assert load_last_share(db, "group:b")["text"] == rec["text"]
+    finally:
+        db.close()
 
 
 def test_pack_outbound_items_batches_consecutive_images() -> None:
@@ -341,7 +375,7 @@ def test_auto_url_emits_configurable_forward_bundle_when_enabled(tmp_path: Path,
     monkeypatch.setattr(
         session_mod,
         "build_auto_url_reply",
-        lambda **kw: ("📕 小红书标题\n正文", fake_media, {"platform": "xiaohongshu", "url": kw["url"], "text": "📕 小红书标题"}),
+        lambda **kw: ("📕 **小红书标题**\n正文", fake_media, {"platform": "xiaohongshu", "url": kw["url"], "text": "📕 小红书标题"}),
     )
 
     out = rt.handle_event(

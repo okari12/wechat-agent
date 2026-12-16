@@ -42,7 +42,7 @@ def panel(tmp_path, monkeypatch):
         return buf.getvalue()
 
     monkeypatch.setattr(ui.DashScopeVoice, "synthesize", fake_tts)
-    monkeypatch.setattr(ui.DashScopeVoice, "enroll", lambda *args: "fake-voice")
+    monkeypatch.setattr(ui.DashScopeVoice, "enroll", lambda *args: "fake-klee-D")
     monkeypatch.setattr(ui.DashScopeVoice, "voice_status", lambda *args: "OK")
     p = ui.Panel()
     yield p
@@ -74,6 +74,17 @@ def test_console_access(panel, monkeypatch):
         r = c.post("/api/load", json={})
         assert "dummy-" not in r.text and r.json()["summary"]["state"] == "stopped"
         assert c.post("/api/start", json={}).status_code == 400
+
+
+def test_persona_metadata_drives_console_and_preview(panel):
+    (panel.cfg.personas_dir / "custom.md").write_text("---\nname: 云朵\n---\n你好。", "utf8")
+    panel.settings["profiles"]["custom"] = dict(voice_id="longanhuan", voice_rate=1, voice_role="")
+    data = panel.dispatch("load", {})
+    assert data["defaultPersona"] == "klee"
+    assert data["people"]["custom"]["name"] == ui.load_profile(panel.cfg, "custom").display_name == "云朵"
+    assert not data["people"]["custom"]["hasSample"]
+    assert all(data["people"][key]["hasSample"] for key in ("klee", "keqing"))
+    assert ui.load_profile(panel.cfg, "missing").display_name == "missing"
 
 
 def test_whitelist_and_save(panel):
@@ -384,6 +395,12 @@ def test_console_browser(panel, monkeypatch, tmp_path):
         click("确认")
         visible("暂无授权")
         click("人设与音色")
+        with page.expect_download() as wav:
+            page.get_by_role("link", name="下载 WAV").click()
+        assert wav.value.path().read_bytes() == (ui.ROOT / "personas/samples/klee-D.wav").read_bytes()
+        click("复刻并绑定 D 版")
+        click("确认")
+        visible("可莉 D 版")
         click("开心 ▷")
         page.locator("audio").wait_for()
         assert page.locator('[data-path="selected"] option').all_text_contents() == ["可莉", "刻晴"]
@@ -434,6 +451,19 @@ def test_console_browser(panel, monkeypatch, tmp_path):
         page.locator(".outgoing").filter(has_text="大号 · 可莉").filter(has_text="我听到了").wait_for()
         assert page.locator("#messages b").count() == 0
         click("系统设置")
+        page.get_by_label("B 站 · 分").fill("15")
+        page.get_by_label("B 站 · 秒").fill("7")
+        page.get_by_label("发送上限（MB）").fill("50")
+        click("应用视频设置")
+        visible("控制台设置")
+        assert not page.locator("#save").is_visible()
+        click("运行概览")
+        click("系统设置")
+        assert page.get_by_label("B 站 · 秒").input_value() == "7"
+        assert page.get_by_label("发送上限（MB）").input_value() == "50"
+        click("恢复视频默认值")
+        click("确认")
+        visible("环境默认值")
         page.locator('[data-path="dark"]').check()
         assert page.locator("body").get_attribute("class") == "dark"
         with page.expect_download() as download:
@@ -592,3 +622,55 @@ def test_voice_off_keeps_text(panel):
     panel.cfg = cfg
     result = panel.simulate(dict(persona="klee", text="发条语音"))
     assert result["items"] == [{"kind": "text", "text": "独立测试回复"}]
+
+
+def test_live_video_settings_are_atomic_and_isolated(panel, monkeypatch):
+    monkeypatch.setattr(panel, "process", Mock())
+    monkeypatch.setattr(panel, "refresh", Mock())
+    restricted = ui.VideoPanel(panel.cfg)
+    defaults = panel.dispatch("video", {})
+    assert not defaults["overridden"]
+    new = {**defaults["limits"], "bilibili_video_max_duration_s": 1379, "video_max_duration_s": 0}
+    expected = {"overridden": True, "limits": new}
+    assert panel.dispatch("video", {"limits": new}) == expected
+    assert restricted.dispatch("video", {}) == expected
+    assert restricted.dispatch("load", {}) == {"videoOnly": True}
+    for action in ("history", "start", "save", "permissions", "report"):
+        with pytest.raises(ValueError):
+            restricted.dispatch(action, {})
+    for bad in [{}, {**new, "agent_token": "bad"}, {**new, "video_target_mb": -1},
+                {**new, "max_video_mb": True}, {**new, "video_send_max_mb": 201},
+                {**new, "video_max_duration_s": "3"}, {**new, "bilibili_video_max_duration_s": 1801}]:
+        with pytest.raises(ValueError):
+            panel.dispatch("video", {"limits": bad})
+    with pytest.raises(ValueError):
+        panel.dispatch("video", {"reset": 1})
+    assert panel.dispatch("video", {}) == expected
+    assert restricted.dispatch("video", {"reset": True}) == defaults
+
+
+def test_video_panel_http_is_restricted(panel, monkeypatch):
+    with local_http(ui.VideoPanel(panel.cfg), monkeypatch) as url, httpx.Client(base_url=url, trust_env=False) as c:
+        assert c.post("/api/video", json={}).status_code == 403
+        c.headers["Authorization"] = "Bearer test-only"
+        assert c.post("/api/video", headers={"Origin": "https://example.org"}, json={}).status_code == 403
+        assert c.post("/api/load", json={}).json() == {"videoOnly": True}
+        assert c.post("/api/state", json={}).status_code == 400
+        assert c.post("/api/start", json={}).status_code == 400
+        limits = c.post("/api/video", json={}).json()["limits"]
+        limits["video_max_duration_s"] = 3600
+        assert c.post("/api/video", json={"limits": limits}).json()["limits"] == limits
+        assert c.post("/api/exit", json={}).status_code == 200
+        assert panel.dispatch("video", {})["limits"] == limits
+
+
+@pytest.mark.parametrize("persona", ["klee", "keqing"])
+def test_bundled_sample(panel, monkeypatch, persona):
+    with local_http(panel, monkeypatch) as url, httpx.Client(base_url=url, trust_env=False) as c:
+        assert c.get("/samples/assistant-D.wav").status_code == 404
+        assert c.get("/samples/klee.txt").status_code == 404
+        response = c.get(f"/samples/{persona}-D.wav")
+        assert response.headers["content-type"].startswith("audio/wav")
+        with wave.open(io.BytesIO(response.content)) as audio:
+            assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 24000)
+            assert 10 < audio.getnframes() / audio.getframerate() < 20

@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 import winreg
 from pathlib import Path
@@ -21,8 +22,12 @@ from pathlib import Path
 from PIL import Image
 
 if __package__:
+    from .delivery import (DeliveryJournal, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
+                           login_state, verified_forward_id)
     from .voice import VoiceChat, attach_voice, send_clips
 else:
+    from delivery import (DeliveryJournal, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
+                           login_state, verified_forward_id)
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
@@ -54,7 +59,8 @@ INBOUND_MEDIA_DIR = LOCAL_DIR / "inbound_media"
 STICKER_CACHE_DIR = LOCAL_DIR / "stickers_cache"
 OUTBOUND_FILES_DIR = LOCAL_DIR / "outbound_files"
 OUTBOUND_VIDEOS_DIR = LOCAL_DIR / "outbound_videos"
-JOURNAL_LIMIT = 2_000
+INSTANCE_ID = uuid.uuid4().hex
+BUILD_ID = build_id(Path(__file__).resolve().parent)
 ACK_DELAYS = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 8.0)
 RECEIPT_RETRY_SECONDS = 3.0
 HEARTBEAT_INTERVAL_SECONDS = 15.0
@@ -782,106 +788,7 @@ def capture_inbound_emoji(gui: WeChatGUI, display_name: str) -> Path | None:
     return Path(captured) if captured else None
 
 
-class DeliveryJournal:
-    """Durable sent-command journal plus positive-ACK outbox.
-
-    The old on-disk format was a JSON list of delivered command ids. The new
-    format keeps that dedupe history and, in the same atomic file replacement,
-    records which successful delivery receipts still need to reach Bridge.
-    """
-
-    def __init__(self, path: Path):
-        self.path = path
-        self._items: list[str] = []
-        self._set: set[str] = set()
-        self._pending: set[str] = set()
-        self._lock = threading.RLock()
-        self._load()
-
-    def _load(self) -> None:
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                # Backward-compatible migration from the v1 journal. Old
-                # commands are already historical, so do not replay all of
-                # their ACKs merely because the format changed.
-                items = [str(item) for item in raw if item]
-                pending: list[str] = []
-            elif isinstance(raw, dict):
-                items = [str(item) for item in raw.get("delivered", []) if item]
-                pending = [str(item) for item in raw.get("pendingReceipts", []) if item]
-            else:
-                items = []
-                pending = []
-
-            self._items = items[-JOURNAL_LIMIT:]
-            self._set = set(self._items)
-            self._pending = {item for item in pending if item in self._set}
-        except (OSError, ValueError, TypeError):
-            self._items = []
-            self._set = set()
-            self._pending = set()
-
-    def _persist_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_suffix(".tmp")
-        temp.write_text(
-            json.dumps(
-                {
-                    "delivered": self._items,
-                    "pendingReceipts": sorted(self._pending),
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        temp.replace(self.path)
-
-    def contains(self, command_id: str) -> bool:
-        with self._lock:
-            return command_id in self._set
-
-    def remember(self, command_id: str) -> None:
-        """Atomically remember a successful send and queue its ACK."""
-        with self._lock:
-            if command_id not in self._set:
-                self._items.append(command_id)
-                self._set.add(command_id)
-
-            self._pending.add(command_id)
-            if len(self._items) > JOURNAL_LIMIT:
-                removed = self._items[:-JOURNAL_LIMIT]
-                self._items = self._items[-JOURNAL_LIMIT:]
-                live = set(self._items)
-                for item in removed:
-                    if item not in live:
-                        self._set.discard(item)
-                        self._pending.discard(item)
-
-            self._persist_locked()
-
-    def queue_receipt(self, command_id: str) -> None:
-        with self._lock:
-            if command_id not in self._set:
-                return
-            if command_id in self._pending:
-                return
-            self._pending.add(command_id)
-            self._persist_locked()
-
-    def mark_acknowledged(self, command_id: str) -> None:
-        with self._lock:
-            if command_id not in self._pending:
-                return
-            self._pending.discard(command_id)
-            self._persist_locked()
-
-    def pending_receipts(self) -> list[str]:
-        with self._lock:
-            return list(self._pending)
-
-
-journal = DeliveryJournal(JOURNAL_PATH)
+journal: DeliveryJournal
 receipt_wake = threading.Event()
 
 
@@ -890,7 +797,7 @@ def acknowledge_once(command_id: str) -> bool:
         result = http_json(
             "POST",
             "/wechat/agent/result",
-            {"commandId": command_id, "ok": True},
+            journal.receipt(command_id),
             timeout=8,
         )
         if result.get("ok"):
@@ -913,19 +820,18 @@ def receipt_loop() -> None:
         pending = journal.pending_receipts()
         for command_id in pending:
             if acknowledge_once(command_id):
-                journal.mark_acknowledged(command_id)
+                try:
+                    journal.mark_acknowledged(command_id)
+                except OSError:
+                    print("[receipt] journal write failed", flush=True)
 
         receipt_wake.wait(RECEIPT_RETRY_SECONDS)
         receipt_wake.clear()
 
 
-def queue_success_receipt(command_id: str) -> None:
-    journal.queue_receipt(command_id)
-    receipt_wake.set()
-
-
-def acknowledge(command_id: str, ok: bool, error: str = "") -> bool:
-    payload = {"commandId": command_id, "ok": ok}
+def acknowledge_failure(command, error: str) -> bool:
+    command_id = command["id"]
+    payload = {"commandId": command_id, "ok": False, **attempt_fields(command, INSTANCE_ID)}
     if error:
         payload["error"] = error[:1000]
 
@@ -936,7 +842,7 @@ def acknowledge(command_id: str, ok: bool, error: str = "") -> bool:
         try:
             result = http_json("POST", "/wechat/agent/result", payload, timeout=12)
             if result.get("ok"):
-                print("[ack]", command_id, "ok=" + str(ok), flush=True)
+                print("[ack]", command_id, "ok=False", flush=True)
                 return True
             last_error = RuntimeError(f"ack_rejected:{result!r}")
         except Exception as exc:
@@ -1119,7 +1025,7 @@ def _lookup_full_record_by_svrid(
     try:
         recent = db.get_messages(conv_id, limit=250)
         # Fast path: match exact create_time on a card message whose decompressed content already has <recorditem>
-        if ct and ct.isdigit():
+        if (not sv or sv == "0") and ct and ct.isdigit():
             ct_int = int(ct)
             for m in recent:
                 if int(m.get("create_time") or 0) != ct_int:
@@ -1396,13 +1302,50 @@ def _is_supported_msg_type(msg_type: str) -> bool:
     )
 
 
+def probe_desktop(stop, status, offline):
+    """Inspect top-level window classes only. Never activate a window or log in."""
+    while not stop.is_set():
+        login = desktop = "unknown"
+        try:
+            import psutil
+            import uiautomation as auto
+            if not any((p.info.get("name") or "").lower() in {"weixin.exe", "wechat.exe"}
+                       for p in psutil.process_iter(["name"])):
+                login = "offline"
+            else:
+                with auto.UIAutomationInitializerInThread():
+                    classes = {w.ClassName for w in auto.GetRootControl().GetChildren()}
+                    login = login_state(classes)
+            desktop = "available" if ctypes.windll.user32.GetForegroundWindow() else "unknown"
+        except Exception:
+            pass
+        if login == "offline":
+            offline.set()
+        elif login == "online":
+            offline.clear()
+        status.update(login=login, desktop=desktop, probed=time.monotonic())
+        stop.wait(5)
+
+
 def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat=None) -> None:
+    global journal
     if managed is not None and (not TEST_TARGET or TARGET not in managed):
         raise ValueError("Missing managed target")
     targets = managed if managed is not None else {TARGET}
     stop = stop or threading.Event()
     db = db if db is not None else WeChatDB()
     self_info = db.get_self_info()
+    account = str(self_info.get("username") or getattr(db, "wxid", "") or "")
+    if TEST_TARGET or not os.environ.get("LOCALAPPDATA"):
+        journal = DeliveryJournal(JOURNAL_PATH)
+    else:
+        home = Path(os.environ["LOCALAPPDATA"]) / "WeChatAgent" / "receipts"
+        journal = DeliveryJournal.for_account(home, account, JOURNAL_PATH)
+    desktop_status = {}
+    offline = threading.Event()
+    if not TEST_TARGET:
+        threading.Thread(target=probe_desktop, args=(stop, desktop_status, offline),
+                         name="wechat-status", daemon=True).start()
     target_name = db.get_nickname(TARGET) or TARGET
 
     print("[adapter] bridge:", BRIDGE, flush=True)
@@ -1410,7 +1353,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
     print("[adapter] target:", target_name, TARGET, flush=True)
     print(
         "[adapter] delivery journal:",
-        len(journal._items),
+        len(journal),
         "delivered;",
         len(journal.pending_receipts()),
         "receipt(s) pending",
@@ -1659,11 +1602,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         if expanded_raw and expanded_raw != stripped_raw:
                             stripped_raw = expanded_raw
                         clean_text = parse_appmsg_xml(stripped_raw or raw_content, db=db, conv_id=conv_id)
-                        # If quoting a nested forward record that we expanded via DB, drop stub rawPayload so server keeps clean_text
-                        if "[嵌套聊天记录]" in clean_text or (
-                            "[转发聊天记录]" in clean_text and "<type>57</type>" in (stripped_raw or "")
-                        ):
-                            stripped_raw = ""
+                        # Preserve the original quote server id for strict scope-bound lookup.
                         if not clean_text and not stripped_raw:
                             continue
                     if not clean_text and not stripped_raw:
@@ -1795,10 +1734,6 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     if not text and not expanded_dm:
                         continue
                     dm_raw_payload = expanded_dm[:120000]
-                    if "[嵌套聊天记录]" in text or (
-                        "[转发聊天记录]" in text and "<type>57</type>" in expanded_dm
-                    ):
-                        dm_raw_payload = ""
                     payload = {**dm_base, "rawPayload": dm_raw_payload, "text": text or f"[{msg_type}]"}
                     attach_voice(payload, msg, db, downloader, http_json)
                     result = retry_json("POST", "/wechat/agent/events", payload, timeout=12, attempts=5)
@@ -1863,13 +1798,15 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                 return
             finally:
                 desktop_ready.set()
-        if not TEST_TARGET:
-            get_gui()
         print("[outbound] sender ready", flush=True)
 
         while not stop.is_set():
             try:
-                packet = http_json("GET", "/wechat/agent/next?wait=1" if TEST_TARGET else "/wechat/agent/next", timeout=35)
+                if offline.is_set():
+                    stop.wait(2)
+                    continue
+                wait = 1 if TEST_TARGET else 20
+                packet = http_json("GET", f"/wechat/agent/next?wait={wait}&instanceId={INSTANCE_ID}", timeout=35)
                 command = packet.get("command")
                 if not command:
                     continue
@@ -1879,6 +1816,10 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                 kind = str(command.get("kind") or "text")
                 text = str(command.get("text") or "")
 
+                if journal.contains(command_id):
+                    journal.queue_receipt(command_id)
+                    receipt_wake.set()
+                    continue
                 with groups_lock:
                     is_allowed = (conversation_id in targets) or (conversation_id in enabled_groups)
                     cached_gname = group_names.get(conversation_id, "")
@@ -1886,23 +1827,23 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                 if TEST_TARGET and (conversation_id not in targets or
                                     (managed is None and kind not in ("voice", "text")) or
                                     (managed is not None and kind == "forward_bundle")):
-                    acknowledge(command_id, False, "outside_voice_test")
+                    acknowledge_failure(command, "outside_voice_test")
                     continue
 
                 if not is_allowed:
                     print("[outbound:reject]", conversation_id, flush=True)
-                    acknowledge(command_id, False, "conversation_not_whitelisted")
-                    continue
-
-                if journal.contains(command_id):
-                    print("[outbound:dedupe]", command_id, flush=True)
-                    queue_success_receipt(command_id)
+                    acknowledge_failure(command, "conversation_not_whitelisted")
                     continue
 
                 display_name = cached_gname or db.get_nickname(conversation_id) or conversation_id
                 if managed is not None and (stop.is_set() or conversation_id not in managed or db.wxid != managed[conversation_id]["account"]
                                 or display_name != managed[conversation_id]["name"]):
-                    acknowledge(command_id, False, "managed_target_changed")
+                    acknowledge_failure(command, "managed_target_changed")
+                    continue
+                if offline.is_set():
+                    acknowledge_failure(command, "offline_before_submit")
+                    continue
+                if stop.is_set() or not begin_delivery(command, journal, INSTANCE_ID, http_json):
                     continue
                 print(
                     "[outbound]",
@@ -1913,6 +1854,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     flush=True,
                 )
 
+                forward_server_id = ""
                 before_rows = db.get_messages(conversation_id, limit=1)
                 before_sort_seq = int(before_rows[0].get("sort_seq") or 0) if before_rows else 0
 
@@ -2093,7 +2035,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         sender.report = lambda stage, count: report(stage, count, command_id)
                     try:
                         if stop.is_set() or time.time() >= deadline:
-                            acknowledge(command_id, False, "managed_expired")
+                            acknowledge_failure(command, "managed_expired")
                             continue
                         clips = []
                         if kind == "voice":
@@ -2103,22 +2045,22 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                 raise ValueError("Invalid voice manifest")
                             clips = [http_bytes("/wechat/agent/media/" + names[0])]
                         if conversation_id not in managed:
-                            acknowledge(command_id, False, "managed_target_changed")
+                            acknowledge_failure(command, "managed_target_changed")
                             continue
                         result = sender.send(display_name, is_group_conv, text, clips, deadline)
                         if result in ("verify", "uncertain"):
                             sender.report("确认发送", sender.recoveries)
                             if not _verify_in_db(kind, text, timeout_s=5.0):
                                 error = "voice_delivery_uncertain" if clips else "managed_text_unverified"
-                                acknowledge(command_id, False, error)
+                                acknowledge_failure(command, error)
                                 continue
                         elif result != "confirmed":
-                            acknowledge(command_id, False, result)
+                            acknowledge_failure(command, result)
                             continue
-                        journal.remember(command_id)
+                        journal.remember(command_id, attempt_fields(command, INSTANCE_ID))
                         receipt_wake.set()
                     except Exception as exc:
-                        acknowledge(command_id, False, "managed_" + kind + "_" + type(exc).__name__)
+                        acknowledge_failure(command, "managed_" + kind + "_" + type(exc).__name__)
                     finally:
                         if not sender.blocked:
                             sender.report("已连接", sender.recoveries)
@@ -2148,13 +2090,13 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                     raise RuntimeError("DM unavailable")
                             desktop = VoiceChat(ui, target)
                             send_clips(desktop, clips)
-                        journal.remember(command_id)
+                        journal.remember(command_id, attempt_fields(command, INSTANCE_ID))
                         receipt_wake.set()
                         continue
                     except Exception as exc:
                         print("[voice:output]", type(exc).__name__, flush=True)
                         if desktop is not None and desktop.submitted:
-                            acknowledge(command_id, False, "voice_delivery_uncertain")
+                            acknowledge_failure(command, "voice_delivery_uncertain")
                             continue
                         # No voice was submitted. Use the ordinary verified text path once.
                         kind = "text"
@@ -2204,7 +2146,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                 if c and not c.endswith("@chatroom") and c not in target_cands:
                                     target_cands.append(c)
 
-                            merge_ok = False
+                            direct_fallback = True
                             total_bundle_msgs = (1 if bundle_text else 0) + len(local_imgs) + len(local_videos)
                             if FORWARD_ENABLED and staging_chat and total_bundle_msgs >= 2:
                                 with gui_lock:
@@ -2221,17 +2163,23 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                 if _is_ok(response) and _verify_in_db(
                                     "forward", "", timeout_s=15.0 if local_videos else 8.0
                                 ):
+                                    forward_server_id = verified_forward_id(
+                                        db, conversation_id, before_sort_seq, _is_self_row, _decompress_db_content,
+                                    )
                                     response = {"status": "success", "message": "group_forward_bundle_verified"}
-                                    merge_ok = True
+                                    direct_fallback = False
                                 else:
+                                    direct_fallback = allow_direct_fallback(response)
+                                    if not direct_fallback:
+                                        response = {"status": "error", "message": "group_forward_unverified"}
                                     print(
-                                        "[outbound:forward-fallback]",
+                                        "[outbound:forward-check]",
                                         command_id,
                                         repr(response),
                                         flush=True,
                                     )
 
-                            if not merge_ok:
+                            if direct_fallback:
                                 # Automatic fallback: send text + batched images + videos directly to target group
                                 with gui_lock:
                                     gui_inst = get_gui()
@@ -2430,11 +2378,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                 response = {"status": "success", "message": "confirmed_after_wait"}
                                 print("[outbound:late-confirm]", command_id, flush=True)
                             else:
-                                print("[outbound:retry-fresh-gui]", command_id, flush=True)
-                                with gui_lock:
-                                    response = get_gui(refresh=True).send_file(
-                                        str(local_file), display_name, verify=True
-                                    )
+                                response = {"status": "error", "message": "dm_delivery_unverified"}
                 elif kind == "image" and command.get("mediaUrl"):
                     media_url = str(command.get("mediaUrl"))
                     media_file = str(command.get("mediaFile") or "sticker.png")
@@ -2460,16 +2404,12 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                 response = {"status": "success", "message": "confirmed_after_wait"}
                                 print("[outbound:late-confirm]", command_id, flush=True)
                             else:
-                                print("[outbound:retry-fresh-gui]", command_id, flush=True)
-                                with gui_lock:
-                                    response = get_gui(refresh=True).send_image(
-                                        str(local_img), display_name, verify=True
-                                    )
+                                response = {"status": "error", "message": "dm_delivery_unverified"}
                 else:
                     with gui_lock:
                         response = get_gui().send_msg(text, display_name, verify=True)
 
-                    # A long-lived WeChat UIA object can go stale after hours of idle time.
+                    # After a possible submit, verify against new records without clicking again.
                     if not _is_ok(response):
                         error_text = (
                             str(response.get("message") or "")
@@ -2489,16 +2429,15 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                 response = {"status": "success", "message": "confirmed_after_wait"}
                                 print("[outbound:late-confirm]", command_id, flush=True)
                             else:
-                                print("[outbound:retry-fresh-gui]", command_id, flush=True)
-                                with gui_lock:
-                                    response = get_gui(refresh=True).send_msg(
-                                        text, display_name, verify=True
-                                    )
+                                response = {"status": "error", "message": "dm_delivery_unverified"}
 
                 if _is_ok(response):
                     # Persist the receipt before ACK. If the network dies here, a retry of
                     # the same command id will ACK only and will never send WeChat twice.
-                    journal.remember(command_id)
+                    fields = attempt_fields(command, INSTANCE_ID)
+                    if forward_server_id:
+                        fields["serverMsgId"] = forward_server_id
+                    journal.remember(command_id, fields)
                     print("[outbound:sent]", command_id, flush=True)
                     receipt_wake.set()
                 else:
@@ -2508,7 +2447,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         else "send_failed"
                     )
                     print("[outbound:failed]", command_id, error, flush=True)
-                    acknowledge(command_id, False, error)
+                    acknowledge_failure(command, error)
 
             except urllib.error.HTTPError as exc:
                 print("[outbound:http]", exc.code, flush=True)
@@ -2595,8 +2534,20 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             group_members.update(g_members)
             group_member_aliases.update(g_member_aliases)
             group_unnamed.update(g_unnamed)
+        status = desktop_status.copy()
+        if time.monotonic() - status.get("probed", 0) > 30:
+            status.clear()
+        thread = getattr(listener, "_thread", None)
         payload = {
+            "adapterVersion": BUILD_ID,
+            "wechatLogin": status.get("login", "unknown"),
+            "desktopState": status.get("desktop", "unknown"),
+            "listenerActive": thread.is_alive() if thread is not None else None,
+            "receivingPaused": offline.is_set(),
             "startup": startup,
+            "instanceId": INSTANCE_ID,
+            "deliveryProtocol": 2,
+            "pendingReceipts": len(journal.pending_receipts()),
             "selfNick": self_nick,
             "selfUsername": self_username,
             "groups": groups_payload,

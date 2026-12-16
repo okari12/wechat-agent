@@ -15,7 +15,7 @@ from wechat_agent.config import AgentConfig
 from wechat_agent.billing import Billing
 from wechat_agent.storage.db import Database
 from wechat_agent.core.voice import wav_seconds
-from wechat_agent.core.voice_profile import binding_path, load_profile
+from wechat_agent.core.voice_profile import SAMPLE_PERSONAS, binding_path, load_profile
 from wechat_agent.providers.dashscope_voice import DashScopeVoice
 
 LINES = {
@@ -36,7 +36,7 @@ small{color:#536863}strong{color:#ad4526}audio{width:100%;margin-top:14px}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--persona", nargs="+", default=["klee", "keqing"])
+    parser.add_argument("--persona", nargs="+", default=SAMPLE_PERSONAS)
     parser.add_argument("--emotion", nargs="+", choices=LINES, default=list(LINES))
     args = parser.parse_args()
     cfg = AgentConfig.from_env(ROOT / ".env")
@@ -62,7 +62,7 @@ def main():
                 status = "已去除指令" if service.style_dropped else (
                     "使用备用音色" if service.used_voice != profile.voice else
                     "已接受指令" if profile.instruction(emotion) else "默认语气")
-                title = {"klee": "可莉", "keqing": "刻晴", "assistant": "助手"}.get(persona, persona)
+                title = profile.display_name
                 print(persona, emotion, status, round(duration, 2), name, flush=True)
                 cards.append(f"<article><strong>{html.escape(title)} · {label}</strong><p>{text}</p>"
                              f"<small>{html.escape(service.used_voice)} · {duration:.1f} 秒 · {status}</small>"
