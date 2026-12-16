@@ -58,6 +58,29 @@ def _claim_owner(conn, instance_id, now):
     return True
 
 
+def _cancel_disabled_output(conn, row, now, db, speech):
+    if (row and (row["kind"] == "voice" or row["command_id"].startswith(("voice-note-", "sticker-note-")))
+            and row["conversation_id"].endswith("@chatroom")
+            and not conn.execute("SELECT 1 FROM scopes WHERE scope_type='group' AND conversation_id=? AND enabled=1",
+                                 (row["conversation_id"],)).fetchone()):
+        conn.execute("UPDATE outbound_commands SET status='cancelled',last_error='group_disabled_while_queued',"
+                     "lease_until=0,updated_at=? WHERE command_id=?", (now, row["command_id"]))
+        if row["kind"] == "voice":
+            db.after_commit(lambda: speech.cleanup(row["media_file"]))
+        return True
+    return False
+
+
+def _reconcile(conn, row, status, now, db, telemetry, *, converted=False):
+    if row["kind"] != "voice":
+        return sticker_delivery.reconcile(conn, row, status, now)
+    queued = voice_delivery.reconcile(conn, row, status, now, converted=converted)
+    if queued:
+        notice = dict(trace_id=row["trace_id"], kind="text", command_id="voice-note-" + row["command_id"])
+        delivered(db, telemetry, notice, "enqueue", status="queued")
+    return queued
+
+
 def _recover(conn, now, peers, db, telemetry):
     rows = conn.execute(
         "SELECT * FROM outbound_commands WHERE ((status='inflight' AND lease_until<=?) "
@@ -74,8 +97,7 @@ def _recover(conn, now, peers, db, telemetry):
             reason = "retry_limit" if status == "failed" else "expired_before_submit"
         conn.execute("UPDATE outbound_commands SET status=?,lease_until=0,last_error=?,updated_at=? "
                      "WHERE command_id=?", (status, reason, now, row["command_id"]))
-        sticker_delivery.reconcile(conn, row, status, now)
-        voice_delivery.reconcile(conn, row, status, now)
+        _reconcile(conn, row, status, now, db, telemetry)
         delivered(db, telemetry, row, "expire", status=status, reason=reason, attempt=row["attempt_id"])
         if status == "pending":
             reclaimed += 1
@@ -103,8 +125,11 @@ class DeliveryQueue:
             if claims_paused(conn, now) or not _claim_owner(conn, instance_id, now):
                 return None
             _, clean = _recover(conn, now, peers, self.db, self.telemetry)
-            row = conn.execute("SELECT * FROM outbound_commands WHERE status='pending' AND " + _ALLOWED +
-                               " ORDER BY created_at,rowid LIMIT 1", peers).fetchone()
+            while True:
+                row = conn.execute("SELECT * FROM outbound_commands WHERE status='pending' AND " + _ALLOWED +
+                                   " ORDER BY created_at,rowid LIMIT 1", peers).fetchone()
+                if not _cancel_disabled_output(conn, row, now, self.db, self.speech):
+                    break
             if row:
                 attempt = uuid.uuid4().hex
                 # Legacy clients may submit immediately. Updated clients must
@@ -135,7 +160,7 @@ class DeliveryQueue:
                 "attempt_id=? AND instance_id=? AND delivery_started=0 AND lease_until>? AND " + _ALLOWED,
                 (command_id, attempt_id, instance_id, now, *_peers(allowed)),
             ).fetchone()
-            if not row or not _claim_owner(conn, instance_id, now):
+            if not row or not _claim_owner(conn, instance_id, now) or _cancel_disabled_output(conn, row, now, self.db, self.speech):
                 return False
             conn.execute("UPDATE outbound_commands SET delivery_started=1,lease_until=?,updated_at=? "
                          "WHERE command_id=?", (now + _lease_seconds(self.config, row["kind"]), now, command_id))
@@ -176,8 +201,10 @@ class DeliveryQueue:
                     status = _failure_status(row, error, now)
             conn.execute("UPDATE outbound_commands SET status=?,lease_until=0,last_error=?,updated_at=? "
                          "WHERE command_id=?", (status, error[:500], now, command_id))
-            notice_queued = sticker_delivery.reconcile(conn, row, status, now)
-            notice_queued = voice_delivery.reconcile(conn, row, status, now) or notice_queued
+            notice_queued = _reconcile(
+                conn, row, status, now, self.db, self.telemetry,
+                converted=status == "pending" and error == "managed_voice_before_submit",
+            )
             late = ok and (row["status"] != "inflight" or (attempt_id and attempt_id != row["attempt_id"]))
             delivered(self.db, self.telemetry, row, "receipt", attempt=attempt_id or row["attempt_id"],
                       status=status, reason="late_ack" if late else error,

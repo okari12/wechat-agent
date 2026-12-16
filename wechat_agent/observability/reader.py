@@ -105,7 +105,7 @@ class TraceReader:
             marks = ",".join("?" for _ in keys)
             for row in c.execute(
                 "SELECT trace_id,kind,status,attempts,command_id,last_error,created_at,updated_at "
-                f"FROM outbound_commands WHERE trace_id!='' AND trace_id IN ({marks}) "
+                f"FROM outbound_commands WHERE trace_id!='' AND status!='cancelled' AND trace_id IN ({marks}) "
                 "AND conversation_id=(SELECT conversation_id FROM scopes WHERE scope_id=?) ORDER BY created_at,rowid",
                 (*keys, scope_id),
             ):

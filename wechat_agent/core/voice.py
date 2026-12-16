@@ -48,19 +48,32 @@ def voice_policy(ctx, args):
 def explicit_voice(text):
     """Only a direct request, never a quotation, opt-out or discussion of voice."""
     text = text.split("[引用", 1)[0].strip()
-    if re.search(r"别|不要|不用|不想|不方便|不许|禁止|停止|只.{0,3}文字|转文字|怎么|为什么|发不了|没法|不能|他说|她说", text):
+    if re.search(r"别|不要|不用|不想|不方便|不许|禁止|停止|只.{0,3}文字|转文字|怎么|为什么|发不了|没法|(?<!能)不能|他说|她说", text):
         return False
     return bool(re.search(
         r"(?:^|[\s，。！!？?、：:])(?:请|麻烦|能不能|可以|能|你|快|再|也|就|给我|给大家|帮我)*"
-        r"(?:发(?:送)?(?:给我|给大家)?(?:一?[条个段句]|个)?语音|用语音(?:回复|回答|回|说|念|读|讲|打|告诉)|"
+        r"(?:(?:发(?:送)?|来)(?:给我|给大家)?(?:一?[条个段句])?(?:(?:长(?:一点|一些|点)?|\d{1,2}秒)的?)?语音|用语音(?:回复|回答|回|说|念|读|讲|打|告诉)|"
         r"语音(?:回复|回答|说|回我)|朗读给我听)", text))
+
+
+_CONFIRMED = re.compile(
+    r"语音.{0,12}(?:已(?:经)?(?:发|送)|刚刚?发|发送成功|发了|发给|发过去|发出|送达|发好|发完|查收|听了没)"
+    r"|(?:已(?:经)?|刚刚?|发了|发送了|查收|给你发).{0,12}语音"
+    r"|(?:^|[，, ])(?:我|我这边)?(?:已经?|刚刚?)?(?:给你|给大家)?"
+    r"(?:发过去|发送成功|发出去|发了|已发送|已送达|发出去了|送达了|已发出)(?:啦|了|哦|呀)?(?:[，,。！？!?\s]|$)"
+)
+
+
+def without_confirmation(text):
+    """Remove claims of delivery before audio has even been synthesized."""
+    return "".join(s for s in re.split(r"(?<=[。！？!?\n])", text) if not _CONFIRMED.search(s)).strip()
 
 
 def spoken_reply(text):
     """A recovery line may also reach the user as text if synthesis fails."""
     if re.search(r"(?:发不了|不能发|没法发|无法发|不支持|不会发|没法用|无法使用|不能用).{0,8}语音", text):
         return "我在呢。"
-    return text
+    return without_confirmation(text) or "我在呢。"
 
 
 def request_voice(ctx, args):
@@ -68,12 +81,15 @@ def request_voice(ctx, args):
     if not text or len(text) > 600 or re.search(r"https?://|\x60", text):
         return ToolResult(False, error="请改用文字回复。")
     style = str(args.get("emotion") or args.get("instruction") or "").strip()[:50]
+    text = without_confirmation(text) or "我在呢。"
     items = [OutboundItem("voice", text, media_file=style)]
     companion = args.get("companion")
+    if isinstance(companion, str):
+        companion = without_confirmation(companion)
     if isinstance(companion, str) and companion.strip() and companion.strip() != text:
         items.insert(0 if args.get("text_first") is True else 1, OutboundItem(text=companion.strip()))
     return ToolResult(True, outbound_media=tuple(items),
-                      llm_summary="语音正在发送，等待确认。")
+                      llm_summary="已受理语音请求，等待微信确认。")
 
 
 def register_voice_tools(registry):

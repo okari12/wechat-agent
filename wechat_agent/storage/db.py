@@ -389,6 +389,13 @@ CREATE TABLE IF NOT EXISTS sticker_usage (
     PRIMARY KEY (sticker_id, scope_id)
 );
 
+CREATE TABLE IF NOT EXISTS voice_deliveries (
+    command_id TEXT PRIMARY KEY REFERENCES outbound_commands(command_id) ON DELETE CASCADE,
+    scope_id   TEXT NOT NULL,
+    event_id   TEXT NOT NULL,
+    requested  INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS sticker_deliveries (
     command_id       TEXT PRIMARY KEY REFERENCES outbound_commands(command_id) ON DELETE CASCADE,
     scope_id         TEXT NOT NULL,
