@@ -62,7 +62,8 @@ def test_mixed_reply_order_and_fallback(rt, first, failed):
     result = rt.handle_event(message())
     assert len(result.outbound_ids) == 2
     items = [rt.poll_next_outbound(0) for _ in range(2)]
-    expected = [("text", "这是地址"), ("text" if failed else "voice", "在聊天呢")]
+    expected = [("text", "这是地址"), ("text" if failed else "voice",
+                "语音合成失败，未能发送语音，已改用文字回复：在聊天呢" if failed else "在聊天呢")]
     assert [(i["kind"], i["text"]) for i in items] == (expected if first else expected[::-1])
     assert rt.poll_next_outbound(0) is None
 
@@ -82,6 +83,8 @@ def test_round_trip(rt):
     assert DashScopeVoice.transcribe.call_count == 1
     rt.ack_outbound(command["id"], ok=False, error="voice_delivery_uncertain")
     assert not path.exists()
+    notice = rt.poll_next_outbound(0)
+    assert notice["kind"] == "text" and "未确认" in notice["text"]
     assert rt.poll_next_outbound(0) is None
 
 
@@ -144,8 +147,10 @@ def test_voice_recovery_is_role_neutral_and_also_works_as_text(rt, persona, fail
     result = rt.handle_event(message(raw_msg_type="文本", text="给我发语音", voice_b64=""))
     packet = rt.poll_next_outbound(0)
     assert packet["kind"] == ("text" if failed else "voice")
-    assert packet["text"] == result.reply_text == "我在呢。"
-    assert DashScopeVoice.synthesize.call_args.args[0] == packet["text"]
+    expected = ("语音合成失败，未能发送语音，已改用文字回复：我在呢。"
+                if failed else "我在呢。")
+    assert packet["text"] == result.reply_text == expected
+    assert DashScopeVoice.synthesize.call_args.args[0] == "我在呢。"
 
 
 def test_voice_choice_respects_mute(rt):
@@ -269,7 +274,7 @@ def test_guard_and_fallback(rt):
     DashScopeVoice.synthesize.side_effect = VoiceError("offline")
     result = rt.handle_event(message())
     assert not result.tool_traces[0].executed
-    assert result.reply_text == "在聊天呢"
+    assert result.reply_text == "语音合成失败，未能发送语音，已改用文字回复：在聊天呢"
     assert rt.poll_next_outbound(0)["kind"] == "text"
 
 
@@ -306,6 +311,8 @@ def test_expired_voice_never_replayed(rt):
     command = rt.poll_next_outbound(0)
     with rt.db.transaction() as conn:
         conn.execute("UPDATE outbound_commands SET lease_until = 1")
+    notice = rt.poll_next_outbound(0)
+    assert notice["kind"] == "text"
     assert rt.poll_next_outbound(0) is None
     assert not (rt.config.media_dir / json.loads(command["mediaFile"])[0]).exists()
 

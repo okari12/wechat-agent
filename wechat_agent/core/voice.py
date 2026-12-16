@@ -73,7 +73,7 @@ def request_voice(ctx, args):
     if isinstance(companion, str) and companion.strip() and companion.strip() != text:
         items.insert(0 if args.get("text_first") is True else 1, OutboundItem(text=companion.strip()))
     return ToolResult(True, outbound_media=tuple(items),
-                      llm_summary="本轮已选择语音回复。")
+                      llm_summary="语音正在发送，等待确认。")
 
 
 def register_voice_tools(registry):

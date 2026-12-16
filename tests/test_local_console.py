@@ -621,7 +621,10 @@ def test_voice_off_keeps_text(panel):
     cfg = ui.configured(panel.base, dict(panel.settings, voiceEnabled=False))
     panel.cfg = cfg
     result = panel.simulate(dict(persona="klee", text="发条语音"))
-    assert result["items"] == [{"kind": "text", "text": "独立测试回复"}]
+    assert len(result["items"]) == 1
+    assert result["items"][0]["kind"] == "text"
+    assert "无法发送语音" in result["items"][0]["text"]
+    assert "独立测试回复" in result["items"][0]["text"]
 
 
 def test_live_video_settings_are_atomic_and_isolated(panel, monkeypatch):

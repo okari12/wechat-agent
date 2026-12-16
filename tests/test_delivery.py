@@ -98,7 +98,12 @@ def test_unconfirmed_negative_receipt_is_not_a_safe_retry(rt, kind, error):
     enqueue(rt, kind=kind)
     rt.poll_next_outbound(0)
     rt.ack_outbound("a", ok=False, error=error)
-    assert rt.poll_next_outbound(0) is None
+    follow_up = rt.poll_next_outbound(0)
+    if kind == "voice":
+        assert follow_up["kind"] == "text" and "未确认" in follow_up["text"]
+        assert rt.poll_next_outbound(0) is None
+    else:
+        assert follow_up is None
     assert row(rt)["status"] == "uncertain"
 
 
