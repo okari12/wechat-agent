@@ -134,7 +134,17 @@ def stage(raw, directory, allowed, *, target, previous, after):
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp)
-    _check(verify(slot, allowed, target) == meta)
+    prior = verify(slot, allowed, target)
+    if prior != meta:
+        # Returning to a known code revision still requires a new, forward-only
+        # authorization. Replace only the envelope, never the executable files.
+        _check(prior["hashes"] == meta["hashes"] and target != previous and meta["serial"] > prior["serial"])
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+            tmp.write(raw)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, slot / "bundle.json")
+        _check(verify(slot, allowed, target) == meta)
     return slot
 
 

@@ -199,3 +199,28 @@ def build_id(folder):
         if path.is_file():
             digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()[:16]
+
+
+class UpdateHandoff:
+    """Pass only update facts through the existing heartbeat. No network updater."""
+    def __init__(self, host, inbound, journal, stop):
+        self.host = host
+        self.inbound = inbound
+        self.journal = journal
+        self.stop = stop
+        self.confirming = False
+
+    def _busy(self):
+        with self.inbound.mutex:
+            return bool(self.inbound.unfinished_tasks) or bool(self.journal.pending_receipts())
+
+    def fields(self):
+        return self.host.fields(busy=self._busy())
+
+    def apply(self, reply):
+        self.confirming = self.host.trial
+        if self.host.on_heartbeat(reply, busy=self._busy()):
+            self.stop.set()
+
+    def wait_time(self, default):
+        return 3 if self.host.trial or self.confirming else default

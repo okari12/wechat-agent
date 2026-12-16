@@ -120,3 +120,17 @@ def test_actual_project_release_pack_matches_runtime(tmp_path):
     raw = rp.pack(src, key, previous="0"*16, serial=1)
     slot = rp.stage(raw, tmp_path / "slots", allowed, target=build_id(src), previous="0"*16, after=0)
     assert build_id(slot) == build_id(src)
+
+
+def test_authorized_rollback_uses_fresh_signature_over_old_source(tmp_path, package):
+    from adapters.windows_wechat import release_package as rp
+    from adapters.windows_wechat.delivery import build_id
+    src, raw, key, allowed = package
+    expected = build_id(src)
+    slot = rp.stage(raw, tmp_path / "slots", allowed, target=expected, previous="a"*16, after=1)
+    rollback = rp.pack(src, key, previous="b"*16, serial=4)
+    assert slot == rp.stage(rollback, tmp_path / "slots", allowed,
+                            target=expected, previous="b"*16, after=3)
+    assert rp.verify(slot, allowed, expected)["serial"] == 4
+    with pytest.raises(rp.InvalidRelease):
+        rp.stage(raw, tmp_path / "slots", allowed, target=expected, previous="a"*16, after=1)

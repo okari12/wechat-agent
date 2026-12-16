@@ -42,3 +42,25 @@ python3 -I -B scripts/release_linux.py --repo "$SOURCE" \
 - 只改文档、测试、静态页面或 Windows 适配器且依赖未变时，仍检查候选目录。原进程健康才保留它，运行轨迹继续使用进程实际装载的提交号。Windows 目标构建号需要用桌面心跳另行确认。
 - `data/deploy_state/release.json` 记录发布进度，`deployed_sha` 记录通过检查的当前版本。出现 `activating.json` 时下一轮先处理未完成的切换。修好依赖以后可用 `--retry` 再检查原提交。回退后还应检查 `data/auto_merge_paused.json` 的原因。
 - 保留当前目录、实际运行目录、上一版本及最近三个备用版本。只清理本程序生成、文件核验通过且没有额外本地改动的旧目录。主机运维应独立备份持久目录。
+
+
+## Windows 签名更新
+
+桌面端默认仍可运行原来的 `adapter.py`。需要自动切换时，沿用已登录桌面上的守护进程。它应只启动一个实例，并在子进程退出后重新拉起。先验证 Linux 端已部署支持交接的版本。
+
+在独立、可信的发布机准备 Ed25519 签名密钥。使用 OpenSSH 的签名功能，私钥只留在发布机。Windows 需要支持 `ssh-keygen -Y verify`，且应用目录只允许管理员和运行账号写入。验签文件只从已验证的管理通道安装，不能随升级包一起替换。
+
+首次安装时按以下顺序操作。
+
+1. 核对当前 Windows 环境和四个适配器文件。备份原目录、旧代码和回执，检查镜像和账号目录一致。将 `release_package.py`、`release_host.py` 放在原适配器目录。把受信公钥按一行 `wechat-agent ssh-ed25519 公钥内容` 写入 `.local/updates/allowed_signers`。
+2. 在发布机从已核对的提交打包。首次设置 `PREVIOUS=0000000000000000`、`SERIAL=1`。以后使用当前 Windows 心跳的 16 位构建号和严格递增的序号。
+
+```sh
+python adapters/windows_wechat/release_package.py \
+  --signing-key "$KEY" --previous "$PREVIOUS" --serial "$SERIAL" --output "$OUT"
+```
+
+3. 将首次安装包送入 Windows，核对输出的构建号与 Linux 目标一致。使用桌面虚拟环境调用 `release_host.initialize(Path(".local").resolve(), 包字节, 构建号)`，并用 `release_host.check_dependencies` 验证相应的 `.local/updates/slots/<构建号>`。停领并等队列、回执清空后，将现有守护进程的适配器入口切到 `release_host.py`。也可将该文件作为原来的 `adapter.py` 启动。核对新实例、微信登录和监听后再恢复领取。
+4. 后续只投递签名包，先写临时文件，校验后原子改名为 `.local/updates/inbox/<构建号>.json`。桌面端在正常心跳时检查本地包。网关只提供目标构建号与交接许可，不能指定程序、下载地址或受信密钥。单独合并源码不会让 Windows 执行未经授权的包。
+
+初始入口和验签器独立维护。签名包只允许 `adapter.py`、`delivery.py`、`managed.py`、`voice.py`，依赖有变化时先在另一环境验证。桌面端只有在依赖、签名、来源版本、序号和全部文件一致时才请求交接。有未完成的收发、掉线或维护时继续等待。试运行只尝试一次，新实例在线并完成确认后才恢复领取。超时或启动失败由原守护进程恢复前一目录，同一失败目标不会循环重试。需要主动回退到旧代码时以当前版本为来源重新签名并提高序号。

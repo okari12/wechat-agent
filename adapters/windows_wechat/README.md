@@ -26,6 +26,8 @@ Keep the account journal in `%LOCALAPPDATA%\WeChatAgent\receipts` and its backwa
 
 Before replacing files, pause claims with the gateway's local `pause_claims` helper, wait for in-flight commands and pending receipts to drain, then stop the sender. Keep the previous files together. Verify the new build ID, heartbeat, listener and login before resuming. The maintenance pause expires after at most five minutes.
 
+For supervised installations, see [signed desktop updates](../../docs/release.md#windows-签名更新). The gateway coordinates an idle handoff for a locally staged, signed build. The desktop keeps the previous version and both receipt journals.
+
 ## Setup (Windows)
 
 ```powershell

@@ -22,11 +22,11 @@ from pathlib import Path
 from PIL import Image
 
 if __package__:
-    from .delivery import (DeliveryJournal, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
+    from .delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            login_state, verified_forward_id)
     from .voice import VoiceChat, attach_voice, send_clips
 else:
-    from delivery import (DeliveryJournal, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
+    from delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            login_state, verified_forward_id)
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
@@ -51,8 +51,9 @@ except Exception as _rhythm_exc:
 
 MUTEX_NAME = "Global\\WechatResonanceAdapter"
 TEST_TARGET = os.environ.get("WECHAT_VOICE_TEST_PEER", "").strip()
+RELEASE_HOST = globals().get("_release_host") if not TEST_TARGET else None
 LOCAL_DIR = (Path(os.environ["AGENT_DATA_DIR"]) / "adapter" if TEST_TARGET
-             else Path(__file__).resolve().parent / ".local")
+             else RELEASE_HOST.local_dir if RELEASE_HOST else Path(__file__).resolve().parent / ".local")
 JOURNAL_PATH = LOCAL_DIR / "delivered_commands.json"
 IMAGE_KEY_PATH = LOCAL_DIR / "image_key.txt"
 INBOUND_MEDIA_DIR = LOCAL_DIR / "inbound_media"
@@ -1374,6 +1375,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
     group_unnamed: dict[str, bool] = {}
     group_ui_title: dict[str, str] = {}
     inbound_queue: queue.Queue[dict] = queue.Queue()
+    handoff = UpdateHandoff(RELEASE_HOST, inbound_queue, journal, stop) if RELEASE_HOST else None
     saved_img_key = ""
     try:
         if IMAGE_KEY_PATH.is_file():
@@ -2552,7 +2554,11 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             "selfUsername": self_username,
             "groups": groups_payload,
         }
+        if handoff:
+            payload.update(handoff.fields())
         hb = retry_json("POST", "/wechat/agent/heartbeat", payload, timeout=12, attempts=3 if startup else 2)
+        if handoff:
+            handoff.apply(hb)
         if startup:
             print(
                 "[heartbeat]",
@@ -2569,8 +2575,10 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
         sync_group_listeners(new_enabled)
 
     def heartbeat_loop() -> None:
-        while True:
-            time.sleep(HEARTBEAT_INTERVAL_SECONDS)
+        while not stop.is_set():
+            delay = handoff.wait_time(HEARTBEAT_INTERVAL_SECONDS) if handoff else HEARTBEAT_INTERVAL_SECONDS
+            if stop.wait(delay):
+                break
             try:
                 run_heartbeat_once(startup=False)
             except Exception as exc:
@@ -2664,6 +2672,9 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
         stop.set()
     finally:
         listener.stop()
+        if handoff and stop.is_set():
+            # A listener callback may have been queued while the gateway replied.
+            inbound_queue.join()
         if TEST_TARGET:
             worker.join()
             if managed is not None:
