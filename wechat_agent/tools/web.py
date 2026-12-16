@@ -14,7 +14,6 @@ import re
 import shutil
 import socket
 import subprocess
-import threading
 import time
 import urllib.parse
 import uuid
@@ -31,7 +30,7 @@ from wechat_agent.observability import point, span, timed
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
-from wechat_agent.tools import link_budget as budget
+from wechat_agent.tools import link_budget as budget, share_cache
 from wechat_agent.tools.public_share import public_target, render_public_share
 from wechat_agent.tools.share_source import (
     Target, account_for, canonicalize_social_url, host_matches, resolve_source, share_target as _share_target,
@@ -1057,135 +1056,14 @@ def lookup_blocked_url(db: Database | None, scope_id: str, url: str) -> str | No
     return str(entry.get("platform") or "web") if entry else None
 
 
-_URL_CACHE_LOCK = threading.Lock()
-_URL_RESULT_CACHE: dict[str, dict[str, Any]] = {}
-_URL_INFLIGHT: dict[str, dict[str, Any]] = {}
-_URL_VIDEO_CACHE_MAX_BYTES = 160 * 1024 * 1024
-
-
-def clear_url_result_cache() -> None:
-    """Clear in-memory URL parse cache (primarily for unit tests)."""
-    with _URL_CACHE_LOCK:
-        _URL_RESULT_CACHE.clear()
-        _URL_INFLIGHT.clear()
-
-
-def _prune_url_video_cache(cache_dir: Path, *, max_bytes: int = _URL_VIDEO_CACHE_MAX_BYTES, max_age_s: float = 3600.0) -> None:
-    if not cache_dir.is_dir():
-        return
-    now = time.time()
-    files: list[tuple[float, int, Path]] = []
-    total = 0
-    for f in cache_dir.iterdir():
-        if not f.is_file():
-            continue
-        try:
-            st = f.stat()
-        except OSError:
-            continue
-        if max_age_s > 0 and (now - st.st_mtime) > max_age_s:
-            try:
-                f.unlink(missing_ok=True)
-            except OSError:
-                pass
-            continue
-        files.append((st.st_mtime, st.st_size, f))
-        total += st.st_size
-    if total <= max_bytes:
-        return
-    files.sort(key=lambda x: x[0])
-    for _, sz, f in files:
-        if total <= max_bytes:
-            break
-        try:
-            f.unlink(missing_ok=True)
-            total -= sz
-        except OSError:
-            pass
-
-
-def _store_media_into_cache(media_dir: Path, items: tuple[OutboundItem, ...], cache_key: str,
-                            *, cache_root: Path | None = None) -> list[dict[str, str]]:
-    """Persist cached copies (via hardlink when possible) under `media_dir/url_cache/` so ACK cleanup never breaks cache reuse."""
-    cache_dir = (cache_root or media_dir) / "url_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    key_hash = hashlib.sha1(cache_key.encode("utf-8")).hexdigest()[:12]
-    saved: list[dict[str, str]] = []
-    for idx, it in enumerate(items):
-        if not it.media_file:
-            continue
-        src = media_dir / it.media_file
-        if not src.is_file():
-            continue
-        ext = src.suffix or (".mp4" if it.kind == "video" else ".jpg")
-        cached_path = cache_dir / f"c_{key_hash}_{idx}{ext}"
-        try:
-            cached_path.unlink(missing_ok=True)
-            os.link(src, cached_path)
-        except OSError:
-            try:
-                shutil.copy2(src, cached_path)
-            except OSError:
-                continue
-        saved.append({"kind": it.kind, "cached_path": str(cached_path), "source": it.media_file, "ext": ext})
-    _prune_url_video_cache(cache_dir)
-    return saved
-
-
-def _materialize_cached_media(media_dir: Path, specs: list[dict[str, str]]) -> tuple[OutboundItem, ...] | None:
-    """Create fresh delivery filenames (hardlinked from url_cache) so ACK deletion leaves the cache intact."""
-    media_dir.mkdir(parents=True, exist_ok=True)
-    out: list[OutboundItem] = []
-    stamp = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
-    for idx, sp in enumerate(specs):
-        cp = Path(sp.get("cached_path") or "")
-        if not cp.is_file():
-            return None
-        kind = str(sp.get("kind") or "image")
-        ext = str(sp.get("ext") or cp.suffix or ".bin")
-        prefix = "vidc" if kind == "video" else "imgc"
-        dst_name = f"{prefix}_{stamp}_{idx}{ext}"
-        dst = media_dir / dst_name
-        try:
-            os.link(cp, dst)
-        except OSError:
-            try:
-                shutil.copy2(cp, dst)
-            except OSError:
-                return None
-        out.append(
-            OutboundItem(
-                kind=kind,
-                text="",
-                media_url=f"/wechat/agent/media/{dst_name}",
-                media_file=dst_name,
-            )
-        )
-    return tuple(out)
+_URL_RESULT_CACHE = share_cache._ENTRIES
+clear_url_result_cache = share_cache.clear
 
 
 def lookup_cached_url_record(url: str, *, ttl_s: float = 3600.0) -> dict[str, Any] | None:
-    record = _cached_record(url, ttl_s)
+    record = share_cache.lookup(url, ttl_s)
     point("cache", name=(record or {}).get("platform", "interpret"), reason="hit" if record else "miss")
     return record
-
-
-def _cached_record(url, ttl_s):
-    """Return cached `cache_rec` (text + image/keyframe paths) for a recently parsed URL, if fresh."""
-    target = Target.parse(url)
-    if not target:
-        return None
-    key = target.cache_key
-    ttl_s = target.ttl(ttl_s)
-    if not key or ttl_s <= 0:
-        return None
-    now = time.time()
-    with _URL_CACHE_LOCK:
-        entry = _URL_RESULT_CACHE.get(key)
-        if not entry or (now - float(entry.get("ts") or 0.0)) > ttl_s:
-            return None
-        rec = entry.get("cache_rec")
-        return dict(rec) if isinstance(rec, dict) else None
 
 
 def _share_image(url, *, referer="", timeout=12.0):
@@ -2053,54 +1931,21 @@ def build_auto_url_reply(
     if blocked_platform is not None:
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record(blocked_platform, url)
     target = address.public_page
-    cache_ttl_s = address.ttl(cache_ttl_s)
-    cache_key = address.cache_key
     # Never serve a cached attachment prepared under different video limits.
     video_policy = (max_video_bytes, video_target_bytes, video_send_max_bytes,
                     max_video_duration_s, bilibili_max_duration_s)
-    now = time.time()
-    inflight_entry: dict[str, Any] | None = None
-    is_owner = False
-
-    if cache_key and cache_ttl_s > 0:
-        with _URL_CACHE_LOCK:
-            cached = _URL_RESULT_CACHE.get(cache_key)
-            if (cached and cached.get("video_policy") == video_policy
-                    and now - float(cached.get("ts") or 0.0) <= cache_ttl_s):
-                mat = _materialize_cached_media(media_dir, cached.get("media_specs") or [])
-                if mat is not None:
-                    point("cache", name="transfer", reason="hit")
-                    if any(item.kind == "video" for item in mat):
-                        point("media", name="transfer", reason="hit")
-                    return str(cached.get("text") or ""), mat, (
-                        dict(cached["cache_rec"]) if isinstance(cached.get("cache_rec"), dict) else None
-                    )
-            existing = _URL_INFLIGHT.get(cache_key)
-            if existing is not None:
-                inflight_entry = existing
-            else:
-                inflight_entry = {"event": threading.Event(), "done": False}
-                _URL_INFLIGHT[cache_key] = inflight_entry
-                is_owner = True
-
-    if inflight_entry is not None and not is_owner:
-        with span("wait", name="transfer"):
-            inflight_entry["event"].wait(timeout=120.0)
-        with _URL_CACHE_LOCK:
-            cached = _URL_RESULT_CACHE.get(cache_key)
-            if (cached and cached.get("video_policy") == video_policy
-                    and time.time() - float(cached.get("ts") or 0.0) <= cache_ttl_s):
-                mat = _materialize_cached_media(media_dir, cached.get("media_specs") or [])
-                if mat is not None:
-                    point("cache", name="transfer", reason="hit")
-                    if any(item.kind == "video" for item in mat):
-                        point("media", name="transfer", reason="hit")
-                    return str(cached.get("text") or ""), mat, (
-                        dict(cached["cache_rec"]) if isinstance(cached.get("cache_rec"), dict) else None
-                    )
-
-    point("cache", name="transfer", reason="miss" if cache_ttl_s else "disabled")
-    try:
+    policy = () if target or address.platform == "web" else video_policy
+    with share_cache.acquire(address, cache_ttl_s, policy=policy, media_dir=media_dir) as lease:
+        if lease.hit:
+            point("cache", name="transfer", reason="hit")
+            if any(item.kind == "video" for item in lease.files):
+                point("media", name="transfer", reason="hit")
+            text = lease.hit.text
+            record = lease.hit.copy_record()
+            if target and record and text == record["text"]:
+                text = _prepend_post_summary(provider, text, record)
+            return text, lease.files, record
+        point("cache", name="transfer", reason="miss" if lease.owner else "disabled")
         res: tuple[str, tuple[OutboundItem, ...], dict[str, Any] | None] | None = None
         if target:
             rec = _public_record(target)
@@ -2133,40 +1978,8 @@ def build_auto_url_reply(
             resolved_url = str(rec_out.get("url") or "")
             if resolved_url and resolved_url != url:
                 remember_blocked_url(db, scope_id, resolved_url, platform)
-        if cache_key and cache_ttl_s > 0 and (text_out or media_out):
-            specs = _store_media_into_cache(media_dir, media_out, f"{video_policy}:{cache_key}", cache_root=cache_root)
-            cached_record = dict(rec_out) if isinstance(rec_out, dict) else None
-            if cache_root and cached_record and cached_record.get("image_paths"):
-                # A job may be cancelled or acknowledged immediately. The cache
-                # must not point at delivery files or the temporary job folder.
-                mapping = {s["source"]: s["cached_path"] for s in specs}
-                previews = tuple(OutboundItem(kind="image", media_file=Path(p).name)
-                                 for p in cached_record["image_paths"]
-                                 if Path(p).name not in mapping and Path(p).parent == media_dir)
-                if previews:
-                    extra = _store_media_into_cache(media_dir, previews, f"preview:{video_policy}:{cache_key}",
-                                                    cache_root=cache_root)
-                    mapping.update({s["source"]: s["cached_path"] for s in extra})
-                cached_record["image_paths"] = [mapping[Path(p).name] for p in cached_record["image_paths"]
-                                                if Path(p).name in mapping]
-                if cached_record.get("keyframe_sheet"):
-                    cached_record["keyframe_sheet"] = mapping.get(Path(cached_record["keyframe_sheet"]).name, "")
-            with _URL_CACHE_LOCK:
-                _URL_RESULT_CACHE[cache_key] = {
-                    "video_policy": video_policy,
-                    "ts": time.time(),
-                    "text": text_out,
-                    "media_specs": specs,
-                    "cache_rec": cached_record,
-                }
+        lease.save(text_out, rec_out, media=media_out, media_dir=media_dir, cache_root=cache_root)
         return text_out, media_out, rec_out
-    finally:
-        if is_owner and inflight_entry is not None:
-            inflight_entry["done"] = True
-            inflight_entry["event"].set()
-            with _URL_CACHE_LOCK:
-                if _URL_INFLIGHT.get(cache_key) is inflight_entry:
-                    _URL_INFLIGHT.pop(cache_key, None)
 
 
 WEB_SEARCH_MAX_ATTEMPTS = 2
@@ -2413,6 +2226,65 @@ def _limited_read(ctx, address):
     return ToolResult(ok=False, error="share_unavailable", display_text=_UNAVAILABLE, llm_summary=_UNAVAILABLE)
 
 
+class _Reading(NamedTuple):
+    text: str
+    record: dict | None = None
+    media: tuple[OutboundItem, ...] = ()
+    cached: bool = False
+
+
+def _read_source(ctx, address, ttl_s):
+    """Cache the verified source before answering the caller's particular question."""
+    url, target = address.url, address.public_page
+    shared = bool(target) or address.platform == "web"
+    media_dir = ctx.config.media_dir if ctx.config is not None else None
+    with share_cache.acquire(address, ttl_s, policy=() if shared else None,
+                             max_wait=budget.timeout(120)) as lease:
+        budget.timeout(120)
+        if lease.hit:
+            point("cache", name="interpret", reason="hit")
+            return _Reading(lease.hit.text, lease.hit.copy_record(), cached=True)
+
+        account = account_for(ctx)
+        if not shared and address.cache_key and account is not None:
+            last = load_last_share(ctx.db, ctx.scope.scope_id, account_id=account, ttl_s=ttl_s)
+            previous = Target.parse(str(last.get("url") or "")) if last else None
+            if (previous and previous.cache_key == address.cache_key and last.get("text")
+                    and share_cache.previews_available(last)):
+                point("cache", name="interpret", reason="hit")
+                return _Reading(last["text"], last, cached=True)
+        point("cache", name="interpret", reason="miss" if lease.owner else "disabled")
+
+        if target:
+            record = budget.bounded(_public_record, target, deadline=ctx.deadline_monotonic)
+            if not record:
+                return _Reading(_UNAVAILABLE)
+            lease.save(record["text"], record)
+            return _Reading(record["text"], record)
+
+        result = None
+        if media_dir is not None and not shared:
+            limit = min(30, max(0, int(ctx.config.max_video_mb))) * 1024 * 1024
+            result = budget.bounded(_parse_rich, address, media_dir, max_video_bytes=limit,
+                                    max_video_duration_s=180, bilibili_max_duration_s=180)
+        if result is None:
+            text = budget.bounded(summarize_url, ctx.provider, url, media_dir=media_dir, deadline=ctx.deadline_monotonic)
+            if text == _NSFW_BLOCK_MESSAGE:
+                result = (text, (), _make_blocked_record("web", url))
+            else:
+                if text and text != _UNAVAILABLE:
+                    lease.save(text)
+                return _Reading(text or _UNAVAILABLE)
+
+        text, media, record = result
+        if not budget.active().missing_video:
+            lease.save(text, record, media_dir=media_dir)
+        if (account is not None and (record.get("nsfw_blocked")
+                or (lease.owner and not budget.active().missing_video))):
+            save_last_share(ctx.db, ctx.scope.scope_id, record, account_id=account)
+        return _Reading(text, record, media)
+
+
 @budget.with_budget
 def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if ctx.provider is None:
@@ -2435,70 +2307,23 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 llm_summary=_NSFW_BLOCK_MESSAGE,
             )
         focus = str(args.get("focus") or "").strip()
-        target = address.public_page
-        if target:
-            rec = lookup_cached_url_record(target, ttl_s=ttl_s)
-            if not rec:
-                rec = budget.bounded(_public_record, target, deadline=ctx.deadline_monotonic)
-            if not rec:
-                return _limited_read(ctx, address)
-            if rec.get("nsfw_blocked"):
-                remember_blocked_url(ctx.db, ctx.scope.scope_id, target, rec["platform"])
-                return ToolResult(ok=True, data={"nsfw_blocked": True}, display_text=_NSFW_BLOCK_MESSAGE,
-                                  llm_summary=_NSFW_BLOCK_MESSAGE)
-            return ToolResult(ok=True, data={"source": "public_page", "platform": rec["platform"]},
-                              display_text=rec["text"], llm_summary=rec["text"])
-        # 1. Fast path: reuse cached share record (including video keyframe grid!) without re-downloading
-        cached_rec = lookup_cached_url_record(url, ttl_s=ttl_s)
-        account = account_for(ctx)
-        if cached_rec is None and address.cache_key and account is not None:
-            last = load_last_share(ctx.db, ctx.scope.scope_id, account_id=account, ttl_s=ttl_s)
-            previous = Target.parse(str(last.get("url") or "")) if last else None
-            if previous and previous.cache_key == address.cache_key:
-                cached_rec = last
-        if cached_rec is not None:
-            return _read_result(ctx, cached_rec, focus, cached=True)
-
-        media_dir = ctx.config.media_dir if ctx.config is not None else None
-        rich_res: tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None = None
-        # Summary/read_url never needs to re-transcode or re-send giant MP4s; download only short clips for keyframes if needed
-        max_vbytes = min(30 * 1024 * 1024, max(0, int(ctx.config.max_video_mb)) * 1024 * 1024) if ctx.config is not None else 30 * 1024 * 1024
-        if media_dir is not None and address.platform != "web":
-            rich_res = budget.bounded(_parse_rich, address, media_dir, max_video_bytes=max_vbytes,
-                                      max_video_duration_s=180, bilibili_max_duration_s=180)
-
-        if rich_res is not None:
-            _, outbound_media, cache_rec = rich_res
-            if cache_rec.get("nsfw_blocked"):
-                platform = str(cache_rec.get("platform") or "web")
-                remember_blocked_url(ctx.db, ctx.scope.scope_id, url, platform)
-                remember_blocked_url(ctx.db, ctx.scope.scope_id, str(cache_rec.get("url") or url), platform)
-                if account is not None:
-                    save_last_share(ctx.db, ctx.scope.scope_id, cache_rec, account_id=account)
-                return ToolResult(
-                    ok=True,
-                    data={"nsfw_blocked": True},
-                    display_text=_NSFW_BLOCK_MESSAGE,
-                    llm_summary=_NSFW_BLOCK_MESSAGE,
-                )
-            if address.cache_key and ttl_s > 0 and account is not None:
-                save_last_share(ctx.db, ctx.scope.scope_id, cache_rec, account_id=account)
-            return _read_result(ctx, cache_rec, focus, media=outbound_media)
-
-        text = budget.bounded(summarize_url, ctx.provider, url, media_dir=media_dir, deadline=ctx.deadline_monotonic)
-        if text == _UNAVAILABLE:
+        reading = _read_source(ctx, address, ttl_s)
+        record = reading.record
+        if reading.text == _UNAVAILABLE:
             return _limited_read(ctx, address)
-        if text == _NSFW_BLOCK_MESSAGE:
-            remember_blocked_url(ctx.db, ctx.scope.scope_id, url, "web")
-            if account is not None:
-                save_last_share(ctx.db, ctx.scope.scope_id, _make_blocked_record("web", url), account_id=account)
-            return ToolResult(
-                ok=True,
-                data={"nsfw_blocked": True},
-                display_text=_NSFW_BLOCK_MESSAGE,
-                llm_summary=_NSFW_BLOCK_MESSAGE,
-            )
-        return ToolResult(ok=True, display_text=text, llm_summary=text)
+        if record and record.get("nsfw_blocked"):
+            platform = str(record.get("platform") or "web")
+            remember_blocked_url(ctx.db, ctx.scope.scope_id, url, platform)
+            if record.get("url") and record["url"] != url:
+                remember_blocked_url(ctx.db, ctx.scope.scope_id, record["url"], platform)
+            return ToolResult(ok=True, data={"nsfw_blocked": True}, display_text=_NSFW_BLOCK_MESSAGE,
+                              llm_summary=_NSFW_BLOCK_MESSAGE)
+        if record and not address.public_page:
+            return _read_result(ctx, record, focus, media=reading.media, cached=reading.cached)
+        text = record["text"] if record else reading.text
+        data = {"source": "public_page" if record else "page_summary", "cache_hit": reading.cached,
+                "platform": (record or {}).get("platform", "web")}
+        return ToolResult(ok=True, data=data, display_text=text, llm_summary=text)
     except (TimeoutError, httpx.TimeoutException):
         raise
     except Exception:
