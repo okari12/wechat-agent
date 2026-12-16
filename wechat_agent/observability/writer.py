@@ -45,6 +45,19 @@ def _prune(conn, now):
                      "ORDER BY started LIMIT 1 OFFSET (SELECT count(*)/5 FROM events))")
 
 
+def _policy(config):
+    """Compare process defaults without writing names, settings or credentials."""
+    from .events import token
+
+    fields = (
+        "heartflow_mode", "in_dialog_window_s", "proactive_cooldown_s", "ambient_probe_every_n",
+        "max_model_turns", "max_tool_calls", "turn_timeout_s", "group_cooldown_s", "group_hourly_cap",
+        "video_max_duration_s", "video_send_max_mb", "bilibili_video_max_duration_s", "optional_skills",
+    )
+    signature = tuple((name, getattr(config, name, None)) for name in fields)
+    return int(token(repr(signature))[:7], 16) or 1
+
+
 class Recorder:
     def __init__(self, config, capacity=2048):
         self.path = config.data_dir / "traces.sqlite3"
@@ -53,6 +66,7 @@ class Recorder:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True, name="message-metrics")
         self._adapter = ""
+        self.policy = _policy(config)
         self._cleanup = 0
         self._conn = None
         self.dropped = self.written = self.excluded = self.errors = 0

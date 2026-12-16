@@ -78,6 +78,10 @@ class _BeforeCommit:
     def adapter(self):
         return self._sink.adapter
 
+    @property
+    def policy(self):
+        return getattr(self._sink, "policy", 0)
+
     def submit(self, event):
         if self._pending is None:
             self._sink.submit(event)
@@ -225,7 +229,7 @@ def received(db, name):
     if cur:
         db.after_commit(cur.sink.accept)
         db.after_commit(lambda: record(cur.sink, cur.trace, "ingress", span_id=cur.trace[:16],
-                                       parent="", name=name, started=cur.started))
+                                       parent="", name=name, count=cur.sink.policy, started=cur.started))
 
 
 def queued(db, room, cid, kind):

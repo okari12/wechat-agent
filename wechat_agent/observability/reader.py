@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 from .events import LABELS, STATES, code, token
 
@@ -23,6 +23,30 @@ def _command(c):
                 status=code(c["status"], STATES, "uncertain"), attempts=c["attempts"],
                 error=code(c["last_error"]) if c["last_error"] else "",
                 created=c["created_at"], updated=c["updated_at"])
+
+
+def _commands(conn, scope_id, keys, *, video=False):
+    marks = ",".join("?" for _ in keys)
+    # Only project a boolean from bundle metadata. Never fetch its text or list of files.
+    flag = """
+        , CASE WHEN kind='video' THEN 1
+               WHEN kind='forward_bundle' AND json_valid(text) THEN EXISTS(
+                   SELECT 1 FROM json_each(outbound_commands.text,'$.items') i
+                   WHERE CASE WHEN i.type='object' THEN json_extract(i.value,'$.kind')='video' END
+               ) ELSE 0 END AS has_video
+    """ if video else ""
+    grouped = defaultdict(list)
+    for row in conn.execute(
+        "SELECT trace_id,kind,status,attempts,command_id,last_error,created_at,updated_at "
+        f"{flag} FROM outbound_commands WHERE trace_id!='' AND status!='cancelled' AND trace_id IN ({marks}) "
+        "AND conversation_id=(SELECT conversation_id FROM scopes WHERE scope_id=?) ORDER BY created_at,rowid",
+        (*keys, scope_id),
+    ):
+        entry = _command(row)
+        if video:
+            entry["video"] = bool(row["has_video"])
+        grouped[row["trace_id"]].append(entry)
+    return grouped
 
 
 def _status(commands, confirmed, event, route):
@@ -75,9 +99,19 @@ def _view(event, commands, spans):
 
 
 class TraceReader:
-    def __init__(self, config, db):
+    def __init__(self, config, db=None):
         self.path = config.data_dir / "traces.sqlite3"
         self.db = db
+        self.db_path = db.db_path if db is not None else config.db_path
+
+    @contextmanager
+    def snapshot(self):
+        """Separate read-only WAL snapshot. Never acquire the runtime's transaction lock."""
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            yield conn
 
     def _spans(self, keys):
         result = defaultdict(list)
@@ -96,22 +130,20 @@ class TraceReader:
         return result
 
     def _read(self, scope_id, where, params):
-        commands = defaultdict(list)
-        with self.db.read() as c:
+        with (self.db.read() if self.db is not None else self.snapshot()) as c:
             rows = c.execute(_FACTS + where, (scope_id, *params)).fetchall()
             if not rows:
                 return []
             keys = [row["trace_id"] for row in rows]
-            marks = ",".join("?" for _ in keys)
-            for row in c.execute(
-                "SELECT trace_id,kind,status,attempts,command_id,last_error,created_at,updated_at "
-                f"FROM outbound_commands WHERE trace_id!='' AND status!='cancelled' AND trace_id IN ({marks}) "
-                "AND conversation_id=(SELECT conversation_id FROM scopes WHERE scope_id=?) ORDER BY created_at,rowid",
-                (*keys, scope_id),
-            ):
-                commands[row["trace_id"]].append(_command(row))
+            commands = _commands(c, scope_id, keys)
         spans = self._spans(keys)
         return [_view(r, commands[r["trace_id"]], spans[r["trace_id"]]) for r in rows]
+
+    def compare(self, scope_id, *, hours=24, limit=5000, kind="", route="", version="", model="", policy="", adapter=""):
+        from .comparison import compare
+
+        return compare(self, scope_id, hours=hours, limit=limit, kind=kind, route=route, version=version,
+                       model=model, policy=policy, adapter=adapter)
 
     def recent(self, scope_id, limit=50):
         rows = self._read(scope_id, " ORDER BY e.received_at DESC,e.rowid DESC LIMIT ?", (min(200, max(1, limit)),))

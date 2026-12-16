@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS api_usage (
     status TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_period ON api_usage(day,scope_id);
+CREATE INDEX IF NOT EXISTS usage_scoped_event ON api_usage(scope_id,event_id);
 CREATE TABLE IF NOT EXISTS budget_alerts (
     period TEXT NOT NULL, scope_id TEXT NOT NULL, threshold INTEGER NOT NULL,
     PRIMARY KEY(period,scope_id,threshold)
@@ -692,6 +693,8 @@ class Database:
             self._conn.executescript("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_inbound_trace
                 ON inbound_events(trace_id) WHERE trace_id!='';
+                CREATE INDEX IF NOT EXISTS idx_inbound_by_time
+                ON inbound_events(scope_id,received_at);
                 CREATE INDEX IF NOT EXISTS idx_inbound_timeline
                 ON inbound_events(scope_id,received_at) WHERE trace_id!='';
                 CREATE INDEX IF NOT EXISTS idx_outbound_trace
