@@ -475,6 +475,7 @@ class Database:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._after_commit: list[Callable[[], None]] = []
+        self._after_rollback: list[Callable[[], None]] = []
         self._conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
@@ -701,23 +702,40 @@ class Database:
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Acquire lock and run an atomic IMMEDIATE SQLite transaction."""
         committed = []
-        with self._lock:
-            in_tx = self._conn.in_transaction
-            if not in_tx:
-                self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield self._conn
+        aborted = []
+        try:
+            with self._lock:
+                in_tx = self._conn.in_transaction
                 if not in_tx:
-                    self._conn.execute("COMMIT")
-                    committed, self._after_commit = self._after_commit, []
-            except BaseException:
-                if not in_tx:
-                    self._after_commit.clear()
-                if not in_tx and self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
+                    self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield self._conn
+                    if not in_tx:
+                        self._conn.execute("COMMIT")
+                        committed, self._after_commit = self._after_commit, []
+                        self._after_rollback.clear()
+                except BaseException:
+                    if not in_tx:
+                        self._after_commit.clear()
+                        aborted, self._after_rollback = self._after_rollback, []
+                        if self._conn.in_transaction:
+                            self._conn.execute("ROLLBACK")
+                    raise
+        finally:
+            for cleanup in reversed(aborted):
+                try:
+                    cleanup()
+                except Exception:
+                    # A failed cleanup must not hide the original transaction error.
+                    pass
         for callback in committed:
             callback()
+
+    def after_rollback(self, cleanup: Callable[[], None]) -> None:
+        """Register transient resources for cleanup if an enclosing transaction aborts."""
+        with self._lock:
+            if self._conn.in_transaction:
+                self._after_rollback.append(cleanup)
 
     def after_commit(self, callback: Callable[[], None]) -> None:
         """Defer until the outermost transaction succeeds, outside the DB lock."""

@@ -11,12 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from wechat_agent.core.hooks import observe
+from wechat_agent.core.links import ShareCard
+from wechat_agent.core.preprocess import preprocess_inbound
 from wechat_agent.features import disabled_features
 from wechat_agent.observability import events
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.core.video_limits import read_video_limits
 from wechat_agent.core.wechat_text import wechat_text
-from wechat_agent.tools.web import canonicalize_social_url, save_last_share
+from wechat_agent.tools.web import UnavailableShare, canonicalize_social_url, save_last_share
 from wechat_agent.types import OutboundItem, Scope
 
 LEASE_S = 600
@@ -34,7 +36,7 @@ class LinkJob:
     key: str
     owner: str
     explicit: bool = False
-    is_card: bool = False
+    card: ShareCard | None = None
 
 
 def _skip(reason):
@@ -154,9 +156,9 @@ class LinkJobs:
         rt.db.after_commit(lambda: observe("link_notify", rt._notify_outbound))
         return ProcessOutcome(accepted=True, reply_text=text, outbound_ids=tuple(ids), reason=reason)
 
-    def start(self, scope, event, task_id, url, text, parser, *, explicit=False, is_card=False):
+    def start(self, scope, event, task_id, url, text, parser, *, explicit=False, card=None):
         job = LinkJob(task_id, event.event_id, scope, event.account_id, url, text,
-                      canonicalize_social_url(url) or url, uuid.uuid4().hex, explicit, is_card)
+                      canonicalize_social_url(url) or url, uuid.uuid4().hex, explicit, card)
         now = time.time()
         with self.rt.db.transaction() as conn:
             changed = conn.execute(
@@ -241,9 +243,9 @@ class LinkJobs:
             cfg.media_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=cfg.media_dir, prefix=".link-") as folder:
                 work = Path(folder)
-                text, media, share = parser(
+                reply = parser(
                     provider=rt.provider, url=job.url, fallback_text=job.text,
-                    fallback_is_card=job.is_card,
+                    card=job.card,
                     media_dir=work, cache_root=cfg.media_dir,
                     max_video_bytes=limits.max_video_mb * 1024 * 1024,
                     video_target_bytes=limits.video_target_mb * 1024 * 1024,
@@ -252,12 +254,13 @@ class LinkJobs:
                     bilibili_max_duration_s=limits.bilibili_video_max_duration_s,
                     cache_ttl_s=max(0.0, float(cfg.url_cache_ttl_s)), db=rt.db, scope_id=job.scope.scope_id,
                 )
+                text, media, share = reply
                 text = wechat_text(text)
                 if not text and not media:
                     return self._drop(job, "auto_url_unreadable_skipped", "done")
                 media, share = _publish_files(work, cfg.media_dir, media, share, published)
             with rt._scope_lock(job.scope.scope_id):
-                result = self._commit(job, text, media, share)
+                result = self._commit(job, text, media, share, readable=not isinstance(reply, UnavailableShare))
                 committed = result.reason == "auto_url_summary" and bool(result.outbound_ids)
                 return result
         except Exception:
@@ -270,7 +273,7 @@ class LinkJobs:
                     except OSError:
                         pass
 
-    def _commit(self, job, text, media, share):
+    def _commit(self, job, text, media, share, *, readable):
         rt = self.rt
         scope = job.scope
         resolved = (share or {}).get("url") or ""
@@ -306,7 +309,8 @@ class LinkJobs:
                     outbound_ids=ids, outbound_items=items, account_id=job.account_id,
                 )
                 self._finish(conn, job, "done", "")
-                observe("link_cache", rt._persist_scope_url_seen, scope.scope_id, keys, now=now)
+                if readable:
+                    observe("link_cache", rt._persist_scope_url_seen, scope.scope_id, keys, now=now)
         if duplicate:
             with rt._rate_lock:
                 if stamp is None:
@@ -316,8 +320,11 @@ class LinkJobs:
             return outcome
         observe("link_notify", rt._notify_outbound)
         with rt._rate_lock:
-            for key in keys:
-                rt._recent_scope_urls[(scope.scope_id, key)] = now
+            if readable:
+                for key in keys:
+                    rt._recent_scope_urls[(scope.scope_id, key)] = now
+            else:
+                rt._recent_scope_urls.pop((scope.scope_id, job.key), None)
         return ProcessOutcome(accepted=True, reply_text=text, outbound_ids=tuple(ids), reason="auto_url_summary")
 
     def recover(self, parser):
@@ -328,7 +335,7 @@ class LinkJobs:
         allowed = None if rt.allowed_peers is None else json.dumps(list(rt.allowed_peers))
         with rt.db.transaction() as conn:
             rows = conn.execute(
-                "SELECT t.*,s.conversation_id,s.context_version,e.account_id,e.trace_id FROM inbox_tasks t "
+                "SELECT t.*,s.conversation_id,s.context_version,e.account_id,e.trace_id,e.raw_msg_type,e.raw_payload FROM inbox_tasks t "
                 "JOIN scopes s ON s.scope_id=t.scope_id LEFT JOIN inbound_events e ON e.event_id=t.event_id "
                 "WHERE t.status='running' AND s.scope_type='group' AND t.job_until<=? "
                 "AND (? IS NULL OR s.conversation_id IN "
@@ -350,9 +357,13 @@ class LinkJobs:
                 owner = uuid.uuid4().hex
                 conn.execute("UPDATE inbox_tasks SET job_owner=?,job_until=?,job_attempts=job_attempts+1,"
                              "updated_at=? WHERE task_id=?", (owner, now + LEASE_S, now, row["task_id"]))
+                parsed = preprocess_inbound(
+                    raw_msg_type=row["raw_msg_type"] or "", raw_payload=row["raw_payload"] or "",
+                    fallback_text="", has_media=False,
+                )
                 job = LinkJob(row["task_id"], row["event_id"], scope, row["account_id"] or "",
                               url, payload["text"], canonicalize_social_url(url) or url, owner,
-                              bool(payload.get("explicit")), bool(payload.get("is_card")))
+                              bool(payload.get("explicit")), parsed.card)
                 jobs.append((job, row["trace_id"]))
         for job, trace in jobs:
             with events.resume(rt.telemetry, trace, job.scope.conversation_id):

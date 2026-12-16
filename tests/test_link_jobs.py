@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -234,3 +235,49 @@ def test_graceful_shutdown_obeys_timeout_and_keeps_background_io_alive(rt, monke
         release.set()
     assert rt.wait_for_inflight(2) and task(rt)["status"] == "done"
     assert rt.drain(0)
+
+
+def test_card_title_url_is_not_the_target_and_wall_allows_retry(rt, monkeypatch):
+    from wechat_agent.tools import web
+
+    web.clear_url_result_cache()
+    page = Mock(return_value={"title": "访客验证", "content": "请完成验证"})
+    monkeypatch.setattr(web, "fetch_url_text", page)
+    xml = ("<msg><appmsg><title>其他 https://example.org/unrelated</title>"
+           f"<des>可用的描述</des><url>{URL}</url></appmsg></msg>")
+    rt.handle_event(InboundEvent("card", ROOM, True, "alice", "Alice", "", raw_msg_type="49", raw_payload=xml))
+    assert rt.wait_for_inflight(3)
+    assert page.call_args.args[0] == URL
+    assert not rt._is_scope_url_seen(SCOPE, URL, now=time.time())
+    assert not web._URL_RESULT_CACHE
+    page.return_value = {"title": "正常文章", "url": URL, "content": "这是真实的正文"}
+    rt.provider.chat.return_value.content = "正常摘要"
+    send(rt, "retry")
+    assert rt.wait_for_inflight(3)
+    assert page.call_count == 2 and rt.provider.chat.call_count == 1
+    web.clear_url_result_cache()
+
+
+@pytest.mark.parametrize("raw_type,structured", [
+    ("文件/链接/卡片", True), ("49", True), ("1", False), ("text", False), ("unknown", False),
+])
+def test_recovered_card_uses_original_envelope_only(rt, monkeypatch, raw_type, structured):
+    queued = []
+    monkeypatch.setattr(rt._url_executor, "submit", lambda *args: queued.append(args))
+    parser = Mock(return_value=("note", (), None))
+    monkeypatch.setattr("wechat_agent.core.session.build_auto_url_reply", parser)
+    xml = (f"<msg><appmsg><title>卡片内容</title><des>来源</des><url>{URL}</url></appmsg></msg>")
+    rt.handle_event(InboundEvent("card", ROOM, True, "alice", "Alice", URL,
+                                 raw_msg_type=raw_type, raw_payload=xml))
+    assert len(queued) == 1
+    with rt.db.transaction() as conn:
+        conn.execute("UPDATE inbox_tasks SET job_until=1")
+    rt.link_jobs.recover(parser)
+    for fn, *args in reversed(queued):
+        fn(*args)
+    assert rt.wait_for_inflight(1) and parser.call_count == 1
+    source = parser.call_args.kwargs["card"]
+    if structured:
+        assert source.title == "卡片内容" and source.description == "来源" and source.url == URL
+    else:
+        assert source is None

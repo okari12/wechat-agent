@@ -21,12 +21,12 @@ import uuid
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
 from wechat_agent.config import DEFAULT_VIDEO_SEND_MAX_MB
-from wechat_agent.core.links import extract_urls
+from wechat_agent.core.links import ShareCard, extract_urls
 from wechat_agent.observability import point, span, timed
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.providers.base import LLMProvider
@@ -47,24 +47,28 @@ _MOBILE_UA = (
 )
 
 
+class UnsafeURL(ValueError):
+    """A disallowed destination must not trigger a share preview either."""
+
+
 def validate_public_url(url: str) -> urllib.parse.ParseResult:
     """Validate that `url` uses http/https and resolves ONLY to public IPs."""
     parsed = urllib.parse.urlparse(url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("仅支持公网 http/https 链接")
+        raise UnsafeURL("仅支持公网 http/https 链接")
     host = parsed.hostname
     try:
         infos = socket.getaddrinfo(host, None)
     except OSError as exc:
-        raise ValueError(f"域名解析失败：{host}") from exc
+        raise UnsafeURL(f"域名解析失败：{host}") from exc
     if not infos:
-        raise ValueError(f"域名无有效解析记录：{host}")
+        raise UnsafeURL(f"域名无有效解析记录：{host}")
     for info in infos:
         ip_str = info[4][0]
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError as exc:
-            raise ValueError(f"非法 IP：{ip_str}") from exc
+            raise UnsafeURL(f"非法 IP：{ip_str}") from exc
         if (
             not ip.is_global
             or ip.is_private
@@ -74,7 +78,7 @@ def validate_public_url(url: str) -> urllib.parse.ParseResult:
             or ip.is_reserved
             or ip.is_unspecified
         ):
-            raise ValueError(f"安全限制：拒绝访问内网或保留地址 ({host})")
+            raise UnsafeURL(f"安全限制：拒绝访问内网或保留地址 ({host})")
     return parsed
 
 
@@ -339,91 +343,63 @@ def _build_url_vision_images(
 
 _UNAVAILABLE = "未能读取原页面，可能需要验证或登录。可打开原链接查看，或发截图继续。"
 _ACCESS_WALL_TITLE_RE = re.compile(
-    r"^(?:"
     r"(?:请(?:先)?(?:完成|进行)?)?(?:访客|人机|安全|身份|访问)?(?:验证|校验)(?:中心|页|页面)?"
     r"|访客系统|验证码|请先登录|请登录|扫码登录|账号登录|登录|登录后查看"
     r"|访问受限|无权访问|拒绝访问|环境异常|访问异常"
-    r"|sina visitor system|visitor system|just a moment\.*|attention required.*"
-    r"|access denied|security check|verify (?:you are|to continue).*"
-    r"|(?:sign in|log in|login)(?:\s*(?:[-|｜·].*|to .*))?"
-    r")$",
+    r"|sina visitor system|visitor system|just a moment\.*|attention required!?"
+    r"|access denied|security check|verify (?:you are human|to continue)"
+    r"|(?:sign in|log in|login)(?: to .{1,60})?",
     re.IGNORECASE,
 )
-_ACCESS_WALL_BODY_RE = re.compile(
-    r"(?:访客验证|访客系统|人机验证|安全验证|安全校验|身份验证|验证码|"
-    r"请(?:先)?(?:完成|进行)(?:安全)?验证|完成(?:安全)?验证|验证后(?:继续|访问)|"
-    r"登录后(?:查看|继续|访问|阅读)|请(?:先)?登录|请登录|"
-    r"访问受限|无法访问|无权访问|拒绝访问|环境异常|访问异常|检测到.{0,12}(?:异常|风险)|"
-    r"verify (?:you are|to continue)|complete the security check|checking your browser|"
-    r"enable javascript and cookies|please (?:log in|sign in)|sign in to (?:continue|view)|"
-    r"access denied|request blocked|captcha)",
-    re.IGNORECASE,
+_ACCESS_WALL_PROMPT_RE = re.compile(
+    r"^(?:(?:为了?[^。\n]{1,22}[，,])?\s*请(?:先)?(?:完成|进行)(?:访客|人机|安全|身份|访问)?(?:验证|校验)"
+    r"|(?:完成)?(?:安全|访问|人机|身份)?(?:验证|校验)后(?:继续|访问|重试)"
+    r"|(?:请(?:先)?)?登录后(?:查看|继续|访问|阅读)(?:全文|(?:完整|全部|更多)?(?:内容|文章|页面|正文)|[。！!\s]|$)"
+    r"|(?:请先登录|请登录|扫码登录|访问受限|无法访问|无权访问|拒绝访问|环境异常|访问异常)(?:[。，！!,. \s]|$)"
+    r"|检测到.{0,12}(?:异常|风险).{0,35}(?:验证|校验)"
+    r"|verify (?:you are human|to continue)|complete the security check|checking your browser"
+    r"|enable javascript and cookies|(?:please )?(?:log in|sign in) to (?:continue|view (?:this|the content))"
+    r"|access denied\b|request blocked\b|captcha$)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
 def _looks_like_access_wall(page_title: str, page_content: str, page_url: str) -> bool:
-    """Detect HTTP 200 visitor/login/security interstitials that are not the target article."""
-    title = (page_title or "").strip()
+    """Match interstitials, not an article mentioning a login or verification code."""
     host = (urllib.parse.urlsplit(page_url).hostname or "").lower()
     if host == "passport.weibo.com":
         return True
-    if title and _ACCESS_WALL_TITLE_RE.search(title):
+    title = page_title.strip()
+    parts = re.split(r"\s*(?:[|｜·—]|\s-\s)\s*", title)
+    body = page_content.strip().removeprefix(title).lstrip()
+    if len(body) <= 450 and any(_ACCESS_WALL_TITLE_RE.fullmatch(part) for part in parts):
         return True
-    compact = re.sub(r"\s+", " ", page_content or "").strip()
-    if not compact or not _ACCESS_WALL_BODY_RE.search(compact):
-        return False
-    if len(compact) <= 800:
-        return True
-    if _ACCESS_WALL_BODY_RE.search(compact[:240]):
-        return True
-    return len(_ACCESS_WALL_BODY_RE.findall(compact)) >= 3
+    # Ignore footer/login controls following a substantial article.
+    return bool(_ACCESS_WALL_PROMPT_RE.search(body[:500]))
 
 
-_CARD_HEADER_RE = re.compile(r"\[(?:分享卡片|[^\[\]\n]{1,20}分享)\](?:[ \t]*(.*))?")
-_CARD_DESC_RE = re.compile(r"摘要[:：]\s*(.*)")
+class UnavailableShare(NamedTuple):
+    """Reply to the current event without publishing or reserving a successful read."""
+    text: str
+    media: tuple[OutboundItem, ...] = ()
+    record: dict[str, Any] | None = None
 
 
-def _card_fields(caption: str) -> tuple[str, str]:
-    """Extract only the explicitly labeled card title and description emitted by preprocessing."""
-    lines = (caption or "").strip().splitlines()
-    if not lines:
-        return "", ""
-    head = _CARD_HEADER_RE.fullmatch(lines[0].strip())
-    if not head:
-        return "", ""
-    title = (head.group(1) or "").strip()[:120]
-    desc = ""
-    for line in lines[1:]:
-        match = _CARD_DESC_RE.fullmatch(line.strip())
-        if match:
-            desc = match.group(1).strip()[:400]
-            break
-    return title, desc
-
-
-def _card_fallback(caption: str, target: str = "", *, fallback_is_card: bool = True) -> str:
-    """Local-only fallback using structured card fields, never written to the shared cache."""
+def _card_fallback(card: ShareCard | None, url: str, target: str = "") -> UnavailableShare:
     suffix = f"\n{target}" if target else ""
-    if not fallback_is_card:
-        return f"{_UNAVAILABLE}{suffix}"
-    title, desc = _card_fields(caption)
-    if _is_nsfw_social_content(title=title, text=desc, url=target):
-        return _NSFW_BLOCK_MESSAGE
-    if extract_urls(title):
-        title = ""
-    if extract_urls(desc):
-        desc = ""
-    if title or desc:
-        lines = ["以下信息来自分享卡片（原网页无法读取）："]
-        if title:
-            lines.append(f"标题：{title}")
-        if desc:
-            lines.append(f"卡片描述：{desc}")
-        lines.append(_UNAVAILABLE)
-        if target:
-            lines.append(target)
-        return _neutralize_external_mentions("\n".join(lines))
-    return f"{_UNAVAILABLE}{suffix}"
+    if card is None or card.url != url:
+        return UnavailableShare(f"{_UNAVAILABLE}{suffix}")
+    if _is_nsfw_social_content(title=card.title, text=card.description, url=url):
+        return UnavailableShare(_NSFW_BLOCK_MESSAGE, (), _make_blocked_record("web", target or url))
+    lines = []
+    for label, field, limit in (("标题", card.title, 120), ("描述", card.description, 400)):
+        value = " ".join(field.split())
+        if value and not extract_urls(value):
+            lines.append(f"{label}：{value[:limit]}")
+    if not lines:
+        return UnavailableShare(f"{_UNAVAILABLE}{suffix}")
+    details = _neutralize_external_mentions("\n".join(lines))
+    return UnavailableShare(f"信息来自分享卡片\n{details}\n{_UNAVAILABLE}{suffix}")
 
 
 @timed("fetch", name="public_page")
@@ -455,6 +431,8 @@ def summarize_url(
 ) -> str:
     try:
         page = fetch_url_text(url, timeout=budget.timeout(12.0))
+    except UnsafeURL:
+        raise
     except Exception:
         if not allow_fallback_only:
             return ""
@@ -2045,7 +2023,7 @@ def build_auto_url_reply(
     media_dir: Path,
     cache_root: Path | None = None,
     fallback_text: str = "",
-    fallback_is_card: bool = True,
+    card: ShareCard | None = None,
     max_video_bytes: int = 100 * 1024 * 1024,
     video_target_bytes: int = 14 * 1024 * 1024,
     video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
@@ -2119,10 +2097,7 @@ def build_auto_url_reply(
         if target:
             rec = _public_record(target)
             if rec is None:
-                card_text = _card_fallback(fallback_text, target, fallback_is_card=fallback_is_card)
-                if card_text == _NSFW_BLOCK_MESSAGE:
-                    return card_text, (), _make_blocked_record("web", target)
-                return card_text, (), None
+                return _card_fallback(card, url, target)
             text = _NSFW_BLOCK_MESSAGE if rec.get("nsfw_blocked") else rec["text"]
             res = (_prepend_post_summary(provider, text, rec), (), rec)
         elif any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
@@ -2157,30 +2132,14 @@ def build_auto_url_reply(
                 res = (_prepend_post_summary(provider, post, record), media, record)
 
         if res is None:
-            # Never parrot the user's own message caption when an e-commerce/login-walled link fails to fetch!
-            summary = summarize_url(
-                provider,
-                url,
-                fallback_text=fallback_text,
-                media_dir=media_dir,
-                allow_fallback_only=False,
-            )
-            if summary == _UNAVAILABLE:
-                card_text = _card_fallback(fallback_text, fallback_is_card=fallback_is_card)
-                rec_out = _make_blocked_record("web", url) if card_text == _NSFW_BLOCK_MESSAGE else None
-                return card_text, (), rec_out
-            elif summary == "":
-                card_text = _card_fallback(fallback_text, fallback_is_card=fallback_is_card)
-                if card_text == _NSFW_BLOCK_MESSAGE:
-                    return card_text, (), _make_blocked_record("web", url)
-                elif card_text != _UNAVAILABLE:
-                    return card_text, (), None
-                else:
-                    res = (summary, (), None)
-            elif summary == _NSFW_BLOCK_MESSAGE:
-                res = (summary, (), _make_blocked_record("web", url))
-            else:
-                res = (summary, (), None)
+            try:
+                summary = summarize_url(provider, url, media_dir=media_dir, allow_fallback_only=False)
+            except UnsafeURL:
+                return UnavailableShare("")
+            if summary == _UNAVAILABLE or (not summary and card is not None):
+                return _card_fallback(card, url)
+            blocked = _make_blocked_record("web", url) if summary == _NSFW_BLOCK_MESSAGE else None
+            res = (summary, (), blocked)
 
         text_out, media_out, rec_out = res
         if isinstance(rec_out, dict) and rec_out.get("nsfw_blocked"):

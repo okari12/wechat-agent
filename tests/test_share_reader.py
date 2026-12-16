@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from wechat_agent.storage.db import Database
+from wechat_agent.core.links import ShareCard
 from wechat_agent.tools import web
 from wechat_agent.types import ToolResult
 
@@ -108,7 +109,7 @@ def test_placeholder_never_passed_to_model(ctx, monkeypatch, url, title):
     monkeypatch.setattr(web, "render_public_share", lambda *a, **kw: None, raising=False)
     ctx.provider.chat.return_value.content = "错误摘要"
     text, items, _ = web.build_auto_url_reply(provider=ctx.provider, url=url,
-        media_dir=ctx.config.media_dir, fallback_text="[分享卡片] 示例标题\n链接：" + url)
+        media_dir=ctx.config.media_dir, card=ShareCard(url, "示例标题", ""))
     assert not ctx.provider.chat.called and not items
     assert title not in text and "示例标题" in text and "分享卡片" in text
     assert not web._h_read_url(ctx, {"url": url}).ok
@@ -140,7 +141,7 @@ def test_no_cached_failure_or_cross_group_caption(ctx, monkeypatch):
     monkeypatch.setattr(web, "render_public_share", render, raising=False)
     def send(title):
         return web.build_auto_url_reply(provider=ctx.provider, url=WEIBO,
-            media_dir=ctx.config.media_dir, fallback_text=f"[分享卡片] {title}\n链接：{WEIBO}")
+            media_dir=ctx.config.media_dir, card=ShareCard(WEIBO, title, ""))
     assert "上个群" in send("上个群")[0]
     text = send("本群")[0]
     assert "成功获取的正文" in text and "上个群" not in text

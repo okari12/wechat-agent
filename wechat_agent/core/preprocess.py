@@ -23,6 +23,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from wechat_agent.core.links import ShareCard
+
 TZ_CN = timezone(timedelta(hours=8))
 PARSER_VERSION: int = 1
 MAX_RAW_PAYLOAD_CHARS: int = 120_000
@@ -41,6 +43,7 @@ class ParsedInbound:
     refer_sender_name: str = ""
     parse_status: str = "ok"
     forward_images: int = 0
+    card: ShareCard | None = None
 
 
 def _xml_text(elem: ET.Element | None, path: str) -> str:
@@ -281,7 +284,10 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
             lines.append(f"摘要：{des[:400]}")
         if url and not url.startswith("https://support.weixin.qq.com/"):
             lines.append(f"链接：{url}")
-        return ParsedInbound(msg_type="card", content="\n".join(lines))
+        card = ShareCard.from_fields(
+            _xml_text(appmsg, "url"), _xml_text(appmsg, "title"), _xml_text(appmsg, "des"),
+        )
+        return ParsedInbound(msg_type="card", content="\n".join(lines), card=card)
 
     return None
 
@@ -296,11 +302,14 @@ def preprocess_inbound(
 ) -> ParsedInbound:
     """Convert a Raw inbound envelope into normalized Silver fields."""
     # Never parse user-typed plain text as WeChat AppMsg XML (prevents forged refer_svrid/aliases)
-    is_plain_text = (raw_msg_type or "").strip().lower() in ("文本", "text", "legacy_text")
+    kind = (raw_msg_type or "").strip().lower()
+    is_plain_text = kind in ("文本", "text", "legacy_text", "1")
     if not is_plain_text and raw_payload and ("<msg" in raw_payload or "<appmsg" in raw_payload):
         parsed = parse_wechat_appmsg_xml(raw_payload)
         if parsed is not None:
-            return parsed
+            is_card_type = kind in ("49", "card", "appmsg", "link") or "链接" in kind or "卡片" in kind
+            if parsed.msg_type != "card" or is_card_type:
+                return parsed
 
     # Legacy fallback: adapter already sent parsed text
     clean = (fallback_text or "").strip()
