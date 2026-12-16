@@ -281,3 +281,16 @@ def test_recovered_card_uses_original_envelope_only(rt, monkeypatch, raw_type, s
         assert source.title == "卡片内容" and source.description == "来源" and source.url == URL
     else:
         assert source is None
+
+
+@pytest.mark.parametrize("reason", ["access", "ttl"])
+def test_auto_cannot_republish_private_or_uncacheable_source_under_clean_url(rt, reason, monkeypatch):
+    monkeypatch.setattr("wechat_agent.core.session.build_auto_url_reply", card)
+    if reason == "ttl":
+        from dataclasses import replace
+        rt.config = replace(rt.config, url_cache_ttl_s=0)
+    url = URL + ("?token=fixture" if reason == "access" else "")
+    rt.handle_event(InboundEvent("a", ROOM, True, "alice", "Alice", url))
+    assert rt.wait_for_inflight(3) and task(rt)["status"] == "done"
+    assert load_last_share(rt.db, SCOPE)["text"] == "old"
+    assert rt.poll_next_outbound(0)

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Callable, Sequence
 
 from wechat_agent.core.heartflow import Arrival, GroupSignals, HeartflowEngine, HeartflowTrigger, is_pure_emoji_text
-from wechat_agent.core.links import extract_urls
+from wechat_agent.core.links import extract_urls, message_urls
 from wechat_agent.core.preprocess import ParsedInbound
 from wechat_agent.rsi import lessons
 from wechat_agent.rsi.feedback import Feedback
@@ -109,10 +109,7 @@ def route_message(
         return Route(stop="coalesced_into_empty_mention")
 
     options = settings()
-    if parsed.msg_type == "card":
-        urls = [parsed.card.url] if parsed.card else []
-    else:
-        urls = extract_urls(text)
+    urls = message_urls(text, parsed.msg_type, getattr(parsed, "card", None))
     target = urls[0] if urls and options.get("auto_url_summary") else None
     alias_hit = not target and matches_candidate_terms(text, terms())
     decision = engine.observe(

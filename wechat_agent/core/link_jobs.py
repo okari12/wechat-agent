@@ -18,7 +18,8 @@ from wechat_agent.observability import events
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.core.video_limits import read_video_limits
 from wechat_agent.core.wechat_text import wechat_text
-from wechat_agent.tools.web import UnavailableShare, canonicalize_social_url, save_last_share
+from wechat_agent.tools.share_source import Target, canonicalize_social_url
+from wechat_agent.tools.web import UnavailableShare, save_last_share
 from wechat_agent.types import OutboundItem, Scope
 
 LEASE_S = 600
@@ -301,8 +302,9 @@ class LinkJobs:
                     observe("link_cache", rt._persist_scope_url_seen, scope.scope_id, [job.key], now=stamp)
                 outcome = self._duplicate_in_tx(conn, job, persona, stamp is not None)
             else:
-                if share is not None:
-                    save_last_share(rt.db, scope.scope_id, share)
+                source = Target.parse(job.url)
+                if share is not None and source and source.cache_key and rt.config.url_cache_ttl_s > 0:
+                    save_last_share(rt.db, scope.scope_id, share, account_id=job.account_id)
                 ids = rt._enqueue_outbound_in_tx(conn, conversation_id=scope.conversation_id, items=items)
                 rt._record_bot_silver_in_tx(
                     conn, scope=scope, event_id=job.event_id, persona=persona, text=text,

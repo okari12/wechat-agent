@@ -29,3 +29,10 @@ def extract_urls(text: str) -> list[str]:
         if clean and clean not in out:
             out.append(clean)
     return out
+
+
+def message_urls(text: str, msg_type: str, card: ShareCard | None) -> list[str]:
+    """The link of a verified card always takes precedence over URLs in its caption."""
+    if msg_type == "card":
+        return [card.url] if card else []
+    return extract_urls(text)

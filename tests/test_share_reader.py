@@ -191,3 +191,130 @@ def test_product_cache_expires_after_five_minutes(ctx, monkeypatch):
     web.build_auto_url_reply(provider=ctx.provider, url=A, media_dir=ctx.config.media_dir)
     now += 301
     assert "¥79" in web._h_read_url(ctx, {"url": A}).llm_summary
+
+
+def _record_card(ctx, eid, url=A, title="另一篇 " + OTHER, desc="实际描述", *, account="a", scope="g"):
+    add(ctx, eid, f"[分享卡片] {title}\n摘要：{desc}\n链接：{url}", kind="card")
+    with ctx.db.transaction() as c:
+        c.execute("INSERT INTO inbound_events(event_id,account_id,scope_id,raw_msg_type,raw_payload,received_at) "
+                  "VALUES(?,?,?,'49',?,1)", (eid, account, scope,
+                  f"<msg><appmsg><title>{title}</title><des>{desc}</des><url>{url}</url></appmsg></msg>"))
+
+
+@pytest.mark.parametrize("ref", ["card", "bot:card", ""])
+def test_followup_prefers_bound_card_target_and_local_description(ctx, monkeypatch, ref):
+    _record_card(ctx, "card")
+    add(ctx, "bot:card", "未能读取原页", when=2)
+    add(ctx, "q", "多少钱", kind="quote" if ref else "text", ref=ref, when=3)
+    assert web._share_target(ctx) == A
+    monkeypatch.setattr(web, "render_public_share", lambda *a, **kw: None)
+    reply = web._h_read_url(ctx, {"focus": "价格"})
+    assert "实际描述" in reply.llm_summary and "分享卡片" in reply.llm_summary
+    assert reply.data["source"] == "share_card" and "未能读取原页面" in reply.llm_summary
+    assert OTHER not in reply.llm_summary and not reply.outbound_media
+    assert not web._URL_RESULT_CACHE and not ctx.provider.chat.called
+
+
+@pytest.mark.parametrize("bad", ["account", "scope"])
+def test_never_joins_raw_card_from_wrong_account_or_scope(ctx, bad, monkeypatch):
+    _record_card(ctx, "card", **{bad: "foreign"})
+    add(ctx, "q", "多少钱", kind="quote", ref="card")
+    monkeypatch.setattr(web, "render_public_share", lambda *a, **kw: None)
+    result = web._h_read_url(ctx, {})
+    assert "实际描述" not in result.llm_summary
+    assert not ctx.provider.chat.called
+
+
+def test_same_post_with_two_tracking_links_is_not_an_ambiguous_pair(ctx):
+    add(ctx, "first", "https://twitter.com/example/status/1234?s=20", when=1)
+    add(ctx, "second", OTHER + "?s=19", when=2)
+    add(ctx, "q", "刚才的事呢", when=3)
+    assert web._share_target(ctx) == OTHER + "?s=19"
+
+
+@pytest.mark.parametrize("host", ["notx.com", "x.com.example.org", "www.twitter.com.example.org"])
+def test_only_platform_hosts_share_post_identity_and_parser(ctx, monkeypatch, host):
+    imitation = "https://" + host + "/example/status/1234"
+    assert web.canonicalize_social_url(imitation) != web.canonicalize_social_url(OTHER)
+    parse = Mock(return_value=None)
+    monkeypatch.setattr(web, "parse_twitter_rich", parse)
+    monkeypatch.setattr(web, "summarize_url", lambda *a, **kw: "普通文章")
+    assert web._h_read_url(ctx, {"url": imitation}).ok
+    assert web.build_auto_url_reply(provider=ctx.provider, url=imitation, media_dir=ctx.config.media_dir)[0] == "普通文章"
+    parse.assert_not_called()
+
+
+@pytest.mark.parametrize("arg", ["a", "t", "s", "p", "sig", "token", "lang"])
+def test_generic_query_values_are_content_identity(arg):
+    base = "https://example.org/post?"
+    assert web.canonicalize_social_url(base + arg + "=1") != web.canonicalize_social_url(base + arg + "=2")
+
+
+def test_no_shared_result_for_access_bearing_links(ctx, monkeypatch):
+    resolve = Mock(side_effect=["第一份", "第二份"])
+    monkeypatch.setattr(web, "summarize_url", resolve)
+    url = "https://example.org/test?token=fixture"
+    for scope, expected in (("ga", "第一份"), ("gb", "第二份")):
+        result, _, _ = web.build_auto_url_reply(provider=ctx.provider, media_dir=ctx.config.media_dir,
+                                                url=url, db=ctx.db, scope_id=scope)
+        assert result == expected
+    assert not web._URL_RESULT_CACHE
+
+
+def test_bad_ports_and_embedded_credentials_cannot_use_social_cache(ctx, monkeypatch):
+    fetch = Mock()
+    monkeypatch.setattr(web, "parse_twitter_rich", fetch)
+    for url in ("https://example.org:bad/path", "https://secret:token@x.com/example/status/1234"):
+        assert not web.canonicalize_social_url(url)
+        assert not web._h_read_url(ctx, {"url": url}).ok
+        assert not web.build_auto_url_reply(provider=ctx.provider, media_dir=ctx.config.media_dir, url=url)[0]
+    fetch.assert_not_called()
+    assert not ctx.provider.chat.called
+
+
+@pytest.mark.parametrize("reason", ["expired", "other-account", "disabled", "signed"])
+def test_old_or_private_records_cannot_satisfy_new_read(ctx, monkeypatch, reason):
+    url = OTHER + ("?auth_key=fixture" if reason == "signed" else "")
+    add(ctx, "p", url)
+    add(ctx, "q", url, account="b" if reason == "other-account" else "a")
+    ctx.config.url_cache_ttl_s = 3600
+    def record(*a, **kw):
+        return "原文", (), {"url": url, "text": "原文", "platform": "x"}
+
+    parse = Mock(side_effect=record)
+    monkeypatch.setattr(web, "parse_twitter_rich", parse)
+    ctx.event_id = "p"
+    assert web._h_read_url(ctx, {"url": url}).ok
+    web.clear_url_result_cache()
+    ctx.event_id = "q"
+    if reason == "disabled":
+        ctx.config.url_cache_ttl_s = 0
+    if reason == "expired":
+        with ctx.db.transaction() as c:
+            c.execute("UPDATE kv_state SET updated_at=0 WHERE key='last_share:g'")
+    assert web._h_read_url(ctx, {"url": url}).ok
+    assert parse.call_count == 2
+
+
+def test_multi_part_video_key_is_distinct():
+    video = "https://www.bilibili.com/video/BV123456789a"
+    assert web.canonicalize_social_url(video) != web.canonicalize_social_url(video + "?p=2")
+
+
+@pytest.mark.parametrize("part", [1, 2, 3])
+def test_bilibili_reads_requested_episode_or_declines(ctx, monkeypatch, part):
+    import json
+
+    data = {"title": "两段", "duration": 600, "cid": 7,
+            "pages": [{"page": 1, "part": "开头", "cid": 7, "duration": 90},
+                      {"page": 2, "part": "结尾", "cid": 8, "duration": 30}]}
+    api = Mock(return_value=("", {}, json.dumps({"data": data}).encode()))
+    monkeypatch.setattr(web, "_fetch_with_per_hop_ssrf_guard", api)
+    url = "https://www.bilibili.com/video/BV123456789a?p=" + str(part)
+    result = web.parse_bilibili_rich(url, ctx.config.media_dir, max_duration_s=100)
+    if part == 3:
+        assert result is None and api.call_count == 1
+    else:
+        assert "cid=" + str(6 + part) + "&" in api.call_args.args[0]
+        assert ("开头" if part == 1 else "结尾") in result[0]
+        assert web.canonicalize_social_url(result[2]["url"]) == web.canonicalize_social_url(url)
