@@ -83,6 +83,18 @@ wechat-agent-cli --scene group --group-name 测试群
 wechat-agent-server
 ```
 
+#### 群聊链接卡片的视频大小
+
+X、小红书和 B 站的自动卡片按单个视频计算大小。可在服务端 `.env` 调整下列参数，重启后生效。
+
+| 配置 | 默认值 | 作用 |
+|---|---:|---|
+| `AGENT_MAX_VIDEO_MB` | 100 | 原视频下载上限，最大 200，设为 0 关闭视频下载 |
+| `AGENT_VIDEO_TARGET_MB` | 14 | FFmpeg 压缩目标，最大 100，设为 0 跳过压缩 |
+| `AGENT_VIDEO_SEND_MAX_MB` | 24 | 机器人允许附带的单个成品上限，范围 1 到 200，跳过压缩时仍生效 |
+
+例如将三项分别设为 200、30、50，可以下载最多 200 MB 的源视频，尝试压缩到 30 MB，成品超过 50 MB 时保留链接和可用预览。非零压缩目标高于发送上限时，按发送上限压缩。这里的 MB 按 1,048,576 字节计算。微信客户端仍可能因上传耗时等原因无法完成合并转发。
+
 ### 4. 连接 Windows 微信客户端
 
 参见 [adapters/windows_wechat/README.md](adapters/windows_wechat/README.md)，配置 `WECHAT_BRIDGE_URL`、`WECHAT_AGENT_TOKEN`、`WECHAT_TARGET` 后启动 `adapter.py` 即可自动同步群列表并收发消息。

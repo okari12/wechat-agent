@@ -1327,6 +1327,7 @@ class SessionRuntime:
                 fallback_text=clean_text,
                 max_video_bytes=max(0, int(self.config.max_video_mb)) * 1024 * 1024,
                 video_target_bytes=max(0, int(self.config.video_target_mb)) * 1024 * 1024,
+                video_send_max_bytes=self.config.video_send_max_mb * 1024 * 1024,
                 max_video_duration_s=max(0, int(self.config.video_max_duration_s)),
                 bilibili_max_duration_s=max(0, int(self.config.bilibili_video_max_duration_s)),
                 cache_ttl_s=max(0.0, float(self.config.url_cache_ttl_s)),
