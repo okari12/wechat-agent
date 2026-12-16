@@ -514,12 +514,11 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        drained = runtime.wait_for_inflight(timeout_s=25.0)
-        if not drained:
-            print("[wechat-agent] shutdown drain timed out; closing anyway", flush=True)
-        runtime.scheduler.stop()
         server.server_close()
-        runtime.db.close()
+        if runtime.drain(timeout_s=25.0):
+            runtime.db.close()
+        else:
+            print("[wechat-agent] drain timed out, leaving active DB handles to process cleanup", flush=True)
 
 
 if __name__ == "__main__":

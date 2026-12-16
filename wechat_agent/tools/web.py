@@ -1032,9 +1032,10 @@ def _prune_url_video_cache(cache_dir: Path, *, max_bytes: int = _URL_VIDEO_CACHE
             pass
 
 
-def _store_media_into_cache(media_dir: Path, items: tuple[OutboundItem, ...], cache_key: str) -> list[dict[str, str]]:
+def _store_media_into_cache(media_dir: Path, items: tuple[OutboundItem, ...], cache_key: str,
+                            *, cache_root: Path | None = None) -> list[dict[str, str]]:
     """Persist cached copies (via hardlink when possible) under `media_dir/url_cache/` so ACK cleanup never breaks cache reuse."""
-    cache_dir = media_dir / "url_cache"
+    cache_dir = (cache_root or media_dir) / "url_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     key_hash = hashlib.sha1(cache_key.encode("utf-8")).hexdigest()[:12]
     saved: list[dict[str, str]] = []
@@ -1054,7 +1055,7 @@ def _store_media_into_cache(media_dir: Path, items: tuple[OutboundItem, ...], ca
                 shutil.copy2(src, cached_path)
             except OSError:
                 continue
-        saved.append({"kind": it.kind, "cached_path": str(cached_path), "ext": ext})
+        saved.append({"kind": it.kind, "cached_path": str(cached_path), "source": it.media_file, "ext": ext})
     _prune_url_video_cache(cache_dir)
     return saved
 
@@ -1891,6 +1892,7 @@ def build_auto_url_reply(
     provider: LLMProvider,
     url: str,
     media_dir: Path,
+    cache_root: Path | None = None,
     fallback_text: str = "",
     max_video_bytes: int = 100 * 1024 * 1024,
     video_target_bytes: int = 14 * 1024 * 1024,
@@ -2015,14 +2017,30 @@ def build_auto_url_reply(
             if resolved_url and resolved_url != url:
                 remember_blocked_url(db, scope_id, resolved_url, platform)
         if cache_key and cache_ttl_s > 0 and (text_out or media_out):
-            specs = _store_media_into_cache(media_dir, media_out, f"{video_policy}:{cache_key}")
+            specs = _store_media_into_cache(media_dir, media_out, f"{video_policy}:{cache_key}", cache_root=cache_root)
+            cached_record = dict(rec_out) if isinstance(rec_out, dict) else None
+            if cache_root and cached_record and cached_record.get("image_paths"):
+                # A job may be cancelled or acknowledged immediately. The cache
+                # must not point at delivery files or the temporary job folder.
+                mapping = {s["source"]: s["cached_path"] for s in specs}
+                previews = tuple(OutboundItem(kind="image", media_file=Path(p).name)
+                                 for p in cached_record["image_paths"]
+                                 if Path(p).name not in mapping and Path(p).parent == media_dir)
+                if previews:
+                    extra = _store_media_into_cache(media_dir, previews, f"preview:{video_policy}:{cache_key}",
+                                                    cache_root=cache_root)
+                    mapping.update({s["source"]: s["cached_path"] for s in extra})
+                cached_record["image_paths"] = [mapping[Path(p).name] for p in cached_record["image_paths"]
+                                                if Path(p).name in mapping]
+                if cached_record.get("keyframe_sheet"):
+                    cached_record["keyframe_sheet"] = mapping.get(Path(cached_record["keyframe_sheet"]).name, "")
             with _URL_CACHE_LOCK:
                 _URL_RESULT_CACHE[cache_key] = {
                     "video_policy": video_policy,
                     "ts": time.time(),
                     "text": text_out,
                     "media_specs": specs,
-                    "cache_rec": dict(rec_out) if isinstance(rec_out, dict) else None,
+                    "cache_rec": cached_record,
                 }
         return text_out, media_out, rec_out
     finally:

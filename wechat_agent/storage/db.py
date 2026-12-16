@@ -144,6 +144,9 @@ CREATE TABLE IF NOT EXISTS inbox_tasks (
     payload_json    TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'pending',
     error           TEXT NOT NULL DEFAULT '',
+    job_owner       TEXT NOT NULL DEFAULT '',
+    job_until       REAL NOT NULL DEFAULT 0,
+    job_attempts    INTEGER NOT NULL DEFAULT 0,
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
 );
@@ -454,6 +457,14 @@ class Database:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
             # Safe idempotent migrations for existing databases
+            task_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(inbox_tasks)")}
+            for name, column in (("job_owner", "TEXT NOT NULL DEFAULT ''"),
+                                 ("job_until", "REAL NOT NULL DEFAULT 0"),
+                                 ("job_attempts", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in task_cols:
+                    self._conn.execute(f"ALTER TABLE inbox_tasks ADD COLUMN {name} {column}")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_link_jobs ON inbox_tasks(job_until) "
+                               "WHERE status='running'")
             outbound_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(outbound_commands)")}
             for name, column in (("attempt_id", "TEXT NOT NULL DEFAULT ''"),
                                  ("instance_id", "TEXT NOT NULL DEFAULT ''"),

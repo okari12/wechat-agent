@@ -342,10 +342,11 @@ def worker():
                         stage = "微信桌面控制未就绪，请打开并解锁微信主窗口后再启动"
                         raise
             finally:
-                rt.scheduler.stop()
                 server.shutdown()
                 server.server_close()
-                rt.wait_for_inflight(timeout_s=45)
+                if not rt.drain(timeout_s=45):
+                    while not rt.wait_for_inflight(5):
+                        write_file(status, "正在等待在途任务完成")
                 close_providers(rt)
     except BaseException:
         write_file(status, stage)
