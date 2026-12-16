@@ -155,6 +155,8 @@ repeat_breakers:
 
 要启用海龟汤，在服务端设置 `AGENT_OPTIONAL_SKILLS=turtle_soup` 并重启。启用后可用 `/海龟汤` 或 `/soup` 开局，并可通过 `/功能开关 海龟汤 off` 在特定群关闭。移除配置并重启即可停用，已有对局数据保留。技能说明文件只声明流程和所需工具，执行代码由服务端显式注册。
 
+[飞花令、猜词和 20 个问题](skills/optional/party_games.md)只需要对话规则，默认不加载。设置 `AGENT_OPTIONAL_SKILLS=party_games` 后重启即可启用，不会增加工具、命令或数据库查询。两类游戏同时开启时用 `AGENT_OPTIONAL_SKILLS=turtle_soup,party_games`。选择要保留的功能前，可[查看匿名使用量](docs/feature-usage.md)。
+
 ## 语音与试听
 
 在本地 `.env` 配置北京地域的 `DASHSCOPE_API_KEY`。在仓库根目录运行下面的命令，会将四句固定示例送到百炼合成，按实际用量计费。打开 `data/voice_preview/index.html` 可离线对比播放。无需启动微信。

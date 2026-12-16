@@ -42,7 +42,7 @@ class SkillCatalog:
             tools.update(spec.tools)
         return frozenset(tools)
 
-    def render(self, max_items: int = 5) -> str:
+    def render(self, max_items: int = 6) -> str:
         if not self.skills:
             return ""
         lines = ["【可用技能（按需调用 read_skill 加载详细流程）】"]
@@ -108,7 +108,7 @@ def collect_mounted_tools(
 
 
 def render_skill_catalog(
-    skills_dir: Path, *, max_items: int = 5, optional_skills: tuple[str, ...] = (),
+    skills_dir: Path, *, max_items: int = 6, optional_skills: tuple[str, ...] = (),
 ) -> str:
     """Render a compact one-line-per-skill index (capped to prevent prompt bloat)."""
     return SkillCatalog.read(skills_dir, optional_skills).render(max_items)

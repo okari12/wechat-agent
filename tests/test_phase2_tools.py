@@ -500,3 +500,47 @@ def test_profile_and_summary_do_not_pollute_long_term_memory(tmp_path: Path) -> 
     with rt.db.read() as conn:
         cnt = conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0]
     assert cnt == 0
+
+
+def test_party_games_only_add_instructions(tmp_path: Path) -> None:
+    from wechat_agent.core.skills import SkillCatalog, render_skill_catalog
+
+    group = "g1@chatroom"
+    response = LLMResponse(tool_calls=(ToolCall(
+        call_id="read", name="read_skill", arguments={"skill_name": "party_games"},
+    ),), finish_reason="tool_calls")
+    reads = []
+    for label, selected in (("default", ()), ("on", ("party_games",)),
+                            ("both", ("turtle_soup", "party_games")), ("off", ())):
+        root = tmp_path / label
+        root.mkdir()
+        rt, provider = _make_rt(root, [response], optional_skills=selected)
+        statements = []
+        try:
+            rt.set_group_enabled(group, True)
+            with rt.db.transaction() as conn:
+                conn.set_trace_callback(statements.append)
+            rt.handle_event(InboundEvent("play", group, True, "alice", "Alice", "来玩猜词吧", True))
+            before, after = provider.calls
+            enabled = "party_games" in selected
+            catalog = SkillCatalog.read(rt.config.skills_dir, selected)
+            assert ("飞花令" in before["instructions"]) == enabled
+            assert ("party_games" in before["instructions"]) == enabled
+            assert ("turtle_soup" in before["instructions"]) == ("turtle_soup" in selected)
+            assert catalog.render() == render_skill_catalog(rt.config.skills_dir, optional_skills=selected)
+            assert catalog.render(1).count("\n") == 1
+            assert ("飞花令" in after["messages"][-1]["content"]) == enabled
+            assert "飞花令" not in next(s.body for s in catalog.skills if s.name == "group_games")
+            assert catalog.mounted("金句") == {"save_quote", "random_quote"}
+            assert not catalog.mounted("猜词和飞花令")
+            assert len(catalog.match("20 个问题")) == int(enabled)
+            assert before["tools"] == after["tools"]
+            assert not rt.registry.get("party_games")
+            if "turtle_soup" not in selected:
+                assert not any("soup_games" in sql for sql in statements)
+                reads.append(sum(sql.lstrip().upper().startswith("SELECT") for sql in statements))
+            menu = rt.handle_event(InboundEvent("menu", group, True, "wxid_admin", "Admin", "/帮助", True))
+            assert "猜词" not in menu.reply_text and "/金句" in menu.reply_text
+        finally:
+            rt.db.close()
+    assert len(set(reads)) == 1
