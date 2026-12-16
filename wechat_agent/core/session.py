@@ -1855,6 +1855,7 @@ class SessionRuntime:
                             "is_command": matched is not None,
                             "is_special": auto_url is not None or planner_trigger in ("group_repeater", "ambient_bubble"),
                             "auto_url": auto_url,
+                            "is_card": parsed.msg_type == "card",
                             "has_media": bool(event.media or refer_media_att or forward_ref.images),
                             "has_refer": bool(refer_summary),
                             "empty_mention": is_pure_empty_mention,
@@ -2162,7 +2163,8 @@ class SessionRuntime:
 
             if auto_url is not None:
                 return self.link_jobs.start(
-                    scope, event, task_id, auto_url, clean_text, build_auto_url_reply, explicit=effective_mentioned,
+                    scope, event, task_id, auto_url, clean_text, build_auto_url_reply,
+                    explicit=effective_mentioned, is_card=parsed.msg_type == "card",
                 )
 
             # In-chat sticker upload capture in DM when admin armed `/存表情 <tag>`

@@ -34,6 +34,7 @@ class LinkJob:
     key: str
     owner: str
     explicit: bool = False
+    is_card: bool = False
 
 
 def _skip(reason):
@@ -153,9 +154,9 @@ class LinkJobs:
         rt.db.after_commit(lambda: observe("link_notify", rt._notify_outbound))
         return ProcessOutcome(accepted=True, reply_text=text, outbound_ids=tuple(ids), reason=reason)
 
-    def start(self, scope, event, task_id, url, text, parser, *, explicit=False):
+    def start(self, scope, event, task_id, url, text, parser, *, explicit=False, is_card=False):
         job = LinkJob(task_id, event.event_id, scope, event.account_id, url, text,
-                      canonicalize_social_url(url) or url, uuid.uuid4().hex, explicit)
+                      canonicalize_social_url(url) or url, uuid.uuid4().hex, explicit, is_card)
         now = time.time()
         with self.rt.db.transaction() as conn:
             changed = conn.execute(
@@ -242,6 +243,7 @@ class LinkJobs:
                 work = Path(folder)
                 text, media, share = parser(
                     provider=rt.provider, url=job.url, fallback_text=job.text,
+                    fallback_is_card=job.is_card,
                     media_dir=work, cache_root=cfg.media_dir,
                     max_video_bytes=limits.max_video_mb * 1024 * 1024,
                     video_target_bytes=limits.video_target_mb * 1024 * 1024,
@@ -350,7 +352,7 @@ class LinkJobs:
                              "updated_at=? WHERE task_id=?", (owner, now + LEASE_S, now, row["task_id"]))
                 job = LinkJob(row["task_id"], row["event_id"], scope, row["account_id"] or "",
                               url, payload["text"], canonicalize_social_url(url) or url, owner,
-                              bool(payload.get("explicit")))
+                              bool(payload.get("explicit")), bool(payload.get("is_card")))
                 jobs.append((job, row["trace_id"]))
         for job, trace in jobs:
             with events.resume(rt.telemetry, trace, job.scope.conversation_id):

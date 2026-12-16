@@ -338,16 +338,92 @@ def _build_url_vision_images(
 
 
 _UNAVAILABLE = "未能读取原页面，可能需要验证或登录。可打开原链接查看，或发截图继续。"
+_ACCESS_WALL_TITLE_RE = re.compile(
+    r"^(?:"
+    r"(?:请(?:先)?(?:完成|进行)?)?(?:访客|人机|安全|身份|访问)?(?:验证|校验)(?:中心|页|页面)?"
+    r"|访客系统|验证码|请先登录|请登录|扫码登录|账号登录|登录|登录后查看"
+    r"|访问受限|无权访问|拒绝访问|环境异常|访问异常"
+    r"|sina visitor system|visitor system|just a moment\.*|attention required.*"
+    r"|access denied|security check|verify (?:you are|to continue).*"
+    r"|(?:sign in|log in|login)(?:\s*(?:[-|｜·].*|to .*))?"
+    r")$",
+    re.IGNORECASE,
+)
+_ACCESS_WALL_BODY_RE = re.compile(
+    r"(?:访客验证|访客系统|人机验证|安全验证|安全校验|身份验证|验证码|"
+    r"请(?:先)?(?:完成|进行)(?:安全)?验证|完成(?:安全)?验证|验证后(?:继续|访问)|"
+    r"登录后(?:查看|继续|访问|阅读)|请(?:先)?登录|请登录|"
+    r"访问受限|无法访问|无权访问|拒绝访问|环境异常|访问异常|检测到.{0,12}(?:异常|风险)|"
+    r"verify (?:you are|to continue)|complete the security check|checking your browser|"
+    r"enable javascript and cookies|please (?:log in|sign in)|sign in to (?:continue|view)|"
+    r"access denied|request blocked|captcha)",
+    re.IGNORECASE,
+)
 
 
-def _card_only(caption: str, target: str) -> str:
-    """Only use an explicitly labeled card title on the local reply, never in the shared cache."""
-    first = caption.strip().split("\n", 1)[0]
-    match = re.fullmatch(r"\[(?:分享卡片|小红书分享|微博分享)\]\s*(.{1,120})", first)
-    title = match[1].strip() if match else ""
-    if title and not extract_urls(title) and not _is_nsfw_social_content(title=title):
-        return _neutralize_external_mentions(f"分享卡片标题：{title}\n{_UNAVAILABLE}\n{target}")
-    return f"{_UNAVAILABLE}\n{target}"
+def _looks_like_access_wall(page_title: str, page_content: str, page_url: str) -> bool:
+    """Detect HTTP 200 visitor/login/security interstitials that are not the target article."""
+    title = (page_title or "").strip()
+    host = (urllib.parse.urlsplit(page_url).hostname or "").lower()
+    if host == "passport.weibo.com":
+        return True
+    if title and _ACCESS_WALL_TITLE_RE.search(title):
+        return True
+    compact = re.sub(r"\s+", " ", page_content or "").strip()
+    if not compact or not _ACCESS_WALL_BODY_RE.search(compact):
+        return False
+    if len(compact) <= 800:
+        return True
+    if _ACCESS_WALL_BODY_RE.search(compact[:240]):
+        return True
+    return len(_ACCESS_WALL_BODY_RE.findall(compact)) >= 3
+
+
+_CARD_HEADER_RE = re.compile(r"\[(?:分享卡片|[^\[\]\n]{1,20}分享)\](?:[ \t]*(.*))?")
+_CARD_DESC_RE = re.compile(r"摘要[:：]\s*(.*)")
+
+
+def _card_fields(caption: str) -> tuple[str, str]:
+    """Extract only the explicitly labeled card title and description emitted by preprocessing."""
+    lines = (caption or "").strip().splitlines()
+    if not lines:
+        return "", ""
+    head = _CARD_HEADER_RE.fullmatch(lines[0].strip())
+    if not head:
+        return "", ""
+    title = (head.group(1) or "").strip()[:120]
+    desc = ""
+    for line in lines[1:]:
+        match = _CARD_DESC_RE.fullmatch(line.strip())
+        if match:
+            desc = match.group(1).strip()[:400]
+            break
+    return title, desc
+
+
+def _card_fallback(caption: str, target: str = "", *, fallback_is_card: bool = True) -> str:
+    """Local-only fallback using structured card fields, never written to the shared cache."""
+    suffix = f"\n{target}" if target else ""
+    if not fallback_is_card:
+        return f"{_UNAVAILABLE}{suffix}"
+    title, desc = _card_fields(caption)
+    if _is_nsfw_social_content(title=title, text=desc, url=target):
+        return _NSFW_BLOCK_MESSAGE
+    if extract_urls(title):
+        title = ""
+    if extract_urls(desc):
+        desc = ""
+    if title or desc:
+        lines = ["以下信息来自分享卡片（原网页无法读取）："]
+        if title:
+            lines.append(f"标题：{title}")
+        if desc:
+            lines.append(f"卡片描述：{desc}")
+        lines.append(_UNAVAILABLE)
+        if target:
+            lines.append(target)
+        return _neutralize_external_mentions("\n".join(lines))
+    return f"{_UNAVAILABLE}{suffix}"
 
 
 @timed("fetch", name="public_page")
@@ -401,9 +477,9 @@ def summarize_url(
         return _NSFW_BLOCK_MESSAGE if rec.get("nsfw_blocked") else rec["text"]
 
     # The HTML title alone is sometimes returned as the entire page body.
-    if (page_title.strip().casefold() == "sina visitor system"
-            or urllib.parse.urlsplit(page_url).hostname == "passport.weibo.com"
-            or (page_title.strip() == "小红书" and page_content.strip() == "小红书" and not page.get("image_urls"))):
+    if ((page_title.strip() == "小红书" and page_content.strip() == "小红书"
+         and not page.get("image_urls"))
+            or _looks_like_access_wall(page_title, page_content, page_url)):
         return _UNAVAILABLE
     budget.checkpoint(page_url, f"{page_title}\n{page_content}")
     img_data_urls = _build_url_vision_images(
@@ -1969,6 +2045,7 @@ def build_auto_url_reply(
     media_dir: Path,
     cache_root: Path | None = None,
     fallback_text: str = "",
+    fallback_is_card: bool = True,
     max_video_bytes: int = 100 * 1024 * 1024,
     video_target_bytes: int = 14 * 1024 * 1024,
     video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
@@ -2042,7 +2119,10 @@ def build_auto_url_reply(
         if target:
             rec = _public_record(target)
             if rec is None:
-                return _card_only(fallback_text, target), (), None
+                card_text = _card_fallback(fallback_text, target, fallback_is_card=fallback_is_card)
+                if card_text == _NSFW_BLOCK_MESSAGE:
+                    return card_text, (), _make_blocked_record("web", target)
+                return card_text, (), None
             text = _NSFW_BLOCK_MESSAGE if rec.get("nsfw_blocked") else rec["text"]
             res = (_prepend_post_summary(provider, text, rec), (), rec)
         elif any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
@@ -2086,8 +2166,18 @@ def build_auto_url_reply(
                 allow_fallback_only=False,
             )
             if summary == _UNAVAILABLE:
-                return _UNAVAILABLE, (), None
-            if summary == _NSFW_BLOCK_MESSAGE:
+                card_text = _card_fallback(fallback_text, fallback_is_card=fallback_is_card)
+                rec_out = _make_blocked_record("web", url) if card_text == _NSFW_BLOCK_MESSAGE else None
+                return card_text, (), rec_out
+            elif summary == "":
+                card_text = _card_fallback(fallback_text, fallback_is_card=fallback_is_card)
+                if card_text == _NSFW_BLOCK_MESSAGE:
+                    return card_text, (), _make_blocked_record("web", url)
+                elif card_text != _UNAVAILABLE:
+                    return card_text, (), None
+                else:
+                    res = (summary, (), None)
+            elif summary == _NSFW_BLOCK_MESSAGE:
                 res = (summary, (), _make_blocked_record("web", url))
             else:
                 res = (summary, (), None)
