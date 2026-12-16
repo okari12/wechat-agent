@@ -266,6 +266,7 @@ class _ScopeState:
     last_arrival_mono: float | None = None
     last_author: str = ""
     last_bot_reply_mono: float | None = None
+    last_empty_mention_mono: float | None = None
     last_proactive_mono: float | None = None
     last_planner_mono: float | None = None
     dialog_mark_mono: float | None = None
@@ -562,7 +563,22 @@ class HeartflowEngine:
         now = self._clock()
         with self._lock:
             state = self._state(scope_id)
-            self._record_locked(state, arrival, now)
+            if not signals.is_stale:
+                self._record_locked(state, arrival, now)
+            if not signals.has_auto_url:
+                sender = arrival.sender_id
+                if signals.dismiss_dialog and not signals.is_stale:
+                    if sender:
+                        state.dialog_marks_by_sender.pop(sender, None)
+                    else:
+                        state.dialog_marks_by_sender.clear()
+                    state.dialog_mark_mono = max(state.dialog_marks_by_sender.values(), default=None)
+                    signals = replace(signals, in_dialog=False)
+                else:
+                    mark = state.dialog_marks_by_sender.get(sender)
+                    window = self.config.in_dialog_window_s
+                    if mark is not None and window > 0 and now - mark <= window:
+                        signals = replace(signals, in_dialog=True)
             repeater_fired = False
             if not signals.is_stale:
                 repeater_fired = self._update_repeater_locked(
@@ -576,14 +592,7 @@ class HeartflowEngine:
                 scope_id, state, now, sender_id=arrival.sender_id
             )
             if self.config.mode == "soft":
-                return self._observe_soft_locked(
-                    state,
-                    facts,
-                    signals,
-                    repeater_fired,
-                    now,
-                    sender_id=arrival.sender_id,
-                )
+                return self._observe_soft_locked(state, facts, signals)
             return self._observe_legacy_locked(
                 state, facts, signals, repeater_fired, now
             )
@@ -656,27 +665,11 @@ class HeartflowEngine:
         state: _ScopeState,
         facts: CadenceFacts,
         signals: GroupSignals,
-        repeater_fired: bool,
-        now: float,
-        *,
-        sender_id: str = "",
     ) -> HeartflowDecision:
         if signals.is_stale:
             return HeartflowDecision(
                 "drop", None, facts, False, "stale_backlog_skipped"
             )
-        if signals.dismiss_dialog:
-            if sender_id:
-                state.dialog_marks_by_sender.pop(sender_id, None)
-                state.dialog_mark_mono = (
-                    max(state.dialog_marks_by_sender.values())
-                    if state.dialog_marks_by_sender
-                    else None
-                )
-            else:
-                state.dialog_mark_mono = None
-                state.dialog_marks_by_sender.clear()
-            facts = replace(facts, dialog_momentum=0.0)
         if signals.mentions_other_only and (
             signals.in_dialog or facts.dialog_momentum >= 0.35
         ):
@@ -714,7 +707,7 @@ class HeartflowEngine:
         if signals.proactive_enabled:
             state.ambient_counter += 1
             ambient_gate = facts.view_probability * facts.proactive_readiness
-            if ambient_gate >= self.config.view_floor and facts.view_probability > 0:
+            if self._ambient_ready(facts):
                 state.ambient_counter = 0
                 return self._planner(
                     "ambient_bubble",
@@ -820,39 +813,6 @@ class HeartflowEngine:
             state.soft_repeater_triggered = False
             state.ambient_counter = 0
 
-    def observe_repeater(
-        self,
-        *,
-        scope_id: str,
-        sender_id: str,
-        text: str,
-        chime_enabled: bool,
-        has_media: bool,
-        has_url: bool = False,
-        is_blind_placeholder: bool = False,
-        at_mono: float | None = None,
-        at_wall: float | None = None,
-    ) -> bool:
-        """Compatibility entry point for the old `_track_group_repeater`."""
-        now = self._clock() if at_mono is None else at_mono
-        wall = self._wall_clock() if at_wall is None else at_wall
-        arrival = Arrival(
-            at_mono=now,
-            at_wall=wall,
-            sender_id=sender_id,
-            text=text,
-            is_media=has_media,
-            has_url=has_url,
-        )
-        with self._lock:
-            return self._update_repeater_locked(
-                self._state(scope_id),
-                arrival,
-                chime_enabled=chime_enabled,
-                is_blind_placeholder=is_blind_placeholder,
-                now_mono=now,
-            )
-
     def mark_reply(
         self,
         scope_id: str,
@@ -860,12 +820,15 @@ class HeartflowEngine:
         proactive: bool,
         sender_id: str = "",
         refresh_dialog: bool | None = None,
+        empty_mention: bool = False,
     ) -> None:
         now = self._clock()
         should_refresh = (not proactive) if refresh_dialog is None else bool(refresh_dialog)
         with self._lock:
             state = self._state(scope_id)
             state.last_bot_reply_mono = now
+            if empty_mention:
+                state.last_empty_mention_mono = now
             # Legacy deliberately did not open sticky follow-up dialog after a
             # proactive chime/bubble, unless the caller explicitly requests
             # refreshing dialog momentum (e.g. a genuine text reply to a speaker).
@@ -882,6 +845,35 @@ class HeartflowEngine:
             state.ambient_counter = 0
             if proactive:
                 state.last_proactive_mono = now
+
+    def recent_reply(self, scope_id: str, window_s: float) -> bool:
+        with self._lock:
+            mark = self._state(scope_id).last_bot_reply_mono
+            return mark is not None and self._clock() - mark <= window_s
+
+    def empty_mention_on_cooldown(self, scope_id: str) -> bool:
+        """Throttle repeated bare mentions for 30 seconds after a committed reply."""
+        with self._lock:
+            mark = self._state(scope_id).last_empty_mention_mono
+            return mark is not None and self._clock() - mark < 30.0
+
+    def _ambient_ready(self, facts: CadenceFacts) -> bool:
+        return (facts.view_probability > 0
+                and facts.view_probability * facts.proactive_readiness >= self.config.view_floor)
+
+    def can_probe(self, scope_id: str, trigger: HeartflowTrigger, sender_id: str) -> bool:
+        """Recheck after acquiring the scope lock. Another probe may have replied."""
+        if trigger not in ("group_repeater", "ambient_bubble"):
+            return True
+        with self._lock:
+            state = self._state(scope_id)
+            now = self._clock()
+            if self.mode != "soft":
+                return self._cooldown_ok(state, now)
+            if trigger == "group_repeater":
+                return True
+            facts = self._facts_locked(scope_id, state, now, sender_id=sender_id)
+            return self._ambient_ready(facts)
 
     def finish_turn(self, scope_id: str, *, replied: bool) -> None:
         del replied  # interval accounting is identical for skip and reply

@@ -181,3 +181,30 @@ def test_multiple_bubbles_emit_one_logical_turn_and_no_command(make):
     result = rt.handle_event(message("group", "下午开会吗", group=True))
     assert len(result.outbound_ids) == 3 and not commands
     assert len(turns) == 1 and turns[0].outbound_ids == result.outbound_ids
+
+
+def test_backfill_cannot_reset_a_live_chime_or_pending_probe(make):
+    from dataclasses import replace
+
+    rt = make()
+    rt.set_group_enabled("g@chatroom", True)
+    rt.config = replace(rt.config, stale_event_s=60)
+    rt.heartflow.note_direct = Mock(wraps=rt.heartflow.note_direct)
+    result = rt.handle_event(replace(message("old", group=True), source_time=1.0))
+    assert result.reason == "stale_backlog_skipped"
+    rt.heartflow.note_direct.assert_not_called()
+    assert rt.handle_event(message("new", group=True)).outbound_ids
+    rt.heartflow.note_direct.assert_called_once()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_route_feedback_is_optional_and_failing_detector_cannot_block_reply(make, monkeypatch, enabled):
+    from wechat_agent.core.hooks import SessionHooks
+    from wechat_agent.rsi import lessons
+
+    rt = make(hooks=SessionHooks(collect_feedback=enabled))
+    rt.set_group_enabled("g@chatroom", True)
+    detector = Mock(side_effect=fail)
+    monkeypatch.setattr(lessons, "detect_feature_request", detector)
+    assert rt.handle_event(message("group", "建议增加更多图表", group=True)).outbound_ids
+    assert detector.call_count == int(enabled)

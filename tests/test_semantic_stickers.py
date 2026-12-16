@@ -310,8 +310,8 @@ def test_group_repeater_sticker_only_dispatches_single_image(tmp_path: Path) -> 
         # No fabricated assistant turn: sticker_only is delivered straight to outbound.
         assert conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] == 0
 
-    assert rt._last_proactive_reply_at.get("group:g1@chatroom", 0.0) > 0.0
-    assert rt._ambient_since_probe.get("group:g1@chatroom") == 0
+    assert rt.heartflow.snapshot("group:g1@chatroom").seconds_since_last_proactive is not None
+    assert rt.heartflow.ambient_counter("group:g1@chatroom") == 0
     rt.db.close()
 
 

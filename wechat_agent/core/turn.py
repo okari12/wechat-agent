@@ -4,7 +4,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-import time
 from typing import TYPE_CHECKING
 
 from wechat_agent.core.coalescer import InflightTurn, normalize_dedup_text
@@ -59,12 +58,6 @@ class TurnWork:
 
     def _remember_reply(self, trigger, text, empty):
         rt, scope, actor = self.rt, self.scope, self.actor
-        now_done = time.time()
-        with rt._rate_lock:
-            rt._last_bot_reply_at[scope.scope_id] = now_done
-            if empty:
-                rt._last_empty_mention_reply_at[scope.scope_id] = now_done
-
         if scope.scope_type == "group":
             if text:
                 rt._record_outbound_text(scope.scope_id, text)
@@ -85,18 +78,9 @@ class TurnWork:
                 scope.scope_id,
                 proactive=is_proactive_turn,
                 sender_id=actor.user_id,
-                refresh_dialog=should_refresh_dialog,
+                refresh_dialog=should_refresh_dialog, empty_mention=empty,
             )
             rt.heartflow.finish_turn(scope.scope_id, replied=True)
-            with rt._rate_lock:
-                # Reset ambient bubble counter on any bot reply so it never fires right after speaking
-                rt._ambient_since_probe[scope.scope_id] = 0
-                if is_proactive_turn:
-                    rt._last_proactive_reply_at[scope.scope_id] = now_done
-                if should_refresh_dialog:
-                    rt._active_dialog_until[(scope.scope_id, actor.user_id)] = (
-                        now_done + float(rt.config.in_dialog_window_s)
-                    )
 
     def finish(self):
         # Followers claimed from the inbox are distinct from live same-intent waiters.

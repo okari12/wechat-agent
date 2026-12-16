@@ -794,3 +794,55 @@ def test_only_other_member_mention_gate_is_limited_to_followup_window() -> None:
         )
         assert decision.session_action == "planner"
         assert decision.trigger == "free_reply"
+
+
+def test_sender_window_and_dismissal_use_the_engine_clock_for_every_mode():
+    for mode in ("legacy", "shadow", "soft"):
+        engine, clock = _engine(mode, in_dialog_window_s=45)
+        for sender in ("one", "two"):
+            engine.mark_reply("room", proactive=False, sender_id=sender)
+
+        def receive(sender, **flags):
+            return engine.observe("room", _arrival("继续", sender=sender, clock=clock), GroupSignals(**flags))
+
+        assert receive("one").trigger == "active_dialog"
+        assert receive("stranger").session_action == "ambient"
+        assert receive("two", mentions_other_only=True).reason == "group_other_member_mention_skipped"
+        assert receive("one", dismiss_dialog=True).session_action == "ambient"
+        assert receive("one").session_action == "ambient"
+        assert receive("two").trigger == "active_dialog"
+        clock.advance(95)
+        assert receive("two").session_action == "ambient"
+
+
+def test_rechecking_cooldowns_uses_monotonic_time_and_isolates_groups():
+    for mode in ("legacy", "shadow", "soft"):
+        clock = FakeClock(0)
+        engine = HeartflowEngine(HeartflowConfig(mode=mode, proactive_cooldown_s=120),
+                                 clock=clock.mono, wall_clock=lambda: -clock.mono())
+        engine.mark_reply("room", proactive=False, empty_mention=True, sender_id="alice")
+        engine.mark_reply("room", proactive=True)
+        assert engine.empty_mention_on_cooldown("room")
+        assert not engine.empty_mention_on_cooldown("other")
+        assert engine.recent_reply("room", 180)
+        assert not engine.recent_reply("other", 180)
+        assert not engine.can_probe("room", "ambient_bubble", "bob")
+        assert engine.can_probe("room", "group_repeater", "bob") == (mode == "soft")
+        assert engine.can_probe("room", "alias_hit", "alice")
+        clock.advance(30)
+        assert not engine.empty_mention_on_cooldown("room")
+        clock.advance(90)
+        assert engine.can_probe("room", "group_repeater", "bob")
+        clock.advance(61)
+        assert not engine.recent_reply("room", 180)
+
+
+def test_backfilled_dismissal_cannot_close_a_live_conversation():
+    for mode in ("legacy", "shadow", "soft"):
+        engine, clock = _engine(mode)
+        engine.mark_reply("room", proactive=False, sender_id="alice")
+        engine.observe("room", _arrival("没事了", sender="alice", clock=clock),
+                       GroupSignals(dismiss_dialog=True, is_stale=True))
+        assert engine.snapshot("room").active_senders_1m == 0
+        live = engine.observe("room", _arrival("继续", sender="alice", clock=clock), GroupSignals())
+        assert live.trigger == "active_dialog"

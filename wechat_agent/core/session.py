@@ -23,7 +23,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from functools import partial
 from wechat_agent.core.voice import Speech
 from wechat_agent.core import voice_delivery
@@ -42,7 +42,8 @@ from wechat_agent.core.delivery import DeliveryQueue
 from wechat_agent.core import sticker_delivery
 from wechat_agent.observability import events
 from wechat_agent.core.hooks import CommandCommitted, Completion, SessionHooks, TurnCommitted, observe
-from wechat_agent.rsi.feedback import Feedback, FeedbackRecorder, FeedbackTracker
+from wechat_agent.rsi.feedback import FeedbackRecorder, FeedbackTracker
+from wechat_agent.core.routing import arrival, build_dynamic_candidate_terms, matches_candidate_terms, route_message
 from wechat_agent.core.adapter_status import record_status
 from wechat_agent.billing import Billing, BudgetExceeded
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
@@ -59,20 +60,14 @@ from wechat_agent.core.coalescer import (
     stronger_planner_trigger as _stronger_planner_trigger,
 )
 from wechat_agent.core.forward_media import Reference, bundle_images, resolve_forward, store_forward
-from wechat_agent.core.heartflow import (
-    Arrival,
-    GroupSignals,
-    HeartflowConfig,
-    HeartflowEngine,
-    is_pure_emoji_text,
-)
+from wechat_agent.core.heartflow import HeartflowConfig, HeartflowEngine
 from wechat_agent.core.ingress import (
     BotIdentityRegistry,
     matches_bot_display_name,
     strip_bot_mentions,
 )
 from wechat_agent.core.loop import AgentLoop, TraceSink
-from wechat_agent.core.planner import PlannerDecision, PlannerTrigger, ReplyPlanner
+from wechat_agent.core.planner import PlannerDecision, ReplyPlanner
 from wechat_agent.core.preprocess import (
     MAX_RAW_PAYLOAD_CHARS,
     PARSER_VERSION,
@@ -95,11 +90,7 @@ from wechat_agent.memory.hot_context import build_hot_memory_section
 from wechat_agent.memory.service import ScopedHistory, ScopedMemory
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
-from wechat_agent.rsi.lessons import (
-    LessonStore,
-    detect_feature_request,
-    detect_feedback_signal,
-)
+from wechat_agent.rsi.lessons import LessonStore
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.stickers import (
     STICKER_ANTI_REPEAT_WINDOW_S,
@@ -110,13 +101,11 @@ from wechat_agent.tools.stickers import (
 from wechat_agent.tools.web import (
     build_auto_url_reply,
     canonicalize_social_url,
-    extract_urls,
 )
 from wechat_agent.types import Actor, InboundEvent, MediaAttachment, OutboundItem, Scope
 
 
 SEMANTIC_SKIP_TOKEN: str = "[[SKIP]]"
-REPEATER_WAVE_GAP_S: float = 300.0
 RECENT_GROUP_IMAGE_WINDOW_S: float = 300.0
 SAME_SPEAKER_IMAGE_WINDOW_S: float = 180.0
 _IMAGE_REF_HINT_RE = re.compile(
@@ -125,67 +114,11 @@ _IMAGE_REF_HINT_RE = re.compile(
 _LEGACY_QUOTE_SENDER_RE = re.compile(r"\[引用\s+([^：\]:\n]{1,40})[：:]")
 _matches_bot_display_name = matches_bot_display_name
 
-_DISMISS_DIALOG_RE = re.compile(r"^(?:没事了|退下吧?|闭嘴|好了没事|拜拜|先不用了|安静)[。！!~～\s]*$")
-_BLIND_MEDIA_PLACEHOLDER_RE = re.compile(
-    r"^\[(?:表情包|图片|动画表情|用户发送了一个表情包|用户发送了一张图片|用户发送了一个动画表情[^\]]*|用户发送了一张图片[^\]]*)\]$"
-)
 # A sent @ token: optional U+2005/spaces after `@`, then everything up to whitespace.
 _AT_MENTION_TOKEN_RE = re.compile(r"@[ \u2005]*([^\s\u2005]+)")
 # Suffix that WeChat group display names commonly carry, e.g. `合成助手（状态）`.
 # Parentheses only: ordinary square-bracket body content must never be swallowed.
 _MENTION_STATUS_SUFFIX_RE = re.compile(r"^[（(][^（）()]{1,24}[）)]$")
-# Deterministic per-scope cooldown: after replying to a pure @, later pure @s in the
-# short window are skipped without consulting the planner or the LLM.
-EMPTY_MENTION_REPLY_COOLDOWN_S: float = 30.0
-
-
-@dataclass
-class _RepeaterState:
-    norm_key: str
-    raw_text: str
-    senders: set[str] = field(default_factory=set)
-    last_at: float = 0.0
-    triggered: bool = False
-
-
-def _normalize_repeat_key(text: str) -> str:
-    return re.sub(r"\s+", "", (text or "").strip()).lower()
-
-
-def build_dynamic_candidate_terms(
-    *,
-    self_nick: str,
-    persona_aliases: Sequence[str],
-) -> tuple[str, ...]:
-    """Build dynamic, zero-hardcoded candidate terms from live WeChat `selfNick` + persona frontmatter.
-
-    Used ONLY as a cheap prefilter to decide whether an un-mentioned group message should be
-    passed to the LLM `[[SKIP]]` semantic gate (NEVER forces a reply on its own).
-    """
-    terms: list[str] = []
-
-    def _add(t: str) -> None:
-        s = t.strip()
-        if len(s) >= 2 and s not in terms:
-            terms.append(s)
-
-    for a in persona_aliases:
-        _add(a)
-    nick = (self_nick or "").strip()
-    if nick:
-        _add(nick)
-        # If WeChat nick is a compound like "星际派蒙", also include the 2-char tail ("派蒙")
-        # for prefiltering; the LLM semantic gate still filters out false hits like "派蒙恬".
-        if len(nick) >= 4:
-            _add(nick[-2:])
-    return tuple(terms)
-
-
-def matches_candidate_terms(text: str, terms: Sequence[str]) -> bool:
-    s = (text or "").strip().lower()
-    if not s:
-        return False
-    return any(t.lower() in s for t in terms if t)
 
 
 def _is_self_mention_token(token: str, self_names: Sequence[str]) -> bool:
@@ -289,16 +222,6 @@ class SessionRuntime:
         self._rate_lock = threading.Lock()
         self._group_last_reply: dict[str, float] = {}
         self._group_hour_buckets: dict[str, deque[float]] = {}
-        # Per-(scope_id, sender_id) sticky follow-up dialog deadline (no need to re-@ briefly)
-        self._active_dialog_until: dict[tuple[str, str], float] = {}
-        # Per-scope consecutive cross-speaker repeater tracker (gated by chime_enabled, routed to ReplyPlanner)
-        self._repeater_state: dict[str, _RepeaterState] = {}
-        # Per-scope proactive (group_repeater / ambient_bubble) cooldown & ambient message counter
-        self._last_proactive_reply_at: dict[str, float] = {}
-        self._last_bot_reply_at: dict[str, float] = {}
-        # Per-scope wall-clock of the last reply to a pure @ (deterministic cooldown).
-        self._last_empty_mention_reply_at: dict[str, float] = {}
-        self._ambient_since_probe: dict[str, int] = {}
         # Per-scope recent group image attachments (bridges WeChat split "send image" -> "@bot ask" turns)
         self._recent_group_images: dict[str, deque[tuple[float, str, str, MediaAttachment]]] = {}
         self._recent_scope_urls: dict[tuple[str, str], float] = {}
@@ -708,9 +631,9 @@ class SessionRuntime:
         )
         if cooldown_s <= 0 and hourly_cap <= 0:
             return True, ""
-        now = time.time()
+        now = time.monotonic()
         with self._rate_lock:
-            last = self._group_last_reply.get(scope_id, 0.0)
+            last = self._group_last_reply.get(scope_id, float("-inf"))
             if cooldown_s > 0 and now - last < cooldown_s:
                 return False, "cooldown"
             bucket = self._group_hour_buckets.setdefault(scope_id, deque())
@@ -722,82 +645,6 @@ class SessionRuntime:
                 self._group_last_reply[scope_id] = now
                 bucket.append(now)
         return True, ""
-
-    def _heartflow_arrival(
-        self,
-        *,
-        scope_id: str,
-        sender_id: str,
-        text: str,
-        at_mono: float,
-        at_wall: float,
-        is_mention: bool = False,
-        is_quote_bot: bool = False,
-        is_command: bool = False,
-        is_media: bool = False,
-        is_pure_emoji: bool = False,
-        has_url: bool = False,
-    ) -> Arrival:
-        del scope_id  # arrival is scope-free; the engine keys state by scope
-        return Arrival(
-            at_mono=at_mono,
-            at_wall=at_wall,
-            sender_id=sender_id,
-            text=text,
-            is_mention=is_mention,
-            is_quote_bot=is_quote_bot,
-            is_command=is_command,
-            is_media=is_media,
-            is_bare_image=bool(is_media and not (text or "").strip()),
-            is_pure_emoji=is_pure_emoji,
-            has_url=has_url,
-        )
-
-    def _mirror_heartflow_state(self, scope_id: str) -> None:
-        """Keep legacy private test attributes in sync with Heartflow state.
-
-        Existing tests read `_ambient_since_probe` and `_last_proactive_reply_at`
-        directly; `_repeater_state` is kept as a best-effort compatibility mirror.
-        """
-        counter = self.heartflow.ambient_counter(scope_id)
-        repeater = self.heartflow.repeater_state(scope_id)
-        with self._rate_lock:
-            self._ambient_since_probe[scope_id] = counter
-            if repeater is None:
-                self._repeater_state.pop(scope_id, None)
-            else:
-                norm_key, raw_text, senders, last_at, triggered = repeater
-                self._repeater_state[scope_id] = _RepeaterState(
-                    norm_key=norm_key,
-                    raw_text=raw_text,
-                    senders=set(senders),
-                    last_at=float(last_at),
-                    triggered=bool(triggered),
-                )
-
-    def _track_group_repeater(
-        self,
-        *,
-        scope_id: str,
-        sender_id: str,
-        clean_text: str,
-        chime_enabled: bool,
-        has_media: bool,
-    ) -> bool:
-        """Compatibility wrapper; Heartflow owns repeater state."""
-        fired = self.heartflow.observe_repeater(
-            scope_id=scope_id,
-            sender_id=sender_id,
-            text=clean_text,
-            chime_enabled=chime_enabled,
-            has_media=has_media,
-            has_url=bool(extract_urls(clean_text)),
-            is_blind_placeholder=bool(
-                _BLIND_MEDIA_PLACEHOLDER_RE.match(clean_text)
-            ),
-        )
-        self._mirror_heartflow_state(scope_id)
-        return fired
 
     def _is_duplicate_outbound(self, scope_id: str, text: str) -> bool:
         return self.coalescer.is_duplicate_outbound(scope_id, text)
@@ -1650,191 +1497,29 @@ class SessionRuntime:
                 and (time.time() - float(source_time)) > self.config.stale_event_s
             )
 
-            # In groups, un-mentioned non-command messages use MaiBot-inspired two-stage Heartflow:
-            # Stage 0 (0-cost prefilter):
-            #   - Explicit @bot / quoting bot / slash command / auto_url -> bypass Left-Brain directly to Right-Brain
-            #   - Non-explicit -> Heartflow decides whether to wake Left-Brain ReplyPlanner
-            # Stage 1 (Left-Brain ReplyPlanner): tool-less JSON gate deciding skip vs reply + hint
-            # Stage 2 (Right-Brain AgentLoop): full persona + tools when approved
-            auto_url: str | None = None
-            planner_trigger: PlannerTrigger | None = None
-            allow_semantic_skip = False
+            route = route_message(
+                self.heartflow, scope.scope_id, event, parsed, clean_text,
+                mentioned=effective_mentioned, quote_bot=refer_is_bot, command=matched is not None,
+                has_reference=bool(refer_summary), stale=is_stale_event, has_media=bool(enriched_media),
+                settings=lambda: self._group_settings(scope.scope_id),
+                terms=lambda: build_dynamic_candidate_terms(
+                    self_nick=self._self_nick, persona_aliases=load_persona_meta(self.config.personas_dir, persona)[0],
+                ),
+                fold=lambda: self.coalescer.try_fold_into_empty_mention(
+                    scope_id=scope.scope_id, sender_id=actor.user_id, text=clean_text, media=enriched_media,
+                    on_fold=lambda leader: events.link_follower(conn, leader),
+                ),
+            )
+            if self.hooks.collect_feedback and (route.suggestion or route.after_reply):
+                observe("route_feedback", route.capture_feedback, completion.feedback, scope.scope_id, event, clean_text)
+            if route.stop:
+                return ProcessOutcome(accepted=True, ambient_only=True, reason=route.stop)
+
+            auto_url = route.auto_url
+            planner_trigger = route.trigger
+            allow_semantic_skip = planner_trigger is not None
             heartflow_batch_size = 1
             heartflow_batch_span_s = 0.0
-            explicit_direct = bool(effective_mentioned or refer_is_bot or matched is not None)
-            if scope.scope_type == "group" and explicit_direct:
-                # Bare `@bot <url>` with no extra question text in a group with auto_url_summary enabled
-                # routes through the same auto_url pipeline (so merge-forward + persistent URL dedup apply).
-                if (
-                    effective_mentioned
-                    and matched is None
-                    and not refer_summary
-                    and not event.media
-                    and not is_stale_event
-                ):
-                    gs_dir = self._group_settings(scope.scope_id)
-                    direct_urls = extract_urls(clean_text)
-                    if (
-                        bool(gs_dir.get("auto_url_summary"))
-                        and len(direct_urls) == 1
-                        and clean_text.strip() == direct_urls[0]
-                    ):
-                        auto_url = direct_urls[0]
-                with self._rate_lock:
-                    self._repeater_state.pop(scope.scope_id, None)
-                    self._ambient_since_probe[scope.scope_id] = 0
-                self.heartflow.note_direct(scope.scope_id)
-                # Metadata-only feature-request signal: explicit bot mention + suggestion cue.
-                if (
-                    not is_stale_event
-                    and (effective_mentioned or refer_is_bot)
-                    and detect_feature_request(clean_text)
-                ):
-                    completion.feedback.append(Feedback(
-                        scope.scope_id, event.event_id, actor.user_id, "explicit_feature_request", "group_mention_feature_suggestion",
-                    ))
-            elif scope.scope_type == "group" and not explicit_direct:
-                # Issue #7: a same-sender text/image follow-up arriving while a bare @ is
-                # still inside its dedicated debounce window belongs to that single turn,
-                # never to a separate ambient/probe path.
-                if not is_stale_event and self.coalescer.try_fold_into_empty_mention(
-                    scope_id=scope.scope_id,
-                    sender_id=actor.user_id,
-                    text=clean_text,
-                    media=enriched_media,
-                    on_fold=lambda leader: events.link_follower(conn, leader),
-                ):
-                    self.heartflow.note_arrival(
-                        scope.scope_id,
-                        self._heartflow_arrival(
-                            scope_id=scope.scope_id,
-                            sender_id=actor.user_id,
-                            text=clean_text,
-                            at_mono=time.monotonic(),
-                            at_wall=time.time(),
-                            is_media=bool(enriched_media),
-                            has_url=bool(extract_urls(clean_text)),
-                        ),
-                    )
-                    return ProcessOutcome(
-                        accepted=True,
-                        ambient_only=True,
-                        reason="coalesced_into_empty_mention",
-                    )
-
-                gs = self._group_settings(scope.scope_id)
-                now_rt = time.time()
-                now_mono = time.monotonic()
-                if parsed.msg_type == "card":
-                    urls = [parsed.card.url] if parsed.card else []
-                else:
-                    urls = extract_urls(normalized_event_text)
-                if bool(gs.get("auto_url_summary")) and urls:
-                    auto_url = urls[0]
-
-                alias_hit = False
-                in_dialog = False
-                dismiss_dialog = False
-                # Legacy only evaluated alias/dialog state when this event was
-                # not an auto-URL turn; keep that ordering exact.
-                if auto_url is None:
-                    persona_aliases, _ = load_persona_meta(self.config.personas_dir, persona)
-                    cand_terms = build_dynamic_candidate_terms(
-                        self_nick=self._self_nick,
-                        persona_aliases=persona_aliases,
-                    )
-                    alias_hit = bool(matches_candidate_terms(clean_text, cand_terms))
-                    dialog_key = (scope.scope_id, actor.user_id)
-                    with self._rate_lock:
-                        in_dialog = now_rt <= self._active_dialog_until.get(dialog_key, 0.0)
-                    dismiss_dialog = bool(_DISMISS_DIALOG_RE.match(clean_text))
-                    if in_dialog and dismiss_dialog:
-                        with self._rate_lock:
-                            self._active_dialog_until.pop(dialog_key, None)
-                        in_dialog = False
-
-                other_mentioned_ids = tuple(
-                    uid
-                    for uid in event.mentioned_user_ids
-                    if uid and (not event.account_id or uid != event.account_id)
-                )
-                mentions_other_only = bool(
-                    other_mentioned_ids
-                    and not effective_mentioned
-                    and not refer_is_bot
-                    and matched is None
-                )
-                decision = self.heartflow.observe(
-                    scope.scope_id,
-                    self._heartflow_arrival(
-                        scope_id=scope.scope_id,
-                        sender_id=actor.user_id,
-                        text=clean_text,
-                        at_mono=now_mono,
-                        at_wall=now_rt,
-                        is_mention=effective_mentioned,
-                        is_quote_bot=refer_is_bot,
-                        is_command=matched is not None,
-                        is_media=bool(event.media),
-                        is_pure_emoji=is_pure_emoji_text(clean_text),
-                        has_url=bool(urls),
-                    ),
-                    GroupSignals(
-                        chime_enabled=bool(gs.get("chime_enabled")),
-                        free_reply=bool(gs.get("free_reply")),
-                        proactive_enabled=bool(gs.get("proactive_enabled")),
-                        alias_hit=alias_hit,
-                        in_dialog=in_dialog,
-                        dismiss_dialog=dismiss_dialog,
-                        is_stale=is_stale_event,
-                        has_auto_url=auto_url is not None,
-                        is_blind_placeholder=bool(
-                            not event.media
-                            and _BLIND_MEDIA_PLACEHOLDER_RE.match(clean_text)
-                        ),
-                        mentions_other_only=mentions_other_only,
-                    ),
-                )
-                planner_trigger = decision.trigger
-                self._mirror_heartflow_state(scope.scope_id)
-
-                if (
-                    alias_hit
-                    and not is_stale_event
-                    and detect_feature_request(clean_text)
-                ):
-                    completion.feedback.append(Feedback(
-                        scope.scope_id, event.event_id, actor.user_id, "explicit_feature_request", "group_alias_feature_suggestion",
-                    ))
-
-                if decision.session_action == "drop":
-                    return ProcessOutcome(
-                        accepted=True,
-                        ambient_only=True,
-                        reason=decision.reason,
-                    )
-
-                if decision.session_action == "ambient":
-                    # 0-cost ambient complaint capture if user pushed back right after a bot reply
-                    amb_sig = detect_feedback_signal(clean_text)
-                    if amb_sig:
-                        with self._rate_lock:
-                            last_bot = self._last_bot_reply_at.get(scope.scope_id, 0.0)
-                        if (now_rt - last_bot) <= 180.0:
-                            completion.feedback.append(Feedback(
-                                scope.scope_id, event.event_id, actor.user_id, amb_sig, "ambient_post_reply_complaint",
-                            ))
-                    self.heartflow.finish_turn(scope.scope_id, replied=False)
-                    return ProcessOutcome(
-                        accepted=True,
-                        ambient_only=True,
-                        reason="group_ambient_recorded",
-                    )
-
-                allow_semantic_skip = planner_trigger is not None
-
-            if is_stale_event:
-                return ProcessOutcome(accepted=True, ambient_only=True, reason="stale_backlog_skipped")
 
             if refer_summary and "[引用 " not in clean_text and matched is None:
                 clean_text = f"{clean_text}\n[引用 {refer_summary}]".strip()
@@ -1861,7 +1546,7 @@ class SessionRuntime:
                             "empty_mention": is_pure_empty_mention,
                             "allow_semantic_skip": allow_semantic_skip,
                             "planner_trigger": planner_trigger or "",
-                            "explicit": bool(explicit_direct),
+                            "explicit": route.explicit,
                             "conversation_id": scope.conversation_id,
                             "group_name": scope.display_name,
                         },
@@ -1959,18 +1644,7 @@ class SessionRuntime:
             and auto_url is None
             and planner_trigger not in ("group_repeater", "ambient_bubble")
         ):
-            burst_arrival = self._heartflow_arrival(
-                scope_id=scope.scope_id,
-                sender_id=actor.user_id,
-                text=clean_text,
-                at_mono=time.monotonic(),
-                at_wall=time.time(),
-                is_mention=effective_mentioned,
-                is_quote_bot=refer_is_bot,
-                is_media=bool(event.media),
-                is_pure_emoji=is_pure_emoji_text(clean_text),
-                has_url=bool(extract_urls(clean_text)),
-            )
+            burst_arrival = arrival(event, clean_text, mentioned=effective_mentioned, quote_bot=refer_is_bot)
 
             def _plan_burst(first_at: float, last_at: float) -> tuple[float, float]:
                 plan = self.heartflow.plan_debounce(
@@ -2091,15 +1765,7 @@ class SessionRuntime:
                 and matched is None
                 and planner_trigger in ("empty_mention", "queued_followup")
             ):
-                now_wall = time.time()
-                with self._rate_lock:
-                    last_empty_reply = self._last_empty_mention_reply_at.get(
-                        scope.scope_id, 0.0
-                    )
-                if (
-                    last_empty_reply > 0.0
-                    and (now_wall - last_empty_reply) < EMPTY_MENTION_REPLY_COOLDOWN_S
-                ):
+                if self.heartflow.empty_mention_on_cooldown(scope.scope_id):
                     with self.db.transaction() as conn:
                         turns.finish(conn, scope.scope_id, task_id, "empty_mention_cooldown")
                     self.heartflow.finish_turn(scope.scope_id, replied=False)
@@ -2251,24 +1917,7 @@ class SessionRuntime:
                 planner_hint = ""
                 # Stage 1 (Left-Brain ReplyPlanner): independent read-the-room gate for non-explicit group probes
                 if scope.scope_type == "group" and planner_trigger is not None and matched is None:
-                    # Re-check proactive cooldown / soft readiness inside scope lock so concurrent
-                    # probes never double-fire back-to-back.
-                    proactive_blocked = False
-                    if planner_trigger in ("group_repeater", "ambient_bubble"):
-                        if self.heartflow.mode != "soft":
-                            with self._rate_lock:
-                                last_p = self._last_proactive_reply_at.get(scope.scope_id, 0.0)
-                            proactive_blocked = (time.time() - last_p) < float(self.config.proactive_cooldown_s)
-                        elif planner_trigger == "ambient_bubble":
-                            fresh_facts = self.heartflow.snapshot(
-                                scope.scope_id, sender_id=actor.user_id
-                            )
-                            proactive_blocked = (
-                                fresh_facts.view_probability <= 0.0
-                                or (fresh_facts.view_probability * fresh_facts.proactive_readiness)
-                                < self.heartflow.config.view_floor
-                            )
-                    if proactive_blocked:
+                    if not self.heartflow.can_probe(scope.scope_id, planner_trigger, actor.user_id):
                         work.skip("proactive_cooldown")
                         self.heartflow.finish_turn(scope.scope_id, replied=False)
                         return ProcessOutcome(accepted=True, ambient_only=True, reason="proactive_cooldown")
@@ -2529,9 +2178,6 @@ class SessionRuntime:
                     if planner_trigger in ("group_repeater", "ambient_bubble"):
                         self.heartflow.mark_reply(scope.scope_id, proactive=True)
                         self.heartflow.finish_turn(scope.scope_id, replied=False)
-                        with self._rate_lock:
-                            self._last_proactive_reply_at[scope.scope_id] = time.time()
-                            self._ambient_since_probe[scope.scope_id] = 0
                     work.skip("outbound_deduped")
                     return ProcessOutcome(
                         accepted=True,
