@@ -208,36 +208,43 @@ const videoBox='<div id="videoSettings" class="card stack">正在读取视频设
 async function videoSettings(action='read'){
  const box=$('#videoSettings');
  if(!box||box.getAttribute('aria-busy')==='true')return;
- const args={};
+ const args={with_read:true};
  if(action==='save'){
-  const limits={};
+  const limits={}, read_limits={};
   for(const input of box.querySelectorAll('input')){
    if(!input.reportValidity())return;
    const key=input.dataset.video;
-   limits[key]=(limits[key]||0)+input.valueAsNumber*Number(input.dataset.factor);
+   const values=input.closest('#readSettings')?read_limits:limits;
+   values[key]=(values[key]||0)+input.valueAsNumber*Number(input.dataset.factor);
   }
   if(limits.bilibili_video_max_duration_s>1800||limits.video_max_duration_s>3600)
    throw Error('B 站最长可设 30 分钟，X 和小红书最长可设 60 分钟');
-  args.limits=limits;
+  Object.assign(args,{limits,read_limits});
  }
  if(action==='reset'){
-  if(!await ask('恢复视频默认值？','所有群的新链接将重新使用服务启动时的环境配置。'))return;
+  if(!await ask('恢复视频默认值？','所有群的转发与解读将恢复默认设置，已发送的卡片不受影响。'))return;
   args.reset=true;
  }
  box.setAttribute('aria-busy','true');
  try{
-  const {limits,overridden}=await api('video',args);
+  const {limits,overridden,read_limits:read,read_overridden}=await api('video',args);
   const input=(key,name,value,min,max,factor=1)=>'<label>'+name+'<input required type="number" data-video="'+key+'" data-factor="'+factor+'" min="'+min+'" max="'+max+'" step="1" value="'+esc(value)+'"></label>';
   const duration=(key,name,max)=>'<div class="stack compact"><h3>'+name+' <small>最多 '+max+' 分钟</small></h3><div class="fields">'+
    input(key,name+' · 分',Math.floor(limits[key]/60),0,max,60)+input(key,name+' · 秒',limits[key]%60,0,59)+'</div></div>';
-  box.innerHTML=between('<h2>链接卡片视频</h2>',chip(overridden?'控制台设置':'环境默认值'))+
-   '<p>对所有群的新链接生效，无需暂停自动回复。已生成的卡片不会重发。</p>'+
+  box.innerHTML=between('<h2>自动转发视频</h2>',chip(overridden?'控制台设置':'环境默认值'))+
+  '<p>所有群的新卡片立即生效，已有卡片不会重发。调整时无需暂停自动回复。</p>'+
    '<div class="fields">'+duration('bilibili_video_max_duration_s','B 站',30)+duration('video_max_duration_s','X 和小红书',60)+'</div>'+
    '<small>填 0 分 0 秒可取消该平台的时长限制。超过时长或大小上限时，卡片保留原链接和可用预览。</small>'+
    '<div class="cards">'+input('max_video_mb','下载上限（MB）',limits.max_video_mb,0,200)+
    input('video_target_mb','压缩目标（MB）',limits.video_target_mb,0,100)+
    input('video_send_max_mb','发送上限（MB）',limits.video_send_max_mb,1,200)+'</div>'+
    '<small>下载上限 0–200 MB，填 0 关闭视频下载。压缩目标 0–100 MB，填 0 跳过压缩。发送上限 1–200 MB，始终限制单个成品。</small>'+
+   '<section class="stack" id="readSettings">'+between('<h2>主动解读</h2>',chip(read_overridden?'控制台设置':'默认值'))+
+   '<p>点名提问、引用追问和 /摘要 会优先复用现有画面。需要重新下载视频时，使用以下限制抽帧。</p>'+
+   '<div class="cards">'+input('download_mb','单个视频下载上限（MB）',read.download_mb,0,100)+
+   input('duration_s','最长视频（秒）',read.duration_s,1,1800)+
+   input('timeout_s','解读超时（秒）',read.timeout_s,0,120)+'</div>'+
+   '<small>下载可设 0–100 MB，填 0 关闭新的下载。时长可设 1–1800 秒。超时可设 0–120 秒，填 0 跟随当前对话。解读不会超过本轮剩余时间。</small></section>'+
    row(btn('applyVideo','应用视频设置','primary')+btn('readVideo','重新读取')+btn('resetVideo','恢复视频默认值'));
   if(action!=='read')toast('视频设置已生效');
  }catch(e){

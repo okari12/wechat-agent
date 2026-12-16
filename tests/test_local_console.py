@@ -677,3 +677,28 @@ def test_bundled_sample(panel, monkeypatch, persona):
         with wave.open(io.BytesIO(response.content)) as audio:
             assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 24000)
             assert 10 < audio.getnframes() / audio.getframerate() < 20
+
+
+@pytest.mark.parametrize("viewport", [390, 1280])
+def test_console_browser_link_settings(panel, monkeypatch, viewport):
+    pw = pytest.importorskip("playwright.sync_api")
+    restricted = ui.VideoPanel(panel.cfg)
+    with local_http(restricted, monkeypatch) as url, pw.sync_playwright() as runner:
+        browser = runner.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": viewport, "height": 844})
+        page.set_default_timeout(4000)
+        page.goto(url + "/#test-only")
+        page.get_by_role("heading", name="主动解读").wait_for()
+        page.locator('[data-video="duration_s"]').fill("387")
+        page.locator('[data-video="download_mb"]').fill("42")
+        page.locator('[data-video="timeout_s"]').fill("27")
+        page.get_by_role("button", name="应用视频设置").click()
+        page.locator("#toast").wait_for()
+        page.reload()
+        assert page.locator('[data-video="download_mb"]').input_value() == "42"
+        assert page.locator('[data-video="duration_s"]').input_value() == "387"
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        result = panel.dispatch("video", {"with_read": True})
+        assert result["read_limits"] == {"download_mb": 42, "duration_s": 387, "timeout_s": 27}
+        assert result["limits"]["max_video_mb"] == panel.cfg.max_video_mb
+        browser.close()

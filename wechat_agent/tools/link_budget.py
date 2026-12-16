@@ -10,12 +10,14 @@ from functools import wraps
 
 import httpx
 
+from wechat_agent.core.video_limits import ReadLimits, read_analysis_limits
 from wechat_agent.types import ToolResult
 
 
 @dataclass
 class ReadBudget:
     until: float
+    limits: ReadLimits
     excerpt: str = ""
     url: str = ""
     missing_video: bool = False
@@ -98,7 +100,12 @@ def with_budget(handler):
         deadline = ctx.deadline_monotonic or now + getattr(ctx.config, "turn_timeout_s", 60.0)
         # Keep a small margin for the loop to package and commit the result.
         margin = min(2.0, max(0.15, (deadline - now) * 0.15))
-        budget = ReadBudget(deadline - margin)
+        with ctx.db.read() as conn:
+            limits, _ = read_analysis_limits(conn, ctx.config)
+        until = deadline - margin
+        if limits.timeout_s:
+            until = min(until, now + limits.timeout_s)
+        budget = ReadBudget(until, limits)
         token = _active.set(budget)
         try:
             return handler(ctx, args)

@@ -409,7 +409,7 @@ def _public_record(target: str, *, deadline: float = 0) -> dict[str, Any] | None
     remaining = deadline - time.monotonic() - 2.0 if deadline else 22.0
     if remaining <= 1:
         return None
-    body = render_public_share(target, timeout=remaining)
+    body = render_public_share(target, timeout=budget.timeout(remaining, minimum=1.0))
     if not body:
         return None
     goods = "/goods-detail/" in target
@@ -1404,6 +1404,7 @@ def parse_xiaohongshu_rich(
         "platform": "xiaohongshu",
         "title": title or desc[:60],
         "author": author,
+        "missing_video": bool(video_urls and not keyframe_sheet),
         "url": final_url,
         "text": text,
         "image_paths": vision_img_paths,
@@ -1591,6 +1592,7 @@ def parse_bilibili_rich(
         "platform": "bilibili",
         "title": title,
         "author": author,
+        "missing_video": not bool(keyframe_sheet),
         "url": canonical,
         "text": text,
         "image_paths": vision_img_paths,
@@ -1861,6 +1863,7 @@ def parse_twitter_rich(
         "platform": "x",
         "url": url,
         "title": f"X推文 - {author}",
+        "missing_video": len(video_objs) > len(keyframe_sheets),
         "text": meta_text,
         "image_paths": vision_img_paths,
         "keyframe_sheet": str(keyframe_sheets[0]) if keyframe_sheets else "",
@@ -2205,12 +2208,20 @@ def _read_result(ctx, record, focus, *, media=(), cached=False):
         header = f"📝 图文内容解读（已读 {attached} 张{label}）"
     else:
         header = "📝 分享内容解读（仅文本，未获取到画面）"
-    if read.missing_video:
+    missing = read.missing_video or bool(record.get("missing_video"))
+    if missing:
         header = f"视频画面未获取，可点原链接查看\n{header}"
     display = f"{header}\n{summary}"
     if not cached and meta:
         display += "\n\n" + meta
-    data = {"attached_sheets": attached, "platform": record.get("platform", ""), "cache_hit": cached}
+    available = [key for key in ("title", "text", "author") if record.get(key)]
+    if attached:
+        available.append("video_frames" if record.get("keyframe_sheet") else "images")
+    data = {"source": "social_post", "attached_sheets": attached, "platform": record.get("platform", ""),
+            "cache_hit": cached, "available": available, "partial": missing,
+            "missing": ["video_frames"] if missing else []}
+    if missing:
+        data["reason"] = "video_disabled" if not read.limits.download_mb else "video_unavailable"
     return ToolResult(ok=True, data=data, display_text=display, llm_summary=display,
                       outbound_media=tuple(i for i in media if i.kind != "video"))
 
@@ -2221,7 +2232,10 @@ def _limited_read(ctx, address):
     if reply.record:
         return ToolResult(ok=True, data={"nsfw_blocked": True}, display_text=reply.text, llm_summary=reply.text)
     if not reply.text.startswith(_UNAVAILABLE):
-        return ToolResult(ok=True, data={"source": "share_card", "partial": True},
+        available = [name for name, label in (("title", "标题"), ("description", "描述"))
+                     if f"\n{label}：" in reply.text]
+        return ToolResult(ok=True, data={"source": "share_card", "partial": True, "available": available,
+                                         "missing": ["body"], "reason": "share_unavailable"},
                           display_text=reply.text, llm_summary=reply.text)
     return ToolResult(ok=False, error="share_unavailable", display_text=_UNAVAILABLE, llm_summary=_UNAVAILABLE)
 
@@ -2264,9 +2278,9 @@ def _read_source(ctx, address, ttl_s):
 
         result = None
         if media_dir is not None and not shared:
-            limit = min(30, max(0, int(ctx.config.max_video_mb))) * 1024 * 1024
-            result = budget.bounded(_parse_rich, address, media_dir, max_video_bytes=limit,
-                                    max_video_duration_s=180, bilibili_max_duration_s=180)
+            limits = budget.active().limits
+            result = budget.bounded(_parse_rich, address, media_dir, max_video_bytes=limits.download_mb * 1024 * 1024,
+                                    max_video_duration_s=limits.duration_s, bilibili_max_duration_s=limits.duration_s)
         if result is None:
             text = budget.bounded(summarize_url, ctx.provider, url, media_dir=media_dir, deadline=ctx.deadline_monotonic)
             if text == _NSFW_BLOCK_MESSAGE:
@@ -2277,6 +2291,8 @@ def _read_source(ctx, address, ttl_s):
                 return _Reading(text or _UNAVAILABLE)
 
         text, media, record = result
+        if record.get("missing_video"):
+            budget.active().missing_video = True
         if not budget.active().missing_video:
             lease.save(text, record, media_dir=media_dir)
         if (account is not None and (record.get("nsfw_blocked")
@@ -2322,6 +2338,7 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             return _read_result(ctx, record, focus, media=reading.media, cached=reading.cached)
         text = record["text"] if record else reading.text
         data = {"source": "public_page" if record else "page_summary", "cache_hit": reading.cached,
+                "available": ["text" if record else "summary"], "partial": False, "missing": [],
                 "platform": (record or {}).get("platform", "web")}
         return ToolResult(ok=True, data=data, display_text=text, llm_summary=text)
     except (TimeoutError, httpx.TimeoutException):
