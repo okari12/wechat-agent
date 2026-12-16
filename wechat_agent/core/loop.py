@@ -85,6 +85,7 @@ class AgentLoop:
         turn_timeout_s: float = 45.0,
         trace_sink: TraceSink | None = None,
         session_bound: bool = False,
+        peer_allowed: Callable[[str], bool] | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -95,6 +96,7 @@ class AgentLoop:
         self._turn_timeout_s = max(5.0, float(turn_timeout_s))
         self._trace_sink = trace_sink
         self._session_bound = session_bound
+        self._peer_allowed = peer_allowed
 
     def run(
         self,
@@ -275,6 +277,8 @@ class AgentLoop:
                                 args=tc.arguments, mounted_tools=frozenset(active_mounted),
                                 require_scope=self._session_bound,
                             ) as (current, reason):
+                                if self._peer_allowed and not self._peer_allowed(scope.conversation_id):
+                                    current, reason = None, "peer_disabled"
                                 if current is None:
                                     deny_reason = call_error = reason
                                     payload = {"ok": False, "error": reason}
@@ -295,6 +299,7 @@ class AgentLoop:
                                         tool_call_id=tc.call_id,
                                         pending_media=tuple(collected_media),
                                         skills=skills,
+                                        peer_allowed=self._peer_allowed,
                                     )
                                     executed = True
                                     with span("tool", name=tc.name) as stats:

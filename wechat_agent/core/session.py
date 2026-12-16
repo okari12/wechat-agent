@@ -180,6 +180,7 @@ class SessionRuntime:
             turn_timeout_s=config.turn_timeout_s,
             trace_sink=trace_sink,
             session_bound=True,
+            peer_allowed=lambda peer: self.allowed_peers is None or peer in self.allowed_peers,
         )
         self.link_jobs = LinkJobs(self)
         self.scheduler = BackgroundScheduler(

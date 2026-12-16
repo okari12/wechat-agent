@@ -10,7 +10,7 @@ from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.memory.context import ContextSection
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
-from wechat_agent.types import Scope, ToolResult
+from wechat_agent.types import ToolResult
 
 TURTLE_SOUP_PUZZLES: tuple[dict[str, str], ...] = (
     {
@@ -58,19 +58,8 @@ def get_active_soup(db: Database, scope_id: str) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def handle_soup_guess(
-    *,
-    db: Database,
-    provider: LLMProvider,
-    scope: Scope,
-    sender_name: str,
-    guess_text: str,
-) -> str | None:
-    """If a Sea-Turtle Soup game is active in `scope`, adjudicate one player guess."""
-    game = get_active_soup(db, scope.scope_id)
-    if game is None:
-        return None
-
+def _judge(provider: LLMProvider, game, sender_name, guess_text) -> tuple[bool, str]:
+    """Only the semantic decision needs a model. Never hold a database lock here."""
     resp = provider.chat(
         instructions=(
             "你是海龟汤主持人。根据给定的汤面和汤底判断玩家的提问或猜测。\n"
@@ -95,41 +84,66 @@ def handle_soup_guess(
     solved = "[[SOUP_SOLVED]]" in reply
     reply = reply.replace("[[SOUP_SOLVED]]", "").strip()
 
-    with db.transaction() as conn:
-        if solved:
-            conn.execute("DELETE FROM soup_games WHERE scope_id = ?", (scope.scope_id,))
-        else:
-            conn.execute(
-                "UPDATE soup_games SET rounds = rounds + 1, updated_at = ? WHERE scope_id = ?",
-                (time.time(), scope.scope_id),
-            )
-    if solved:
-        return f"🎉 汤底揭晓 · 《{game['title']}》\n{reply}"
-    return f"🐢 {reply}"
+    return solved, reply
 
 
 def _h_turtle_soup(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     sub = str(args.get("action") or ctx.raw_args).strip().lower()
-    active = get_active_soup(ctx.db, ctx.scope.scope_id)
+    if sub not in ("猜", "guess"):
+        if sub not in ("", "开局", "开始", "start", "结束", "揭晓", "答案", "stop", "end", "提示", "hint"):
+            return ToolResult(ok=False, error="unknown_action", display_text="可选操作为开局、提示、猜和结束。")
+        with ctx.db.transaction():
+            if not _allowed(ctx, args):
+                return _changed()
+            return _game_action(ctx, sub)
 
-    if sub in ("猜", "guess"):
-        if active is None:
-            msg = "当前没有进行中的海龟汤哦，想玩的话说一声「开一局海龟汤」就行！"
-            return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="no_game")
-        if ctx.provider is None:
-            return ToolResult(ok=False, display_text="模型未就绪，稍后再猜吧。", error="no_provider")
-        question = str(args.get("question") or ctx.raw_args).strip()
-        if not question:
-            return ToolResult(ok=False, display_text="请说出你要猜的是非题哦～", error="empty_question")
-        verdict = handle_soup_guess(
-            db=ctx.db,
-            provider=ctx.provider,
-            scope=ctx.scope,
-            sender_name=ctx.actor.display_name,
-            guess_text=question,
-        )
-        msg = verdict or "主持人走神了，再问一次试试～"
-        return ToolResult(ok=True, display_text=msg, llm_summary=msg)
+    game = get_active_soup(ctx.db, ctx.scope.scope_id)
+    if game is None:
+        msg = "当前没有进行中的海龟汤哦，想玩的话说一声「开一局海龟汤」就行！"
+        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="no_game")
+    if ctx.provider is None:
+        return ToolResult(ok=False, display_text="模型未就绪，稍后再猜吧。", error="no_provider")
+    question = str(args.get("question") or "").strip()
+    if not question:
+        return ToolResult(ok=False, display_text="请说出你要猜的是非题哦～", error="empty_question")
+    solved, reply = _judge(ctx.provider, game, ctx.actor.display_name, question)
+    with ctx.db.transaction() as conn:
+        if not _allowed(ctx, args):
+            return _changed()
+        key = (ctx.scope.scope_id, game["started_at"], game["title"])
+        if solved:
+            result = conn.execute("DELETE FROM soup_games WHERE scope_id=? AND started_at=? AND title=?", key)
+        else:
+            result = conn.execute("UPDATE soup_games SET rounds=rounds+1,updated_at=? "
+                                  "WHERE scope_id=? AND started_at=? AND title=?", (time.time(), *key))
+        if result.rowcount != 1:
+            return _changed()
+    msg = f"🎉 汤底揭晓 · 《{game['title']}》\n{reply}" if solved else f"🐢 {reply}"
+    return ToolResult(ok=True, display_text=msg, llm_summary=msg)
+
+
+def _allowed(ctx, args):
+    peer = ctx.scope.conversation_id
+    if ctx.peer_allowed and not ctx.peer_allowed(peer):
+        return False
+    peers = getattr(ctx.runtime, "allowed_peers", None)
+    if peers is not None and peer not in peers:
+        return False
+    spec = ctx.registry.get("turtle_soup")
+    if not spec:
+        return False
+    with ctx.registry.execution(spec, scope=ctx.scope, actor=ctx.actor, source=ctx.source, db=ctx.db,
+                                args=args, mounted_tools=frozenset({spec.name})) as (actor, _):
+        return actor is not None
+
+
+def _changed():
+    msg = "本局已结束或设置已变更，这次操作没有生效。"
+    return ToolResult(ok=False, error="game_changed", display_text=msg, llm_summary=msg)
+
+
+def _game_action(ctx, sub):
+    active = get_active_soup(ctx.db, ctx.scope.scope_id)
 
     if sub in ("结束", "揭晓", "答案", "stop", "end"):
         if active is None:
@@ -165,7 +179,7 @@ def _h_turtle_soup(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     with ctx.db.transaction() as conn:
         conn.execute(
             """
-            INSERT OR REPLACE INTO soup_games
+            INSERT INTO soup_games
                 (scope_id, title, surface, truth, hint, rounds, hint_used, started_at, updated_at)
             VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
             """,

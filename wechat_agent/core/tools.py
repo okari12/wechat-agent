@@ -51,6 +51,7 @@ class ToolContext:
     # When the runtime owns delivery, reserve media only in the enqueue transaction.
     pending_media: tuple[OutboundItem, ...] | None = None
     skills: SkillCatalog | None = None
+    peer_allowed: Callable[[str], bool] | None = None
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], ToolResult]
