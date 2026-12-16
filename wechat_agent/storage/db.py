@@ -7,7 +7,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 
 SCHEMA_SQL = """
@@ -440,6 +440,7 @@ class Database:
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._after_commit: list[Callable[[], None]] = []
         self._conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
@@ -655,6 +656,7 @@ class Database:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Acquire lock and run an atomic IMMEDIATE SQLite transaction."""
+        committed = []
         with self._lock:
             in_tx = self._conn.in_transaction
             if not in_tx:
@@ -663,10 +665,23 @@ class Database:
                 yield self._conn
                 if not in_tx:
                     self._conn.execute("COMMIT")
-            except Exception:
+                    committed, self._after_commit = self._after_commit, []
+            except BaseException:
+                if not in_tx:
+                    self._after_commit.clear()
                 if not in_tx and self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
+        for callback in committed:
+            callback()
+
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        """Defer until the outermost transaction succeeds, outside the DB lock."""
+        with self._lock:
+            if self._conn.in_transaction:
+                self._after_commit.append(callback)
+                return
+        callback()
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

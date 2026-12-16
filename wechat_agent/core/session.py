@@ -25,6 +25,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
+from functools import partial
 from wechat_agent.core.voice import Speech, explicit_voice, request_voice, spoken_reply, voice_allowed
 from pathlib import Path
 from typing import Any, Sequence
@@ -32,6 +33,8 @@ from typing import Any, Sequence
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.video_limits import read_video_limits
 from wechat_agent.core.delivery import DeliveryQueue
+from wechat_agent.core.hooks import CommandCommitted, Completion, SessionHooks, TurnCommitted, observe
+from wechat_agent.rsi.feedback import Feedback, FeedbackRecorder, FeedbackTracker
 from wechat_agent.core.adapter_status import record_status
 from wechat_agent.billing import Billing, BudgetExceeded
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
@@ -87,7 +90,6 @@ from wechat_agent.providers.base import CONNECTION_ERRORS, LLMProvider
 from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
 from wechat_agent.rsi.lessons import (
     LessonStore,
-    detect_capability_refusal,
     detect_feature_request,
     detect_feedback_signal,
 )
@@ -312,6 +314,7 @@ class SessionRuntime:
         registry: ToolRegistry,
         planner_provider: LLMProvider | None = None,
         trace_sink: TraceSink | None = None,
+        hooks: SessionHooks | None = None,
     ) -> None:
         self.config = config
         self.billing = Billing(db, config, self.notify_admin)
@@ -327,6 +330,9 @@ class SessionRuntime:
         self.heartflow = HeartflowEngine(HeartflowConfig.from_agent_config(config))
         self.registry = registry
         self.lesson_store = LessonStore(db)
+        self.hooks = hooks or SessionHooks()
+        self.feedback_tracker = FeedbackTracker()
+        self.feedback_recorder = FeedbackRecorder(self.lesson_store)
         self.evolution_store = EvolutionDraftStore(db)
         self._trace_sink = trace_sink
         self.context_builder = ContextBuilder(
@@ -387,9 +393,6 @@ class SessionRuntime:
         self._last_bot_reply_at: dict[str, float] = {}
         # Per-scope wall-clock of the last reply to a pure @ (deterministic cooldown).
         self._last_empty_mention_reply_at: dict[str, float] = {}
-        self._recent_user_turns: dict[tuple[str, str], deque[tuple[float, str]]] = {}
-        # Last completed outbound turn per (scope, sender) for double-reply detection
-        self._recent_completed_turns: dict[tuple[str, str], tuple[float, str]] = {}
         self._ambient_since_probe: dict[str, int] = {}
         # Per-scope recent group image attachments (bridges WeChat split "send image" -> "@bot ask" turns)
         self._recent_group_images: dict[str, deque[tuple[float, str, str, MediaAttachment]]] = {}
@@ -1471,27 +1474,29 @@ class SessionRuntime:
         with self._inflight_cond:
             self._inflight_count += 1
         result = None
+        completion = Completion()
         try:
-            if self.progress:
-                self.progress(event.event_id, "收到消息")
+            observe("progress", self.progress, event.event_id, "收到消息")
             scope_id = Scope.make_id("group" if event.is_group else "dm", event.conversation_id)
             with self.billing.scope(scope_id, event_id=event.event_id):
-                result = self._handle_event_inner(event)
+                result = self._handle_event_inner(event, completion)
                 return result
         except BudgetExceeded:
             result = ProcessOutcome(accepted=True, ambient_only=True, rate_limited=True, reason="budget_exceeded")
             return result
         finally:
-            if self.progress:
-                self.progress(event.event_id, "生成失败" if result is None else
-                              ("等待发送" if result.outbound_ids else "无需回复"),
-                              result.outbound_ids if result else ())
-            with self._inflight_cond:
-                self._inflight_count = max(0, self._inflight_count - 1)
-                if self._inflight_count == 0:
-                    self._inflight_cond.notify_all()
+            try:
+                if result is not None and (completion.event or completion.feedback):
+                    self.db.after_commit(lambda: completion.flush(self.hooks, self.feedback_recorder))
+                stage = "生成失败" if result is None else ("等待发送" if result.outbound_ids else "无需回复")
+                observe("progress", self.progress, event.event_id, stage, result.outbound_ids if result else ())
+            finally:
+                with self._inflight_cond:
+                    self._inflight_count = max(0, self._inflight_count - 1)
+                    if self._inflight_count == 0:
+                        self._inflight_cond.notify_all()
 
-    def _handle_event_inner(self, event: InboundEvent) -> ProcessOutcome:
+    def _handle_event_inner(self, event: InboundEvent, completion: Completion) -> ProcessOutcome:
         scope, persona, enabled = self.get_or_create_scope(
             conversation_id=event.conversation_id,
             is_group=event.is_group,
@@ -1883,14 +1888,9 @@ class SessionRuntime:
                     and (effective_mentioned or refer_is_bot)
                     and detect_feature_request(clean_text)
                 ):
-                    self.lesson_store.record_feedback(
-                        scope_id=scope.scope_id,
-                        event_id=event.event_id,
-                        actor_id=actor.user_id,
-                        signal_kind="explicit_feature_request",
-                        signal_note="group_mention_feature_suggestion",
-                        attribution="unattributed",
-                    )
+                    completion.feedback.append(Feedback(
+                        scope.scope_id, event.event_id, actor.user_id, "explicit_feature_request", "group_mention_feature_suggestion",
+                    ))
             elif scope.scope_type == "group" and not explicit_direct:
                 # Issue #7: a same-sender text/image follow-up arriving while a bare @ is
                 # still inside its dedicated debounce window belongs to that single turn,
@@ -1997,14 +1997,9 @@ class SessionRuntime:
                     and not is_stale_event
                     and detect_feature_request(clean_text)
                 ):
-                    self.lesson_store.record_feedback(
-                        scope_id=scope.scope_id,
-                        event_id=event.event_id,
-                        actor_id=actor.user_id,
-                        signal_kind="explicit_feature_request",
-                        signal_note="group_alias_feature_suggestion",
-                        attribution="unattributed",
-                    )
+                    completion.feedback.append(Feedback(
+                        scope.scope_id, event.event_id, actor.user_id, "explicit_feature_request", "group_alias_feature_suggestion",
+                    ))
 
                 if decision.session_action == "drop":
                     return ProcessOutcome(
@@ -2020,16 +2015,9 @@ class SessionRuntime:
                         with self._rate_lock:
                             last_bot = self._last_bot_reply_at.get(scope.scope_id, 0.0)
                         if (now_rt - last_bot) <= 180.0:
-                            conn.execute(
-                                """
-                                INSERT INTO feedback_events (
-                                    scope_id, event_id, turn_id, actor_id,
-                                    lesson_refs_json, observed_ops_json,
-                                    signal_kind, signal_note, attribution, reviewed, created_at
-                                ) VALUES (?, ?, '', ?, '[]', '[]', ?, 'ambient_post_reply_complaint', 'unattributed', 0, ?)
-                                """,
-                                (scope.scope_id, event.event_id, actor.user_id, amb_sig, now_rt),
-                            )
+                            completion.feedback.append(Feedback(
+                                scope.scope_id, event.event_id, actor.user_id, amb_sig, "ambient_post_reply_complaint",
+                            ))
                     self.heartflow.finish_turn(scope.scope_id, replied=False)
                     return ProcessOutcome(
                         accepted=True,
@@ -2492,14 +2480,13 @@ class SessionRuntime:
                         "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
                         (time.time(), task_id),
                     )
-                if cmd_exec_ok and spec.name in ("forget", "delete_reminder"):
-                    self._maybe_record_undo_feedback(
-                        scope_id=scope.scope_id,
-                        actor_id=actor.user_id,
-                        event_id=event.event_id,
-                        undo_tool=spec.name,
-                    )
                 self._notify_outbound()
+                completion.event = CommandCommitted(
+                    event.event_id, scope.scope_type, spec.name, ok, cmd_exec_ok, tuple(out_ids), time.time(),
+                )
+                if self.hooks.collect_feedback and ok and cmd_exec_ok:
+                    observe("capture_undo", self.feedback_tracker.capture_undo, completion.feedback,
+                            self.db, scope.scope_id, actor.user_id, event.event_id, spec.name)
                 return ProcessOutcome(
                     accepted=True,
                     reply_text=reply_text,
@@ -2924,8 +2911,7 @@ class SessionRuntime:
                     planner_hint=planner_hint,
                 )
                 active_lesson_refs = built_ctx.rendered_lesson_refs
-                if self.progress:
-                    self.progress(event.event_id, "生成回复")
+                observe("progress", self.progress, event.event_id, "生成回复")
                 loop_res = self.agent_loop.run(
                     scope=scope,
                     actor=actor,
@@ -3021,8 +3007,7 @@ class SessionRuntime:
                 synthesis_failed = False
                 voice_index = next((i for i, it in enumerate(outbound_items) if it.kind == "voice"), None)
                 if voice_index is not None:
-                    if self.progress:
-                        self.progress(event.event_id, "合成语音")
+                    observe("progress", self.progress, event.event_id, "合成语音")
                     items = list(outbound_items)
                     speech = items[voice_index]
                     try:
@@ -3089,112 +3074,15 @@ class SessionRuntime:
                         )
 
                 reply_committed = bool(out_ids)
-                obs_ops = [
-                    {"tool": tr.tool_name, "authorized": tr.authorized, "ok": tr.ok}
-                    for tr in loop_res.tool_traces
-                ]
-                sig = detect_feedback_signal(clean_text)
-                if sig:
-                    self.lesson_store.record_feedback(
-                        scope_id=scope.scope_id,
-                        event_id=event.event_id,
-                        turn_id=f"turn-{event.event_id}",
-                        actor_id=actor.user_id,
-                        lesson_refs=active_lesson_refs,
-                        observed_ops=obs_ops,
-                        signal_kind=sig,
-                        signal_note="explicit_user_pushback",
-                        attribution="unattributed",
-                    )
-
-                failed_tools = [tr.tool_name for tr in loop_res.tool_traces if tr.authorized and not tr.ok]
-                if failed_tools:
-                    self.lesson_store.record_feedback(
-                        scope_id=scope.scope_id,
-                        event_id=event.event_id,
-                        turn_id=f"turn-{event.event_id}",
-                        actor_id=actor.user_id,
-                        lesson_refs=active_lesson_refs,
-                        observed_ops=obs_ops,
-                        signal_kind="tool_execution_failure",
-                        signal_note=f"failed_tools:{','.join(failed_tools[:4])}",
-                        attribution="unattributed",
-                    )
-
                 now_done = time.time()
-                if (
-                    scope.scope_type == "group"
-                    and loop_res.final_text
-                    and detect_capability_refusal(loop_res.final_text)
-                ):
-                    # One per bot turn; never stores the reply text itself.
-                    self.lesson_store.record_feedback(
-                        scope_id=scope.scope_id,
-                        event_id=event.event_id,
-                        turn_id=f"turn-{event.event_id}",
-                        actor_id=actor.user_id,
-                        lesson_refs=active_lesson_refs,
-                        observed_ops=obs_ops,
-                        signal_kind="capability_refusal",
-                        signal_note="bot_final_reply_capability_limited",
-                        attribution="unattributed",
-                    )
-
-                if scope.scope_type == "group" and out_ids:
-                    pair_key = (scope.scope_id, actor.user_id)
-                    with self._rate_lock:
-                        prev_turn = self._recent_completed_turns.get(pair_key)
-                        is_double_reply = bool(
-                            prev_turn is not None
-                            and prev_turn[1] != event.event_id
-                            and (now_done - prev_turn[0])
-                            <= float(self.config.double_reply_window_s)
-                        )
-                        self._recent_completed_turns[pair_key] = (now_done, event.event_id)
-                    if is_double_reply:
-                        # One record per adjacent completed-turn pair; multi-bubble single turns
-                        # only reach here once.
-                        self.lesson_store.record_feedback(
-                            scope_id=scope.scope_id,
-                            event_id=event.event_id,
-                            turn_id=f"turn-{event.event_id}",
-                            actor_id=actor.user_id,
-                            lesson_refs=active_lesson_refs,
-                            observed_ops=obs_ops,
-                            signal_kind="double_reply_burst",
-                            signal_note="two_completed_turns_within_window",
-                            attribution="unattributed",
-                        )
-
-                is_rapid_repeat = False
-                norm_prompt = re.sub(r"\s+", "", clean_text).lower()
+                completion.event = TurnCommitted(
+                    event.event_id, f"turn-{event.event_id}", scope.scope_type, tuple(out_ids),
+                    total_in_tok, total_out_tok, len(loop_res.tool_traces), now_done,
+                )
                 with self._rate_lock:
                     self._last_bot_reply_at[scope.scope_id] = now_done
                     if out_ids and empty_debounce_no_content:
                         self._last_empty_mention_reply_at[scope.scope_id] = now_done
-                    ut_key = (scope.scope_id, actor.user_id)
-                    ut_q = self._recent_user_turns.setdefault(ut_key, deque(maxlen=6))
-                    while ut_q and (now_done - ut_q[0][0]) > 120.0:
-                        ut_q.popleft()
-                    if len(norm_prompt) >= 4:
-                        for _, prev_p in ut_q:
-                            if prev_p and (prev_p == norm_prompt or (len(prev_p) >= 4 and (prev_p in norm_prompt or norm_prompt in prev_p))):
-                                is_rapid_repeat = True
-                                break
-                    ut_q.append((now_done, norm_prompt[:120]))
-
-                if is_rapid_repeat and not sig:
-                    self.lesson_store.record_feedback(
-                        scope_id=scope.scope_id,
-                        event_id=event.event_id,
-                        turn_id=f"turn-{event.event_id}",
-                        actor_id=actor.user_id,
-                        lesson_refs=active_lesson_refs,
-                        observed_ops=obs_ops,
-                        signal_kind="rapid_repeat_followup",
-                        signal_note="same_user_repeated_request_within_120s",
-                        attribution="unattributed",
-                    )
 
                 if scope.scope_type == "group":
                     if loop_res.final_text:
@@ -3235,6 +3123,13 @@ class SessionRuntime:
                     else ("ambient_bubble" if planner_trigger == "ambient_bubble" else "agent_replied")
                 )
                 self._notify_outbound()
+                if self.hooks.collect_feedback:
+                    self.db.after_commit(partial(
+                        observe, "capture_feedback", self.feedback_tracker.capture, completion.feedback,
+                        scope=scope, actor_id=actor.user_id, event_id=event.event_id, prompt=clean_text,
+                        result=loop_res, lesson_refs=active_lesson_refs, has_output=bool(out_ids),
+                        now=now_done, double_window=self.config.double_reply_window_s,
+                    ))
                 return ProcessOutcome(
                     accepted=True,
                     reply_text=loop_res.final_text,
@@ -3255,38 +3150,6 @@ class SessionRuntime:
                         "reply_committed" if reply_committed else "turn_not_committed"
                     ),
                 )
-
-    def _maybe_record_undo_feedback(
-        self,
-        *,
-        scope_id: str,
-        actor_id: str,
-        event_id: str,
-        undo_tool: str,
-    ) -> None:
-        """Record metadata-only feedback when a user deletes a memory/reminder soon after creation."""
-        window_s = 600.0
-        cutoff = time.time() - window_s
-        with self.db.read() as conn:
-            recent_turn = conn.execute(
-                """
-                SELECT turn_id FROM turns
-                WHERE scope_id = ? AND actor_id = ? AND created_at >= ?
-                ORDER BY id DESC LIMIT 1
-                """,
-                (scope_id, actor_id, cutoff),
-            ).fetchone()
-        if recent_turn is None:
-            return
-        self.lesson_store.record_feedback(
-            scope_id=scope_id,
-            event_id=event_id,
-            turn_id=str(recent_turn["turn_id"]),
-            actor_id=actor_id,
-            observed_ops=[{"tool": undo_tool, "ok": True}],
-            signal_kind=f"quick_{undo_tool}",
-            signal_note=f"undo within {int(window_s)}s",
-        )
 
     def _schedule_auto_image_caption(
         self,

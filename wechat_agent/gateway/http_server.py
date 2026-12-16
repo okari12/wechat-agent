@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.hooks import SessionHooks
 from wechat_agent.core.preprocess import resolve_safe_media_path
 from wechat_agent.core.session import SessionRuntime
 from wechat_agent.core.tools import ToolRegistry
@@ -36,7 +37,7 @@ from wechat_agent.tools.all import register_all_tools
 from wechat_agent.types import InboundEvent, MediaAttachment
 
 
-def build_runtime(config: AgentConfig, db: Database | None = None) -> SessionRuntime:
+def build_runtime(config: AgentConfig, db: Database | None = None, *, hooks: SessionHooks | None = None) -> SessionRuntime:
     config.data_dir.mkdir(parents=True, exist_ok=True)
     config.media_dir.mkdir(parents=True, exist_ok=True)
     config.stickers_dir.mkdir(parents=True, exist_ok=True)
@@ -77,6 +78,7 @@ def build_runtime(config: AgentConfig, db: Database | None = None) -> SessionRun
         db=db,
         provider=provider,
         planner_provider=planner_provider,
+        hooks=hooks,
         registry=registry,
     )
 
