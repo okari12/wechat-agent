@@ -52,6 +52,26 @@ class Service:
             raise StageError("health_endpoint")
         self.pause = None
 
+    def preflight(self, folder):
+        # Import the candidate's own resolver with the actual shared data path.
+        # Constructing AgentConfig directly avoids loading any provider keys.
+        probe = """
+from pathlib import Path
+from wechat_agent.config import AgentConfig
+from wechat_agent.core.voice_profile import load_profile, SAMPLE_PERSONAS
+cfg = AgentConfig(data_dir=Path.cwd() / "data", personas_dir=Path.cwd() / "personas")
+for path in (cfg.data_dir / ".voices").glob("*.txt"):
+    assert load_profile(cfg, path.stem).voice == path.read_text("utf-8").strip()
+for name in SAMPLE_PERSONAS:
+    load_profile(cfg, name)
+"""
+        try:
+            subprocess.run([folder / ".venv/bin/python", "-I", "-B", "-c", probe],
+                           cwd=folder, check=True, timeout=15, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, env={"PATH": os.defpath, "LANG": "C.UTF-8"})
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise StageError("voice_preflight") from exc
+
     def hold(self):
         with closing(sqlite3.connect(self.uri, uri=True, timeout=2)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -117,7 +137,17 @@ class Layout:
 
     def attach(self, folder):
         """Mount only known persistent paths after all build gates have passed."""
-        for name in ("data", ".env", ".venv-browser", "personas/.voices"):
+        # The voice store refuses symlinked roots. The legacy inventory is an
+        # offline backup only. Linking it can also resurrect a removed binding.
+        legacy = folder / "personas/.voices"
+        stable = self.shared / "data/.voices"
+        original = self.shared / "personas/.voices"
+        if (legacy.is_symlink() or legacy.exists() or stable.is_symlink()
+                or (stable.exists() and not stable.is_dir())
+                or (not stable.exists() and any(original.glob("*.txt")))
+                or any(p.is_symlink() or not p.is_file() for p in stable.glob("*.txt"))):
+            raise StageError("voice_paths")
+        for name in ("data", ".env", ".venv-browser"):
             link, source = folder / name, self.shared / name
             if name in ("data", ".env") and not source.exists():
                 raise StageError("missing_shared")
@@ -192,6 +222,7 @@ class Layout:
         meta = self.check(candidate, target)
         if old == candidate:
             return True
+        host.preflight(candidate)
         running = target
         if reuse is not None:
             if reuse.parent != self.base:

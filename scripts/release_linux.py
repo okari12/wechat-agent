@@ -117,7 +117,15 @@ def run(layout, repo, host, *, retry=False):
             current_lock = verify(layout.current.resolve(), before)["lock"]
             if current_lock == verify(candidate, target)["lock"]:
                 reuse = live
-    if not layout.activate(candidate, target, host, reuse=reuse):
+    try:
+        activated = layout.activate(candidate, target, host, reuse=reuse)
+    except StageError as exc:
+        if layout.pending.exists():
+            raise
+        layout.status("rejected", target, active=before, reason=str(exc))
+        write(failed, target + "\n")
+        return "rejected"
+    if not activated:
         return "rolled_back" if _read(failed) == target else "deferred"
     (layout.state / "candidate.json").unlink(missing_ok=True)
     try:

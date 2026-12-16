@@ -198,3 +198,15 @@ def test_existing_admin_receipt_is_optional_private_and_best_effort(setup, monke
     controller.receipt(cfg, layout, layout.shared, "active")
     assert len(sent) == 1
     assert layout.current.resolve() == new
+
+
+def test_bad_profile_probe_stops_release_before_pausing_delivery(setup, monkeypatch):
+    from scripts.release_stage import StageError
+    layout, old, new, host = setup
+    run, _ = simulate(*setup, monkeypatch)
+    def broken(folder):
+        raise StageError("voice_preflight")
+    host.preflight = broken
+    assert run() == "rejected" and run() == "blocked"
+    assert not host.events and layout.current.resolve() == old
+    assert json.loads((layout.state / "release.json").read_text())["reason"] == "voice_preflight"

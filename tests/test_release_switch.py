@@ -31,6 +31,9 @@ class Service:
         self.busy = False
         self.failed = set()
 
+    def preflight(self, folder):
+        pass
+
     def hold(self):
         self.events.append("hold")
         return not self.busy
@@ -59,7 +62,9 @@ def setup(tmp_path):
     (shared / ".env").write_text("do-not-copy")
     (shared / "data/chat").write_text("old")
     (shared / "personas/.voices").mkdir(parents=True)
-    (shared / "personas/.voices/bound").write_text("voice")
+    (shared / "personas/.voices/bound.txt").write_text("original")
+    (shared / "data/.voices").mkdir()
+    (shared / "data/.voices/bound.txt").write_text("updated")
     (shared / ".venv-browser").mkdir()
     (state / "deployed_sha").write_text(OLD)
     old = release(home, OLD)
@@ -82,7 +87,9 @@ def test_busy_defers_and_success_keeps_shared_state(setup):
     assert layout.current.resolve() == new and (layout.base / "previous").resolve() == old
     assert (new / "data/chat").samefile(old / "data/chat")
     assert (new / ".venv-browser").samefile(old / ".venv-browser")
-    assert (new / "personas/.voices/bound").samefile(old / "personas/.voices/bound")
+    assert (new / "data/.voices/bound.txt").samefile(old / "data/.voices/bound.txt")
+    assert (layout.shared / "personas/.voices/bound.txt").read_text() == "original"
+    assert not (new / "personas/.voices").exists()
     assert (new / ".env").samefile(old / ".env")
     assert (layout.state / "deployed_sha").read_text().strip() == NEW
     assert not layout.pending.exists()
@@ -267,3 +274,37 @@ def test_release_rejects_shared_virtual_environment_before_linking_secrets(setup
     with pytest.raises(StageError):
         layout.activate(new, NEW, host)
     assert not host.events and not (new / ".env").exists()
+
+
+def test_activated_release_can_really_read_voice_profile_and_unbind_after_rollback(setup):
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.core.voice_profile import load_profile
+    from wechat_agent.core.voice_bindings import unbind_voice
+
+    layout, old, new, host = setup
+    assert layout.activate(new, NEW, host)
+    cfg = AgentConfig(data_dir=layout.current / "data", personas_dir=layout.current / "personas")
+    assert load_profile(cfg, "bound").voice == "updated"
+    unbind_voice(cfg, "bound")
+    assert layout.activate(old, OLD, host)
+    assert load_profile(cfg, "bound").voice == cfg.voice_id
+    assert (layout.shared / "personas/.voices/bound.txt").read_text() == "original"
+
+
+@pytest.mark.parametrize("kind", ["legacy", "stable", "file", "missing"])
+def test_voice_path_failure_blocks_cutover_before_hold(setup, kind):
+    from scripts.release_stage import StageError
+    layout, old, new, host = setup
+    stable = layout.shared / "data/.voices"
+    legacy = layout.shared / "personas/.voices"
+    if kind == "legacy":
+        (new / "personas/.voices").symlink_to(legacy)
+    if kind in ("stable", "missing"):
+        stable.rename(layout.shared / "other")
+        if kind == "stable":
+            stable.symlink_to(legacy)
+    if kind == "file":
+        (stable / "extra.txt").symlink_to(stable / "bound.txt")
+    with pytest.raises(StageError, match="voice"):
+        layout.activate(new, NEW, host)
+    assert host.events == [] and layout.current.resolve() == old
