@@ -451,3 +451,60 @@ def test_inject_bootstrap_preserves_module_docstring_and_future_import_order() -
         < injected.index("import matplotlib.pyplot as plt")
     )
 
+
+@pytest.mark.parametrize("label", ["Today’s sales", "Wait…", "A — B", "“East” and ‘West’"])
+def test_english_typography_alone_never_requests_cjk(label):
+    assert not sandbox_mod._code_needs_cjk_font_setup(ENGLISH_CHART.replace("Sales Trend", label))
+
+
+@pytest.mark.parametrize("source,fail_mpl,fail_pil", [
+    ("import matplotlib as mpl", True, False),
+    ("from PIL import ImageFont", False, True),
+    ("from PIL import ImageFont\nimport matplotlib as mpl", True, False),
+    ("from PIL import ImageFont\nimport matplotlib as mpl", False, True),
+    ("import seaborn as sns", True, False),
+])
+def test_bootstrap_requires_each_selected_renderer(tmp_path, monkeypatch, source, fail_mpl, fail_pil):
+    font = _write_font(tmp_path / "CJK.ttf", "CJK")
+    monkeypatch.setattr(sandbox_mod, "CJK_FONT_CANDIDATES", (str(font),))
+    _install_fake_font_stack(monkeypatch, {str(font): "中文，。！？"},
+                             fail_matplotlib=fail_mpl, fail_pillow=fail_pil)
+    ns = {}
+    code = sandbox_mod._inject_cjk_font_bootstrap("user_code_ran = True\n" + source + "\nlabel='中文'")
+    with pytest.raises(RuntimeError, match="__WECHAT_CJK_FONT_INIT_FAILED__"):
+        exec(compile(code, "<check>", "exec"), ns)
+    assert not ns.get("user_code_ran")
+
+
+def test_reused_kernel_cannot_hide_failed_other_renderer(tmp_path, monkeypatch):
+    font = _write_font(tmp_path / "CJK.ttf", "CJK")
+    monkeypatch.setattr(sandbox_mod, "CJK_FONT_CANDIDATES", (str(font),))
+    _install_fake_font_stack(monkeypatch, {str(font): "中文，。！？"}, fail_pillow=True)
+    ns = {}
+    exec(sandbox_mod._inject_cjk_font_bootstrap("import matplotlib\nlabel='中文'"), ns)
+    with pytest.raises(RuntimeError, match="__WECHAT_CJK_FONT_INIT_FAILED__"):
+        exec(sandbox_mod._inject_cjk_font_bootstrap("from PIL import ImageFont\nlabel='中文'"), ns)
+
+
+def test_sandbox_reuse_checks_different_backend_and_does_not_poison_first(tmp_path):
+    _SANDBOX_POOL.clear(SCOPE_ID)
+    calls = []
+    def handler(request):
+        if request.url.path == "/v1/sandboxes":
+            return httpx.Response(201, json={"id": "renderer", "status": "ready"})
+        code = json.loads(request.content)["code"]
+        calls.append(code)
+        missing = "ImageDraw" in code and "__WECHAT_CJK_FONT_BOOTSTRAP__" in code
+        return httpx.Response(200, json={"success": not missing, "exit_code": int(missing),
+                "error": "__WECHAT_CJK_FONT_INIT_FAILED__" if missing else "",
+                "output": "ok", "data": {"output": {"images": [PNG_B64]}}})
+
+    ctx = _make_ctx(tmp_path)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        def run(src):
+            return _h_run_code(ctx, {"language": "python", "code": src}, http_client=client)
+        assert run(CHINESE_CHART).ok
+        assert run(CHINESE_DIALOGUE).error == "cjk_font_missing"
+        assert run(CHINESE_CHART).ok
+        assert calls[-1] == CHINESE_CHART
+    ctx.db.close()
