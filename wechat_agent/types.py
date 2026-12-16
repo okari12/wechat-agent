@@ -123,6 +123,7 @@ class OutboundItem:
     text: str = ""
     media_url: str = ""
     media_file: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

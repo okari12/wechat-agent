@@ -32,7 +32,11 @@ from typing import Any, Sequence
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.link_jobs import LinkJobs
 from wechat_agent.core.outcome import ProcessOutcome
-from wechat_agent.core.delivery import DeliveryQueue
+from wechat_agent.core.delivery import (
+    DeliveryQueue,
+    neutralize_success_claims,
+    save_sticker_delivery_meta,
+)
 from wechat_agent.core.hooks import CommandCommitted, Completion, SessionHooks, TurnCommitted, observe
 from wechat_agent.rsi.feedback import Feedback, FeedbackRecorder, FeedbackTracker
 from wechat_agent.core.adapter_status import record_status
@@ -100,6 +104,7 @@ from wechat_agent.tools.stickers import (
     consume_pending_sticker_upload,
     record_sticker_usage,
     resolve_sticker_selection,
+    sticker_delivery_meta,
 )
 from wechat_agent.tools.web import (
     build_auto_url_reply,
@@ -286,6 +291,18 @@ def pack_outbound_items(
             _flush_imgs()
             out.append(item)
     _flush_imgs()
+    return tuple(out)
+
+
+def _sanitize_pending_sticker_messages(messages: Sequence[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "assistant" and isinstance(msg.get("content"), str):
+            cleaned = neutralize_success_claims(msg["content"])
+            if cleaned != msg["content"]:
+                msg = dict(msg)
+                msg["content"] = cleaned
+        out.append(msg)
     return tuple(out)
 
 
@@ -997,6 +1014,8 @@ class SessionRuntime:
                     "VALUES(?,?,?,COALESCE((SELECT persona FROM scopes WHERE conversation_id=?),''))",
                     (cid, self.sender_account, self.sender_nickname, conversation_id),
                 )
+            if item.meta and item.meta.get("sticker_id"):
+                save_sticker_delivery_meta(conn, cid, item.meta)
             ids.append(cid)
         return ids
 
@@ -2534,17 +2553,29 @@ class SessionRuntime:
                                     output_tokens=planner_decision.output_tokens,
                                 )
 
-                        sticker_item = OutboundItem(
-                            kind="image",
-                            media_url=f"/wechat/agent/stickers/{sticker_selection.pack}/{sticker_selection.path.name}",
-                            media_file=f"{sticker_selection.pack}_{sticker_selection.path.name}",
-                        )
                         sticker_summary = (
                             sticker_selection.caption
                             or "、".join(sticker_selection.emotion_tags)
                             or sticker_selection.path.stem
                         )
                         with self.db.transaction() as conn:
+                            usage_now = time.time()
+                            prev_count, prev_last = record_sticker_usage(
+                                self.db, sticker_selection.sticker_id, scope.scope_id, now=usage_now
+                            )
+                            sticker_item = OutboundItem(
+                                kind="image",
+                                media_url=f"/wechat/agent/stickers/{sticker_selection.pack}/{sticker_selection.path.name}",
+                                media_file=f"{sticker_selection.pack}_{sticker_selection.path.name}",
+                                meta=sticker_delivery_meta(
+                                    sticker_selection,
+                                    scope_id=scope.scope_id,
+                                    event_id=event.event_id,
+                                    previous_count=prev_count,
+                                    previous_last_used_at=prev_last,
+                                    recorded_at=usage_now,
+                                ),
+                            )
                             out_ids = self._enqueue_outbound_in_tx(
                                 conn,
                                 conversation_id=scope.conversation_id,
@@ -2560,9 +2591,6 @@ class SessionRuntime:
                                 outbound_items=(sticker_item,),
                                 account_id=event.account_id,
                                 media_summary=sticker_summary,
-                            )
-                            record_sticker_usage(
-                                self.db, sticker_selection.sticker_id, scope.scope_id
                             )
                             now_d = time.time()
                             conn.execute(
@@ -2877,6 +2905,30 @@ class SessionRuntime:
                         outbound_items = tuple(
                             OutboundItem(kind="text", text=bubble) for bubble in bubbles
                         )
+
+                if any(bool((it.meta or {}).get("sticker_id")) for it in outbound_items):
+                    # Delivery is asynchronous: never present an unconfirmed sticker send as delivered.
+                    safe_final = neutralize_success_claims(loop_res.final_text)
+                    safe_items = tuple(
+                        replace(it, text=neutralize_success_claims(it.text))
+                        if it.kind == "text" else it
+                        for it in outbound_items
+                    )
+                    safe_messages = loop_res.turn_messages
+                    if any(
+                        isinstance(m, dict) and m.get("role") == "assistant"
+                        and isinstance(m.get("content"), str)
+                        and neutralize_success_claims(m["content"]) != m["content"]
+                        for m in safe_messages
+                    ):
+                        safe_messages = _sanitize_pending_sticker_messages(safe_messages)
+                    outbound_items = safe_items
+                    loop_res = replace(
+                        loop_res,
+                        final_text=safe_final,
+                        outbound_items=safe_items,
+                        turn_messages=safe_messages,
+                    )
 
                 # Single atomic transaction: persist turn + enqueue outbound + mark leader & followers done
                 with self.db.transaction() as conn:

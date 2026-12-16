@@ -379,10 +379,15 @@ def record_sticker_usage(
     sticker_id: str,
     scope_id: str,
     now: float | None = None,
-) -> None:
-    """Atomically bump this scope's usage counter; never touches other scopes."""
+) -> tuple[int, float]:
+    """Reserve this scope's usage slot and return the previous (count, last_used_at)."""
     now = time.time() if now is None else float(now)
     with db.transaction() as conn:
+        prev = conn.execute(
+            "SELECT usage_count, last_used_at FROM sticker_usage WHERE sticker_id = ? AND scope_id = ?",
+            (sticker_id, scope_id),
+        ).fetchone()
+        previous = (int(prev["usage_count"]), float(prev["last_used_at"])) if prev else (0, 0.0)
         conn.execute(
             """
             INSERT INTO sticker_usage (sticker_id, scope_id, usage_count, last_used_at)
@@ -393,6 +398,33 @@ def record_sticker_usage(
             """,
             (sticker_id, scope_id, now),
         )
+    return previous
+
+
+def sticker_delivery_meta(
+    selection: StickerSelection,
+    *,
+    scope_id: str,
+    event_id: str,
+    previous_count: int,
+    previous_last_used_at: float,
+    recorded_at: float,
+    tag: str = "",
+) -> dict[str, Any]:
+    """Delivery reconciliation snapshot carried from tool invocation to outbound ACK."""
+    return {
+        "sticker_id": selection.sticker_id,
+        "scope_id": scope_id,
+        "event_id": event_id,
+        "tag": tag,
+        "pack": selection.pack,
+        "file": selection.path.name,
+        "media_url": f"/wechat/agent/stickers/{selection.pack}/{selection.path.name}",
+        "media_file": f"{selection.pack}_{selection.path.name}",
+        "previous_count": int(previous_count),
+        "previous_last_used_at": float(previous_last_used_at),
+        "recorded_at": float(recorded_at),
+    }
 
 
 def sanitize_tag(tag: str) -> str:
@@ -571,11 +603,20 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             llm_summary=f"未找到标签「{tag}」对应的表情包{avail_note}",
             error="sticker_not_found",
         )
-    record_sticker_usage(ctx.db, selection.sticker_id, scope_id, now=now)
+    prev_count, prev_last = record_sticker_usage(ctx.db, selection.sticker_id, scope_id, now=now)
     item = OutboundItem(
         kind="image",
         media_url=f"/wechat/agent/stickers/{selection.pack}/{selection.path.name}",
         media_file=f"{selection.pack}_{selection.path.name}",
+        meta=sticker_delivery_meta(
+            selection,
+            scope_id=scope_id,
+            event_id=ctx.event_id,
+            previous_count=prev_count,
+            previous_last_used_at=prev_last,
+            recorded_at=now,
+            tag=tag,
+        ),
     )
     return ToolResult(
         ok=True,
@@ -587,7 +628,7 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             "tags": list(selection.emotion_tags),
         },
         display_text="",
-        llm_summary=f"已附带发送「{tag}」表情包（{selection.pack}/{selection.path.name}）",
+        llm_summary=f"准备发送「{tag}」表情包（{selection.pack}/{selection.path.name}），等待发送结果确认",
         outbound_media=(item,),
     )
 

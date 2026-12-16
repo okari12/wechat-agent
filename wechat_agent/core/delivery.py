@@ -37,6 +37,167 @@ def _failure_status(row, error, now):
     return _retry_status(row, now)
 
 
+STICKER_DELIVERY_KEY_PREFIX = "sticker_delivery:"
+_PENDING_CLAIM_REPLACEMENTS = (
+    ("已附带发送", "准备发送"),
+    ("已经发送", "正在发送"),
+    ("已经送达", "等待发送结果确认"),
+    ("已发送", "正在发送"),
+    ("已送达", "等待发送结果确认"),
+    ("发送成功", "正在发送"),
+    ("发送完成", "正在发送"),
+)
+_SUCCESS_CLAIMS = tuple(old for old, _ in _PENDING_CLAIM_REPLACEMENTS)
+_STICKER_FAILURE_TEXT = "表情包发送失败，未能发出。"
+
+
+def sticker_delivery_key(command_id: str) -> str:
+    return f"{STICKER_DELIVERY_KEY_PREFIX}{command_id}"
+
+
+def has_success_claim(text: str) -> bool:
+    return any(token in (text or "") for token in _SUCCESS_CLAIMS)
+
+
+def neutralize_success_claims(text: str) -> str:
+    for old, new in _PENDING_CLAIM_REPLACEMENTS:
+        text = text.replace(old, new)
+    return text
+
+
+def save_sticker_delivery_meta(conn, command_id: str, meta: dict[str, Any]) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO kv_state(key,value,updated_at) VALUES(?,?,?)",
+        (sticker_delivery_key(command_id), json.dumps(meta, ensure_ascii=False),
+         float(meta.get("recorded_at") or time.time())),
+    )
+
+
+def _rewrite_failed_sticker_messages(messages, meta: dict[str, Any]) -> bool:
+    changed = False
+    target_id = str(meta.get("sticker_id") or "")
+    target_file = str(meta.get("file") or "")
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "tool":
+            try:
+                payload = json.loads(str(message.get("content") or ""))
+            except (TypeError, ValueError):
+                continue
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(data, dict):
+                continue
+            matched = (target_id and str(data.get("sticker_id") or "") == target_id) or (
+                not target_id and target_file and str(data.get("file") or "") == target_file
+            )
+            if not matched:
+                continue
+            if not payload.get("ok"):
+                continue
+            payload["ok"] = False
+            payload["summary"] = _STICKER_FAILURE_TEXT
+            payload["error"] = "sticker_delivery_failed"
+            data["delivered"] = False
+            data["delivery_status"] = "failed"
+            message["content"] = json.dumps(payload, ensure_ascii=False)
+            changed = True
+        elif role == "assistant":
+            content = message.get("content")
+            if isinstance(content, str) and (has_success_claim(content) or "正在发送" in content):
+                message["content"] = _STICKER_FAILURE_TEXT
+                changed = True
+    return changed
+
+
+def _mark_failed_sticker_history(conn, meta: dict[str, Any]) -> None:
+    scope_id = str(meta.get("scope_id") or "")
+    event_id = str(meta.get("event_id") or "")
+    if not scope_id or not event_id:
+        return
+    bot_event_id = f"bot:{event_id}"
+    planned_content = _STICKER_FAILURE_TEXT
+    rows = conn.execute(
+        "SELECT id, msg_type, content FROM normalized_messages WHERE scope_id = ? AND event_id = ?",
+        (scope_id, bot_event_id),
+    ).fetchall()
+    for row in rows:
+        if str(row["msg_type"]) == "image" and not str(row["content"] or "").strip():
+            conn.execute("DELETE FROM normalized_messages WHERE id = ?", (row["id"],))
+            continue
+        old = str(row["content"] or "").strip()
+        if old and not has_success_claim(old) and "正在发送" not in old:
+            planned_content = f"{old}（{_STICKER_FAILURE_TEXT}）"
+        else:
+            planned_content = _STICKER_FAILURE_TEXT
+        conn.execute(
+            "UPDATE normalized_messages SET msg_type = 'text', content = ?, media_id = '', "
+            "media_path = '', media_mime = '', media_summary = '' WHERE id = ?",
+            (planned_content, row["id"]),
+        )
+    conn.execute(
+        "UPDATE group_messages SET content = ? WHERE scope_id = ? AND event_id = ?",
+        (planned_content, scope_id, bot_event_id),
+    )
+    turn = conn.execute(
+        "SELECT id, messages_json FROM turns WHERE scope_id = ? AND turn_id = ?",
+        (scope_id, f"turn-{event_id}"),
+    ).fetchone()
+    if turn is None:
+        return
+    try:
+        messages = json.loads(turn["messages_json"])
+    except (TypeError, ValueError):
+        return
+    if isinstance(messages, list) and _rewrite_failed_sticker_messages(messages, meta):
+        conn.execute(
+            "UPDATE turns SET messages_json = ? WHERE id = ?",
+            (json.dumps(messages, ensure_ascii=False), turn["id"]),
+        )
+
+
+def _reconcile_sticker_delivery(conn, command_id: str, status: str, now: float) -> None:
+    key = sticker_delivery_key(command_id)
+    row = conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return
+    try:
+        meta = json.loads(row["value"])
+    except (TypeError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    sticker_id = str(meta.get("sticker_id") or "")
+    scope_id = str(meta.get("scope_id") or "")
+    if status == "sent":
+        if sticker_id and scope_id:
+            conn.execute(
+                "UPDATE sticker_usage SET last_used_at = ? WHERE sticker_id = ? AND scope_id = ?",
+                (now, sticker_id, scope_id),
+            )
+        conn.execute("DELETE FROM kv_state WHERE key = ?", (key,))
+        return
+    if status not in ("failed", "uncertain"):
+        return
+    if sticker_id and scope_id:
+        previous_count = int(meta.get("previous_count") or 0)
+        if previous_count > 0:
+            conn.execute(
+                "UPDATE sticker_usage SET usage_count = ?, last_used_at = ? "
+                "WHERE sticker_id = ? AND scope_id = ?",
+                (previous_count, float(meta.get("previous_last_used_at") or 0.0),
+                 sticker_id, scope_id),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM sticker_usage WHERE sticker_id = ? AND scope_id = ?",
+                (sticker_id, scope_id),
+            )
+    _mark_failed_sticker_history(conn, meta)
+    conn.execute("DELETE FROM kv_state WHERE key = ?", (key,))
+
+
 def _lease_seconds(config, kind):
     return max(float(config.command_lease_s), 210 if kind in ("video", "forward_bundle", "voice") else 1)
 
@@ -72,6 +233,7 @@ def _recover(conn, now, peers):
             reason = "retry_limit" if status == "failed" else "expired_before_submit"
         conn.execute("UPDATE outbound_commands SET status=?,lease_until=0,last_error=?,updated_at=? "
                      "WHERE command_id=?", (status, reason, now, row["command_id"]))
+        _reconcile_sticker_delivery(conn, row["command_id"], status, now)
         if status == "pending":
             reclaimed += 1
         elif row["kind"] == "voice":
@@ -165,6 +327,7 @@ class DeliveryQueue:
                     status = _failure_status(row, error, now)
             conn.execute("UPDATE outbound_commands SET status=?,lease_until=0,last_error=?,updated_at=? "
                          "WHERE command_id=?", (status, error[:500], now, command_id))
+            _reconcile_sticker_delivery(conn, command_id, status, now)
         if row["kind"] == "voice":
             self.speech.cleanup(row["media_file"])
         if ok and row["kind"] in ("video", "forward_bundle"):
