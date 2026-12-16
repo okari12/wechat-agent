@@ -27,19 +27,26 @@ def _next_trigger(prev_ts: float, repeat_spec: str) -> float | None:
     return None
 
 
-def fire_due_reminders(db: Database, *, now: float | None = None, allowed_peers=None) -> list[str]:
+def fire_due_reminders(db: Database, *, now: float | None = None, allowed_peers=None,
+                       admin_user_id: str = "") -> list[str]:
     """Atomically transition due reminders and enqueue their outbound messages in ONE transaction."""
     ts = now if now is not None else time.time()
     enqueued: list[str] = []
     with db.transaction() as conn:
         rows = conn.execute(
             """
-            SELECT id, scope_id, conversation_id, creator_name, content, trigger_at, repeat_spec
-            FROM reminders
-            WHERE status = 'active' AND trigger_at <= ?
-            ORDER BY trigger_at ASC
+            SELECT r.id,r.scope_id,r.conversation_id,r.creator_name,r.content,r.trigger_at,r.repeat_spec
+            FROM reminders r
+            WHERE r.status='active' AND r.trigger_at<=?
+              AND (r.scope_id='dm:' || r.conversation_id OR (
+                EXISTS(SELECT 1 FROM scopes s WHERE s.scope_id=r.scope_id AND s.scope_type='group'
+                  AND s.conversation_id=r.conversation_id AND s.enabled=1)
+                AND (r.repeat_spec='' OR (r.creator_id!='' AND r.creator_id=?) OR EXISTS(
+                    SELECT 1 FROM member_grants g WHERE g.scope_id=r.scope_id AND g.user_id=r.creator_id
+                    AND g.capability IN ('repeat_reminder','group_mod')))))
+            ORDER BY r.trigger_at,r.id
             """,
-            (ts,),
+            (ts, admin_user_id),
         ).fetchall()
 
         for r in rows:
@@ -53,8 +60,9 @@ def fire_due_reminders(db: Database, *, now: float | None = None, allowed_peers=
             text = f"⏰ 定时提醒{tag}：{r['content']}"
             nxt = _next_trigger(float(r["trigger_at"]), str(r["repeat_spec"] or ""))
             if nxt is not None:
-                while nxt <= ts:
-                    nxt = _next_trigger(nxt, str(r["repeat_spec"])) or (ts + 86400.0)
+                if nxt <= ts:
+                    interval = nxt - float(r["trigger_at"])
+                    nxt += (int((ts - nxt) / interval) + 1) * interval
                 conn.execute(
                     "UPDATE reminders SET trigger_at = ?, updated_at = ? WHERE id = ?",
                     (nxt, ts, rid),
@@ -128,8 +136,10 @@ class BackgroundScheduler:
         consolidation_interval_s: float = 21600.0,
         consolidation_join_timeout_s: float = 5.0,
         interval_s: float = 10.0,
+        admin_user_id: str = "",
     ) -> None:
         self.allowed_peers = None
+        self._admin_user_id = admin_user_id
         self._db = db
         self._on_outbound_added = on_outbound_added
         self._on_recover_links = on_recover_links
@@ -196,7 +206,7 @@ class BackgroundScheduler:
                     self._consolidation_thread = None
 
     def tick_once(self) -> None:
-        fired = fire_due_reminders(self._db, allowed_peers=self.allowed_peers)
+        fired = fire_due_reminders(self._db, allowed_peers=self.allowed_peers, admin_user_id=self._admin_user_id)
         if fired:
             self._on_outbound_added()
         if self._on_recover_links and not self.stopping:

@@ -12,13 +12,13 @@ Design invariants:
 
 from __future__ import annotations
 
-from wechat_agent.observability import timed
-
-import json
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Literal
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.features import blocked, disabled_features, schema_for
+from wechat_agent.observability import timed
 from wechat_agent.memory.context import ContextSection
 from wechat_agent.memory.service import ScopedMemory
 from wechat_agent.providers.base import LLMProvider
@@ -92,13 +92,35 @@ def get_disabled_tools(db: Database | None, scope: Scope) -> set[str]:
             "SELECT disabled_tools_json FROM group_settings WHERE scope_id = ?",
             (scope.scope_id,),
         ).fetchone()
-    if row is None or not row["disabled_tools_json"]:
-        return set()
-    try:
-        items = json.loads(row["disabled_tools_json"])
-        return {str(x) for x in items if x}
-    except Exception:
-        return set()
+    return disabled_features(row[0]) if row else set()
+
+
+# These tools only mutate scoped SQLite data. Hold the write lock through
+# reauthorization and mutation, never across a provider, download or subprocess.
+_ATOMIC_TOOLS = frozenset({
+    "add_reminder", "delete_reminder", "reminder", "memory", "save_self_preference", "remember",
+    "remember_group", "remember_member", "forget", "save_quote", "delete_quote", "toggle_group_feature",
+})
+
+
+def fresh_actor(db, scope, actor, *, require_scope):
+    """A standalone loop may have a caller-supplied Scope with no persisted session."""
+    if scope.scope_type != "group":
+        return actor
+    with db.read() as conn:
+        rows = conn.execute(
+            "SELECT g.capability,s.enabled,s.conversation_id FROM scopes s LEFT JOIN member_grants g "
+            "ON s.scope_id=g.scope_id AND g.user_id=? "
+            "WHERE s.scope_id=?",
+            (actor.user_id, scope.scope_id),
+        ).fetchall()
+    if not rows:
+        return None if require_scope else actor
+    if not rows[0]["enabled"] or rows[0]["conversation_id"] != scope.conversation_id:
+        return None
+    if actor.kind != "user" or actor.is_admin:
+        return actor
+    return replace(actor, capabilities=frozenset(r[0] for r in rows if r[0]))
 
 
 class ToolRegistry:
@@ -148,14 +170,17 @@ class ToolRegistry:
         source: Literal["command", "llm"],
         db: Database | None = None,
         mounted_tools: frozenset[str] = frozenset(),
+        args: dict[str, Any] | None = None,
+        disabled: set[str] | None = None,
     ) -> tuple[bool, str]:
         if scope.scope_type not in spec.scopes:
             return False, "该功能不支持在当前会话类型中使用。"
 
         # Check per-group disabled feature toggles (unless super-admin or explicitly granted `tool:<name>`)
         if scope.scope_type == "group" and not actor.is_admin:
-            disabled = get_disabled_tools(db, scope)
-            if spec.name in disabled and not actor.has_capability(f"tool:{spec.name}"):
+            if disabled is None:
+                disabled = get_disabled_tools(db, scope)
+            if blocked(spec.name, actor, disabled, args):
                 return False, "本群已关闭该功能。"
 
         if spec.admin_only:
@@ -175,6 +200,18 @@ class ToolRegistry:
                 return False, f"技能工具 {spec.name} 当前未激活。"
 
         return True, ""
+
+    @contextmanager
+    def execution(self, spec, *, scope, actor, source, db, args, mounted_tools=frozenset(), require_scope=True):
+        """An initial list is a display snapshot. Refresh at the side-effect boundary."""
+        with db.transaction() if spec.name in _ATOMIC_TOOLS else nullcontext():
+            current = fresh_actor(db, scope, actor, require_scope=require_scope)
+            if current is None:
+                yield None, "本群已停用。"
+                return
+            ok, reason = self.check_authorized(spec, scope=scope, actor=current, source=source,
+                                               db=db, args=args, mounted_tools=mounted_tools)
+            yield current if ok else None, reason
 
     def active_skill_sections(
         self, *, scope: Scope, actor: Actor, db: Database,
@@ -203,7 +240,10 @@ class ToolRegistry:
     ) -> list[dict[str, Any]]:
         """Return OpenAI-format tool definitions visible to the LLM for this `(scope, actor)`."""
         schemas: list[dict[str, Any]] = []
+        disabled = get_disabled_tools(db, scope) if not actor.is_admin else set()
         for spec in self._order:
+            if not spec.expose_to_llm:
+                continue
             ok, _ = self.check_authorized(
                 spec,
                 scope=scope,
@@ -211,20 +251,10 @@ class ToolRegistry:
                 source="llm",
                 db=db,
                 mounted_tools=mounted_tools,
+                disabled=disabled,
             )
-            if not ok:
-                continue
-            schemas.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": spec.name,
-                        "description": spec.description or spec.help_desc or spec.name,
-                        "parameters": spec.parameters_schema
-                        or {"type": "object", "properties": {}, "additionalProperties": False},
-                    },
-                }
-            )
+            if ok:
+                schemas.append(schema_for(spec, actor, disabled))
         return schemas
 
     def render_help(
@@ -236,10 +266,12 @@ class ToolRegistry:
     ) -> str:
         """Render clean Chinese role- and scope-filtered `/help` text."""
         grouped: dict[str, list[str]] = {}
+        disabled = get_disabled_tools(db, scope) if not actor.is_admin else set()
         for spec in self._order:
             if not spec.commands:
                 continue
-            ok, _ = self.check_authorized(spec, scope=scope, actor=actor, source="command", db=db)
+            ok, _ = self.check_authorized(spec, scope=scope, actor=actor, source="command", db=db,
+                                          disabled=disabled)
             if not ok:
                 continue
             usage = spec.help_usage or spec.commands[0]
@@ -257,7 +289,7 @@ class ToolRegistry:
         else:
             role_label = "群友"
         scene_label = "私聊" if scope.scope_type == "dm" else "群聊"
-        tip = "💡 平时直接说人话（如「总结今天聊了啥」「明天9点提醒我开会」「给小明画个像」）就会自动调用对应功能，下方是免耗时的快捷指令："
+        tip = "💡 可直接说出需求，下面的快捷指令也可以单独使用。"
         blocks = [f"📖 功能菜单（{scene_label} · {role_label}）\n{tip}"]
         for group_name, lines in grouped.items():
             blocks.append(f"\n【{group_name}】\n" + "\n".join(lines))

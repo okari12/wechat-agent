@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from wechat_agent.core.hooks import observe
+from wechat_agent.features import disabled_features
 from wechat_agent.observability import events
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.core.video_limits import read_video_limits
@@ -55,8 +56,7 @@ def _enabled(conn, job, allowed):
     ).fetchone()
     if not row:
         return None
-    disabled = json.loads(row["disabled_tools_json"] or "[]")
-    if not isinstance(disabled, list) or {"read_url", "url_summary"}.intersection(disabled):
+    if "read_url" in disabled_features(row["disabled_tools_json"]):
         return None
     return row["persona"]
 

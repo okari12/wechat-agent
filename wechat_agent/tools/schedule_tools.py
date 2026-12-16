@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -122,6 +124,28 @@ def _h_add_reminder(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="invalid_time")
 
     trigger_ts, repeat_spec, content = parsed
+    # A model may repeat the same add call with a different call ID.
+    # Key the requested schedule, never a moving "now + 5 minutes" timestamp.
+    request_key = ""
+    if ctx.event_id:
+        values = [ctx.scope.scope_id, ctx.actor.user_id, ctx.event_id, raw_spec.strip()]
+        request_key = hashlib.sha256(json.dumps(values).encode()).hexdigest()
+    with ctx.db.transaction() as conn:
+        if request_key:
+            old = conn.execute("SELECT r.* FROM reminder_requests k JOIN reminders r ON k.reminder_id=r.id "
+                               "WHERE k.request_key=? AND r.scope_id=? AND r.creator_id=?",
+                               (request_key, ctx.scope.scope_id, ctx.actor.user_id)).fetchone()
+            if old:
+                if old["status"] != "active":
+                    return ToolResult(ok=False, error="already_processed", display_text="该提醒已处理，未重复创建。")
+                return _created(old["id"], old["trigger_at"], old["repeat_spec"], old["content"])
+        result = _create_reminder(ctx, trigger_ts, repeat_spec, content)
+        if result.ok and request_key:
+            conn.execute("INSERT INTO reminder_requests VALUES(?,?)", (request_key, result.data["id"]))
+        return result
+
+
+def _create_reminder(ctx, trigger_ts, repeat_spec, content):
     can_repeat = ctx.actor.has_capability("repeat_reminder")
 
     if ctx.scope.scope_type == "group" and repeat_spec and not can_repeat:
@@ -167,6 +191,10 @@ def _h_add_reminder(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             ),
         )
         rid = int(cur.lastrowid)
+    return _created(rid, trigger_ts, repeat_spec, content)
+
+
+def _created(rid, trigger_ts, repeat_spec, content):
     dt_str = datetime.fromtimestamp(trigger_ts, TZ_CN).strftime("%Y-%m-%d %H:%M")
     rep_tag = "（每天重复）" if repeat_spec == "daily" else ""
     msg = f"⏰ 已设定提醒 #{rid}：{dt_str}{rep_tag}\n内容：{content[:240]}"

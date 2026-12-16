@@ -33,6 +33,8 @@ from typing import Any, Sequence
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.link_jobs import LinkJobs
 from wechat_agent.core.outcome import ProcessOutcome
+from wechat_agent.storage.turns import allow_publish
+from wechat_agent.features import lesson_tools
 from wechat_agent.core.delivery import DeliveryQueue
 from wechat_agent.core import sticker_delivery
 from wechat_agent.observability import events
@@ -342,10 +344,12 @@ class SessionRuntime:
             max_tool_calls=config.max_tool_calls,
             turn_timeout_s=config.turn_timeout_s,
             trace_sink=trace_sink,
+            session_bound=True,
         )
         self.link_jobs = LinkJobs(self)
         self.scheduler = BackgroundScheduler(
             on_recover_links=lambda: self.link_jobs.recover(build_auto_url_reply),
+            admin_user_id=config.admin_user_id,
             db=db,
             on_outbound_added=self._notify_outbound,
             on_digest_due=self.run_daily_digest,
@@ -2317,40 +2321,45 @@ class SessionRuntime:
             if matched is not None and matched[0].lifecycle == "side_channel":
                 spec, raw_args = matched
                 cmd_exec_ok = False
-                ok, reason = self.registry.check_authorized(
-                    spec, scope=scope, actor=actor, source="command", db=self.db
-                )
-                if not ok:
-                    outbound_items = (OutboundItem(kind="text", text=reason),)
-                    reply_text = reason
-                else:
-                    parsed_args = spec.arg_parser(raw_args) if spec.arg_parser else {}
-                    ctx = ToolContext(
-                        scope=scope,
-                        actor=actor,
-                        memory=memory,
-                        db=self.db,
-                        registry=self.registry,
-                        source="command",
-                        config=self.config,
-                        provider=self.provider,
-                        event_id=event.event_id,
-                        raw_args=raw_args,
-                        runtime=self,
-                        pending_media=(),
-                    )
-                    res = spec.handler(ctx, parsed_args)
-                    cmd_exec_ok = bool(res.ok)
-                    reply_text = res.display_text or ("" if res.outbound_media else (res.error or "已处理。"))
-                    if spec.name in {"group_summary", "member_profile", "summarize_recent_share", "url_summary", "web_search"}:
-                        reply_text = wechat_text(reply_text)
-                    outbound_items = (
-                        (OutboundItem(kind="text", text=reply_text),) + res.outbound_media
-                        if reply_text
-                        else res.outbound_media
-                    )
+                with self.registry.execution(
+                    spec, scope=scope, actor=actor, source="command", db=self.db, args={}
+                ) as (current, reason):
+                    ok = current is not None
+                    if not ok:
+                        outbound_items = (OutboundItem(kind="text", text=reason),)
+                        reply_text = reason
+                    else:
+                        parsed_args = spec.arg_parser(raw_args) if spec.arg_parser else {}
+                        ctx = ToolContext(
+                            scope=scope,
+                            actor=current,
+                            memory=memory,
+                            db=self.db,
+                            registry=self.registry,
+                            source="command",
+                            config=self.config,
+                            provider=self.provider,
+                            event_id=event.event_id,
+                            raw_args=raw_args,
+                            runtime=self,
+                            pending_media=(),
+                        )
+                        res = spec.handler(ctx, parsed_args)
+                        cmd_exec_ok = bool(res.ok)
+                        reply_text = res.display_text or ("" if res.outbound_media else (res.error or "已处理。"))
+                        if spec.name in {"group_summary", "member_profile", "summarize_recent_share", "url_summary", "web_search"}:
+                            reply_text = wechat_text(reply_text)
+                        outbound_items = (
+                            (OutboundItem(kind="text", text=reply_text),) + res.outbound_media
+                            if reply_text
+                            else res.outbound_media
+                        )
 
                 with self.db.transaction() as conn:
+                    if not allow_publish(conn, scope, self.allowed_peers, task_id):
+                        # A local console may still display the admin action's result.
+                        return ProcessOutcome(accepted=ok, ambient_only=True, reason="group_disabled_while_queued",
+                                              reply_text=reply_text if spec.name == "disable_group" else "")
                     out_ids = self._enqueue_outbound_in_tx(
                         conn, conversation_id=scope.conversation_id, items=outbound_items
                     )
@@ -2576,6 +2585,8 @@ class SessionRuntime:
                             or sticker_selection.path.stem
                         )
                         with self.db.transaction() as conn:
+                            if not allow_publish(conn, scope, self.allowed_peers, task_id, batched_task_ids):
+                                return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
                             sticker_item = make_sticker_item(sticker_selection, scope.scope_id, event.event_id)
                             out_ids = self._enqueue_outbound_in_tx(
                                 conn,
@@ -2763,9 +2774,7 @@ class SessionRuntime:
                     if allow_turn_tools
                     else ()
                 )
-                allowed_tool_names = {
-                    str((t.get("function") or {}).get("name") or "") for t in allowed_schemas
-                }
+                allowed_tool_names = set(lesson_tools(allowed_schemas))
                 active_lessons = self.lesson_store.select_active_for_turn(
                     scope_id=scope.scope_id,
                     allowed_tool_names=allowed_tool_names,
@@ -2796,6 +2805,7 @@ class SessionRuntime:
                     event_id=event.event_id,
                     trace_sink=self._trace_sink,
                     allow_tools=allow_turn_tools,
+                    initial_schemas=allowed_schemas,
                     mounted_tools=mounted_tools,
                 )
                 self._record_connection(False)
@@ -2911,6 +2921,8 @@ class SessionRuntime:
 
                 # Single atomic transaction: persist turn + enqueue outbound + mark leader & followers done
                 with self.db.transaction() as conn:
+                    if not allow_publish(conn, scope, self.allowed_peers, task_id, batched_task_ids):
+                        return ProcessOutcome(accepted=False, ambient_only=True, reason="group_disabled_while_queued")
                     history.append_turn_in_tx(
                         conn,
                         turn_id=f"turn-{event.event_id}",
