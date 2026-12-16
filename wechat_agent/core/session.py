@@ -389,6 +389,7 @@ class SessionRuntime:
         self.coalescer = TurnCoalescer(
             output_dedup_window_s=config.output_dedup_window_s,
             group_prompt_dedup_window_s=config.group_prompt_dedup_window_s,
+            inflight_turn_ttl_s=max(120.0, config.turn_timeout_s + 45),
         )
         self.bot_identity = BotIdentityRegistry()
         self._self_nick: str = ""
@@ -1933,7 +1934,6 @@ class SessionRuntime:
         # (never permanently swallowed by planner skip / failure / outbound dedup / tx failure).
         if (
             matched is None
-            and auto_url is None
             and not event.media
             and not refer_summary
             and not is_pure_empty_mention

@@ -26,13 +26,14 @@ from typing import Any
 import httpx
 
 from wechat_agent.config import DEFAULT_VIDEO_SEND_MAX_MB
+from wechat_agent.core.links import extract_urls
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
+from wechat_agent.tools import link_budget as budget
 from wechat_agent.tools.public_share import public_target, render_public_share
 from wechat_agent.types import OutboundItem, ToolResult
 
-URL_RE = re.compile(r"https?://[^\s<>'\"）)】，。！？]+", re.IGNORECASE)
 MAX_REDIRECTS = 5
 _DEFAULT_VIDEO_SEND_BYTES = DEFAULT_VIDEO_SEND_MAX_MB * 1024 * 1024
 _UA = (
@@ -43,17 +44,6 @@ _MOBILE_UA = (
     "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 )
-
-
-def extract_urls(text: str) -> list[str]:
-    if not text:
-        return []
-    out: list[str] = []
-    for u in URL_RE.findall(text):
-        clean = u.rstrip(".,;:!?，。；：！？)）]】")
-        if clean and clean not in out:
-            out.append(clean)
-    return out
 
 
 def validate_public_url(url: str) -> urllib.parse.ParseResult:
@@ -179,7 +169,7 @@ def _fetch_with_per_hop_ssrf_guard(
     with httpx.Client(follow_redirects=False, timeout=timeout) as client:
         for _ in range(MAX_REDIRECTS + 1):
             validate_public_url(current)
-            resp = client.get(current, headers=headers)
+            resp = client.get(current, headers=headers, timeout=budget.timeout(timeout))
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location")
                 if not loc:
@@ -326,7 +316,7 @@ def _build_url_vision_images(
     """Download up to 4 page images (SSRF-guarded) and return base64 JPEG/PNG data URLs for Vision."""
     raw_imgs: list[bytes] = []
     for u in image_urls[:4]:
-        raw = _download_image_bytes(u, referer=referer, timeout=10.0)
+        raw = _share_image(u, referer=referer, timeout=10.0)
         if raw and len(raw) >= 4096:
             raw_imgs.append(raw)
     if not raw_imgs:
@@ -385,7 +375,7 @@ def summarize_url(
     deadline: float = 0,
 ) -> str:
     try:
-        page = fetch_url_text(url)
+        page = fetch_url_text(url, timeout=budget.timeout(12.0))
     except Exception:
         if not allow_fallback_only:
             return ""
@@ -412,6 +402,7 @@ def summarize_url(
             or urllib.parse.urlsplit(page_url).hostname == "passport.weibo.com"
             or (page_title.strip() == "小红书" and page_content.strip() == "小红书" and not page.get("image_urls"))):
         return _UNAVAILABLE
+    budget.checkpoint(page_url, f"{page_title}\n{page_content}")
     img_data_urls = _build_url_vision_images(
         list(page.get("image_urls") or ()),
         referer=str(page.get("url") or url),
@@ -433,7 +424,7 @@ def summarize_url(
         ),
         messages=[{"role": "user", "content": user_content}],
         tools=(),
-        timeout_s=35.0,
+        timeout_s=budget.timeout(35.0, 0.8),
     )
     title_line = f"🔗 {page['title']}\n" if page["title"] else f"🔗 {page['url']}\n"
     img_note = "（已读图文）\n" if img_data_urls else ""
@@ -456,6 +447,22 @@ def _fmt_count(val: Any) -> str:
             return f"{n / 10000:.1f}万"
         return str(n)
     return s
+
+
+def _share_video(url, media_dir, **kw):
+    read = budget.active()
+    if not read:
+        return _download_video_to_file(url, media_dir, **kw)
+    if read.missing_video:
+        return None, "download_timeout"
+    try:
+        seconds = budget.timeout(40.0, minimum=4.0)
+        path, error = _download_video_to_file(url, media_dir, timeout=seconds, **kw)
+    except (TimeoutError, httpx.TimeoutException):
+        path, error = None, "download_timeout"
+    if error == "download_timeout":
+        read.missing_video = True
+    return path, error
 
 
 def _download_video_to_file(
@@ -486,10 +493,10 @@ def _download_video_to_file(
     tmp_path = out_path.with_suffix(".mp4.tmp")
 
     try:
-        with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(timeout, connect=12.0)) as client:
+        with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(timeout, connect=min(12.0, timeout))) as client:
             for _ in range(MAX_REDIRECTS + 1):
                 validate_public_url(current)
-                with client.stream("GET", current, headers=headers) as resp:
+                with client.stream("GET", current, headers=headers, timeout=budget.timeout(timeout)) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         loc = resp.headers.get("location")
                         if not loc:
@@ -508,6 +515,7 @@ def _download_video_to_file(
                     written = 0
                     with tmp_path.open("wb") as fh:
                         for chunk in resp.iter_bytes(chunk_size=65536):
+                            budget.timeout(timeout)
                             if not chunk:
                                 continue
                             written += len(chunk)
@@ -522,6 +530,9 @@ def _download_video_to_file(
                     tmp_path.replace(out_path)
                     return out_path, ""
         return None, "too_many_redirects"
+    except (TimeoutError, httpx.TimeoutException):
+        tmp_path.unlink(missing_ok=True)
+        return None, "download_timeout"
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -549,7 +560,7 @@ def _probe_video_meta(path: Path) -> tuple[float, int, int, str]:
             ],
             capture_output=True,
             text=True,
-            timeout=12.0,
+            timeout=budget.timeout(12.0),
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -708,7 +719,7 @@ def _compress_video_for_wechat(
                 ]
             )
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=budget.timeout(timeout_s), check=False)
         if proc.returncode == 0 and out_path.is_file():
             out_size = out_path.stat().st_size
             if out_size >= 8 * 1024 and (
@@ -777,7 +788,7 @@ def _extract_video_keyframes_grid(
                     "pipe:1",
                 ],
                 capture_output=True,
-                timeout=8.0,
+                timeout=budget.timeout(8.0),
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout and len(proc.stdout) >= 512:
@@ -821,6 +832,18 @@ def _prepare_video_for_delivery(
     if not vp.is_file():
         return None, 0, 0, None, "missing", 0.0
     orig_size = vp.stat().st_size
+    read = budget.active()
+    if read:
+        try:
+            budget.timeout(12, minimum=0.6)
+            duration, _, _, _ = _probe_video_meta(vp)
+            grid = None
+            if max_duration_s <= 0 or duration <= max_duration_s:
+                grid = _extract_video_keyframes_grid(vp, media_dir, duration=duration)
+            read.missing_video |= not grid
+            return None, orig_size, 0, grid, "preview" if grid else "frame_missing", duration
+        finally:
+            vp.unlink(missing_ok=True)
     duration, _, _, _ = _probe_video_meta(vp)
     keyframe_sheet = _extract_video_keyframes_grid(vp, media_dir, duration=duration)
 
@@ -1106,6 +1129,13 @@ def lookup_cached_url_record(url: str, *, ttl_s: float = 3600.0) -> dict[str, An
         return dict(rec) if isinstance(rec, dict) else None
 
 
+def _share_image(url, *, referer="", timeout=12.0):
+    try:
+        return _download_image_bytes(url, referer=referer, timeout=budget.timeout(timeout, minimum=0.6))
+    except (TimeoutError, httpx.TimeoutException):
+        return None
+
+
 def _download_image_bytes(url: str, *, referer: str = "", timeout: float = 12.0) -> bytes | None:
     try:
         headers = {"User-Agent": _MOBILE_UA}
@@ -1261,7 +1291,7 @@ def parse_xiaohongshu_rich(
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
-    final_url, _, raw = _fetch_with_per_hop_ssrf_guard(url, headers=headers, timeout=14.0, max_bytes=2_500_000)
+    final_url, _, raw = _fetch_with_per_hop_ssrf_guard(url, headers=headers, timeout=budget.timeout(14.0), max_bytes=2_500_000)
     decoded = raw.decode("utf-8", errors="replace")
     m = re.search(r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*</script>", decoded, re.S)
     if not m:
@@ -1293,6 +1323,7 @@ def parse_xiaohongshu_rich(
     if _is_nsfw_social_content(author=author, title=title, text=desc, url=final_url):
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("xiaohongshu", final_url)
 
+    budget.checkpoint(final_url, f"{title}\n{desc}")
     img_urls: list[str] = []
     for item in note.get("imageList") or ():
         if not isinstance(item, dict):
@@ -1340,7 +1371,7 @@ def parse_xiaohongshu_rich(
         else:
             last_err = ""
             for vu in video_urls[:3]:
-                vp, verr = _download_video_to_file(
+                vp, verr = _share_video(
                     vu,
                     media_dir,
                     prefix="xhsvid",
@@ -1383,7 +1414,7 @@ def parse_xiaohongshu_rich(
     # For single-cover video notes where we successfully downloaded the MP4, skip redundant cover image
     if not (video_path is not None and len(img_urls) <= 1):
         for u in img_urls[:12]:
-            b = _download_image_bytes(u, referer="https://www.xiaohongshu.com/")
+            b = _share_image(u, referer="https://www.xiaohongshu.com/")
             if b:
                 raw_imgs.append(b)
 
@@ -1418,7 +1449,7 @@ def parse_xiaohongshu_rich(
             lines.append(f"🎬 已附带视频（原 {orig_mb:.1f}MB → 压后 {sz_mb:.1f}MB）")
         else:
             lines.append(f"🎬 已附带原视频（{sz_mb:.1f}MB）")
-    elif video_url:
+    elif video_url and not budget.active():
         lines.append(f"🎬 视频直链：{video_url}")
         if video_note:
             lines.append(video_note)
@@ -1457,7 +1488,7 @@ def parse_bilibili_rich(
     resolved = url
     if "b23.tv" in url.lower():
         resolved, _, _ = _fetch_with_per_hop_ssrf_guard(
-            url, headers={"User-Agent": _UA}, timeout=10.0, max_bytes=64_000
+            url, headers={"User-Agent": _UA}, timeout=budget.timeout(10.0), max_bytes=64_000
         )
     bm = re.search(r"(BV[0-9A-Za-z]{10})", resolved)
     if not bm:
@@ -1466,7 +1497,7 @@ def parse_bilibili_rich(
     _, _, api_raw = _fetch_with_per_hop_ssrf_guard(
         f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
         headers={"User-Agent": _UA, "Referer": "https://www.bilibili.com/"},
-        timeout=10.0,
+        timeout=budget.timeout(10.0),
         max_bytes=256_000,
     )
     payload = json.loads(api_raw.decode("utf-8", errors="replace"))
@@ -1491,6 +1522,7 @@ def parse_bilibili_rich(
     ):
         canonical = f"https://www.bilibili.com/video/{bvid}"
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("bilibili", canonical)
+    budget.checkpoint(url, f"{title}\n{desc}")
 
     video_path: Path | None = None
     video_orig_bytes = 0
@@ -1499,11 +1531,14 @@ def parse_bilibili_rich(
     video_note = ""
     if cid > 0 and max_video_bytes > 0 and (max_duration_s <= 0 or (0 < dur <= max_duration_s)):
         for qn in (64, 32):
+            if budget.active() and (budget.active().missing_video or budget.active().remaining() < 4):
+                budget.active().missing_video = True
+                break
             try:
                 _, _, play_raw = _fetch_with_per_hop_ssrf_guard(
                     f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn={qn}&fnval=1&platform=html5&high_quality=1",
                     headers={"User-Agent": _UA, "Referer": "https://www.bilibili.com/"},
-                    timeout=10.0,
+                    timeout=budget.timeout(10.0),
                     max_bytes=256_000,
                 )
                 play_data = (json.loads(play_raw.decode("utf-8", errors="replace")).get("data") or {})
@@ -1517,7 +1552,7 @@ def parse_bilibili_rich(
                 vurl = str(durl[0].get("url") or "").strip()
                 if not vurl:
                     continue
-                vp, verr = _download_video_to_file(
+                vp, verr = _share_video(
                     vurl,
                     media_dir,
                     prefix="bilivid",
@@ -1548,6 +1583,10 @@ def parse_bilibili_rich(
                     break
                 if verr == "too_large":
                     video_note = f"🎬 视频超过下载上限（>{max(1, max_video_bytes // (1024 * 1024))}MB），已发封面与链接"
+            except (TimeoutError, httpx.TimeoutException):
+                if budget.active():
+                    budget.active().missing_video = True
+                break
             except Exception:
                 continue
     elif dur > max_duration_s > 0:
@@ -1555,7 +1594,7 @@ def parse_bilibili_rich(
 
     sheet_paths: list[Path] = []
     if pic and video_path is None:
-        b = _download_image_bytes(pic, referer="https://www.bilibili.com/")
+        b = _share_image(pic, referer="https://www.bilibili.com/")
         if b:
             sheet_paths = _save_original_images([b], media_dir, prefix="bili")
     if video_path is None and keyframe_sheet is not None and keyframe_sheet.is_file():
@@ -1589,7 +1628,7 @@ def parse_bilibili_rich(
             lines.append(f"🎬 已附带视频（原 {orig_mb:.1f}MB → 压后 {sz_mb:.1f}MB）")
         else:
             lines.append(f"🎬 已附带视频（{sz_mb:.1f}MB）")
-    elif video_note:
+    elif video_note and not budget.active():
         lines.append(video_note)
     lines.append(f"🔗 https://www.bilibili.com/video/{bvid}")
     text = _neutralize_external_mentions("\n".join(lines))
@@ -1695,7 +1734,7 @@ def parse_twitter_rich(
         _, _, raw = _fetch_with_per_hop_ssrf_guard(
             api_url,
             headers={"User-Agent": _UA, "Accept": "application/json"},
-            timeout=15.0,
+            timeout=budget.timeout(15.0),
             max_bytes=512_000,
         )
         data = json.loads(raw.decode("utf-8", errors="replace"))
@@ -1728,6 +1767,7 @@ def parse_twitter_rich(
     ):
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x", url)
 
+    budget.checkpoint(url, body)
     img_urls: list[str] = []
     video_objs: list[dict[str, Any]] = []
     for container in (tweet, quote):
@@ -1764,7 +1804,7 @@ def parse_twitter_rich(
             continue
         if cands and max_video_bytes > 0:
             for vu in cands[:4]:
-                vp, verr = _download_video_to_file(
+                vp, verr = _share_video(
                     vu,
                     media_dir,
                     prefix="xvid",
@@ -1815,10 +1855,12 @@ def parse_twitter_rich(
                 video_notes.append("🎬 视频暂无法下载，已发封面图")
 
     def fetch_photo(photo_url: str) -> bytes | None:
-        return _download_image_bytes(photo_url, referer="https://x.com/", timeout=12.0)
+        return _share_image(photo_url, referer="https://x.com/", timeout=12.0)
 
     raw_imgs: list[bytes] = []
-    if img_urls:
+    if img_urls and budget.active():
+        raw_imgs = [data for u in img_urls[:6] if (data := fetch_photo(u))]
+    elif img_urls:
         with ThreadPoolExecutor(max_workers=3) as pool:
             raw_imgs = [data for data in pool.map(fetch_photo, img_urls[:6]) if data]
 
@@ -1848,7 +1890,7 @@ def parse_twitter_rich(
             meta_lines.append(f"🎬 已附带 {len(video_paths)} 段推文视频（原 {orig_mb:.1f}MB → 压后 {total_mb:.1f}MB）")
         else:
             meta_lines.append(f"🎬 已附带 {len(video_paths)} 段推文视频（共 {total_mb:.1f}MB）")
-    elif video_notes:
+    elif video_notes and not budget.active():
         meta_lines.append(video_notes[0])
     meta_text = _neutralize_external_mentions("\n".join(meta_lines))
     vision_img_paths = [str(p) for p in img_paths]
@@ -2252,12 +2294,38 @@ def _vision_summarize_share(
         instructions="你是精准的多模态图文/视频关键帧速读助手。忠实读出配图、关键帧画面和正文里的真实要点，条理清晰、绝不编造，控制在 350 字以内。",
         messages=[{"role": "user", "content": parts}],
         tools=(),
-        timeout_s=45.0,
+        timeout_s=budget.timeout(45.0, minimum=1.0),
     )
     summary = _neutralize_external_mentions(resp.content.strip() or "未能提炼出图文摘要。")
     return summary, attached
 
 
+def _read_result(ctx, record, focus, *, media=(), cached=False):
+    """Give direct and quoted reads the same fallback and attachment policy."""
+    if record.get("nsfw_blocked"):
+        return ToolResult(ok=True, data={"nsfw_blocked": True}, display_text=_NSFW_BLOCK_MESSAGE,
+                          llm_summary=_NSFW_BLOCK_MESSAGE)
+    read = budget.active()
+    meta = str(record.get("text") or "")
+    if not read.excerpt:
+        budget.checkpoint(str(record.get("url") or ""), meta)
+    summary, attached = budget.bounded(_vision_summarize_share, ctx.provider, record, focus=focus)
+    if attached:
+        label = "关键帧/配图" if record.get("keyframe_sheet") else "配图"
+        header = f"📝 图文内容解读（已读 {attached} 张{label}）"
+    else:
+        header = "📝 分享内容解读（仅文本，未获取到画面）"
+    if read.missing_video:
+        header = f"视频画面未获取，可点原链接查看\n{header}"
+    display = f"{header}\n{summary}"
+    if not cached and meta:
+        display += "\n\n" + meta
+    data = {"attached_sheets": attached, "platform": record.get("platform", ""), "cache_hit": cached}
+    return ToolResult(ok=True, data=data, display_text=display, llm_summary=display,
+                      outbound_media=tuple(i for i in media if i.kind != "video"))
+
+
+@budget.with_budget
 def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if ctx.provider is None:
         return ToolResult(ok=False, display_text="模型后端未就绪。", error="no_provider")
@@ -2279,7 +2347,7 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         if target:
             rec = lookup_cached_url_record(target, ttl_s=min(300, getattr(ctx.config, "url_cache_ttl_s", 300)))
             if not rec:
-                rec = _public_record(target, deadline=ctx.deadline_monotonic)
+                rec = budget.bounded(_public_record, target, deadline=ctx.deadline_monotonic)
             if not rec:
                 return ToolResult(ok=False, error="share_unavailable", display_text=_UNAVAILABLE,
                                   llm_summary=_UNAVAILABLE)
@@ -2296,48 +2364,28 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             if last_rec and canonicalize_social_url(str(last_rec.get("url") or "")) == canonicalize_social_url(url):
                 cached_rec = last_rec
         if cached_rec is not None:
-            if cached_rec.get("nsfw_blocked"):
-                return ToolResult(
-                    ok=True,
-                    data={"nsfw_blocked": True},
-                    display_text=_NSFW_BLOCK_MESSAGE,
-                    llm_summary=_NSFW_BLOCK_MESSAGE,
-                )
-            vision_summary, attached = _vision_summarize_share(ctx.provider, cached_rec, focus=focus)
-            label = "关键帧/配图" if cached_rec.get("keyframe_sheet") else "配图"
-            combined = (
-                f"📝 图文内容解读（已读 {attached} 张{label}）：\n{vision_summary}"
-                if attached
-                else f"📝 分享内容解读（仅文本，未获取到画面）：\n{vision_summary}"
-            )
-            return ToolResult(
-                ok=True,
-                data={"attached_sheets": attached, "platform": cached_rec.get("platform", ""), "cache_hit": True},
-                display_text=combined,
-                llm_summary=combined,
-            )
+            return _read_result(ctx, cached_rec, focus, cached=True)
 
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         media_dir = ctx.config.media_dir if ctx.config is not None else None
         rich_res: tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None = None
         # Summary/read_url never needs to re-transcode or re-send giant MP4s; download only short clips for keyframes if needed
         max_vbytes = min(30 * 1024 * 1024, max(0, int(ctx.config.max_video_mb)) * 1024 * 1024) if ctx.config is not None else 30 * 1024 * 1024
-        target_vbytes = max(0, int(ctx.config.video_target_mb)) * 1024 * 1024 if ctx.config is not None else 14 * 1024 * 1024
         if media_dir is not None and any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
-            rich_res = parse_xiaohongshu_rich(
-                url, media_dir, max_video_bytes=max_vbytes, video_target_bytes=target_vbytes, max_video_duration_s=180
+            rich_res = budget.bounded(
+                parse_xiaohongshu_rich, url, media_dir, max_video_bytes=max_vbytes, max_video_duration_s=180
             )
         elif media_dir is not None and any(d in host for d in ("bilibili.com", "b23.tv")):
-            rich_res = parse_bilibili_rich(
-                url, media_dir, max_video_bytes=max_vbytes, video_target_bytes=target_vbytes, max_duration_s=180
+            rich_res = budget.bounded(
+                parse_bilibili_rich, url, media_dir, max_video_bytes=max_vbytes, max_duration_s=180
             )
         elif media_dir is not None and any(d in host for d in ("x.com", "twitter.com")):
-            rich_res = parse_twitter_rich(
-                url, media_dir, max_video_bytes=max_vbytes, video_target_bytes=target_vbytes, max_video_duration_s=180
+            rich_res = budget.bounded(
+                parse_twitter_rich, url, media_dir, max_video_bytes=max_vbytes, max_video_duration_s=180
             )
 
         if rich_res is not None:
-            meta_text, outbound_media, cache_rec = rich_res
+            _, outbound_media, cache_rec = rich_res
             if cache_rec.get("nsfw_blocked"):
                 platform = str(cache_rec.get("platform") or "web")
                 remember_blocked_url(ctx.db, ctx.scope.scope_id, url, platform)
@@ -2350,19 +2398,9 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                     llm_summary=_NSFW_BLOCK_MESSAGE,
                 )
             save_last_share(ctx.db, ctx.scope.scope_id, cache_rec)
-            vision_summary, attached = _vision_summarize_share(ctx.provider, cache_rec, focus=focus)
-            # Never leak unbundled raw video files from a summary/read_url call
-            safe_media = tuple(it for it in outbound_media if it.kind != "video")
-            combined = f"{meta_text}\n\n📝 图文内容解读（已读 {attached} 张图）：\n{vision_summary}" if attached else f"{meta_text}\n\n{vision_summary}"
-            return ToolResult(
-                ok=True,
-                data={"attached_sheets": attached, "platform": cache_rec.get("platform", "")},
-                display_text=combined,
-                llm_summary=combined,
-                outbound_media=safe_media,
-            )
+            return _read_result(ctx, cache_rec, focus, media=outbound_media)
 
-        text = summarize_url(ctx.provider, url, media_dir=media_dir, deadline=ctx.deadline_monotonic)
+        text = budget.bounded(summarize_url, ctx.provider, url, media_dir=media_dir, deadline=ctx.deadline_monotonic)
         if text == _UNAVAILABLE:
             return ToolResult(ok=False, display_text=text, llm_summary=text, error="share_unavailable")
         if text == _NSFW_BLOCK_MESSAGE:
@@ -2376,9 +2414,11 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 llm_summary=_NSFW_BLOCK_MESSAGE,
             )
         return ToolResult(ok=True, display_text=text, llm_summary=text)
-    except Exception as exc:
-        msg = f"摘要失败：{exc}"
-        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error=str(exc))
+    except (TimeoutError, httpx.TimeoutException):
+        raise
+    except Exception:
+        msg = "暂时无法读取这个链接。"
+        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="link_read_failed")
 
 
 def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
@@ -2522,6 +2562,7 @@ def _share_target(ctx: ToolContext) -> str:
         return links.pop() if len(links) == 1 else ""
 
 
+@budget.with_budget
 def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if ctx.provider is None:
         return ToolResult(ok=False, display_text="模型后端未就绪。", error="no_provider")
@@ -2532,31 +2573,19 @@ def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolRes
             return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="share_target_unclear")
         return _h_url_summary(ctx, {"url": target, "focus": str(args.get("focus") or "").strip()})
     rec = load_last_share(ctx.db, ctx.scope.scope_id)
-    outbound_media: tuple[OutboundItem, ...] = ()
     if not rec and ctx.scope.scope_type == "group" and ctx.config is not None:
-        # Fallback: scan recent ambient group messages for an un-cached Xiaohongshu/Bilibili link
         with ctx.db.read() as conn:
             rows = conn.execute(
                 "SELECT content FROM group_messages WHERE scope_id = ? AND is_bot = 0 ORDER BY id DESC LIMIT 30",
                 (ctx.scope.scope_id,),
             ).fetchall()
-        for r in rows:
-            for u in extract_urls(str(r["content"] or "")):
-                host = (urllib.parse.urlparse(u).hostname or "").lower()
-                rich_res: tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None = None
-                try:
-                    if any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
-                        rich_res = parse_xiaohongshu_rich(u, ctx.config.media_dir)
-                    elif any(d in host for d in ("bilibili.com", "b23.tv")):
-                        rich_res = parse_bilibili_rich(u, ctx.config.media_dir)
-                except Exception:
-                    rich_res = None
-                if rich_res is not None:
-                    _, outbound_media, rec = rich_res
-                    save_last_share(ctx.db, ctx.scope.scope_id, rec)
-                    break
-            if rec:
-                break
+        for row in rows:
+            for url in extract_urls(str(row["content"] or "")):
+                host = urllib.parse.urlsplit(url).hostname or ""
+                if any(host == d or host.endswith("." + d) for d in (
+                    "xiaohongshu.com", "xhslink.com", "rednote.com", "bilibili.com", "b23.tv", "x.com", "twitter.com",
+                )):
+                    return _h_url_summary(ctx, {"url": url, "focus": args.get("focus")})
     if not rec:
         msg = "当前会话最近没有缓存到小红书/B站/X分享卡片，请先转发链接或把链接发给我哦～"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="no_recent_share")
@@ -2572,18 +2601,7 @@ def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolRes
         )
 
     focus = str(args.get("focus") or "").strip()
-    summary, attached = _vision_summarize_share(ctx.provider, rec, focus=focus)
-    label = "关键帧/配图" if rec.get("keyframe_sheet") else "配图"
-    header = f"📝 内容深度总结（已读 {attached} 张{label}）\n" if attached else "📝 分享内容总结（仅文本，未获取到画面）\n"
-    text = header + summary
-    safe_media = tuple(it for it in outbound_media if it.kind != "video")
-    return ToolResult(
-        ok=True,
-        data={"attached_sheets": attached},
-        display_text=text,
-        llm_summary=text,
-        outbound_media=safe_media,
-    )
+    return _read_result(ctx, rec, focus, cached=True)
 
 
 def _h_read_url(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
