@@ -6,6 +6,7 @@ import time
 
 FRESH_SECONDS = 45
 PROTOCOLS = (1, 2)
+UPDATE_STATES = ("active", "waiting", "staged", "invalid", "trial", "rolled_back", "incompatible")
 
 
 def protocol_info(raw):
@@ -26,9 +27,12 @@ def _tag(instance):
 def _flags(raw):
     version = str(raw.get("adapterVersion") or "")
     pending = raw.get("pendingReceipts")
+    update = str(raw.get("updateBuild") or "")
     return {
         "adapterVersion": version if re.fullmatch(r"[0-9a-f]{16}", version) else "",
         **protocol_info(raw),
+        "updateState": raw.get("updateState") if raw.get("updateState") in UPDATE_STATES else "",
+        "updateBuild": update if re.fullmatch("[a-f0-9]{16}", update) else "",
         "pendingReceipts": pending if type(pending) is int and 0 <= pending <= 10_000_000 else None,
         "wechatLogin": raw.get("wechatLogin") if raw.get("wechatLogin") in ("online", "offline") else "unknown",
         "listenerActive": raw.get("listenerActive") if type(raw.get("listenerActive")) is bool else None,
@@ -67,7 +71,7 @@ def sender_blocked(conn, instance_id, now):
     if claims_paused(conn, now):
         return True
     state = read_status(conn, now=now)
-    if not state["protocolCompatible"]:
+    if not state["protocolCompatible"] or state["updateState"] == "trial":
         return True
     if not state["fresh"]:
         return False

@@ -43,6 +43,7 @@ from wechat_agent.observability import events
 from wechat_agent.core.hooks import CommandCommitted, Completion, SessionHooks, TurnCommitted, observe
 from wechat_agent.rsi.feedback import FeedbackRecorder, FeedbackTracker
 from wechat_agent.core.routing import arrival, build_dynamic_candidate_terms, matches_candidate_terms, route_message
+from wechat_agent.core import adapter_update
 from wechat_agent.core.adapter_status import PROTOCOLS, protocol_info, record_status
 from wechat_agent.billing import Billing, BudgetExceeded
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
@@ -365,10 +366,15 @@ class SessionRuntime:
         if self_nick:
             self._self_nick = self_nick.strip()
             self.bot_identity.global_nick = self._self_nick
+        target = (adapter_update.target_build(self.config.data_dir)
+                  if adapter and adapter.get("updateState") and self.allowed_peers is None else "")
+        update = {}
         now = time.time()
         with self.db.transaction() as conn:
             if adapter is not None:
                 record_status(conn, adapter, now)
+                if target:
+                    update = adapter_update.negotiate(conn, adapter, target, now)
                 if self.telemetry is not None:
                     self.telemetry.adapter = adapter.get("adapterVersion")
             for g in groups:
@@ -434,6 +440,7 @@ class SessionRuntime:
             "reclaimed": reclaimed,
             "deliveryProtocols": list(PROTOCOLS),
             **protocol_info(adapter or {}),
+            **({"adapterUpdate": update} if update else {}),
         }
 
     def _self_mention_names(
