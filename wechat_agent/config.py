@@ -58,7 +58,7 @@ _ENV_NAMES = {
     "tavily_api_key": "TAVILY_API_KEY",
     "wordcloud_font_path": "WORDCLOUD_FONT_PATH",
 }
-_RUNTIME_ONLY = frozenset(("voice_profiles", "voice_chances", "managed_console"))
+_RUNTIME_ONLY = frozenset(("voice_profiles", "voice_chances", "managed_console", "voice_bindings_dir"))
 _BOUNDS = {
     "voice_max_duration": (1, 30), "max_video_mb": (0, 200),
     "video_target_mb": (0, 100), "video_send_max_mb": (1, 200),
@@ -212,6 +212,7 @@ class AgentConfig:
     deepseek_api_key: str | None = field(default=None, repr=False, compare=False)
     tavily_api_key: str | None = field(default=None, repr=False, compare=False)
     wordcloud_font_path: str | None = field(default=None, repr=False, compare=False)
+    voice_bindings_dir: Path | None = field(default=None, repr=False)
     _sources: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
 
     @property

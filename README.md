@@ -162,7 +162,7 @@ repeat_breakers:
 
 人设文件中的 `voice_id` 优先于全局 `VOICE_ID`。可填写 `voice_fallback` 指定备用音色，`voice_rate` 范围为 0.5 到 2。龙呼呼支持 `voice_role`，如可爱孩童、元气少女。内置的龙呼呼、龙安欢和龙安洋使用标准情绪指令。其他音色按各自支持的格式填写 `voice_style`。合成超过 30 秒或配置的更短上限时改发文字。
 
-仅使用获授权的 WAV 样本。第一条命令上传样本到百炼，等待复刻完成并绑定。第二条仅解除本地绑定。复刻 ID 保存在人设目录下的 `.voices/`，原始录音由你自行保管。
+仅使用获授权的 WAV 样本。第一条命令上传样本到百炼，等待复刻完成并绑定。第二条仅解除本地绑定。复刻 ID 保存在数据目录下的 `.voices/`，原始录音由你自行保管。
 
 ```powershell
 .venv\Scripts\python.exe -X utf8 scripts\voice_enroll.py sample.wav --authorized --persona klee
@@ -179,11 +179,17 @@ repeat_breakers:
 
 配置北京地域的 DASHSCOPE_API_KEY 后，暂停自动回复，在「人设与音色」选择角色，展开「管理音色绑定」，点击「复刻并绑定 D 版」。确认后上传 WAV，百炼就绪后自动绑定。等待期间请留在当前角色页。超时可从音色库选择刚创建的音色并点击「检查并绑定」。重新复刻的效果可能略有差异。
 
-绑定保存在本机 personas/.voices/，部署脚本会保留此目录。使用命令行时可运行 `python scripts/voice_enroll.py personas/samples/klee-D.wav --authorized`，再将返回的 ID 绑定到对应角色。
+运行时优先读取本机数据目录中的 `.voices/`（默认 `data/.voices/`），缺失时兼容 `personas/.voices/`。使用命令行时可运行 `python scripts/voice_enroll.py personas/samples/klee-D.wav --authorized`，再将返回的 ID 绑定到对应角色。
+
+### 迁移已有绑定
+
+在项目根目录运行 `python scripts/voice_bindings.py` 检查待复制数量，确认后加 `--apply` 复制到数据目录。保留旧文件，已绑定的旧人设再次绑定时同步更新两处。解绑请使用控制台或 `python scripts/voice_enroll.py --persona 角色名 --reset`。删除云端音色前会检查两个目录的引用。
+
+回退至只读旧目录的版本时，先用新版脚本执行 `python scripts/voice_bindings.py --restore-legacy --apply`，核对两份绑定后启动旧服务。如果旧部署会清空人设目录，先保留新版代码，在同步之后、启动服务之前从新版目录运行恢复命令，加上 `--root 旧版项目绝对路径`。脚本只补缺失文件，遇到内容冲突时停止。请同时备份私有数据目录。
 
 ## Windows 本机控制台
 
-默认提供可莉和刻晴，新会话预选可莉。每个会话可在「会话管理」单独选择人设。已绑定的复刻音色优先使用，绑定信息保存在本机 `personas/.voices/`，不会随代码提交。
+默认提供可莉和刻晴，新会话预选可莉。每个会话可在「会话管理」单独选择人设。已绑定的复刻音色优先使用，绑定信息保存在本机数据目录，默认不会随代码提交。
 
 双击 [open_console.bat](open_console.bat) 打开已登录的本机管理页面。首次打开时白名单为空，自动回复关闭。访问令牌由启动器传入，请勿分享本地访问链接和 `data/console/access`。关闭浏览器标签页不会停止后台回复，请使用「停止服务」或「退出控制台」。
 

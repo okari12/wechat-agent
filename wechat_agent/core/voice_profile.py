@@ -1,8 +1,8 @@
 """Persona settings shared by real replies and offline playback previews."""
 import re
-import uuid
 from dataclasses import dataclass
 
+from wechat_agent.core.voice_bindings import binding_path as binding_path, bind_voice as bind_voice, bound_voice
 from wechat_agent.memory.context import parse_persona_frontmatter, persona_display_name
 from wechat_agent.providers.dashscope_voice import VoiceError
 
@@ -27,25 +27,6 @@ def infer_emotion(hint, text=""):
             if re.search(pattern, source):
                 return label
     return ""
-
-
-def binding_path(config, persona):
-    if not re.fullmatch(r"[\w-]+", persona):
-        raise ValueError("无效的人设名称")
-    return config.personas_dir / ".voices" / (persona + ".txt")
-
-
-def bind_voice(config, persona, voice):
-    path = binding_path(config, persona)
-    if not re.fullmatch(r"[\w-]+", voice):
-        raise ValueError("无效的音色 ID")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix("." + uuid.uuid4().hex)
-    try:
-        tmp.write_text(voice, encoding="utf8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -79,6 +60,7 @@ class Profile:
 
 
 def load_profile(config, persona):
+    binding = bound_voice(config, persona)
     fields = {}
     for ext in (".md", ".txt"):
         path = config.personas_dir / f"{persona}{ext}"
@@ -92,11 +74,7 @@ def load_profile(config, persona):
     except (ValueError, TypeError):
         rate = 1.0
     default = fields.get("voice_id") or config.voice_id
-    voice = default
-    if re.fullmatch(r"[\w-]+", persona):
-        binding = binding_path(config, persona)
-        if binding.is_file():
-            voice = binding.read_text("utf8").strip() or default
+    voice = binding or default
     style = "，".join(filter(None, (fields.get("voice_style"), fields.get("voice_pitch"))))
     return Profile(voice, default if voice != default else fields.get("voice_fallback", ""),
                    rate if 0.5 <= rate <= 2 else 1.0, fields.get("voice_role", ""), style,

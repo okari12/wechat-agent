@@ -10,7 +10,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from wechat_agent.config import AgentConfig
-from wechat_agent.core.voice_profile import binding_path, bind_voice
+from wechat_agent.core.voice_bindings import binding_path, bind_voice, is_bound, unbind_voice
 from wechat_agent.providers.dashscope_voice import DashScopeVoice, VoiceError
 
 
@@ -27,15 +27,15 @@ def main():
                         help="Confirm permission to upload this voice to Alibaba Cloud for cloning")
     args = parser.parse_args()
     cfg = AgentConfig.from_env(ROOT / ".env")
-    cfg = replace(cfg, personas_dir=ROOT / cfg.personas_dir)
+    cfg = replace(cfg, personas_dir=ROOT / cfg.personas_dir, data_dir=ROOT / cfg.data_dir)
     if args.persona:
-        path = binding_path(cfg, args.persona)
+        binding_path(cfg, args.persona)
         if not any((cfg.personas_dir / (args.persona + ext)).is_file() for ext in (".md", ".txt")):
             parser.error("找不到人设")
     elif args.reset or args.bind:
         parser.error("需要指定 --persona")
     if args.reset:
-        path.unlink(missing_ok=True)
+        unbind_voice(cfg, args.persona)
         print("已恢复人设默认音色。")
         return
     if args.sample and not args.authorized:
@@ -47,8 +47,7 @@ def main():
     with httpx.Client(timeout=60, trust_env=False) as client:
         service = DashScopeVoice(client, cfg.dashscope_api_key)
         if args.delete:
-            if any(p.read_text("utf8").strip() == args.delete for p in
-                   (cfg.personas_dir / ".voices").glob("*.txt")):
+            if is_bound(cfg, args.delete):
                 parser.error("音色仍绑定到人设，请先通过 --reset 解绑。")
             service.delete_voice(args.delete)
             print("已删除指定云端音色。")

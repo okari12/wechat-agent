@@ -40,8 +40,8 @@ def main():
     parser.add_argument("--emotion", nargs="+", choices=LINES, default=list(LINES))
     args = parser.parse_args()
     cfg = AgentConfig.from_env(ROOT / ".env")
-    cfg = replace(cfg, personas_dir=ROOT / cfg.personas_dir)
-    out = ROOT / "data" / "voice_preview"
+    cfg = replace(cfg, personas_dir=ROOT / cfg.personas_dir, data_dir=ROOT / cfg.data_dir)
+    out = cfg.data_dir / "voice_preview"
     out.mkdir(parents=True, exist_ok=True)
     cards = []
     with closing(Database(ROOT / cfg.db_path)) as db, httpx.Client(timeout=35, trust_env=False) as client:

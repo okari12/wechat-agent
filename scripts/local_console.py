@@ -24,7 +24,8 @@ sys.path.insert(0, str(ROOT))
 from wechat_agent.billing import BEIJING, Billing, BudgetExceeded, YUAN
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.video_limits import video_settings
-from wechat_agent.core.voice_profile import SAMPLE_PERSONAS, binding_path, bind_voice, load_profile
+from wechat_agent.core.voice_bindings import binding_dir, binding_path, bind_voice, bound_voice, unbind_voice
+from wechat_agent.core.voice_profile import SAMPLE_PERSONAS, load_profile
 from wechat_agent.memory.context import parse_persona_frontmatter, persona_display_name
 from wechat_agent.gateway.http_server import build_runtime, make_http_server
 from wechat_agent.providers.dashscope_voice import DashScopeVoice, VoiceError
@@ -594,6 +595,7 @@ class Panel:
         from tempfile import TemporaryDirectory
         with TemporaryDirectory(dir=DATA) as tmp:
             cfg = replace(self.cfg, data_dir=Path(tmp), default_persona=persona,
+                          voice_bindings_dir=binding_dir(self.cfg),
                           admin_user_id="simulation" if args.get("admin") is True else "",
                           voice_chances=None, burst_quiet_s=0)
             with closing(Database(cfg.db_path)) as db:
@@ -683,9 +685,9 @@ class Panel:
             if action == "load":
                 clones = {}
                 for name in self.settings["profiles"]:
-                    path = binding_path(self.cfg, name)
-                    if path.is_file():
-                        clones[name] = path.read_text("utf8").strip()
+                    voice = bound_voice(self.cfg, name)
+                    if voice:
+                        clones[name] = voice
                 people = {k: persona_source(self.cfg, k)[2] for k in self.settings["profiles"]}
                 return dict(settings=self.settings, clones=clones, people=people, library=voice_library(),
                             defaultPersona=self.cfg.default_persona,
@@ -790,7 +792,9 @@ class Panel:
                 self.choices.clear()
                 return {}
             if action == "reset":
-                binding_path(self.cfg, args["persona"]).unlink(missing_ok=True)
+                if args["persona"] not in self.settings["profiles"]:
+                    raise ValueError("未知人设")
+                unbind_voice(self.cfg, args["persona"])
                 return {}
             if action in ("enroll", "bind", "register"):
                 if args["persona"] not in self.settings["profiles"]:
