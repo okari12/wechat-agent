@@ -2240,16 +2240,40 @@ class SessionRuntime:
             if auto_url is not None:
                 url_key = canonicalize_social_url(auto_url) or auto_url
                 if self._claim_scope_url_or_dedup(scope.scope_id, url_key):
-                    with self.db.transaction() as conn:
-                        conn.execute(
-                            "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_duplicate_skipped', updated_at = ? WHERE task_id = ?",
-                            (time.time(), task_id),
+                    if effective_mentioned:
+                        # Explicit @bot resend of a deduped link must not be dropped silently.
+                        # Leave the dedup timestamp untouched and handle this message as a
+                        # normal direct conversation turn (the read_url cache avoids re-fetching).
+                        auto_url = None
+                        with self.db.transaction() as conn:
+                            row = conn.execute(
+                                "SELECT payload_json FROM inbox_tasks WHERE task_id = ?", (task_id,)
+                            ).fetchone()
+                            payload: dict[str, Any] = {}
+                            if row is not None:
+                                try:
+                                    task_payload = json.loads(str(row["payload_json"] or "{}"))
+                                    if isinstance(task_payload, dict):
+                                        payload = task_payload
+                                except (TypeError, ValueError):
+                                    payload = {}
+                            payload["auto_url"] = None
+                            payload["is_special"] = False
+                            conn.execute(
+                                "UPDATE inbox_tasks SET payload_json = ?, updated_at = ? WHERE task_id = ?",
+                                (json.dumps(payload, ensure_ascii=False), time.time(), task_id),
+                            )
+                    else:
+                        with self.db.transaction() as conn:
+                            conn.execute(
+                                "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_duplicate_skipped', updated_at = ? WHERE task_id = ?",
+                                (time.time(), task_id),
+                            )
+                        return ProcessOutcome(
+                            accepted=True,
+                            ambient_only=True,
+                            reason="auto_url_duplicate_skipped",
                         )
-                    return ProcessOutcome(
-                        accepted=True,
-                        ambient_only=True,
-                        reason="auto_url_duplicate_skipped",
-                    )
 
             # Rate-limit check BEFORE expensive command or LLM execution.
             # For planner-gated probes, check read-only here and consume quota ONLY if planner approves.

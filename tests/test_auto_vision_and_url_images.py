@@ -895,6 +895,7 @@ def test_auto_url_persistent_dedup_across_restart_shortlinks_and_bare_mention(
         auto_url_async=False,
         auto_url_dedup_window_s=1800.0,
         group_cooldown_s=0.0,
+        output_dedup_window_s=0.0,
     )
     db = Database(cfg.db_path)
     rt1 = SessionRuntime(config=cfg, db=db, provider=_VisionCaptureProvider("总结回答"), registry=ToolRegistry())
@@ -949,7 +950,8 @@ def test_auto_url_persistent_dedup_across_restart_shortlinks_and_bare_mention(
     assert o2.reason == "auto_url_duplicate_skipped" and o2.outbound_ids == ()
 
     # 3. Simulate full service restart (brand-new SessionRuntime on same SQLite DB):
-    #    re-sending shortlink A or bare `@bot <shortlink A>` is STILL skipped!
+    #    ordinary re-send of shortlink A is STILL deduped, but an explicit `@bot <shortlink A>`
+    #    is handled as a normal direct turn with a visible reply (Issue #62).
     rt2 = SessionRuntime(config=cfg, db=db, provider=_VisionCaptureProvider("总结回答"), registry=ToolRegistry())
     rt2._self_nick = "测试助手"
     o3 = rt2.handle_event(
@@ -976,7 +978,8 @@ def test_auto_url_persistent_dedup_across_restart_shortlinks_and_bare_mention(
             mentioned=True,
         )
     )
-    assert o4.reason == "auto_url_duplicate_skipped" and o4.outbound_ids == ()
+    assert o4.reason == "agent_replied"
+    assert o4.reply_text == "总结回答" and len(o4.outbound_ids) == 1
 
     # 4. Explicit question with the same URL (`@bot 总结一下 <url>`) STILL reaches the LLM!
     o5 = rt2.handle_event(
