@@ -528,3 +528,87 @@ def test_search_history_utc8_all_time_and_combined_legacy_stats(tmp_path: Path) 
     assert res_alice.data["total_matched"] == 2
     assert "机器人回复" not in res_alice.display_text
     rt.db.close()
+
+
+def test_one_skill_snapshot_per_turn_with_hot_reload(tmp_path, monkeypatch):
+    rt, provider = _make_rt(tmp_path, [
+        LLMResponse(tool_calls=(ToolCall(call_id="read", name="read_skill",
+                                        arguments={"skill_name": "group_insights"}),),
+                    finish_reason="tool_calls"),
+        LLMResponse(content="上半场结束"),
+        LLMResponse(content="下半场开始"),
+    ])
+    rt.set_group_enabled("one@chatroom", True)
+    skill = rt.config.skills_dir / "group_insights.md"
+    persona = rt.config.personas_dir / "assistant.md"
+    reads = {skill: 0, persona: 0}
+    old_read = Path.read_text
+    old_chat = provider.chat
+
+    def reader(path, **kwargs):
+        if path in reads:
+            reads[path] += 1
+        return old_read(path, **kwargs)
+
+    def edit_mid_turn(**kwargs):
+        if not provider.calls:
+            skill.write_text("---\nname: group_insights\ndescription: 新目录\ntriggers: [关键词]\n"
+                             "tools: [group_wordcloud]\n---\n新内容", encoding="utf-8")
+            persona.write_text("---\nname: 合成名字\n---\n新身份内容。", encoding="utf-8")
+        return old_chat(**kwargs)
+
+    monkeypatch.setattr(Path, "read_text", reader)
+    monkeypatch.setattr(provider, "chat", edit_mid_turn)
+    try:
+        rt.handle_event(InboundEvent("t1", "one@chatroom", True, "u1", "Alice", "试试看", True))
+        assert "群聊总结与画像SOP" in provider.calls[0]["instructions"]
+        assert "先调 search_history" in str(provider.calls[1]["messages"])
+        assert "新内容" not in str(provider.calls[1]["messages"])
+        assert "group_wordcloud" not in str(provider.calls[1]["tools"])
+        assert reads == {skill: 1, persona: 1}
+        rt.handle_event(InboundEvent("t2", "one@chatroom", True, "u1", "Alice", "关键词", True))
+        assert "新目录" in provider.calls[2]["instructions"]
+        assert "新身份内容" in provider.calls[2]["instructions"]
+        assert "group_wordcloud" in str(provider.calls[2]["tools"])
+        assert reads == {skill: 2, persona: 2}
+    finally:
+        rt.db.close()
+
+
+def test_role_changed_in_queue_gets_fresh_private_group_source(tmp_path, monkeypatch):
+    rt, provider = _make_rt(tmp_path)
+    rt.set_group_enabled("one@chatroom", True)
+    (rt.config.personas_dir / "role.md").write_text("---\nname: 合成角色\n---\n公开备用", encoding="utf-8")
+    prompts = rt.config.data_dir / "persona_prompts"
+    prompts.mkdir(exist_ok=True)
+    (prompts / "role.group.txt").write_text("本群的专用正文", encoding="utf-8")
+    (prompts / "role.dm.txt").write_text("不能进入群的私聊正文", encoding="utf-8")
+    original, calls = rt.get_or_create_scope, []
+
+    def read(**kwargs):
+        scope, name, enabled = original(**kwargs)
+        calls.append(name)
+        return scope, ("role" if len(calls) == 2 else name), enabled
+
+    monkeypatch.setattr(rt, "get_or_create_scope", read)
+    try:
+        rt.handle_event(InboundEvent("queue", "one@chatroom", True, "u1", "Alice", "你好", True))
+        prompt = provider.calls[0]["instructions"]
+        assert "本群的专用正文" in prompt and "公开备用" not in prompt
+        assert "不能进入群的私聊正文" not in prompt and "你是测试助手" not in prompt
+    finally:
+        rt.db.close()
+
+
+def test_corrupt_optional_files_cannot_block_normal_chat(tmp_path):
+    rt, provider = _make_rt(tmp_path)
+    rt.set_group_enabled("one@chatroom", True)
+    (rt.config.skills_dir / "broken.md").write_bytes(b"\xfe\xff")
+    (rt.config.personas_dir / "assistant.md").write_bytes(b"\xfe\xff")
+    try:
+        result = rt.handle_event(InboundEvent("ok", "one@chatroom", True, "u1", "Alice", "你好", True))
+        assert result.outbound_ids
+        assert "群聊总结与画像SOP" in provider.calls[0]["instructions"]
+        assert "broken" not in provider.calls[0]["instructions"]
+    finally:
+        rt.db.close()

@@ -121,7 +121,11 @@ def load_persona_meta(personas_dir: Path, persona_name: str) -> tuple[tuple[str,
         for ext in (".md", ".txt"):
             candidate = personas_dir / f"{name}{ext}"
             if candidate.is_file():
-                meta, body = parse_persona_frontmatter(candidate.read_text(encoding="utf-8"))
+                try:
+                    raw = candidate.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    continue
+                meta, body = parse_persona_frontmatter(raw)
                 aliases: list[str] = []
                 raw_name = persona_display_name(meta)
                 if raw_name:
@@ -137,6 +141,20 @@ def load_persona_meta(personas_dir: Path, persona_name: str) -> tuple[tuple[str,
                         aliases.append(raw_aliases.strip())
                 return tuple(aliases), body
     return (), "你是一个简洁、自然、靠谱的中文 AI 助手，正在微信里和朋友聊天。"
+
+
+@dataclass(frozen=True)
+class PersonaSource:
+    """Base persona shared within an inbound event. Local scene overrides stay separate."""
+    name: str
+    aliases: tuple[str, ...]
+    body: str
+
+    @classmethod
+    def read(cls, directory: Path, name: str) -> "PersonaSource":
+        if not name or Path(name).name != name or name == ".." or "\x00" in name:
+            name = "assistant"
+        return cls(name, *load_persona_meta(directory, name))
 
 
 def load_persona_repeat_breakers(personas_dir: Path, persona_name: str) -> tuple[str, ...]:
@@ -356,7 +374,7 @@ class ContextBuilder:
         self._max_turns = max_turns
         self._max_chars = max_chars
 
-    def _persona_body(self, name: str, scene: str) -> str:
+    def _persona_body(self, name: str, scene: str, base: PersonaSource | None = None) -> str:
         """Read a host-managed body for this exact scene. Keep metadata in the base persona."""
         if not name or Path(name).name != name or name == ".." or "\x00" in name:
             return load_persona_text(self._personas_dir, "assistant")
@@ -375,6 +393,8 @@ class ContextBuilder:
                         return text
             except (OSError, UnicodeError):
                 pass
+        if base is not None and base.name == name:
+            return base.body
         return load_persona_text(self._personas_dir, name)
 
     @timed("context")
@@ -391,6 +411,8 @@ class ContextBuilder:
         extra_sections: Sequence[ContextSection] = (),
         planner_hint: str = "",
         allow_skip: bool = False,
+        persona_source: PersonaSource | None = None,
+        skill_catalog: str | None = None,
     ) -> BuiltContext:
         """Assemble immutable `BuiltContext` via unidirectional `ContextSection` rendering.
 
@@ -405,7 +427,7 @@ class ContextBuilder:
                 section_id="persona",
                 priority=10,
                 trust="system",
-                content=self._persona_body(persona_name, scope.scope_type),
+                content=self._persona_body(persona_name, scope.scope_type, persona_source),
             ),
             ContextSection(
                 section_id="scene",
@@ -425,20 +447,20 @@ class ContextBuilder:
             ),
         ]
 
-        if self._skills_dir is not None:
+        if skill_catalog is None and self._skills_dir is not None:
             from wechat_agent.core.skills import render_skill_catalog
 
             skill_catalog = render_skill_catalog(self._skills_dir, optional_skills=self._optional_skills)
-            if skill_catalog:
-                sections.append(
-                    ContextSection(
-                        section_id="skill_catalog",
-                        priority=40,
-                        trust="system",
-                        content=skill_catalog,
-                        max_chars=500,
-                    )
+        if skill_catalog:
+            sections.append(
+                ContextSection(
+                    section_id="skill_catalog",
+                    priority=40,
+                    trust="system",
+                    content=skill_catalog,
+                    max_chars=500,
                 )
+            )
 
         if allow_skip:
             sections.append(

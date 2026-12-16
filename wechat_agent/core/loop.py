@@ -16,6 +16,7 @@ from typing import Any, Callable, Sequence
 import httpx
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.skills import SkillCatalog
 from wechat_agent.observability import point, span
 from wechat_agent.core.tools import ToolContext, ToolRegistry
 from wechat_agent.memory.service import ScopedMemory
@@ -110,6 +111,7 @@ class AgentLoop:
         mounted_tools: frozenset[str] = frozenset(),
         voice_input: bool = False,
         initial_schemas: Sequence[dict[str, Any]] | None = None,
+        skills: SkillCatalog | None = None,
     ) -> LoopResult:
         deadline = time.monotonic() + self._turn_timeout_s
         working_messages: list[dict[str, Any]] = list(messages)
@@ -292,6 +294,7 @@ class AgentLoop:
                                         deadline_monotonic=deadline,
                                         tool_call_id=tc.call_id,
                                         pending_media=tuple(collected_media),
+                                        skills=skills,
                                     )
                                     executed = True
                                     with span("tool", name=tc.name) as stats:

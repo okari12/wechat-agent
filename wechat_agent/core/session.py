@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 from wechat_agent.core.voice import Speech
-from wechat_agent.core import voice_delivery
+from wechat_agent.core.preparation import generate_reply, model_event
 from wechat_agent.core.rendering import RenderedReply, bundle_group_multi_media, pack_for_chat, pack_outbound_items
 from pathlib import Path
 from typing import Any, Sequence
@@ -37,7 +37,6 @@ from wechat_agent.core.media_jobs import MediaJobs
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.storage import turns
 from wechat_agent.core.turn import turn_work
-from wechat_agent.features import lesson_tools
 from wechat_agent.core.delivery import DeliveryQueue
 from wechat_agent.core import sticker_delivery
 from wechat_agent.observability import events
@@ -77,16 +76,14 @@ from wechat_agent.core.preprocess import (
     resolve_safe_media_path,
 )
 from wechat_agent.core.scheduler import BackgroundScheduler
-from wechat_agent.core.skills import collect_mounted_tools
 from wechat_agent.core.tools import ToolContext, ToolRegistry
 from wechat_agent.memory.consolidator import run_memory_consolidation
 from wechat_agent.memory.context import (
-    ContextBuilder,
+    ContextBuilder, PersonaSource,
     format_member_roster,
     list_available_personas,
     load_persona_meta,
 )
-from wechat_agent.memory.hot_context import build_hot_memory_section
 from wechat_agent.memory.service import ScopedHistory, ScopedMemory
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
@@ -446,7 +443,7 @@ class SessionRuntime:
         self,
         scope_id: str,
         account_id: str,
-        persona: str,
+        persona: str | PersonaSource,
         *,
         bot_group_nick: str = "",
     ) -> tuple[str, ...]:
@@ -465,11 +462,8 @@ class SessionRuntime:
         ):
             _add(n)
         _add(self._self_nick)
-        try:
-            persona_aliases, _ = load_persona_meta(self.config.personas_dir, persona)
-        except Exception:
-            persona_aliases = ()
-        for alias in persona_aliases:
+        source = persona if isinstance(persona, PersonaSource) else PersonaSource.read(self.config.personas_dir, persona)
+        for alias in source.aliases:
             _add(alias)
         if account_id:
             with self.db.read() as conn:
@@ -1161,11 +1155,12 @@ class SessionRuntime:
         memory.record_member(actor.user_id, actor.display_name, aliases=event.sender_aliases)
 
         now = event.timestamp or time.time()
+        base_role = PersonaSource.read(self.config.personas_dir, persona) if event.is_group else None
         self_names = (
             self._self_mention_names(
                 scope.scope_id,
                 event.account_id,
-                persona,
+                base_role,
                 bot_group_nick=event.bot_group_nick,
             )
             if scope.scope_type == "group"
@@ -1274,11 +1269,10 @@ class SessionRuntime:
                 and scope.scope_type == "group"
                 and (parsed.msg_type == "quote" or raw_msg_type == "legacy_text")
             ):
-                persona_aliases_q, _ = load_persona_meta(self.config.personas_dir, persona)
                 bot_quote_names = set(
                     self.bot_identity.names_for_scope(
                         scope.scope_id,
-                        persona_aliases=persona_aliases_q,
+                        persona_aliases=base_role.aliases,
                         event_bot_group_nick=event.bot_group_nick,
                     )
                 )
@@ -1503,7 +1497,7 @@ class SessionRuntime:
                 has_reference=bool(refer_summary), stale=is_stale_event, has_media=bool(enriched_media),
                 settings=lambda: self._group_settings(scope.scope_id),
                 terms=lambda: build_dynamic_candidate_terms(
-                    self_nick=self._self_nick, persona_aliases=load_persona_meta(self.config.personas_dir, persona)[0],
+                    self_nick=self._self_nick, persona_aliases=base_role.aliases,
                 ),
                 fold=lambda: self.coalescer.try_fold_into_empty_mention(
                     scope_id=scope.scope_id, sender_id=actor.user_id, text=clean_text, media=enriched_media,
@@ -1913,6 +1907,8 @@ class SessionRuntime:
                 alert_group=event.conversation_id if effective_mentioned and event.is_group else "",
             ) as work:
                 clean_text = work.text
+                if base_role is None or base_role.name != persona:
+                    base_role = PersonaSource.read(self.config.personas_dir, persona)
                 planner_decision: PlannerDecision | None = None
                 planner_hint = ""
                 # Stage 1 (Left-Brain ReplyPlanner): independent read-the-room gate for non-explicit group probes
@@ -1922,9 +1918,8 @@ class SessionRuntime:
                         self.heartflow.finish_turn(scope.scope_id, replied=False)
                         return ProcessOutcome(accepted=True, ambient_only=True, reason="proactive_cooldown")
 
-                    persona_aliases_p, _ = load_persona_meta(self.config.personas_dir, persona)
                     bot_names = tuple(
-                        n for n in (self._self_nick, *persona_aliases_p) if n and n.strip()
+                        n for n in (self._self_nick, *base_role.aliases) if n and n.strip()
                     )
                     roster_line = format_member_roster(memory)
                     recent_ambient = history.load_recent_ambient(exclude_event_id=event.event_id, limit=40)
@@ -2062,104 +2057,16 @@ class SessionRuntime:
                         "" if (actor.is_admin or actor.capabilities) else planner_decision.hint
                     )
 
-                turn_media = list(coalesced_media)
-                if refer_media_att is not None:
-                    if not any(m.local_path == refer_media_att.local_path for m in turn_media):
-                        turn_media.append(refer_media_att)
-                turn_media.extend(forward_ref.images)
-                if scope.scope_type == "group" and not turn_media and parsed.msg_type != "quote":
-                    turn_media = self._pick_recent_group_images(
-                        scope_id=scope.scope_id,
-                        sender_id=actor.user_id,
-                        clean_text=clean_text,
-                    )
-                clean_event = InboundEvent(
-                    event_id=event.event_id,
-                    conversation_id=event.conversation_id,
-                    is_group=event.is_group,
-                    sender_id=event.sender_id,
-                    sender_name=event.sender_name,
-                    text=clean_text,
-                    mentioned=coalesced_mentioned,
-                    group_name=event.group_name,
-                    media=tuple(turn_media),
-                    timestamp=event.timestamp,
-                    mentioned_user_ids=event.mentioned_user_ids,
-                    sender_aliases=event.sender_aliases,
+                model_input = model_event(
+                    work, event, media=coalesced_media, mentioned=coalesced_mentioned,
+                    reference=refer_media_att, forwarded=forward_ref, quoted=parsed.msg_type == "quote",
                 )
-                allow_turn_tools = planner_trigger not in ("group_repeater", "ambient_bubble")
-                active_skills = (
-                    self.registry.active_skill_sections(scope=scope, actor=actor, db=self.db)
-                    if allow_turn_tools else {}
+                reply = generate_reply(
+                    work, model_input, persona=base_role, memory=memory, history=history, hint=planner_hint,
+                    trigger=planner_trigger, incoming_voice=is_voice, forwarded=forward_ref,
+                    single_sender=len(coalesced_co_senders) == 1,
                 )
-                extra_sections_list = list(active_skills.values())
-                hot_section = build_hot_memory_section(
-                    self.db, scope.scope_id, actor.user_id, clean_text
-                )
-                if hot_section is not None:
-                    extra_sections_list.append(hot_section)
-                extra_sections = tuple(extra_sections_list)
-                mounted_tools = (
-                    collect_mounted_tools(
-                        self.config.skills_dir,
-                        clean_text,
-                        extra_tools=tuple(active_skills),
-                        optional_skills=self.config.optional_skills,
-                    )
-                    if allow_turn_tools
-                    else frozenset()
-                )
-                voice_plan = voice_delivery.plan(
-                    self.speech, scope, actor, clean_text, is_voice, mounted_tools,
-                    permitted=allow_turn_tools and not forward_ref.missing and len(coalesced_co_senders) == 1,
-                )
-                mounted_tools = voice_plan.mounted
-                allowed_schemas = (
-                    self.registry.llm_tool_schemas(
-                        scope=scope,
-                        actor=actor,
-                        db=self.db,
-                        mounted_tools=mounted_tools,
-                    )
-                    if allow_turn_tools
-                    else ()
-                )
-                allowed_tool_names = set(lesson_tools(allowed_schemas))
-                active_lessons = self.lesson_store.select_active_for_turn(
-                    scope_id=scope.scope_id,
-                    allowed_tool_names=allowed_tool_names,
-                )
-                # Right-Brain never gets a conflicted allow_skip prompt once Left-Brain ReplyPlanner approved
-                built_ctx = self.context_builder.build_context(
-                    scope=scope,
-                    actor=actor,
-                    event=clean_event,
-                    persona_name=persona,
-                    memory=memory,
-                    history=history,
-                    active_lessons=active_lessons,
-                    extra_sections=extra_sections,
-                    allow_skip=False,
-                    planner_hint=planner_hint,
-                )
-                active_lesson_refs = built_ctx.rendered_lesson_refs
-                observe("progress", self.progress, event.event_id, "生成回复")
-                loop_res = self.agent_loop.run(
-                    scope=scope,
-                    actor=actor,
-                    memory=memory,
-                    instructions=built_ctx.system_instructions + voice_plan.hint + forward_ref.guidance,
-                    voice_input=voice_plan.incoming,
-                    messages=built_ctx.messages,
-                    persisted_user_message=built_ctx.persisted_user_message,
-                    event_id=event.event_id,
-                    trace_sink=self._trace_sink,
-                    allow_tools=allow_turn_tools,
-                    initial_schemas=allowed_schemas,
-                    mounted_tools=mounted_tools,
-                )
-                self._record_connection(False)
-                loop_res = voice_delivery.explicit_fallback(loop_res, voice_plan, allowed_schemas)
+                loop_res, voice_plan, active_lesson_refs = reply.result, reply.voice, reply.lessons
 
                 original_text = loop_res.final_text
                 loop_res = render_reply(forward_ref.add_notice(loop_res))

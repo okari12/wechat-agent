@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from wechat_agent.core.preprocess import resolve_safe_media_path
-from wechat_agent.core.skills import load_skills
+from wechat_agent.core.skills import SkillCatalog
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.types import ToolResult
 
@@ -288,7 +288,8 @@ def _h_inspect_media(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 def _h_read_skill(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     skill_name = str(args.get("skill_name") or ctx.raw_args).strip()
     skills_dir = ctx.config.skills_dir if ctx.config is not None else Path("./skills")
-    specs = load_skills(skills_dir, optional_skills=ctx.config.optional_skills if ctx.config else ())
+    catalog = ctx.skills or SkillCatalog.read(skills_dir, ctx.config.optional_skills if ctx.config else ())
+    specs = {spec.name: spec for spec in catalog.skills}
     if not specs:
         msg = "当前尚未配置任何 Skills。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="no_skills")

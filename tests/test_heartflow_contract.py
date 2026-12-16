@@ -191,5 +191,7 @@ def test_planner_fail_closed_proactive_cooldown_and_repeater_tool_block(tmp_path
     r_rep = rt.handle_event(InboundEvent("rp3", "g_open@chatroom", True, "wxid_admin", "admin", "same-phrase", False))
     assert r_rep.reason == "group_repeater"
     assert reply_prov.calls[-1]["tools"] == []
+    assert "【可用技能" in reply_prov.calls[0]["instructions"]
+    assert "【可用技能" not in reply_prov.calls[-1]["instructions"]
     assert "planner_note" not in "\n".join(str(m.get("content") or "") for m in reply_prov.calls[-1]["messages"])
     rt.db.close()

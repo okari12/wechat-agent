@@ -23,6 +23,33 @@ class SkillSpec:
     tools: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class SkillCatalog:
+    """One immutable view for trigger matching, prompt rendering and tool calls."""
+    skills: tuple[SkillSpec, ...] = ()
+
+    @classmethod
+    def read(cls, directory: Path, optional: tuple[str, ...] = ()) -> "SkillCatalog":
+        return cls(tuple(load_skills(directory, optional_skills=optional).values()))
+
+    def match(self, text: str) -> list[SkillSpec]:
+        key = (text or "").strip().lower()
+        return [s for s in self.skills if any(t.lower() in key for t in s.triggers if t)]
+
+    def mounted(self, text: str, extra: tuple[str, ...] = ()) -> frozenset[str]:
+        tools = {t.strip() for t in extra if t and t.strip()}
+        for spec in self.match(text):
+            tools.update(spec.tools)
+        return frozenset(tools)
+
+    def render(self, max_items: int = 5) -> str:
+        if not self.skills:
+            return ""
+        lines = ["【可用技能（按需调用 read_skill 加载详细流程）】"]
+        lines.extend(f"- {s.name}: {s.description}" for s in self.skills[:max_items])
+        return "\n".join(lines)
+
+
 def _parse_str_tuple(raw: object) -> tuple[str, ...]:
     if isinstance(raw, list):
         return tuple(str(t).strip() for t in raw if str(t).strip())
@@ -42,7 +69,7 @@ def load_skills(skills_dir: Path, *, optional_skills: tuple[str, ...] = ()) -> d
     for p in paths:
         try:
             raw = p.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeError):
             continue
         meta, body = parse_persona_frontmatter(raw)
         name = str(meta.get("name") or p.stem).strip()
@@ -66,14 +93,7 @@ def match_triggered_skills(
     skills_dir: Path, text: str, *, optional_skills: tuple[str, ...] = (),
 ) -> list[SkillSpec]:
     """Return skills whose declared `triggers` match `text` (case-insensitive substring)."""
-    s = (text or "").strip().lower()
-    if not s:
-        return []
-    matched: list[SkillSpec] = []
-    for spec in load_skills(skills_dir, optional_skills=optional_skills).values():
-        if any(t.lower() in s for t in spec.triggers if t):
-            matched.append(spec)
-    return matched
+    return SkillCatalog.read(skills_dir, optional_skills).match(text)
 
 
 def collect_mounted_tools(
@@ -84,20 +104,11 @@ def collect_mounted_tools(
     optional_skills: tuple[str, ...] = (),
 ) -> frozenset[str]:
     """Collect skill-scoped tool names activated by user text triggers or runtime state."""
-    mounted: set[str] = {t.strip() for t in extra_tools if t and t.strip()}
-    for spec in match_triggered_skills(skills_dir, text, optional_skills=optional_skills):
-        mounted.update(spec.tools)
-    return frozenset(mounted)
+    return SkillCatalog.read(skills_dir, optional_skills).mounted(text, extra_tools)
 
 
 def render_skill_catalog(
     skills_dir: Path, *, max_items: int = 5, optional_skills: tuple[str, ...] = (),
 ) -> str:
     """Render a compact one-line-per-skill index (capped to prevent prompt bloat)."""
-    specs = load_skills(skills_dir, optional_skills=optional_skills)
-    if not specs:
-        return ""
-    lines = ["【可用技能（按需调用 read_skill 加载详细流程）】"]
-    for spec in list(specs.values())[:max_items]:
-        lines.append(f"- {spec.name}: {spec.description}")
-    return "\n".join(lines)
+    return SkillCatalog.read(skills_dir, optional_skills).render(max_items)

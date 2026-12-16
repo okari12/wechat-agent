@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Literal
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.skills import SkillCatalog
 from wechat_agent.features import blocked, disabled_features, schema_for
 from wechat_agent.observability import timed
 from wechat_agent.memory.context import ContextSection
@@ -49,6 +50,7 @@ class ToolContext:
     tool_call_id: str = ""
     # When the runtime owns delivery, reserve media only in the enqueue transaction.
     pending_media: tuple[OutboundItem, ...] | None = None
+    skills: SkillCatalog | None = None
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], ToolResult]
