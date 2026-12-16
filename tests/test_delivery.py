@@ -1,0 +1,159 @@
+"""Failure, crash and retry boundaries. Never drive a real WeChat instance."""
+import sqlite3
+import threading
+import time
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from wechat_agent.config import AgentConfig
+from wechat_agent.core.session import SessionRuntime
+from wechat_agent.core.tools import ToolRegistry
+from wechat_agent.gateway.http_server import make_http_server
+from wechat_agent.storage.db import Database
+
+
+@pytest.fixture
+def rt(tmp_path):
+    config = AgentConfig(data_dir=tmp_path, agent_token="fake-test-token")
+    db = Database(config.db_path)
+    yield SessionRuntime(config=config, db=db, provider=Mock(), registry=ToolRegistry())
+    db.close()
+
+
+def enqueue(rt, name="a", kind="image", attempts=0, age=0):
+    now = time.time() - age
+    with rt.db.transaction() as c:
+        c.execute("INSERT INTO outbound_commands(command_id,conversation_id,kind,attempts,created_at,updated_at) "
+                  "VALUES(?, 'alice', ?, ?, ?, ?)", (name, kind, attempts, now, now))
+
+
+def row(rt, name="a"):
+    with rt.db.read() as c:
+        return dict(c.execute("SELECT * FROM outbound_commands WHERE command_id=?", (name,)).fetchone())
+
+
+def expire(rt):
+    with rt.db.transaction() as c:
+        c.execute("UPDATE outbound_commands SET lease_until=1 WHERE status='inflight'")
+
+
+@pytest.mark.parametrize("kind", ["voice", "image", "text", "forward_bundle", "video"])
+def test_startup_keeps_lease_and_unconfirmed_legacy_attempt_does_not_replay(rt, kind):
+    enqueue(rt, kind=kind)
+    enqueue(rt, "b")
+    assert rt.poll_next_outbound(0)["id"] == "a"
+    with rt.db.transaction() as c:
+        c.execute("UPDATE outbound_commands SET updated_at=updated_at-3")
+    assert rt.sync_heartbeat(startup=True)["reclaimed"] == 0
+    assert row(rt)["status"] == "inflight"
+    expire(rt)
+    assert rt.poll_next_outbound(0)["id"] == "b"
+    assert row(rt)["status"] == "uncertain"
+    assert rt.ack_outbound("a", ok=True)
+    assert row(rt)["status"] == "sent"
+    assert rt.ack_outbound("a", ok=False)
+    assert row(rt)["status"] == "sent"
+
+
+def test_known_failures_and_pre_submit_expiry_share_retry_budget(rt):
+    enqueue(rt)
+    enqueue(rt, "b")
+    first = rt.poll_next_outbound(0, instance_id="one")
+    assert first["id"] == "a"
+    assert rt.poll_next_outbound(0, instance_id="two") is None
+    assert not rt.begin_outbound("a", first["attemptId"], "two")
+    expire(rt)
+    second = rt.poll_next_outbound(0, instance_id="one")
+    assert second["id"] == "a" and first["attemptId"] != second["attemptId"]
+    assert not rt.begin_outbound("a", first["attemptId"], "one")
+    assert rt.ack_outbound("a", ok=False, attempt_id=first["attemptId"], instance_id="one")
+    assert rt.ack_outbound("a", ok=False)  # Legacy failure cannot change a newer lease.
+    assert rt.ack_outbound("a", ok=False, attempt_id=second["attemptId"], instance_id="two")
+    assert row(rt)["status"] == "inflight"
+    assert rt.ack_outbound("a", ok=False, error="before_submit", attempt_id=second["attemptId"], instance_id="one")
+    assert rt.poll_next_outbound(0, instance_id="one")["id"] == "a"
+    expire(rt)
+    assert rt.poll_next_outbound(0, instance_id="one")["id"] == "b"
+    assert row(rt)["attempts"] == 3 and row(rt)["status"] == "failed"
+
+
+def test_lost_ack_after_begin_never_replays(rt):
+    enqueue(rt)
+    cmd = rt.poll_next_outbound(0, instance_id="one")
+    assert rt.begin_outbound("a", cmd["attemptId"], "one")
+    assert not rt.begin_outbound("a", cmd["attemptId"], "one")
+    expire(rt)
+    assert rt.poll_next_outbound(0, instance_id="one") is None
+    assert row(rt)["status"] == "uncertain"
+    assert rt.ack_outbound("a", ok=True)
+    assert row(rt)["status"] == "sent"
+
+
+@pytest.mark.parametrize("kind,error", [("forward_bundle", "group_forward_fallback_failed"),
+                                        ("image_batch", "partial"), ("text", "数据库未确认"),
+                                        ("voice", "voice_delivery_uncertain")])
+def test_unconfirmed_negative_receipt_is_not_a_safe_retry(rt, kind, error):
+    enqueue(rt, kind=kind)
+    rt.poll_next_outbound(0)
+    rt.ack_outbound("a", ok=False, error=error)
+    assert rt.poll_next_outbound(0) is None
+    assert row(rt)["status"] == "uncertain"
+
+
+def test_exhausted_or_stale_retries_do_not_block_new_tasks(rt):
+    enqueue(rt, "a", attempts=1042)
+    enqueue(rt, "b", attempts=1, age=3600)
+    enqueue(rt, "c")
+    assert rt.poll_next_outbound(0)["id"] == "c"
+    for name in ("a", "b"):
+        assert row(rt, name)["status"] == "failed"
+    for i in range(3):
+        if i:
+            assert rt.poll_next_outbound(0)["id"] == "c"
+        rt.ack_outbound("c", ok=False, error="before_submit")
+    assert rt.poll_next_outbound(0) is None
+    assert row(rt, "c")["status"] == "failed"
+
+
+def test_migration_is_repeatable_and_old_inflight_is_not_safe_to_resend(tmp_path):
+    cfg = AgentConfig(data_dir=tmp_path, agent_token="test-token")
+    with sqlite3.connect(cfg.db_path) as db:
+        db.execute("CREATE TABLE outbound_commands(command_id TEXT PRIMARY KEY, conversation_id TEXT,"
+                   "kind TEXT, text TEXT, media_url TEXT, media_file TEXT, status TEXT, attempts INT,"
+                   "lease_until REAL, last_error TEXT, created_at REAL, updated_at REAL)")
+        db.execute("INSERT INTO outbound_commands VALUES('old','bob','image','','','','inflight',1,1,'',1,1)")
+    db.close()
+    for _ in range(2):
+        db = Database(cfg.db_path)
+        runtime = SessionRuntime(config=cfg, db=db, provider=Mock(), registry=ToolRegistry())
+        assert runtime.poll_next_outbound(0) is None
+        assert row(runtime, "old")["status"] == "uncertain"
+        db.close()
+
+
+def test_wire_protocol_only_allows_lease_owner_and_permitted_peer(rt):
+    enqueue(rt, "other")
+    with rt.db.transaction() as conn:
+        conn.execute("UPDATE outbound_commands SET conversation_id='bob'")
+    enqueue(rt)
+    server = make_http_server(rt, host="127.0.0.1", port=0, allowed_peers=frozenset({"alice"}))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}/wechat/agent/", trust_env=False) as client:
+            assert client.post("begin", json={}).status_code == 401
+            client.headers["Authorization"] = f"Bearer {rt.config.agent_token}"
+            cmd = client.get("next?wait=0&instanceId=one").json()["command"]
+            assert cmd["requiresBegin"] and cmd["id"] == "a"
+            data = {"commandId": "a", "attemptId": cmd["attemptId"], "instanceId": "one"}
+            assert client.post("begin", json=data).json()["ok"]
+            assert not client.post("begin", json=data).json()["ok"]
+            assert not client.post("result", json={"commandId": "other", "ok": True}).json()["ok"]
+            assert client.post("result", json={**data, "ok": True}).json()["ok"]
+            assert row(rt)["status"] == "sent" and row(rt, "other")["status"] == "pending"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

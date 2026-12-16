@@ -92,6 +92,14 @@ def make_http_server(
     bind_host = host if host is not None else runtime.config.host
     bind_port = port if port is not None else runtime.config.port
     expected_token = runtime.config.agent_token
+    # Limit delivery as well as ingress even if the caller only supplies the
+    # restriction here. Never broaden an existing runtime whitelist.
+    peers = frozenset({test_peer}) if test_peer else allowed_peers
+    if peers is not None:
+        if runtime.allowed_peers is not None and peers is not runtime.allowed_peers:
+            peers = frozenset(peers).intersection(runtime.allowed_peers)
+        runtime.allowed_peers = peers
+        runtime.scheduler.allowed_peers = peers
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -148,7 +156,11 @@ def make_http_server(
             if parsed.path == "/wechat/agent/next":
                 qs = parse_qs(parsed.query)
                 wait_s = min(30.0, max(0.0, float((qs.get("wait") or ["20"])[0])))
-                cmd = runtime.poll_next_outbound(wait_seconds=wait_s)
+                instance_id = (qs.get("instanceId") or [""])[0]
+                if len(instance_id) > 64 or (instance_id and not instance_id.isalnum()):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_instance"})
+                    return
+                cmd = runtime.poll_next_outbound(wait_seconds=wait_s, instance_id=instance_id)
                 self._send_json(HTTPStatus.OK, {"ok": True, "command": cmd})
                 return
 
@@ -222,10 +234,10 @@ def make_http_server(
 
             if test_peer or allowed_peers is not None:
                 peer = body.get("conversationId")
-                allowed = parsed.path == "/wechat/agent/result" or (
+                allowed = parsed.path in ("/wechat/agent/result", "/wechat/agent/begin") or (
                     parsed.path in ("/wechat/agent/events", "/wechat/agent/voice-policy")
                     and isinstance(peer, str) and bool(peer)
-                    and (peer == test_peer if test_peer else peer in allowed_peers)
+                    and peer in peers
                     and (
                         (peer.endswith("@chatroom") and (
                             parsed.path.endswith("voice-policy")
@@ -249,11 +261,23 @@ def make_http_server(
                 self._send_json(HTTPStatus.OK, res)
                 return
 
+            if parsed.path == "/wechat/agent/begin":
+                accepted = runtime.begin_outbound(str(body.get("commandId") or ""),
+                                                  str(body.get("attemptId") or ""),
+                                                  str(body.get("instanceId") or ""))
+                self._send_json(HTTPStatus.OK, {"ok": accepted})
+                return
+
             if parsed.path == "/wechat/agent/result":
                 cid = str(body.get("commandId") or "").strip()
-                ok_flag = bool(body.get("ok"))
+                if not isinstance(body.get("ok"), bool):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_result"})
+                    return
+                ok_flag = body["ok"]
                 err = str(body.get("error") or "")
-                found = runtime.ack_outbound(cid, ok=ok_flag, error=err)
+                found = runtime.ack_outbound(cid, ok=ok_flag, error=err,
+                                             attempt_id=str(body.get("attemptId") or ""),
+                                             instance_id=str(body.get("instanceId") or ""))
                 self._send_json(HTTPStatus.OK, {"ok": found})
                 return
 

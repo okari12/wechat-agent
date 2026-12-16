@@ -158,7 +158,7 @@ function logs(){
 function records(){
  const entries=info.recent.map(r=>{
   const received=r.direction==='in',peer=cfg.peers.find(p=>p.id===r.conversation_id);
-  const status=({received:'收到',sent:'已发送',failed:'发送失败',pending:'待发',inflight:'发送中'})[r.status]||r.status;
+  const status=({received:'收到',sent:'已发送',failed:'发送失败',pending:'待发',inflight:'发送中',uncertain:'待核对'})[r.status]||r.status;
   const label=status+' · '+(r.kind==='voice'?(received?'语音转写':'语音朗读稿'):'文字');
   if(!('text' in r))return line(new Date(r.created_at*1000).toLocaleString(),label+' '+(r.reason||''));
   const who=received?(r.sender_name||r.sender_id||'未知发送人'):

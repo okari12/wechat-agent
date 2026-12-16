@@ -160,6 +160,9 @@ CREATE TABLE IF NOT EXISTS outbound_commands (
     status          TEXT NOT NULL DEFAULT 'pending',
     attempts        INTEGER NOT NULL DEFAULT 0,
     lease_until     REAL NOT NULL DEFAULT 0,
+    attempt_id      TEXT NOT NULL DEFAULT '',
+    instance_id     TEXT NOT NULL DEFAULT '',
+    delivery_started INTEGER NOT NULL DEFAULT 1,
     last_error      TEXT NOT NULL DEFAULT '',
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
@@ -450,6 +453,13 @@ class Database:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
             # Safe idempotent migrations for existing databases
+            outbound_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(outbound_commands)")}
+            for name, column in (("attempt_id", "TEXT NOT NULL DEFAULT ''"),
+                                 ("instance_id", "TEXT NOT NULL DEFAULT ''"),
+                                 ("delivery_started", "INTEGER NOT NULL DEFAULT 1")):
+                # Older leases may already be in WeChat. Never infer a safe retry from missing data.
+                if name not in outbound_cols:
+                    self._conn.execute(f"ALTER TABLE outbound_commands ADD COLUMN {name} {column}")
             gs_cols = {
                 str(r["name"])
                 for r in self._conn.execute("PRAGMA table_info(group_settings)").fetchall()

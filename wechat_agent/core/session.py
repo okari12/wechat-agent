@@ -31,6 +31,7 @@ from typing import Any, Sequence
 
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.video_limits import read_video_limits
+from wechat_agent.core.delivery import DeliveryQueue
 from wechat_agent.billing import Billing, BudgetExceeded
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.providers.codex_responses import CodexResponsesProvider
@@ -314,6 +315,7 @@ class SessionRuntime:
         self.config = config
         self.billing = Billing(db, config, self.notify_admin)
         self.speech = Speech(config, db, self.billing)
+        self.delivery = DeliveryQueue(db, config, self.speech)
         for client in (provider, planner_provider):
             if isinstance(client, (OpenAICompatProvider, CodexResponsesProvider)):
                 client.billing = self.billing
@@ -592,19 +594,8 @@ class SessionRuntime:
                             g_mem.record_member_in_tx(
                                 conn, uid, dname, aliases=al_list, update_last_seen=False
                             )
-            reclaimed = 0
-            if startup:
-                cur = conn.execute(
-                    """
-                    UPDATE outbound_commands
-                    SET status = 'pending', lease_until = 0, updated_at = ?
-                    WHERE status = 'inflight' AND updated_at < ?
-                    """,
-                    (now, now - 2.0),
-                )
-                reclaimed = cur.rowcount
-
-        if startup and reclaimed > 0:
+        reclaimed = self.delivery.recover(self.allowed_peers) if startup else 0
+        if reclaimed:
             self._notify_outbound()
 
         return {
@@ -3375,14 +3366,14 @@ class SessionRuntime:
             self._outbound_version += 1
             self._outbound_cond.notify_all()
 
-    def poll_next_outbound(self, wait_seconds: float = 20.0) -> dict[str, Any] | None:
+    def poll_next_outbound(self, wait_seconds: float = 20.0, *, instance_id: str = "") -> dict[str, Any] | None:
         """Long-poll and lease one pending outbound command (compatible with Windows WeChat adapter.py)."""
         deadline = time.monotonic() + max(0.0, float(wait_seconds))
         while True:
             # Keep DB work outside the condition, but remember concurrent arrivals.
             with self._outbound_cond:
                 version = self._outbound_version
-            cmd = self._lease_one_outbound()
+            cmd = self._lease_one_outbound(instance_id) if instance_id else self._lease_one_outbound()
             if cmd is not None:
                 return cmd
             remaining = deadline - time.monotonic()
@@ -3392,140 +3383,20 @@ class SessionRuntime:
                 if version == self._outbound_version:
                     self._outbound_cond.wait(timeout=min(remaining, 1.0))
 
-    def _lease_one_outbound(self) -> dict[str, Any] | None:
-        now = time.time()
-        with self.db.transaction() as conn:
-            allowed = None if self.allowed_peers is None else json.dumps(list(self.allowed_peers))
-            # The client may have submitted the recording before losing the ACK.
-            expired = conn.execute(
-                "SELECT media_file FROM outbound_commands WHERE kind='voice' AND status='inflight' "
-                "AND lease_until > 0 AND lease_until < ? "
-                "AND (? IS NULL OR conversation_id IN (SELECT value FROM json_each(?)))", (now, allowed, allowed)
-            ).fetchall()
-            for voice_row in expired:
-                self.speech.cleanup(voice_row["media_file"])
-            # Reclaim expired leases
-            conn.execute(
-                """
-                UPDATE outbound_commands
-                SET status = CASE WHEN kind='voice' OR ? THEN 'failed' ELSE 'pending' END, lease_until = 0, updated_at = ?
-                WHERE status = 'inflight' AND lease_until > 0 AND lease_until < ?
-                AND (? IS NULL OR conversation_id IN (SELECT value FROM json_each(?)))
-                """,
-                (self.config.managed_console, now, now, allowed, allowed),
-            )
-            row = conn.execute(
-                """
-                SELECT * FROM outbound_commands
-                WHERE status = 'pending'
-                AND (? IS NULL OR conversation_id IN (SELECT value FROM json_each(?)))
-                ORDER BY created_at ASC, rowid ASC
-                LIMIT 1
-                """, (allowed, allowed)
-            ).fetchone()
-            if row is None:
-                return None
-            row_kind = str(row["kind"] or "")
-            lease_s = (
-                max(float(self.config.command_lease_s), 210.0)
-                if row_kind in ("video", "forward_bundle", "voice")
-                else float(self.config.command_lease_s)
-            )
-            conn.execute(
-                """
-                UPDATE outbound_commands
-                SET status = 'inflight', attempts = attempts + 1, lease_until = ?, updated_at = ?
-                WHERE command_id = ?
-                """,
-                (now + lease_s, now, row["command_id"]),
-            )
-            return {
-                "id": str(row["command_id"]),
-                "createdAt": float(row["created_at"]),
-                "conversationId": str(row["conversation_id"]),
-                "kind": str(row["kind"]),
-                "text": str(row["text"]),
-                "mediaUrl": str(row["media_url"]),
-                "mediaFile": str(row["media_file"]),
-            }
+    def _lease_one_outbound(self, instance_id: str = "") -> dict[str, Any] | None:
+        return self.delivery.lease(self.allowed_peers, instance_id)
 
-    def ack_outbound(self, command_id: str, *, ok: bool, error: str = "") -> bool:
-        now = time.time()
-        cleanup_video_files: list[str] = []
-        with self.db.transaction() as conn:
-            row = conn.execute(
-                "SELECT attempts, kind, text, media_url, media_file, conversation_id, status, created_at "
-                "FROM outbound_commands WHERE command_id = ?",
-                (command_id,),
-            ).fetchone()
-            if row is None:
-                return False
-            if ok:
-                conn.execute(
-                    """
-                    UPDATE outbound_commands
-                    SET status = 'sent', lease_until = 0,
-                        last_error = CASE WHEN last_error IN ('voice_synthesis_failed', 'managed_voice_before_submit')
-                                          THEN last_error ELSE '' END, updated_at = ?
-                    WHERE command_id = ?
-                    """,
-                    (now, command_id),
-                )
-                rkind = str(row["kind"] or "")
-                if rkind == "video":
-                    murl = str(row["media_url"] or "")
-                    if murl.startswith("/wechat/agent/media/"):
-                        cleanup_video_files.append(murl.removeprefix("/wechat/agent/media/"))
-                elif rkind == "forward_bundle":
-                    try:
-                        bdata = json.loads(str(row["text"] or "{}"))
-                        for it in bdata.get("items") or ():
-                            if isinstance(it, dict) and str(it.get("kind") or "") == "video":
-                                murl = str(it.get("mediaUrl") or "")
-                                if murl.startswith("/wechat/agent/media/"):
-                                    cleanup_video_files.append(murl.removeprefix("/wechat/agent/media/"))
-                    except Exception:
-                        pass
-            else:
-                if row["status"] in ("failed", "sent"):
-                    return True
-                if error == "managed_voice_before_submit" and row["kind"] != "voice":
-                    return True  # Duplicate ACK after the in-place text fallback.
-                if (row["kind"] == "voice" and error == "managed_voice_before_submit"
-                        and now - row["created_at"] < 30 and row["status"] == "inflight"):
-                    # Keep original queue order, age and progress ID for a mixed turn.
-                    conn.execute("UPDATE outbound_commands SET kind='text',media_url='',media_file='' "
-                                 "WHERE command_id=?", (command_id,))
-                    conn.execute("UPDATE normalized_messages SET msg_type='text' WHERE outbound_command_id=?",
-                                 (command_id,))
-                    new_status = "pending"
-                else:
-                    attempts = int(row["attempts"])
-                    terminal = attempts >= 3 or row["kind"] == "voice" or error.startswith("managed_")
-                    new_status = "failed" if terminal else "pending"
-                conn.execute(
-                    """
-                    UPDATE outbound_commands
-                    SET status = ?, lease_until = 0, last_error = ?, updated_at = ?
-                    WHERE command_id = ?
-                    """,
-                    (new_status, error[:500], now, command_id),
-                )
-        if row["kind"] == "voice":
-            self.speech.cleanup(row["media_file"])
-        for fname in cleanup_video_files:
-            if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
-                target = resolve_safe_media_path(
-                    self.config.media_dir, str(self.config.media_dir / fname)
-                )
-                if target is not None:
-                    try:
-                        target.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-        if not ok:
+    def begin_outbound(self, command_id: str, attempt_id: str, instance_id: str) -> bool:
+        return self.delivery.begin(self.allowed_peers, command_id, attempt_id, instance_id)
+
+    def ack_outbound(self, command_id: str, *, ok: bool, error: str = "",
+                     attempt_id: str = "", instance_id: str = "") -> bool:
+        found, requeued = self.delivery.acknowledge(
+            self.allowed_peers, command_id, ok=ok, error=error, attempt_id=attempt_id, instance_id=instance_id,
+        )
+        if requeued:
             self._notify_outbound()
-        return True
+        return found
 
     def notify_admin(self, text: str) -> dict[str, Any]:
         """Enqueue an operational notification strictly to `config.admin_user_id`.

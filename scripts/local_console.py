@@ -525,7 +525,8 @@ class Panel:
                     event["steps"].append([activity["desktop"] if activity["desktop"] != "已连接" else "正在发送", time.time()])
                 elif rows and not states.intersection({"inflight", "pending"}):
                     end = max(row[1] for row in rows)
-                    event["steps"].append(["发送成功" if states == {"sent"} else "发送异常", end])
+                    outcome = "发送成功" if states == {"sent"} else "待核对" if "uncertain" in states else "发送异常"
+                    event["steps"].append([outcome, end])
                     if states == {"sent"}:
                         elapsed.append(end - event["start"])
             activity["average"] = sum(elapsed)/len(elapsed) if elapsed else None
@@ -542,6 +543,8 @@ class Panel:
             if date.startswith(day[:7]):
                 breakdown[kind] = breakdown.get(kind, 0) + nano/YUAN
         reasons = {"managed_expired": "超过发送时限", "managed_target_unavailable": "未能确认微信会话",
+                   "delivery_unconfirmed": "发送结果待核对，未重发",
+                   "retry_limit": "已达到重试次数或时限",
                    "managed_recording_unresolved": "录音未确认关闭，已暂停发送",
                    "managed_paused": "桌面发送已暂停",
                    "voice_delivery_uncertain": "语音已点击发送，结果待确认，未重发",
