@@ -100,6 +100,8 @@ class InboundEvent:
     voice_b64: str = field(default="", repr=False)
     voice_reference: str = ""
     quoted_forward_media: tuple[MediaAttachment, ...] = ()
+    pending_image: bool = False  # Trusted two-phase gateway only. No bytes or model turn at registration.
+    pinned_images: tuple[str, ...] | None = None  # Internal inbox replay only, never from the wire.
 
 
 @dataclass(frozen=True)

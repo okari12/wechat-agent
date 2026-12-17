@@ -133,6 +133,14 @@ CREATE INDEX IF NOT EXISTS idx_norm_scope_svrid
 CREATE INDEX IF NOT EXISTS idx_norm_scope_media
     ON normalized_messages (scope_id, media_id);
 
+CREATE TABLE IF NOT EXISTS media_dependencies (
+    event_id    TEXT PRIMARY KEY REFERENCES normalized_messages(event_id) ON DELETE CASCADE,
+    state       TEXT NOT NULL CHECK(state IN ('pending','fetching','ready','failed','expired')),
+    expires_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_deadline ON media_dependencies(expires_at)
+    WHERE state IN ('pending','fetching');
+
 CREATE TABLE IF NOT EXISTS forward_media (
     event_id    TEXT PRIMARY KEY REFERENCES normalized_messages(event_id) ON DELETE CASCADE,
     expected    INTEGER NOT NULL,

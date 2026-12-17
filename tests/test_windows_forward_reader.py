@@ -611,3 +611,82 @@ def test_reused_detail_rewinds_but_never_scrolls_after_focus_changes(monkeypatch
     assert view._rewind(2, None)
     assert not view._rewind(3, None)
     assert pages == [(2, 1), (2, 1)]
+
+
+def test_plain_photo_uses_source_id_and_checks_the_original_bytes_before_resize(tmp_path):
+    from adapters.windows_wechat.managed import PhotoSource
+    data = FIRST
+    md5 = hashlib.md5(data).hexdigest()
+    xml = f'<msg><img md5="{md5}" length="{len(data)}" hdlength="0"/></msg>'
+    target = dict(type="图片", local_id=7, shard="first", server_id=123, sort_seq=100)
+    second = dict(target, server_id=124, local_id=8, sort_seq=101)
+    scope = dict(conversationId="demo", serverMsgId="123")
+
+    class Store:
+        def get_message_row(self, room, local, shard):
+            assert room == "demo" and local == 7 and shard == "first"
+            return {"server_id": 123, "content": "sender:\n" + xml}
+
+        def get_messages(self, room, limit):
+            assert room == "demo"
+            return [second, dict(type="文本", sort_seq=102), target]
+
+    source = PhotoSource.resolve(Store(), scope, target, str)
+    assert source.index == 1
+    assert source.checks == ((len(data), md5),)
+    file = tmp_path / "photo.jpg"
+    file.write_bytes(SECOND)
+    assert not source.matches(file)
+    file.write_bytes(FIRST)
+    assert source.matches(file)
+    assert PhotoSource.resolve(Store(), dict(scope, serverMsgId="222"), target, str) is None
+    assert PhotoSource.resolve(Store(), scope, dict(target, sort_seq=99), str) is None
+    assert not PhotoSource.from_xml("<!DOCTYPE mock><msg><img/></msg>")
+    assert not PhotoSource.from_xml('<msg><img length="123" md5="bad"/></msg>')
+
+
+@pytest.mark.parametrize("case", ["matching", "wrong-bytes", "changed-chat", "not-visible", "active-user"])
+def test_plain_photo_viewer_uses_exact_row_and_checked_export(monkeypatch, tmp_path, case):
+    import sys
+    import threading
+    from types import SimpleNamespace
+    from adapters.windows_wechat import managed
+    from adapters.windows_wechat.managed import RecordViewer, PhotoSource
+
+    source = PhotoSource(1, ((len(FIRST), hashlib.md5(FIRST).hexdigest()),))
+    selected = []
+    current = ["room"]
+    cursor = []
+    monkeypatch.setitem(sys.modules, "win32api", SimpleNamespace(SetCursorPos=cursor.append))
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(GetCursorPos=lambda: (3, 5)))
+    monkeypatch.setattr(managed, "idle_seconds", lambda: .5 if case == "active-user" else 2)
+    ui = SimpleNamespace(ensure_window=lambda **kw: True, current_chat=lambda: current[0],
+                         scroll_message_list_to_bottom=lambda **kw: None, _message_list=lambda: True)
+    gui = SimpleNamespace(main_hwnd=1, _get_uia=lambda: ui)
+    view = RecordViewer(gui, None, "room", True, threading.Event())
+    first = SimpleNamespace(ClassName="mmui::ChatImageItemView", Name="图片")
+    other = SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="[图片]")
+    unrelated = SimpleNamespace(ClassName="mmui::ChatTextItemView", Name="图片")
+
+    def visible(panel):
+        if case == "changed-chat":
+            current[0] = "other"
+        return [other] if case == "not-visible" else [first, unrelated, other]
+
+    def save(window, row, folder):
+        selected.append(row)
+        path = folder / "image-1.jpg"
+        path.write_bytes(SECOND if case == "wrong-bytes" else FIRST)
+        return path
+
+    monkeypatch.setattr(view, "_check_previews", lambda root: None)
+    monkeypatch.setattr(view, "_owns", lambda window: window == 1)
+    monkeypatch.setattr(view, "_visible", visible)
+    monkeypatch.setattr(view, "_image", save)
+    result = view.photo(source, tmp_path)
+    if case == "matching":
+        assert result and result.read_bytes() == FIRST and cursor == [(3, 5)]
+    else:
+        assert result is None
+    assert selected == ([first] if case in ("matching", "wrong-bytes") else [])
+    assert not view.details

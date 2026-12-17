@@ -6,7 +6,8 @@ Windows 10/11 desktop bridge client that connects WeChat PC (via `wechatauto`) t
 
 - Real-time DM & whitelisted group message listening (`WeChatDB` + `Listener`)
 - Automatic group discovery & `selfNick` sync via `/wechat/agent/heartbeat`
-- Image & DM sticker capture (`MediaDownloader` + UIA fallback for DM stickers only, avoiding UIA lock contention in busy groups)
+- [Group photos](../../docs/forward-images.md#普通群图与追问) register before transfer. A bounded worker uses the provisioned decoder or checks a WeChat preview export against the original message. Outbound delivery takes priority.
+- Direct messages keep their existing image and sticker capture path.
 - Share card / appmsg XML parsing (Xiaohongshu, Bilibili, quote replies, forwarded logs)
 - Durable delivery journal (`DeliveryJournal`) with idempotent ACK retries
 - Tuned `wechatauto.rhythm` (`fast` profile, `24 sends / 60s`) preserving human-like mouse curves and keystroke jitter

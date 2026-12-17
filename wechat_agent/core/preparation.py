@@ -34,16 +34,12 @@ class GeneratedReply:
 
 
 def model_event(work: TurnWork, source: InboundEvent, *, media, mentioned, reference,
-                forwarded, quoted: bool) -> InboundEvent:
+                forwarded) -> InboundEvent:
     """Expose only the normalized user input and media resolved for this scope."""
     attachments = list(media)
     if reference and not any(item.local_path == reference.local_path for item in attachments):
         attachments.append(reference)
     attachments.extend(item for item in forwarded.images if item not in attachments)
-    if work.scope.scope_type == "group" and not attachments and not quoted:
-        attachments = work.rt._pick_recent_group_images(
-            scope_id=work.scope.scope_id, sender_id=work.actor.user_id, clean_text=work.text,
-        )
     return InboundEvent(
         event_id=source.event_id, conversation_id=source.conversation_id, is_group=source.is_group,
         sender_id=source.sender_id, sender_name=source.sender_name, text=work.text,

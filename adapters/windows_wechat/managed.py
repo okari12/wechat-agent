@@ -7,6 +7,7 @@ import io
 import json
 import multiprocessing
 import os
+import queue
 from pathlib import Path
 import re
 import stat
@@ -786,6 +787,159 @@ class PictureSave:
             return False
 
 
+@dataclass(frozen=True)
+class PhotoSource:
+    """Position guides the click. Only the original WeChat size + digest authorizes the bytes."""
+    index: int
+    checks: tuple
+
+    @staticmethod
+    def from_xml(raw):
+        if not raw or len(raw) > 120_000 or "<!DOCTYPE" in raw or "<msg" not in raw:
+            return ()
+        try:
+            element = ET.fromstring(raw[raw.index("<msg"):]).find("img")
+        except ET.ParseError:
+            return ()
+        if element is None:
+            return ()
+        digest = element.get("md5", "").lower()
+        if not re.fullmatch("[0-9a-f]{32}", digest):
+            return ()
+        sizes = [element.get(key, "") for key in ("length", "hdlength")]
+        return tuple(dict.fromkeys((int(v), digest) for v in sizes
+                                   if re.fullmatch(r"[1-9]\d{0,7}", v) and int(v) <= 24 << 20))
+
+    @classmethod
+    def resolve(cls, db, body, msg, decode):
+        room = body["conversationId"]
+        local, shard = msg.get("local_id"), msg.get("shard")
+        if not local or not body.get("serverMsgId"):
+            return None
+        row = db.get_message_row(room, local, shard=shard)
+        if not row or str(row.get("server_id") or "") != body["serverMsgId"]:
+            return None
+        checks = cls.from_xml(decode(row.get("content")))
+        if not checks:
+            return None
+        recent = sorted((r for r in db.get_messages(room, limit=120) if r.get("type") == "图片"),
+                        key=lambda r: int(r.get("sort_seq") or 0), reverse=True)
+        for index, current in enumerate(recent):
+            if current.get("local_id") != local or current.get("shard") != shard:
+                continue
+            if (str(current.get("server_id") or body["serverMsgId"]) != body["serverMsgId"]
+                    or current.get("sort_seq") != msg.get("sort_seq")):
+                return None
+            return cls(index, checks)
+        return None
+
+    def matches(self, path):
+        if not path:
+            return False
+        info = path.lstat()
+        if (_redirect(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_size not in {n for n, _ in self.checks}):
+            return False
+        return (info.st_size, hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest()) in self.checks
+
+
+class PhotoWorker:
+    """Commit the small envelope inline. Only this bounded worker touches image bytes."""
+
+    def __init__(self, inbound, stop, send, read, *, capacity=12):
+        self.inbound, self.stop, self.send, self.read = inbound, stop, send, read
+        self.jobs = queue.Queue(maxsize=capacity)
+        self.sending = threading.Event()
+        self.interrupted = threading.Event()
+        self.active = set()
+        self.lock = threading.Lock()
+        threading.Thread(target=self._run, name="wechat-photos", daemon=True).start()
+
+    def submit(self, payload, msg):
+        # Do not retain raw XML, user-controlled paths or any upload in the task.
+        fields = ("eventId", "accountId", "conversationId", "senderId", "senderName", "groupName",
+                  "serverMsgId", "isGroup", "sourceTime", "rawMsgType")
+        body = {key: payload[key] for key in fields if key in payload}
+        result = self.send(dict(body, state="pending"))
+        token = result.get("mediaId")
+        if not token or not result.get("ok") or result.get("state") not in ("pending", "fetching"):
+            return False
+        body["mediaId"] = token
+        with self.lock:
+            if token in self.active:
+                return False
+            if not self.stop.is_set() and not self.jobs.full():
+                self.active.add(token)
+                self.jobs.put_nowait((body, msg, time.monotonic()))
+                return True
+        self.send(dict(body, state="failed"))
+        return False
+
+    def yield_desktop(self):
+        self.sending.set()
+        self.interrupted.set()
+
+    def release_desktop(self):
+        self.sending.clear()
+
+    def is_set(self):
+        return self.stop.is_set() or self.interrupted.is_set() or self.sending.is_set()
+
+    def wait_for_idle(self, timeout=2.0):
+        # The prior export or outbound may itself have just moved the pointer.
+        deadline = time.monotonic() + timeout
+        while not self.is_set() and time.monotonic() <= deadline:
+            if idle_seconds() >= 1:
+                return True
+            self.stop.wait(.12)
+        return False
+
+    def _take(self, body, msg, since):
+        if not self.stop.is_set() and time.monotonic() - since < 60:
+            ack = self.send(dict(body, state="fetching"))
+            if not ack.get("ok") or ack.get("state") != "fetching":
+                return
+            # Only a local send interrupt warrants one more attempt, on the exact same message.
+            deadline = min(since + 60, time.monotonic() + 30)
+            for _ in range(2):
+                self.interrupted.clear()
+                while self.sending.is_set() and time.monotonic() < deadline:
+                    if self.stop.wait(.1):
+                        break
+                if self.stop.is_set() or self.sending.is_set() or time.monotonic() >= deadline:
+                    break
+                data, mime = self.read(body, msg)
+                if data:
+                    self.send(dict(body, state="ready", imageBase64=data, imageMime=mime))
+                    return
+                if not self.interrupted.is_set():
+                    break
+        self.send(dict(body, state="failed"))
+
+    def _run(self):
+        while True:
+            try:
+                body, msg, since = self.jobs.get(timeout=.5)
+            except queue.Empty:
+                if self.stop.is_set():
+                    return
+                continue
+            try:
+                self._take(body, msg, since)
+            except Exception as exc:
+                # A successful upload with a lost ACK stays ready on the server.
+                print("[photo] unavailable", type(exc).__name__, flush=True)
+                try:
+                    self.send(dict(body, state="failed"))
+                except Exception as error:
+                    print("[photo] receipt unavailable", type(error).__name__, flush=True)
+            finally:
+                with self.lock:
+                    self.active.discard(body["mediaId"])
+                self.jobs.task_done()
+                self.inbound.task_done()
+
+
 class RecordSlot:
     """At most one slow export. Retain its original queue receipt until delivery."""
     def __init__(self, inbound, stop):
@@ -1357,6 +1511,41 @@ class RecordViewer:
                 self._note("cancelled_private_picker")
                 time.sleep(.25)
                 self._close(hwnd)
+
+    def photo(self, source, folder):
+        """Use the verified chat and picture control, never a screenshot of the latest sticker."""
+        import win32api
+        import win32gui
+        if not self.title or idle_seconds() < 1 or self.stop.is_set():
+            return None
+        self.ui = self.gui._get_uia()
+        self._check_previews(folder.parent)
+        hwnd = self.gui.main_hwnd
+        if not self.ui.ensure_window(wake=False):
+            return None
+        if self.ui.current_chat() != self.title and not self.ui.open_chat(self.title, section="群聊", retries=1):
+            return None
+        if not self._owns(hwnd) or self.ui.current_chat() != self.title:
+            return None
+        cursor = win32gui.GetCursorPos()
+        try:
+            self.ui.scroll_message_list_to_bottom(max_rounds=8)
+            panel = self.ui._message_list()
+            if panel is None or not self._owns(hwnd):
+                return None
+            photos = [r for r in self._visible(panel) if self._is_image(r)]
+            if len(photos) <= source.index or self.ui.current_chat() != self.title or not self._owns(hwnd):
+                return None
+            self.details.add(hwnd)
+            self.expected_files = source.checks
+            saved = self._image(hwnd, photos[-1-source.index], folder)
+            if saved and saved.parent == folder and source.matches(saved):
+                return saved
+            return None
+        finally:
+            self.details.discard(hwnd)
+            if self._owns(hwnd) and self.ui.current_chat() == self.title:
+                win32api.SetCursorPos(cursor)
 
     def export(self, record, folder):
         import win32api

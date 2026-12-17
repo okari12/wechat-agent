@@ -34,6 +34,7 @@ from typing import Any, Sequence
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.link_jobs import LinkJobs
 from wechat_agent.core import generated_media
+from wechat_agent.core import media_dependencies
 from wechat_agent.core.media_jobs import MediaJobs
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.storage import turns
@@ -100,11 +101,6 @@ from wechat_agent.types import Actor, InboundEvent, MediaAttachment, OutboundIte
 
 
 SEMANTIC_SKIP_TOKEN: str = "[[SKIP]]"
-RECENT_GROUP_IMAGE_WINDOW_S: float = 300.0
-SAME_SPEAKER_IMAGE_WINDOW_S: float = 180.0
-_IMAGE_REF_HINT_RE = re.compile(
-    r"(?:图|照片|截图|表情|画面|这张|那张|上面|刚才|这是谁|这谁|认一下|认认|帮我看|看看这|啥意思|什么意思|什么东西|什么梗|是谁)"
-)
 _LEGACY_QUOTE_SENDER_RE = re.compile(r"\[引用\s+([^：\]:\n]{1,40})[：:]")
 _matches_bot_display_name = matches_bot_display_name
 
@@ -217,8 +213,7 @@ class SessionRuntime:
         self._rate_lock = threading.Lock()
         self._group_last_reply: dict[str, float] = {}
         self._group_hour_buckets: dict[str, deque[float]] = {}
-        # Per-scope recent group image attachments (bridges WeChat split "send image" -> "@bot ask" turns)
-        self._recent_group_images: dict[str, deque[tuple[float, str, str, MediaAttachment]]] = {}
+        self.media_dependencies = media_dependencies.MediaDependencies(self)
         self._recent_scope_urls: dict[tuple[str, str], float] = {}
         self._url_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="auto-url")
         self._rng = random.Random()
@@ -619,69 +614,6 @@ class SessionRuntime:
     def _release_group_prompt(self, scope_id: str, sender_id: str, text: str) -> None:
         self.coalescer.release_group_prompt(scope_id, sender_id, text)
 
-    def _remember_group_media(
-        self,
-        *,
-        scope_id: str,
-        sender_id: str,
-        sender_name: str,
-        media: Sequence[MediaAttachment],
-        now: float,
-    ) -> None:
-        if not media:
-            return
-        with self._rate_lock:
-            ring = self._recent_group_images.setdefault(scope_id, deque(maxlen=4))
-            while ring and (now - ring[0][0]) > RECENT_GROUP_IMAGE_WINDOW_S:
-                ring.popleft()
-            for att in media:
-                if att.local_path and Path(att.local_path).is_file():
-                    ring.append((now, sender_id, sender_name, att))
-
-    def _pick_recent_group_images(
-        self,
-        *,
-        scope_id: str,
-        sender_id: str,
-        clean_text: str,
-    ) -> list[MediaAttachment]:
-        """Attach recently posted group image(s) when a follow-up @-message refers to them."""
-        now = time.time()
-        with self._rate_lock:
-            ring = self._recent_group_images.get(scope_id)
-            if not ring:
-                return []
-            while ring and (now - ring[0][0]) > RECENT_GROUP_IMAGE_WINDOW_S:
-                ring.popleft()
-            valid = [
-                entry for entry in ring if entry[3].local_path and Path(entry[3].local_path).is_file()
-            ]
-        if not valid:
-            return []
-
-        # Case A: Same speaker just posted image(s) within 30s and immediately followed up with text
-        same_speaker = [
-            entry for entry in valid if entry[1] == sender_id and (now - entry[0]) <= SAME_SPEAKER_IMAGE_WINDOW_S
-        ]
-        chosen = same_speaker[-2:] if same_speaker else []
-
-        # Case B: Any member posted an image within 60s and current question explicitly refers to it
-        if not chosen and _IMAGE_REF_HINT_RE.search(clean_text or ""):
-            chosen = [valid[-1]]
-
-        result: list[MediaAttachment] = []
-        for _, _, img_sender, att in chosen:
-            cap = att.caption or f"(来自 {img_sender} 刚刚发在群里的图片)"
-            result.append(
-                MediaAttachment(
-                    kind=att.kind,
-                    mime=att.mime,
-                    local_path=att.local_path,
-                    caption=cap,
-                )
-            )
-        return result
-
     def _enqueue_outbound_in_tx(
         self,
         conn: Any,
@@ -864,9 +796,10 @@ class SessionRuntime:
             rows = conn.execute(
                 """
                 SELECT t.task_id, t.event_id, t.scope_id, t.payload_json, t.created_at,
-                       s.scope_type, s.conversation_id, s.display_name
+                       s.scope_type, s.conversation_id, s.display_name, e.account_id
                 FROM inbox_tasks t
                 LEFT JOIN scopes s ON s.scope_id = t.scope_id
+                LEFT JOIN inbound_events e ON e.event_id=t.event_id AND e.scope_id=t.scope_id
                 WHERE t.status = 'pending' AND t.created_at >= ?
                 AND (? IS NULL OR s.conversation_id IN (SELECT value FROM json_each(?)))
                 ORDER BY t.created_at ASC
@@ -908,6 +841,8 @@ class SessionRuntime:
                         group_name=str(r["display_name"] or payload.get("group_name") or ""),
                         timestamp=now,
                         source_time=float(r["created_at"] or now),
+                        account_id=str(r["account_id"] or ""),
+                        pinned_images=media_dependencies.replay_keys(payload),
                         ingest_mode="live",
                     )
                 )
@@ -1260,7 +1195,7 @@ class SessionRuntime:
                         if m_q and _matches_bot_display_name(m_q.group(1), bot_quote_names):
                             refer_is_bot = True
 
-            media_id = ""
+            media_id = f"img_{uuid.uuid4().hex}" if event.pending_image else ""
             media_path = ""
             media_mime = ""
             if parsed.msg_type != "forward" and first_att is not None and first_att.local_path:
@@ -1385,6 +1320,16 @@ class SessionRuntime:
             if learned_quote_alias is not None:
                 memory.add_member_alias(learned_quote_alias[0], learned_quote_alias[1])
 
+            if event.pending_image:
+                media_dependencies.register(conn, event.event_id)
+                if self.coalescer.try_fold_into_empty_mention(
+                    scope_id=scope.scope_id, sender_id=actor.user_id, text="[图片]",
+                    media=(media_dependencies.PendingPhoto(event.event_id),),
+                    on_fold=lambda leader: events.link_follower(conn, leader),
+                ):
+                    return ProcessOutcome(accepted=True, ambient_only=True, reason="coalesced_into_empty_mention")
+                return ProcessOutcome(accepted=True, ambient_only=True, reason="group_ambient_recorded")
+
             # Backfill ingestion updates Raw + Silver ONLY BEFORE any live caches or inbox_tasks
             if ingest_mode == "backfill":
                 return ProcessOutcome(accepted=True, ambient_only=True, reason="backfill_ingested")
@@ -1427,10 +1372,6 @@ class SessionRuntime:
                     media_id=media_id, local_path=media_path, mime=media_mime,
                     caption=self.config.auto_image_caption and first_att is not None and first_att.kind == "image",
                 )
-                self.db.after_commit(partial(
-                    observe, "remember_media", self._remember_group_media, scope_id=scope.scope_id,
-                    sender_id=actor.user_id, sender_name=actor.display_name, media=enriched_media, now=time.time(),
-                ))
                 self.db.after_commit(lambda: observe("media_jobs", context.run, schedule))
 
             clean_text = (
@@ -1493,6 +1434,13 @@ class SessionRuntime:
             heartflow_batch_size = 1
             heartflow_batch_span_s = 0.0
 
+            # Pin the exact source before any waiting, debouncing or competing turn can change it.
+            image_keys = media_dependencies.bind(conn, scope.scope_id, event, parsed, clean_text, refer_event_id) if (
+                matched is None and not auto_url and not forward_ref.expected
+                and planner_trigger not in ("group_repeater", "ambient_bubble")
+            ) else ()
+            if image_keys:
+                refer_media_att = None  # Use the same checks for ready and still-loading photo references.
             if refer_summary and "[引用 " not in clean_text and matched is None:
                 clean_text = f"{clean_text}\n[引用 {refer_summary}]".strip()
 
@@ -1513,7 +1461,8 @@ class SessionRuntime:
                             "is_command": matched is not None,
                             "is_special": auto_url is not None or planner_trigger in ("group_repeater", "ambient_bubble"),
                             "auto_url": auto_url,
-                            "has_media": bool(event.media or refer_media_att or forward_ref.images),
+                            "has_media": bool(event.media or refer_media_att or forward_ref.images or image_keys),
+                            "image_keys": image_keys,
                             "has_refer": bool(refer_summary),
                             "empty_mention": is_pure_empty_mention,
                             "allow_semantic_skip": allow_semantic_skip,
@@ -1536,7 +1485,7 @@ class SessionRuntime:
         if (
             matched is None
             and not event.media
-            and not refer_summary
+            and not refer_summary and not image_keys
             and not is_pure_empty_mention
         ):
             inflight_turn = self.coalescer.match_inflight_followup(
@@ -1589,28 +1538,37 @@ class SessionRuntime:
                     turns.finish(conn, scope.scope_id, task_id, c_res.done_reason)
                 return ProcessOutcome(accepted=True, ambient_only=True, reason=c_res.done_reason)
             empty_debounce_handled = True
-            empty_debounce_no_content = c_res.empty_no_content
             heartflow_batch_size = c_res.batch_size
             heartflow_batch_span_s = c_res.batch_span_s
             if not c_res.empty_no_content:
                 if c_res.merged_text:
                     clean_text = c_res.merged_text
-                coalesced_media = list(c_res.media)
+                coalesced_media = [a for a in c_res.media if isinstance(a, MediaAttachment)]
+                image_keys = tuple(a.event_id for a in c_res.media if isinstance(a, media_dependencies.PendingPhoto))[-2:]
+                with self.db.transaction() as conn:
+                    media_dependencies.repin(conn, task_id, image_keys)
             coalesced_mentioned = c_res.mentioned
-            allow_semantic_skip = c_res.allow_semantic_skip
-            planner_trigger = c_res.planner_trigger
+            allow_semantic_skip = c_res.allow_semantic_skip and not image_keys
+            planner_trigger = None if image_keys else c_res.planner_trigger
+            empty_debounce_no_content = c_res.empty_no_content and not image_keys
+
+        # Wait without a DB lock, group lock or model slot. Never replace a missing source.
+        images = media_dependencies.Resolved()
+        if image_keys:
+            images = self.media_dependencies.wait(scope.scope_id, event.account_id, image_keys)
+            coalesced_media.extend(images.images)
 
         prompt_dedup_eligible = bool(
             not is_voice and scope.scope_type == "group"
             and matched is None
             and auto_url is None
             and planner_trigger not in ("group_repeater", "ambient_bubble")
-            and not event.media
+            and not event.media and not image_keys
             and clean_text
             and self.config.group_prompt_dedup_window_s > 0
         )
         if (
-            not empty_debounce_handled
+            not empty_debounce_handled and not image_keys
             and self.config.burst_quiet_s > 0
             and matched is None
             and auto_url is None
@@ -1883,7 +1841,7 @@ class SessionRuntime:
             # Path B: AgentLoop turn for natural-language messages.
             with turn_work(
                 self, scope, actor, task_id, clean_text, account_id=event.account_id,
-                merge=scope.scope_type == "group" and matched is None,
+                merge=scope.scope_type == "group" and matched is None and not image_keys,
                 semantic_skip=allow_semantic_skip, trigger=planner_trigger,
                 prompt=claimed_prompt_text if claimed_group_prompt else "",
                 alert_group=event.conversation_id if effective_mentioned and event.is_group else "",
@@ -1901,9 +1859,11 @@ class SessionRuntime:
                     if plan.outcome is not None:
                         return plan.outcome
 
+                if images.reason:
+                    return images.unavailable(work, event, persona, planner_trigger)
                 model_input = model_event(
                     work, event, media=coalesced_media, mentioned=coalesced_mentioned,
-                    reference=refer_media_att, forwarded=forward_ref, quoted=parsed.msg_type in ("quote", "forward"),
+                    reference=refer_media_att, forwarded=forward_ref,
                 )
                 reply = generate_reply(
                     work, model_input, persona=base_role, memory=memory, history=history, hint=plan.hint,

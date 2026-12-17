@@ -10,6 +10,7 @@ import queue
 import re
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -24,13 +25,13 @@ from PIL import Image
 if __package__:
     from .delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
-    from .managed import (CacheRetention, ForwardRecord, RecordFiles, RecordReader, RecordSlot, RecordViewer,
+    from .managed import (CacheRetention, ForwardRecord, PhotoSource, PhotoWorker, RecordFiles, RecordReader, RecordSlot, RecordViewer,
                          attach_forward_images, lookup_forward, needs_record_images, record_check)
     from .voice import VoiceChat, attach_voice, send_clips
 else:
     from delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
-    from managed import (CacheRetention, ForwardRecord, RecordFiles, RecordReader, RecordSlot, RecordViewer,
+    from managed import (CacheRetention, ForwardRecord, PhotoSource, PhotoWorker, RecordFiles, RecordReader, RecordSlot, RecordViewer,
                          attach_forward_images, lookup_forward, needs_record_images, record_check)
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
@@ -1387,6 +1388,54 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
 
         return "[用户发送了一个动画表情，但未能截到画面]", "sticker", "", ""
 
+    def read_photo(body, msg):
+        room, title = body["conversationId"], body.get("groupName", "")
+
+        def current():
+            with groups_lock:
+                return (room in enabled_groups and body["accountId"] == self_username
+                        and not offline.is_set() and not stop.is_set())
+
+        if not current():
+            return "", ""
+        # Download by local id/shard only if an image decoder is already provisioned.
+        if saved_img_key:
+            photo, _ = _download_image_bounded(room, msg["local_id"], msg.get("shard"), timeout_s=2.0)
+            if photo:
+                try:
+                    return prepare_upload_image(photo) if current() else ("", "")
+                finally:
+                    photo.unlink(missing_ok=True)
+        with groups_lock:
+            if (not title or group_names.get(room) != title
+                    or sum(name == title for name in group_names.values()) != 1):
+                return "", ""
+        if not current() or not photos.wait_for_idle():
+            return "", ""
+        source = PhotoSource.resolve(db, body, msg, _decompress_db_content)
+        if not source or photos.is_set() or not current():
+            return "", ""
+        INBOUND_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="record-", dir=INBOUND_MEDIA_DIR) as folder:
+            if not gui_lock.acquire(timeout=4.0):
+                return "", ""
+            try:
+                import uiautomation as auto
+                with auto.UIAutomationInitializerInThread():
+                    if photos.is_set() or not current():
+                        return "", ""
+                    viewer = RecordViewer(get_gui(), downloader, title, True, photos, timeout=12)
+                    path = viewer.photo(source, Path(folder).resolve())
+            finally:
+                gui_lock.release()
+            return prepare_upload_image(path) if path and current() else ("", "")
+
+    def send_photo(body):
+        final = body["state"] == "ready"
+        return retry_json("POST", "/wechat/agent/media", body, timeout=20 if final else 3, attempts=2)
+
+    photos = PhotoWorker(inbound_queue, stop, send_photo, read_photo)
+
     def record_reader(label, group, anchors, files, *, timeout=45):
         def desktop(reader, record, folder):
             if records.is_set() or offline.is_set() or not gui_lock.acquire(timeout=.5):
@@ -1510,7 +1559,17 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     media_kind = ""
                     img_b64 = ""
                     img_mime = ""
-                    if msg_type in ("\u56fe\u7247", "\u52a8\u753b\u8868\u60c5"):
+                    deferred_photo = msg_type == "图片" and not TEST_TARGET and managed is None
+                    if deferred_photo:
+                        clean_text = "[图片]"
+                        if not server_msg_id and msg.get("local_id"):
+                            try:
+                                row = db.get_message_row(conv_id, msg["local_id"], shard=msg.get("shard"))
+                                candidate = str((row or {}).get("server_id") or "").strip()
+                                server_msg_id = "" if candidate == "0" else candidate
+                            except Exception:
+                                server_msg_id = ""
+                    elif msg_type in ("\u56fe\u7247", "\u52a8\u753b\u8868\u60c5"):
                         clean_text, media_kind, img_b64, img_mime = extract_image_payload(
                             msg,
                             msg_type,
@@ -1597,6 +1656,17 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         "rawPayload": stripped_raw[:120000],
                         "accountId": self_username,
                     }
+                    if deferred_photo and sender_wxid and self_username:
+                        photo_msg = {key: msg.get(key) for key in ("local_id", "shard", "sort_seq")}
+                        try:
+                            deferred = photos.submit(payload, photo_msg)
+                            continue
+                        except urllib.error.HTTPError as exc:
+                            if exc.code != 404:
+                                raise
+                            # A rolled-back gateway understands only the legacy upload.
+                            img_b64, img_mime = read_photo(payload, photo_msg)
+                            media_kind = "image"
                     attach_voice(payload, msg, db, downloader, http_json)
                     if original:
                         deferred = defer_record(payload, g_name, original, msg)
@@ -1769,6 +1839,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     continue
 
                 records.yield_desktop()
+                photos.yield_desktop()
                 command_id = str(command.get("id") or "")
                 conversation_id = str(command.get("conversationId") or "")
                 kind = str(command.get("kind") or "text")
@@ -2440,6 +2511,8 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             except Exception as exc:
                 print("[outbound:error]", repr(exc), flush=True)
                 time.sleep(2)
+            finally:
+                photos.release_desktop()
 
     inbound_thread = threading.Thread(
         target=inbound_worker,

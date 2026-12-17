@@ -475,7 +475,8 @@ def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None
     personas_dir = tmp_path / "personas"
     personas_dir.mkdir()
     (personas_dir / "assistant.md").write_text("---\nname: 助手\n---\n你是助手。", encoding="utf-8")
-    img_path = tmp_path / "sample.jpg"
+    img_path = tmp_path / "data" / "media" / "sample.jpg"
+    img_path.parent.mkdir(parents=True, exist_ok=True)
     img_path.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
 
     cfg = AgentConfig(
@@ -499,7 +500,7 @@ def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None
     rt.sync_heartbeat(startup=True, self_nick="星际派蒙")
     rt.set_group_enabled("grp@chatroom", True, display_name="测试群")
 
-    # 1. Alice posts an un-mentioned photo in the group -> ambient only, but cached for 60s
+    # 1. Alice posts an un-mentioned photo in the group -> ambient only, available for a follow-up
     img_ev = rt.handle_event(
         InboundEvent(
             event_id="img-1",
@@ -522,7 +523,7 @@ def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None
     assert isinstance(seen_contents[0], list)
     assert any(p.get("type") == "image_url" for p in seen_contents[0])
 
-    # 3. Another member (Bob) also asks about the photo within 60s -> image auto-attached via hint regex!
+    # 3. Another member (Bob) also asks about the photo within the group window -> the image is attached via the hint!
     q2 = rt.handle_event(
         InboundEvent("img-3", "grp@chatroom", True, "u_bob", "Bob", "@星际派蒙 帮我认一下上面是谁", True)
     )
