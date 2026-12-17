@@ -6,6 +6,7 @@ from .budgets import budget, report, restore
 from .diagnostics import inspect, summary
 from .policies import permissions, room
 from .server import PublicError
+from .roles import people, persona, sample
 
 
 class OnlinePanel:
@@ -18,11 +19,16 @@ class OnlinePanel:
         rt = self.rt
         if action == "load":
             view = summary(rt)
-            return dict(online=True, summary=view, settings=dict(peers=view["peers"]))
+            return dict(online=True, summary=view, settings=dict(peers=view["peers"]),
+                        people=people(rt.config), defaultPersona=rt.config.default_persona)
         if action == "state":
             return summary(rt)
         if action in ("traces", "compare", "detail", "deliveries", "messages"):
             return inspect(self.reader, action, args)
+        if action == "persona":
+            return persona(rt, args)
+        if action in ("preview", "simulate"):
+            return sample(rt, action, args)
         if action == "budget":
             return budget(rt, args)
         if action == "report":

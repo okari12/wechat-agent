@@ -24,11 +24,11 @@ sys.path.insert(0, str(ROOT))
 from wechat_agent.billing import BEIJING, Billing, BudgetExceeded, YUAN
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.video_limits import video_settings
-from wechat_agent.core.voice_bindings import binding_dir, binding_path, bind_voice, bound_voice, unbind_voice
+from wechat_agent.core.voice_bindings import binding_path, bind_voice, bound_voice, unbind_voice
 from wechat_agent.core.voice_profile import SAMPLE_PERSONAS, load_profile
 from wechat_agent.memory.context import parse_persona_frontmatter, persona_display_name
 from wechat_agent.gateway.http_server import build_runtime, make_http_server
-from wechat_agent.providers.dashscope_voice import DashScopeVoice, VoiceError
+from wechat_agent.providers.dashscope_voice import DashScopeVoice
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.providers.tls import client_verify
 from wechat_agent.storage.db import Database
@@ -39,7 +39,6 @@ EXTERNAL_ADMIN = "WECHAT_ADMIN_ID" in os.environ
 CAPS = dict(CAPABILITY_LABELS)
 for alias, tool in FEATURE_ALIASES.items():
     CAPS.setdefault("tool:" + tool, alias)
-from wechat_agent.types import InboundEvent
 
 DATA = ROOT / "data" / "console"
 STATIC = ROOT / "scripts" / "console"
@@ -536,63 +535,18 @@ class Panel:
                     tts=bool(self.cfg.dashscope_api_key))
 
     def audio(self, args):
-        persona = args["persona"]
-        if persona not in self.settings["profiles"]:
+        from wechat_agent.console.demo import preview
+        if args["persona"] not in self.settings["profiles"]:
             raise ValueError("未知人设")
-        from scripts.voice_preview import LINES
-        label, text = LINES[args["emotion"]]
-        profile = load_profile(self.cfg, persona)
-        with httpx.Client(timeout=40, trust_env=False, verify=client_verify(trust_env=False)) as client:
-            service = DashScopeVoice(client, self.cfg.dashscope_api_key)
-            service.billing = Billing(self.db, self.cfg)
-            with service.billing.scope("preview", persona, uuid.uuid4().hex):
-                try:
-                    wav = profile.render(service, text, args["emotion"])
-                except VoiceError as exc:
-                    if profile.locked:
-                        raise ValueError("复刻音色试听失败，请检查音色绑定和百炼服务。未切换到系统音色。") from exc
-                    raise
-            return dict(wav=base64.b64encode(wav).decode(), text=text, voice=service.used_voice,
-                        dropped=service.style_dropped)
+        return preview(self.cfg, Billing(self.db, self.cfg), args["persona"], args["emotion"])
 
     def simulate(self, args):
-        persona = args["persona"]
-        text = args["text"].strip()
-        if not text or len(text) > 1000 or persona not in self.settings["profiles"]:
+        from wechat_agent.console.demo import simulate
+        if not 1 <= len(args["text"].strip()) <= 1000 or args["persona"] not in self.settings["profiles"]:
             raise ValueError("请输入 1 至 1000 字")
         if not model_ready(self.cfg):
             raise ValueError("请先配置当前模型的凭据")
-        from tempfile import TemporaryDirectory
-        with TemporaryDirectory(dir=DATA) as tmp:
-            cfg = replace(self.cfg, data_dir=Path(tmp), default_persona=persona,
-                          voice_bindings_dir=binding_dir(self.cfg),
-                          admin_user_id="simulation" if args.get("admin") is True else "",
-                          voice_chances=None, burst_quiet_s=0)
-            with closing(Database(cfg.db_path)) as db:
-                rt = runtime(cfg, db)
-                rt.billing.db = self.db
-                rt.billing.notify = None
-                rt.billing.default = persona
-                eid = uuid.uuid4().hex
-                try:
-                    group = args.get("group") is True
-                    cid = "simulation@chatroom" if group else "simulation"
-                    if group:
-                        rt.set_group_enabled(cid, True, display_name="模拟群")
-                    result = rt.handle_event(InboundEvent(eid, cid, group, "simulation", "体验者", text, mentioned=group))
-                    packets = [rt.poll_next_outbound(0) for _ in result.outbound_ids]
-                    wav = ""
-                    for packet in packets:
-                        if packet and packet["kind"] == "voice":
-                            path = cfg.media_dir / json.loads(packet["mediaFile"])[0]
-                            wav = base64.b64encode(path.read_bytes()).decode()
-                    with self.db.read() as c:
-                        cost = c.execute("SELECT coalesce(sum(nano),0) FROM api_usage WHERE event_id=?", (eid,)).fetchone()[0]
-                    return dict(text=result.reply_text or result.reason or "本轮未回复", wav=wav, cost=cost/YUAN,
-                                items=[dict(kind=p["kind"], text=p["text"]) for p in packets if p],
-                                voice=load_profile(cfg, persona).voice if wav else "")
-                finally:
-                    close_providers(rt)
+        return simulate(self.cfg, Billing(self.db, self.cfg), args, DATA)
 
     def permissions(self, args):
         group = args.get("group", "")

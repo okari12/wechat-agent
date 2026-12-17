@@ -18,12 +18,7 @@ from wechat_agent.core.voice import wav_seconds
 from wechat_agent.core.voice_profile import SAMPLE_PERSONAS, binding_path, load_profile
 from wechat_agent.providers.dashscope_voice import DashScopeVoice
 
-LINES = {
-    "neutral": ("日常", "今天的云朵，好像一只小兔子。"),
-    "happy": ("开心", "好耶！我们一起去看彩虹吧！"),
-    "sad": ("委屈", "唔……我还以为，你把我忘了呢。"),
-    "surprised": ("惊讶", "诶？这颗星星，真的会唱歌吗？"),
-}
+from wechat_agent.console.demo import LINES
 PAGE = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>人设试听</title><style>
