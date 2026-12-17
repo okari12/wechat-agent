@@ -65,7 +65,7 @@ def test_no_release_without_verified_state_and_opt_in(rt):
 
 @pytest.mark.parametrize("patch", [
     dict(wechatLogin="offline"), dict(listenerActive=False), dict(pendingReceipts=1),
-    dict(desktopState="unknown"), dict(receivingPaused=True), dict(instanceId="competitor"),
+    dict(desktopState="unknown"), dict(wechatWindow="blocked"), dict(receivingPaused=True), dict(instanceId="competitor"),
     dict(updateBuild="3c"*8), dict(deliveryProtocol=1), dict(deliveryProtocol=3), dict(updateState="invalid"),
     dict(adapterVersion=""), dict(updateState="rolled_back"), dict(instanceId=""),
 ])
@@ -176,3 +176,9 @@ def test_retry_reporting_a_decline_does_not_start_a_new_handoff(rt):
         assert beat(rt, updateDeferred=True)["action"] == "wait"
         assert not held(rt)
     assert beat(rt)["action"] == "switch"
+
+
+def test_modal_during_handoff_releases_the_hold_before_a_trial(rt):
+    assert beat(rt)["action"] == "switch" and held(rt)
+    assert beat(rt, wechatWindow="blocked")["action"] == "wait" and not held(rt)
+    assert beat(rt, wechatWindow="enabled")["action"] == "switch"

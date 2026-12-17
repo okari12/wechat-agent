@@ -94,3 +94,45 @@ def test_ambiguous_login_does_not_claim_logout():
     assert login_state({"mmui::LoginWindow"}) == "offline"
     assert login_state({"mmui::MainWindow", "mmui::LoginWindow"}) == "unknown"
     assert login_state({"Qt51514QWindowIcon"}) == "unknown"
+
+
+@pytest.mark.parametrize("handles,enabled,expected", [
+    ([11], False, "blocked"), ([11], True, "enabled"),
+    ([], True, "unknown"), ([11,12], False, "unknown"), ([0], False, "unknown"),
+])
+def test_main_window_readiness_never_inspects_messages(handles, enabled, expected):
+    from types import SimpleNamespace
+    from adapters.windows_wechat.delivery import window_facts
+    windows = [SimpleNamespace(ClassName="mmui::MainWindow", NativeWindowHandle=h) for h in handles]
+    windows.append(SimpleNamespace(ClassName="mmui::XDialog"))
+    login, window = window_facts(windows, lambda handle:enabled)
+    assert login == ("online" if handles else "unknown")
+    assert window == expected
+
+
+def test_disappearing_window_and_missing_drive_do_not_imply_logout_or_full_disk(monkeypatch):
+    from types import SimpleNamespace
+    from adapters.windows_wechat import delivery
+    def gone(*args):
+        raise OSError("private driver detail")
+    main = SimpleNamespace(ClassName="mmui::MainWindow", NativeWindowHandle=11)
+    assert delivery.window_facts([main], gone) == ("online", "unknown")
+    monkeypatch.setenv("SystemRoot", "example")
+    assert delivery.system_free_mib(gone) is None
+    assert delivery.system_free_mib(lambda p: SimpleNamespace(free=2045 * 1024**2 + 7)) == 2045
+    assert delivery.system_free_mib(lambda p: SimpleNamespace(free=0)) == 0
+    monkeypatch.delenv("SystemRoot")
+    assert delivery.system_free_mib(lambda p: SimpleNamespace(free=1024**2)) is None
+
+
+def test_modal_that_opens_after_the_poll_stops_direct_text_before_driver_retry():
+    from unittest.mock import Mock
+    from adapters.windows_wechat.delivery import submit_direct_text
+    gui = Mock(main_hwnd=22)
+    check = Mock(return_value=False)
+    response = submit_direct_text(gui, "hello", "chat", check)
+    assert response == {"status":"error", "message":"text_window_blocked"}
+    check.assert_called_once_with(22)
+    gui.send_msg.assert_not_called()
+    assert submit_direct_text(gui, "hello", "chat", lambda hwnd:True) == gui.send_msg.return_value
+    gui.send_msg.assert_called_once_with("hello", "chat", verify=True)

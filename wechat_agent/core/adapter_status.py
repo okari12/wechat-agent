@@ -29,13 +29,17 @@ def _tag(instance):
 def _flags(raw):
     version = str(raw.get("adapterVersion") or "")
     pending = raw.get("pendingReceipts")
+    free = raw.get("systemFreeMiB")
+    window = raw.get("wechatWindow")
     update = str(raw.get("updateBuild") or "")
     return {
         "adapterVersion": version if re.fullmatch(r"[0-9a-f]{16}", version) else "",
         **protocol_info(raw),
         "updateState": raw.get("updateState") if raw.get("updateState") in UPDATE_STATES else "",
         "updateBuild": update if re.fullmatch("[a-f0-9]{16}", update) else "",
-        "textInput":raw.get("textInput") if raw.get("textInput") in INPUT_STATES else "unknown",
+        "textInput": raw.get("textInput") if raw.get("textInput") in INPUT_STATES else "unknown",
+        "wechatWindow": window if window in ("enabled", "blocked") else "unknown",
+        "systemFreeMiB": free if type(free) is int and 0 <= free < 2**32 else None,
         "pendingReceipts": pending if type(pending) is int and 0 <= pending <= 10_000_000 else None,
         "wechatLogin": raw.get("wechatLogin") if raw.get("wechatLogin") in ("online", "offline") else "unknown",
         "listenerActive": raw.get("listenerActive") if type(raw.get("listenerActive")) is bool else None,
@@ -65,7 +69,8 @@ def read_status(conn, *, now=None):
     data["instanceTag"] = tag if isinstance(tag, str) and re.fullmatch("[0-9a-f]{12}", tag) else ""
     fresh = bool(row and 0 <= now - row[1] <= FRESH_SECONDS)
     if not fresh:
-        data.update(wechatLogin="unknown", desktopState="unknown", listenerActive=None, textInput="unknown")
+        data.update(wechatLogin="unknown", desktopState="unknown", listenerActive=None, textInput="unknown",
+                    wechatWindow="unknown", systemFreeMiB=None)
     return dict(data, fresh=fresh, lastHeartbeat=row[1] if row else None)
 
 
@@ -78,7 +83,7 @@ def sender_blocked(conn, instance_id, now):
         return True
     if not state["fresh"]:
         return False
-    if state["wechatLogin"] == "offline" or state["receivingPaused"]:
+    if state["wechatLogin"] == "offline" or state["receivingPaused"] or state["wechatWindow"] == "blocked":
         return True
     return bool(state["instanceTag"] and state["instanceTag"] != _tag(instance_id))
 

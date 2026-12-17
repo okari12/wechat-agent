@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -172,6 +173,13 @@ def begin_delivery(command, journal, instance, request):
     return result.get("ok") is True
 
 
+def submit_direct_text(gui, text, name, is_enabled):
+    """Recheck just before entering the synchronous private-chat driver."""
+    if not is_enabled(gui.main_hwnd):
+        return {"status": "error", "message": "text_window_blocked"}
+    return gui.send_msg(text, name, verify=True)
+
+
 def submit_group_text(ui, text, matches, active, allowed, *, settle=lambda:time.sleep(0.25), gate=lambda:None):
     """One verified group input. No OCR fallback, no typing into a different window."""
     def normalize(value):
@@ -252,6 +260,37 @@ def login_state(classes):
     if main == login:
         return "unknown"
     return "online" if main else "offline"
+
+
+def window_facts(windows, is_enabled):
+    """Read the main window's enabled flag without opening a chat or reading titles."""
+    classes = []
+    main = []
+    for control in windows:
+        name = control.ClassName
+        classes.append(name)
+        if name == "mmui::MainWindow":
+            main.append(control)
+    login = login_state(classes)
+    if login == "online" and len(main) == 1:
+        try:
+            handle = main[0].NativeWindowHandle
+            if handle:
+                return login, "enabled" if is_enabled(handle) else "blocked"
+        except Exception:
+            # The main window can be recreated between enumeration and inspection.
+            pass
+    return login, "unknown"
+
+
+def system_free_mib(usage=shutil.disk_usage):
+    root = os.environ.get("SystemRoot")
+    if root:
+        try:
+            return usage(root).free // (1024 * 1024)
+        except OSError:
+            pass
+    return None
 
 
 def build_id(folder):

@@ -1,5 +1,6 @@
 'use strict';
 const words={
+ enabled:'可操作',blocked:'窗口被阻挡',group_reply_expired:'群回复排队超过 15 分钟',
  active:'运行中',waiting:'等待签名包或空闲',building:'构建中',trial:'试运行',staged:'等待空闲',
  deferred:'等待任务完成',rolled_back:'已回退',incompatible:'不兼容',rejected:'已拒绝',invalid:'校验失败',
  activating:'切换中',rollback_failed:'回退异常',unknown:'未知',available:'可操作',online:'在线',offline:'离线',
@@ -33,13 +34,19 @@ const stats=(name,value,foot)=>'<section class="card metric"><p>'+esc(name)+'</p
  esc(value)+'</div><small>'+esc(foot)+'</small></section>';
 function dashboard(){
  const a=info.adapter,q=info.queue,r=info.release;
+ const blocked=a.wechatWindow==='blocked', free=a.systemFreeMiB;
+ const low=Number.isInteger(free)&&free<3072;
+ const space=!Number.isInteger(free)?'未知':low?free+' MiB':(free/1024).toFixed(2)+' GiB';
  const count=cfg.peers.filter(p=>p.group&&p.enabled).length;
  const issue=!a.fresh?'心跳已延迟':a.wechatLogin==='offline'?'微信已退出登录':!a.protocolCompatible?'投递协议不兼容':
-  a.listenerActive===false?'消息监听已停止':a.receivingPaused?'适配器已暂停接收':info.paused?'正在暂停领取':
+  a.listenerActive===false?'消息监听已停止':a.receivingPaused?'适配器已暂停接收':
+  blocked?'微信窗口被阻挡，已暂停领取':info.paused?'正在暂停领取':
   a.wechatLogin!=='online'||a.listenerActive!==true?'正在确认微信状态':
   a.textInput&&!['sent','unknown'].includes(a.textInput)?'上次群文字投递 · '+zh(a.textInput):q.uncertain?'有待核对的发送记录':'';
+ const detail=blocked?'请查看 Windows 微信是否有弹窗，处理后将自动恢复领取。':
+  issue?'服务在线，可查看各环节的最近状态。':info.model+' · '+(a.pendingReceipts?'有 '+a.pendingReceipts+' 条回执待补':'心跳 '+age(a.lastHeartbeat));
  const hero='<section class="hero">'+scene+'<small>WECHAT AGENT　/　线上</small><h2>'+esc(issue||'微信在线，正在监听 '+count+' 个群')+'</h2>'+
-  '<p>'+esc(issue?'服务在线，可查看各环节的最近状态。':info.model+' · '+(a.pendingReceipts?'有 '+a.pendingReceipts+' 条回执待补':'心跳 '+age(a.lastHeartbeat)))+'</p>'+
+  '<p>'+esc(detail)+'</p>'+
   row(btn('tab5','查看运行记录','primary')+btn('tab1','管理会话'))+'</section>';
  const flow=['ingress','route','model','tool','enqueue','lease','receipt'].map(k=>{
   const s=info.stages[k];
@@ -48,14 +55,17 @@ function dashboard(){
  }).join('');
  const recent=card(titleRow('收发链路',btn('tab5','按消息查看 ↗'))+'<div class="steps">'+flow+'</div>'+
    '<small>近 24 小时各环节最后一次记录，时间为北京时间。不同环节可能来自不同消息。</small>');
- const adapter=card(titleRow('Windows 与微信',a.fresh?label('心跳正常'):label('心跳延迟','bad'))+
+ const adapter=card(titleRow('Windows 与微信',!a.fresh?label('心跳延迟','bad'):
+   blocked?label('发送暂停','bad'):low?label('系统盘空间偏低','bad'):label('心跳正常'))+
    '<div>'+line('微信登录',zh(a.wechatLogin))+line('消息监听',readable(a.listenerActive,'监听中','已停止'))+
+   line('微信主窗口',zh(a.wechatWindow))+line('系统盘剩余',space)+
+   (low?'<small>系统盘可用空间低于 3 GiB，请检查微信存储和临时文件。</small>':'')+
    line('上次群文字投递',zh(a.textInput))+line('桌面状态',zh(a.desktopState))+line('最后心跳',age(a.lastHeartbeat))+
    line('适配器实例',a.instanceTag||'未知')+line('待补回执',number(a.pendingReceipts,' 条'))+
    line('协议 '+a.deliveryProtocol,a.protocolCompatible?'兼容':'不兼容')+'</div>');
  const service=card(titleRow('Linux 服务',label('运行中'))+'<div>'+line('数据库','就绪')+
    line('模型',info.model)+line('模型凭据',info.llm?'已配置':'未检测到')+line('百炼语音',info.tts?'已配置':'未配置')+
-   line('待处理入站',q.inbox+' 条')+line('发送领取',info.paused?'暂停中':'开放')+
+   line('待处理入站',q.inbox+' 条')+line('发送领取',info.paused||blocked||a.receivingPaused||a.wechatLogin==='offline'?'暂停中':'开放')+
    line('轨迹采集',info.recorder?'已写 '+info.recorder.written+' · 丢弃 '+info.recorder.dropped:'未开启')+'</div>');
  const deployment=card(titleRow('版本与发布',signal(r.phase))+
   '<div class="versions"><div><h3>Linux</h3>'+line('运行版本',r.running||'未知')+

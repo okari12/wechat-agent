@@ -23,11 +23,11 @@ from PIL import Image
 
 if __package__:
     from .delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
-                           login_state, submit_group_text, verified_forward_id)
+                           submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
     from .voice import VoiceChat, attach_voice, send_clips
 else:
     from delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
-                           login_state, submit_group_text, verified_forward_id)
+                           submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
@@ -1304,9 +1304,9 @@ def _is_supported_msg_type(msg_type: str) -> bool:
 
 
 def probe_desktop(stop, status, offline):
-    """Inspect top-level window classes only. Never activate a window or log in."""
+    """Only observe top-level window metadata. Never activate or dismiss anything."""
     while not stop.is_set():
-        login = desktop = "unknown"
+        login = desktop = window = "unknown"
         try:
             import psutil
             import uiautomation as auto
@@ -1315,8 +1315,8 @@ def probe_desktop(stop, status, offline):
                 login = "offline"
             else:
                 with auto.UIAutomationInitializerInThread():
-                    classes = {w.ClassName for w in auto.GetRootControl().GetChildren()}
-                    login = login_state(classes)
+                    login, window = window_facts(auto.GetRootControl().GetChildren(),
+                                                 ctypes.windll.user32.IsWindowEnabled)
             desktop = "available" if ctypes.windll.user32.GetForegroundWindow() else "unknown"
         except Exception:
             pass
@@ -1324,7 +1324,8 @@ def probe_desktop(stop, status, offline):
             offline.set()
         elif login == "online":
             offline.clear()
-        status.update(login=login, desktop=desktop, probed=time.monotonic())
+        status.update(login=login, desktop=desktop, window=window, free=system_free_mib(),
+                      probed=time.monotonic())
         stop.wait(5)
 
 
@@ -1790,6 +1791,10 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
         from .managed import DesktopSender
         sender = DesktopSender(stop, report or (lambda *_: None))
 
+    def window_blocked():
+        return (desktop_status.get("window") == "blocked"
+                and time.monotonic() - desktop_status.get("probed", 0) <= 30)
+
     def outbound_loop() -> None:
         if managed is not None:
             try:
@@ -1804,7 +1809,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
 
         while not stop.is_set():
             try:
-                if offline.is_set():
+                if offline.is_set() or window_blocked():
                     stop.wait(2)
                     continue
                 wait = 1 if TEST_TARGET else 20
@@ -1846,7 +1851,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     acknowledge_failure(command, "offline_before_submit")
                     continue
                 input_deadline = time.monotonic() + 17
-                if stop.is_set() or not begin_delivery(command, journal, INSTANCE_ID, http_json):
+                if stop.is_set() or window_blocked() or not begin_delivery(command, journal, INSTANCE_ID, http_json):
                     continue
                 print(
                     "[outbound]",
@@ -1982,7 +1987,8 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                     and not win32gui.IsIconic(hwnd))
 
                         def allowed():
-                            return not offline.is_set() and not stop.is_set() and time.monotonic() < input_deadline
+                            return (not offline.is_set() and not stop.is_set() and not window_blocked()
+                                    and time.monotonic() < input_deadline)
 
                         if not win32gui.IsWindowEnabled(hwnd):
                             return "text_window_blocked"
@@ -2434,7 +2440,8 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                 response = {"status": "error", "message": "dm_delivery_unverified"}
                 else:
                     with gui_lock:
-                        response = get_gui().send_msg(text, display_name, verify=True)
+                        response = submit_direct_text(get_gui(), text, display_name,
+                                                      ctypes.windll.user32.IsWindowEnabled)
 
                     # After a possible submit, verify against new records without clicking again.
                     if not _is_ok(response):
@@ -2569,6 +2576,8 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             "adapterVersion": BUILD_ID,
             "wechatLogin": status.get("login", "unknown"),
             "desktopState": status.get("desktop", "unknown"),
+            "wechatWindow": status.get("window", "unknown"),
+            "systemFreeMiB": status.get("free"),
             "textInput": status.get("textInput", "unknown"),
             "listenerActive": thread.is_alive() if thread is not None else None,
             "receivingPaused": offline.is_set(),

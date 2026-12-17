@@ -68,7 +68,7 @@ def negotiate(conn, raw, target, now):
     # handoff before the trial, without releasing the sender's lease.
     if (item and tag == item.get("owner") and not item.get("trial")
             and build == item.get("from") and facts["updateBuild"] == item.get("to")
-            and (raw.get("updateDeferred") is True or _busy(conn, now)
+            and (raw.get("updateDeferred") is True or facts["wechatWindow"] == "blocked" or _busy(conn, now)
                  or not conn.execute("SELECT 1 FROM kv_state WHERE key='delivery:pause' AND value=?",
                                      (item["pause"],)).fetchone())):
         _release(conn, item)
@@ -103,7 +103,8 @@ def negotiate(conn, raw, target, now):
         result["action"] = "wait" if state == "trial" else "active"
     elif state != "staged":
         result["action"] = "check"
-    elif (facts["updateBuild"] == target and owner and owner[0] == raw.get("instanceId")
+    elif (facts["updateBuild"] == target and facts["wechatWindow"] != "blocked"
+          and owner and owner[0] == raw.get("instanceId")
           and 0 <= now - owner[1] < 60 and not claims_paused(conn, now) and not _busy(conn, now)):
         pause = str(now + PAUSE_SECONDS)
         conn.execute("INSERT OR REPLACE INTO kv_state(key,value,updated_at) VALUES('delivery:pause',?,?)",

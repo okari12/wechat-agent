@@ -86,14 +86,20 @@ def _reconcile(conn, row, status, now, db, telemetry, *, converted=False):
 def _recover(conn, now, peers, db, telemetry):
     rows = conn.execute(
         "SELECT * FROM outbound_commands WHERE ((status='inflight' AND lease_until<=?) "
-        "OR (status='pending' AND attempts>0 AND (attempts>=? OR created_at<=?))) AND " + _ALLOWED,
-        (now, MAX_ATTEMPTS, now - RETRY_WINDOW_S, *peers),
+        "OR (status='pending' AND attempts>0 AND (attempts>=? OR created_at<=?)) "
+        # A dialog can block the very first lease. Do not replay hours of group chat after recovery.
+        # Reminders have their own queue IDs and must still be delivered.
+        "OR (status='pending' AND attempts=0 AND created_at<=? AND kind='text' "
+        "AND conversation_id LIKE '%@chatroom' AND command_id GLOB 'wechat-*')) AND " + _ALLOWED,
+        (now, MAX_ATTEMPTS, now - RETRY_WINDOW_S, now - RETRY_WINDOW_S, *peers),
     ).fetchall()
     clean = []
     reclaimed = 0
     for row in rows:
         if row["status"] == "inflight" and row["delivery_started"]:
             status, reason = "uncertain", "delivery_unconfirmed"
+        elif row["status"] == "pending" and not row["attempts"]:
+            status, reason = "failed", "group_reply_expired"
         else:
             status = _retry_status(row, now)
             reason = "retry_limit" if status == "failed" else "expired_before_submit"

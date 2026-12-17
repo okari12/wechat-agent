@@ -302,3 +302,55 @@ def test_legacy_driver_exhausted_retries_does_not_block_next_group_message(rt):
     assert row(rt,"old")["status"]=="failed" and row(rt,"old")["attempts"]==1
     assert row(rt,"old")["last_error"]=="text_input_retries_exhausted"
     assert rt.poll_next_outbound(0)["id"]=="new"
+
+
+def test_modal_stops_new_work_and_begin_but_preserves_receipts_and_recovers(rt):
+    from wechat_agent.core.adapter_status import read_status
+    for name in ("a", "b", "c"):
+        enqueue(rt, name, "text")
+    lease = lambda:rt.poll_next_outbound(0, instance_id="sender")
+    a = lease()
+    assert rt.begin_outbound("a", a["attemptId"], "sender")
+    b = lease()
+    facts = dict(instanceId="sender", deliveryProtocol=2, wechatLogin="online", listenerActive=True,
+                 wechatWindow="blocked", systemFreeMiB=2045)
+    rt.sync_heartbeat(startup=False, adapter=facts)
+    with rt.db.read() as c:
+        status = read_status(c)
+        assert status["wechatLogin"] == "online" and status["listenerActive"]
+        assert status["wechatWindow"] == "blocked" and status["systemFreeMiB"] == 2045
+        assert not status["receivingPaused"]
+        stale = read_status(c, now=time.time()+60)
+        assert stale["wechatWindow"] == "unknown" and stale["systemFreeMiB"] is None
+    assert not rt.begin_outbound("b", b["attemptId"], "sender")
+    assert lease() is None and row(rt, "c")["attempts"] == 0
+    assert rt.ack_outbound("a", ok=True, attempt_id=a["attemptId"], instance_id="sender")
+    assert row(rt)["status"] == "sent"
+    rt.sync_heartbeat(startup=False, adapter=dict(facts, wechatWindow="enabled", systemFreeMiB=0))
+    assert rt.begin_outbound("b", b["attemptId"], "sender")
+    assert lease()["id"] == "c"
+
+
+@pytest.mark.parametrize("free", [-1, True, "1999", 2.4, 2**55, {}, None])
+def test_bad_window_or_disk_facts_do_not_block_legacy_or_leak_titles(rt, free):
+    from wechat_agent.core.adapter_status import read_status
+    enqueue(rt)
+    rt.sync_heartbeat(startup=False, adapter=dict(wechatWindow="private title", systemFreeMiB=free))
+    with rt.db.read() as c:
+        status = read_status(c)
+        assert "private" not in str(status)
+        assert status["wechatWindow"] == "unknown" and status["systemFreeMiB"] is None
+    assert rt.poll_next_outbound(0)["id"] == "a"
+
+
+def test_recovery_after_long_window_block_does_not_burst_old_group_replies(rt):
+    for name in ("wechat-old", "remind-scheduled", "wechat-dm"):
+        enqueue(rt, name, "text", age=960)
+    with rt.db.transaction() as c:
+        c.execute("UPDATE outbound_commands SET conversation_id='g@chatroom' WHERE command_id!='wechat-dm'")
+    enqueue(rt, "wechat-new", "text")
+    assert rt.poll_next_outbound(0)["id"] == "remind-scheduled"
+    assert row(rt, "wechat-old")["last_error"] == "group_reply_expired"
+    assert row(rt, "wechat-old")["status"] == "failed" and row(rt, "wechat-old")["attempts"] == 0
+    assert rt.poll_next_outbound(0)["id"] == "wechat-dm"
+    assert rt.poll_next_outbound(0)["id"] == "wechat-new"

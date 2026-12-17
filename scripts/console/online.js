@@ -34,7 +34,8 @@ function onlineHeader(){
  if(!token||!info)return;
  const h=$('#status'), a=info.adapter;
  const message=!connected?'连接已断开':!a.fresh?'心跳延迟':a.wechatLogin==='offline'?'微信已退出':
-  info.paused?'暂停领取':a.listenerActive===false?'监听异常':a.wechatLogin==='online'?'微信在线':'登录未知';
+  a.wechatWindow==='blocked'?'窗口被阻挡':info.paused?'暂停领取':a.listenerActive===false?'监听异常':
+  a.wechatLogin==='online'?'微信在线':'登录未知';
  h.textContent=message;
  h.className='badge '+(message==='微信在线'?'on':'warn');
  $('#crumb').textContent='线上控制台  /  '+(phone?'手机私网':'Mac 私有连接');

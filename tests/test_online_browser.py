@@ -274,3 +274,24 @@ def test_background_refresh_cannot_start_during_logout(panel):
         }""")
         p.locator("#onlineLogin").wait_for()
         assert "exit" in requests and "state" not in requests
+
+
+@pytest.mark.parametrize("width", [320, 1280])
+def test_modal_and_disk_space_are_independent_of_wechat_login(panel, width):
+    with browser(panel, width) as (p, access):
+        def update(window, free):
+            panel.rt.sync_heartbeat(startup=False, adapter=dict(
+                instanceId="sender", deliveryProtocol=2, wechatLogin="online", listenerActive=True,
+                desktopState="available", wechatWindow=window, systemFreeMiB=free))
+            p.evaluate("() => pollOnline(true)")
+            fit(p)
+            return p.locator("#onlineOverview").inner_text()
+        blocked = update("blocked", 2045)
+        assert "微信窗口被阻挡" in blocked and "2045 MiB" in blocked
+        assert "暂停领取" in blocked and "监听中" in blocked
+        assert p.locator("#status").inner_text() == "窗口被阻挡"
+        assert "系统盘空间偏低" in update("enabled", 0)
+        assert p.locator("#status").inner_text() == "微信在线"
+        healthy = update("enabled", 8192)
+        assert "8.00 GiB" in healthy and "系统盘空间偏低" not in healthy
+        assert "窗口被阻挡" not in healthy
