@@ -1387,7 +1387,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
 
         return "[用户发送了一个动画表情，但未能截到画面]", "sticker", "", ""
 
-    def record_reader(label, group, anchors, files, *, timeout=22):
+    def record_reader(label, group, anchors, files, *, timeout=45):
         def desktop(reader, record, folder):
             if records.is_set() or offline.is_set() or not gui_lock.acquire(timeout=.5):
                 return

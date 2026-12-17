@@ -457,7 +457,7 @@ def test_fast_scroll_only_when_all_visible_anchors_agree_on_distance():
     from adapters.windows_wechat.managed import RecordViewer
     rows = [("mmui::ChatTextItemView", "Alice"), ("mmui::ChatTextItemView", "Bob")]
     view = RecordViewer(None, None, "demo", True, None, anchors={"Alice": 145, "Bob": 146})
-    assert view._page_steps(rows, 1, 6) > 6
+    assert view._page_steps(rows, 1, 6) > 24
     assert view._page_steps(rows, -1, 6) == 6
     view.anchors["Bob"] = 2
     assert view._page_steps(rows, 1, 6) == 6
@@ -491,3 +491,42 @@ def test_fast_scroll_uses_distinct_wheel_steps_not_a_single_large_delta(monkeypa
     panel = SimpleNamespace(BoundingRectangle=SimpleNamespace(left=10, top=20, right=600, bottom=500))
     assert view._page(1, panel, 1, 24)
     assert wheel == [120] * 24
+
+
+def test_reactivated_preview_requires_a_verified_click_and_stays_open(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordViewer
+    ui = {"fg": 3, "saves": 0, "closed": []}
+    rect = SimpleNamespace(top=20, left=10, bottom=160, right=580)
+    row = SimpleNamespace(ClassName="mmui::ChatImageItemView", Name="Alice 图片", BoundingRectangle=rect)
+    control = SimpleNamespace(ClassName="mmui::PreviewWindow", ProcessId=42)
+    dl = SimpleNamespace(_preview_windows=lambda **kw: [(8, control)])
+    viewer = RecordViewer(SimpleNamespace(pid=42), dl, "demo", True, None)
+    viewer.previous_previews.add(8)
+    viewer.details.add(3)
+    fake = SimpleNamespace(GetForegroundWindow=lambda: ui["fg"], IsWindowEnabled=lambda h: True,
+                           SetForegroundWindow=lambda h: ui.update(fg=h), IsWindow=lambda h: True)
+    monkeypatch.setitem(sys.modules, "win32gui", fake)
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(GetWindowThreadProcessId=lambda h: (1, 42)))
+    monkeypatch.setattr("adapters.windows_wechat.managed.time.sleep", lambda delay: None)
+    viewer._content_points = lambda h, r: [(120, 100)]
+    viewer._click = lambda h, p: ui.update(fg=8) or True
+    viewer._owns = lambda h, point=None: h == ui["fg"]
+    viewer._close = ui["closed"].append
+
+    def save(h, c, dst):
+        ui["saves"] += 1
+        assert h == 8 and c is control
+        return dst / "test.png"
+
+    viewer._save_preview = save
+    assert viewer._image(3, row, tmp_path) == tmp_path / "test.png"
+    assert ui == {"fg": 3, "saves": 1, "closed": []}
+    ui["fg"] = 8
+    assert viewer._image(3, row, tmp_path) is None
+    assert ui["saves"] == 1
+    ui["fg"] = 3
+    viewer.details.clear()
+    assert viewer._image(3, row, tmp_path) is None
+    assert ui["saves"] == 1

@@ -779,6 +779,7 @@ class RecordViewer:
         self.stats = {}
         self.details = set()
         self.previous_previews = set()
+        self.reused = {}
         self.accepted = set()
 
     def _note(self, name):
@@ -819,6 +820,23 @@ class RecordViewer:
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
             time.sleep(.16)
 
+    def _leave(self, hwnd):
+        """Close only windows we opened. Qt may instead raise an existing viewer."""
+        parent = self.reused.pop(hwnd, None)
+        self.details.discard(hwnd)
+        if parent is None:
+            self._close(hwnd)
+            return
+        import win32gui
+        import win32process
+        if (self._owns(hwnd) and win32gui.IsWindow(parent) and win32gui.IsWindowEnabled(parent)
+                and win32process.GetWindowThreadProcessId(parent)[1] == self.gui.pid):
+            try:
+                win32gui.SetForegroundWindow(parent)
+                time.sleep(.16)
+            except (OSError, win32gui.error):
+                self._note("restore_skipped")
+
     def _detail_input(self, hwnd, point, *, wheel=0):
         """Qt may draw a transparent layer over the detail. Never click through to another app."""
         if hwnd not in self.details:
@@ -855,7 +873,7 @@ class RecordViewer:
         distances = [self.anchors[_compact(name)] * direction for kind, name in rows
                      if kind == "mmui::ChatTextItemView" and _compact(name) in self.anchors]
         if len(distances) >= 2 and min(distances) > 48:
-            return 24
+            return 52 if min(distances) > 128 else 24
         return steps
 
     def _page(self, hwnd, panel, direction, steps=4):
@@ -877,7 +895,7 @@ class RecordViewer:
             if not self._owns(hwnd, point) or win32api.GetCursorPos() != point:
                 return False
             self.ui._mouse_wheel(direction * 120)
-            time.sleep(.013 if steps >= 24 else .035)
+            time.sleep(.009 if steps >= 24 else .035)
         time.sleep(.16)
         return True
 
@@ -927,7 +945,9 @@ class RecordViewer:
                     and points[1] in self._content_points(hwnd, row)):
                 if self._click(hwnd, points.pop()):
                     self._note("card_retry")
-            if new in opened or not self._owns(new):
+            if new == hwnd or new in self.details or not self._owns(new):
+                continue
+            if new in opened and (not verified or opened[new].ClassName != "mmui::RecordDetailWindow"):
                 continue
             window = self._windows().get(new)
             if not window:
@@ -937,6 +957,9 @@ class RecordViewer:
                     _compact(window.Name) not in (_compact(title), "聊天记录")):
                 self._note("different_window")
                 continue
+            if new in opened:
+                self.reused[new] = hwnd
+                self._note("raised_detail")
             # A new detail window initially reports the pre-animation coordinates.
             time.sleep(.4)
             self._note("viewer")
@@ -945,14 +968,14 @@ class RecordViewer:
                 self.details.add(new)
                 self.stats.setdefault("remaining_ms", round((self.deadline - time.monotonic()) * 1000))
                 return new, panel
-            self._close(new)
+            self._leave(new)
             return None
         return None
 
     def _image(self, hwnd, row, folder):
         dl = self.downloader
         before = {window for window, _ in dl._preview_windows(recheck=False)}
-        if before - self.previous_previews or not self._owns(hwnd):
+        if hwnd not in self.details or before - self.previous_previews or not self._owns(hwnd):
             self._note("preview_busy")
             return None
         self.attempts += 1
@@ -967,7 +990,9 @@ class RecordViewer:
         until = min(self.deadline, time.monotonic() + 2)
         while time.monotonic() < until:
             time.sleep(.12)
-            previews = [(h, ctrl) for h, ctrl in dl._preview_windows(recheck=False) if h not in before]
+            # Only a transition from the exact foreground record to a recognized
+            # preview qualifies. An already-foreground preview is never a source.
+            previews = [(h, ctrl) for h, ctrl in dl._preview_windows(recheck=False) if self._owns(h)]
             if (not previews and fallback and until - time.monotonic() < 1
                     and self._owns(hwnd) and self._is_image(row)):
                 current = row.BoundingRectangle
@@ -978,13 +1003,23 @@ class RecordViewer:
                 fallback = None
             for preview, control in previews:
                 if self._owns(preview):
+                    if preview in before:
+                        if len(before) != 1 or control.ProcessId != self.gui.pid or not self._is_image(row):
+                            self._note("ambiguous_preview")
+                            return None
+                        self.reused[preview] = hwnd
+                        self._note("raised_preview")
+                        time.sleep(.32)
+                        if not self._owns(preview):
+                            self.reused.pop(preview, None)
+                            return None
                     try:
                         self._note("preview")
                         path = self._save_preview(preview, control, folder)
                         self._note("saved" if path else "save_failed")
                         return path
                     finally:
-                        self._close(preview)
+                        self._leave(preview)
         return None
 
     def _save_dialog(self, preview, dialog):
@@ -1196,7 +1231,7 @@ class RecordViewer:
                         try:
                             yield from self._read(*child, sub[0].children, record, folder)
                         finally:
-                            self._close(child[0])
+                            self._leave(child[0])
                         if not paths and not nested:
                             return
             previous_photos = photos
@@ -1220,7 +1255,7 @@ class RecordViewer:
                     and not path.parent.exists())
 
     def _check_previews(self, root):
-        """Ignore existing previews. Cancel only our own expired private save target."""
+        """Remember pre-existing windows. Cancel only our own expired private save target."""
         import win32gui
         import win32process
         import uiautomation as auto
@@ -1301,7 +1336,7 @@ class RecordViewer:
                         try:
                             yield from self._read(*opened, record.entries, record, folder)
                         finally:
-                            self._close(opened[0])
+                            self._leave(opened[0])
                     return
                 if scrolled and previous != direction:
                     steps = max(1, steps // 2)
