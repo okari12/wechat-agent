@@ -1,5 +1,6 @@
 """Local Windows desktop operations and account-bound cache maintenance."""
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 import html
 import io
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 import wave
@@ -468,6 +470,121 @@ class ForwardRecord:
         return cls(app.findtext("title", "").strip(), app.findtext("des", "").strip(), entries, images)
 
 
+@dataclass(frozen=True)
+class RecordFiles:
+    """Local attachment identity from a scoped WeChatDB row, never from a forwarded XML field."""
+    account: Path
+    parts: tuple
+
+    @classmethod
+    def from_row(cls, db, room, row, sid):
+        if (not room or not re.fullmatch(r"[1-9][0-9]{0,19}", str(sid))
+                or not row or str(row.get("server_id") or "") != str(sid)):
+            return None
+        info = row.get("packed_info")
+        if not isinstance(info, bytes) or len(info) > 4096:
+            return None
+        names = re.findall(rb"(?<![a-fA-F0-9])[a-fA-F0-9]{16}(?![a-fA-F0-9])", info)
+        if len(names) != 1:
+            return None
+        try:
+            root = Path(db.account_dir)
+            if not root.is_absolute():
+                return None
+            month = datetime.fromtimestamp(int(row["create_time"]), timezone(timedelta(hours=8))).strftime("%Y-%m")
+        except (KeyError, AttributeError, TypeError, ValueError, OSError, OverflowError):
+            return None
+        chat = hashlib.md5(room.encode("utf8"), usedforsecurity=False).hexdigest()
+        return cls(root, ("msg", "attach", chat, month, "Rec", names[0].decode("ascii"), "Img"))
+
+    def read(self, record, folder, decode, stats, *, skip=()):
+        directory = self.account
+        try:
+            if not _directory(directory):
+                return
+            for part in self.parts:
+                directory = directory / part
+                if not _directory(directory):
+                    return
+        except OSError:
+            stats["cache_absent"] = len(record.images)
+            return
+        for key, checks in record.images.items():
+            if key in skip or not checks:
+                continue
+            name = "_".join(str(int(i) - 1) for i in key.split("."))
+            seen = False
+            for suffix in ("", "_t"):
+                path = directory / (name + suffix)
+                try:
+                    info = path.lstat()
+                    if (_redirect(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                            or not 0 < info.st_size <= (24 << 20) + 4096):
+                        continue
+                    seen = True
+                    with path.open("rb") as stream:
+                        head = stream.read(8)
+                        if head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF8", b"RIFF")):
+                            data = head + stream.read(24 << 20)
+                        elif decode is not None:
+                            data = decode(str(path))
+                        else:
+                            continue
+                    if not data or (len(data), hashlib.md5(data, usedforsecurity=False).hexdigest()) not in checks:
+                        continue
+                    # Leave the client-owned files in place. Only the private copy is removed.
+                    target = folder / ("cached-" + name + ".img")
+                    with target.open("xb") as f:
+                        f.write(data)
+                except Exception:
+                    continue
+                stats["from_cache"] = stats.get("from_cache", 0) + 1
+                yield key, target
+                break
+            else:
+                label = "cache_unreadable" if seen else "cache_absent"
+                stats[label] = stats.get(label, 0) + 1
+
+
+class RecordReader:
+    """Try client files before constructing a desktop object or taking the UI lock."""
+    def __init__(self, files, decode, desktop):
+        self.files, self.decode, self.desktop = files, decode, desktop
+        self.accepted, self.stats = set(), {}
+
+    def export(self, record, folder):
+        if self.files:
+            yield from self.files.read(record, folder, self.decode, self.stats)
+        if any(checks and key not in self.accepted for key, checks in record.images.items()):
+            yield from self.desktop(self, record, folder)
+
+
+def needs_record_images(payload, original=""):
+    """Use text first. Never let words inside a shared record activate the desktop."""
+    if payload.get("isGroup") and not (original and payload.get("mentioned")):
+        return False
+    raw = payload.get("rawPayload", "")
+    question = ""
+    if original:
+        app = _app_message(raw)
+        if app is None or app.findtext("type") != "57":
+            return False
+        question = app.findtext("title", "")
+    record = ForwardRecord.parse(original or raw)
+    if not record or not any(record.images.values()):
+        return False
+    if re.search(r"只(?:看|读|要|总结)文字|忽略(?:图片|截图)|不用看图", question):
+        return False
+    if re.search(r"图片|图[里中上片文表像]|[这那的看读识配截张]图|第.{1,4}张|照片|相片|画面|识图|OCR|image|photo|screenshot", question, re.I):
+        return True
+
+    def texts(entries):
+        return sum(int(e.kind == "1" and bool(e.desc.strip() or e.title.strip())) + texts(e.children)
+                   for e in entries)
+
+    return len(record.images) > texts(record.entries)
+
+
 def attach_forward_images(payload, desktop, encode, temp_root, *, source=None):
     """Validate a WeChat export before resizing. XML never provides a path or a download URL."""
     if payload.get("rawMsgType") in ("文本", "text", "legacy_text", "1"):
@@ -512,6 +629,8 @@ def attach_forward_images(payload, desktop, encode, temp_root, *, source=None):
                 for key in matches:
                     if key not in result and total + size <= 24 * 1024 * 1024:
                         result[key] = dict(recordPath=key, imageBase64=data, imageMime=mime)
+                        if isinstance(desktop, (RecordReader, RecordViewer)):
+                            desktop.accepted.add(key)
                         total += size
                 if len(result) == len(record.images):
                     break
@@ -524,12 +643,12 @@ def attach_forward_images(payload, desktop, encode, temp_root, *, source=None):
     print("[record] readable", len(result), "of", len(record.paths), flush=True)
 
 
-def lookup_forward(db, room, sid, decode, *, anchors=None):
+def lookup_forward(db, room, sid, decode, *, anchors=None, locations=None):
     """Locate the earlier card by room, shard and server id. A timestamp is not an id."""
     if not room or not re.fullmatch(r"[1-9]\d{0,19}", sid):
         return ""
     try:
-        recent = db.get_messages(room, limit=250)
+        recent = db.get_messages(room, limit=750 if locations is not None else 250)
         for index, message in enumerate(recent):
             if message.get("type") != "文件/链接/卡片":
                 continue
@@ -541,6 +660,8 @@ def lookup_forward(db, room, sid, decode, *, anchors=None):
                 continue
             raw = decode(row["content"])
             if "<recorditem" in raw and ForwardRecord.parse(raw):
+                if locations is not None:
+                    locations.append(RecordFiles.from_row(db, room, row, sid))
                 if anchors is not None:
                     anchors.update(message_anchors(recent, index))
                 return raw
@@ -609,6 +730,41 @@ def record_matches(kind, name, title, preview, *, aligned=False):
     return bool(anchors) and all(s[:16] in content for s in anchors[:2])
 
 
+class RecordSlot:
+    """At most one slow export. Retain its original queue receipt until delivery."""
+    def __init__(self, inbound, stop):
+        self.inbound, self.stop = inbound, stop
+        self.busy = threading.Lock()
+        self.interrupt = threading.Event()
+
+    def is_set(self):
+        return self.stop.is_set() or self.interrupt.is_set()
+
+    def yield_desktop(self):
+        self.interrupt.set()
+
+    def submit(self, work, *args):
+        if self.stop.is_set() or not self.busy.acquire(blocking=False):
+            return False
+        self.interrupt.clear()
+
+        def run():
+            try:
+                work(*args)
+            except Exception as exc:
+                print("[record] worker failed", type(exc).__name__, flush=True)
+            finally:
+                self.busy.release()
+                self.inbound.task_done()
+
+        try:
+            threading.Thread(target=run, name="wechat-record", daemon=True).start()
+        except RuntimeError:
+            self.busy.release()
+            return False
+        return True
+
+
 class RecordViewer:
     """Read only a matching card in a verified conversation, through WeChat's own preview."""
 
@@ -622,6 +778,7 @@ class RecordViewer:
         self.attempts = 0
         self.stats = {}
         self.details = set()
+        self.accepted = set()
 
     def _note(self, name):
         self.stats[name] = self.stats.get(name, 0) + 1
@@ -659,8 +816,13 @@ class RecordViewer:
 
     def _detail_input(self, hwnd, point, *, wheel=0):
         """Qt may draw a transparent layer over the detail. Never click through to another app."""
+        if hwnd not in self.details:
+            return False
+        return self._local_input(hwnd, point, wheel=wheel)
+
+    def _local_input(self, hwnd, point, *, wheel=0):
         import win32gui
-        if hwnd not in self.details or not self._owns(hwnd) or not win32gui.IsWindowEnabled(hwnd):
+        if not self._owns(hwnd) or not win32gui.IsWindowEnabled(hwnd):
             return False
         x, y = win32gui.ScreenToClient(hwnd, point)
         _, _, width, height = win32gui.GetClientRect(hwnd)
@@ -684,6 +846,13 @@ class RecordViewer:
             return True
         return self._detail_input(hwnd, point)
 
+    def _page_steps(self, rows, direction, steps):
+        distances = [self.anchors[_compact(name)] * direction for kind, name in rows
+                     if kind == "mmui::ChatTextItemView" and _compact(name) in self.anchors]
+        if len(distances) >= 2 and min(distances) > 48:
+            return 24
+        return steps
+
     def _page(self, hwnd, panel, direction, steps=4):
         import win32api
         r = panel.BoundingRectangle
@@ -698,10 +867,11 @@ class RecordViewer:
             return True
         win32api.SetCursorPos(point)
         time.sleep(.075)
-        for _ in range(steps):
+        ticks = 3 if steps == 24 else 1
+        for _ in range(steps // ticks):
             if not self._owns(hwnd, point) or win32api.GetCursorPos() != point:
                 return False
-            self.ui._mouse_wheel(direction * 120)
+            self.ui._mouse_wheel(direction * 120 * ticks)
             time.sleep(.035)
         time.sleep(.2)
         return True
@@ -717,12 +887,15 @@ class RecordViewer:
     def _content_points(self, hwnd, row):
         rect = row.BoundingRectangle
         points = [self.ui._row_content_point(rect)]
-        if hwnd in self.details:
+        if hwnd in self.details or (getattr(row, "ClassName", "") == "mmui::ChatBubbleItemView"
+                                    and "聊天记录" in (row.Name or "")):
             # The sender and timestamp can skew the pixel centroid. Record
             # bubbles are left-aligned, even when the original sender was self.
             alt = (rect.left + 110, rect.top + (rect.bottom - rect.top) * 7 // 12)
             if abs(alt[0] - points[0][0]) >= 16:
                 points.append(alt)
+                if hwnd in self.details and getattr(row, "ClassName", "") == "mmui::ChatImageItemView":
+                    points.reverse()
         return [(x, y) for x, y in points if rect.left < x < rect.right and rect.top < y < rect.bottom]
 
     def _open_record(self, hwnd, row, title, desc, *, verified=None):
@@ -778,6 +951,9 @@ class RecordViewer:
             return None
         self.attempts += 1
         points = self._content_points(hwnd, row)
+        fallback = points[-1] if len(points) == 2 else None
+        bounds = row.BoundingRectangle
+        position = (bounds.left, bounds.top, bounds.right, bounds.bottom)
         if not points or not self._is_image(row) or not self._click(hwnd, points[0]):
             self._note("invalid_point")
             return None
@@ -786,25 +962,144 @@ class RecordViewer:
         while time.monotonic() < until:
             time.sleep(.12)
             previews = dl._preview_windows(recheck=False)
-            if (not previews and len(points) > 1 and until - time.monotonic() < 1
-                    and self._owns(hwnd) and self._is_image(row) and points[1] in self._content_points(hwnd, row)):
-                if self._click(hwnd, points.pop()):
+            if (not previews and fallback and until - time.monotonic() < 1
+                    and self._owns(hwnd) and self._is_image(row)):
+                current = row.BoundingRectangle
+                if position != (current.left, current.top, current.right, current.bottom):
+                    return None
+                if self._click(hwnd, fallback):
                     self._note("photo_retry")
+                fallback = None
             for preview, control in previews:
                 if self._owns(preview):
                     try:
                         self._note("preview")
-                        # Wait for WeChat to finish materializing the image toolbar.
-                        while (time.monotonic() < until and self._owns(preview)
-                               and dl._find_preview_button(control, ("保存", "Save")) is None):
-                            time.sleep(.12)
-                        if not self._owns(preview):
-                            return None
-                        path = dl._save_visible_preview(self.gui, preview, control, f"image-{self.attempts}", str(folder))
+                        path = self._save_preview(preview, control, folder)
                         self._note("saved" if path else "save_failed")
                         return path
                     finally:
                         self._close(preview)
+        return None
+
+    def _save_dialog(self, preview, dialog):
+        """WeChat 4.2 can place the file dialog beneath a Qt owner. Reject unrelated dialogs."""
+        import win32con
+        import win32gui
+        if not self._owns(dialog) or win32gui.GetClassName(dialog) != "#32770":
+            return False
+        owner = dialog
+        for _ in range(4):
+            owner = win32gui.GetWindow(owner, win32con.GW_OWNER)
+            if owner == preview:
+                return True
+            if not owner:
+                break
+        return False
+
+    def _save_preview(self, preview, control, folder):
+        import win32gui
+        import uiautomation as auto
+        dl = self.downloader
+        until = min(self.deadline, time.monotonic() + 1.5)
+        button = None
+        while time.monotonic() < until and self._owns(preview):
+            button = dl._find_preview_button(control, ("保存", "Save"))
+            if button is not None:
+                break
+            time.sleep(.1)
+        if not self._owns(preview):
+            return None
+        if button is None:
+            # Re-materialize the toolbar, but never accept another preview window.
+            for hwnd, candidate in dl._preview_windows(recheck=True):
+                if hwnd == preview:
+                    button = dl._find_preview_button(candidate, ("保存", "Save"))
+                    break
+        if button is None or not self._owns(preview):
+            self._note("no_save_button")
+            return None
+        r = button.BoundingRectangle
+        point = ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        if r.right <= r.left or r.bottom <= r.top:
+            self._note("hidden_button")
+            return None
+        # The window under the cursor can be a different Qt layer. Prefer
+        # the verified button's own window. Never click through an overlay.
+        if self._owns(preview, point):
+            self.gui._input.real_click(*point)
+        elif not self._local_input(preview, point):
+            return None
+        self._note("save_button")
+        until = min(self.deadline, time.monotonic() + 2.6)
+        retried = False
+        while time.monotonic() < until:
+            dialog = win32gui.GetForegroundWindow()
+            if dialog != preview:
+                if not self._save_dialog(preview, dialog):
+                    self._note("different_dialog")
+                    return None
+                self._note("save_dialog")
+                try:
+                    return self._write_dialog(auto.ControlFromHandle(dialog), dialog, preview, folder)
+                finally:
+                    self._close(dialog)
+            if not retried and until - time.monotonic() < 1.4 and self._owns(preview):
+                retried = True
+                try:
+                    button.SetFocus()
+                    if button.HasKeyboardFocus and self._owns(preview):
+                        # Target Space only at the preview that owns the focused Save button.
+                        win32gui.PostMessage(preview, 0x0100, 0x20, 0x390001)
+                        win32gui.PostMessage(preview, 0x0101, 0x20, 0xC0390001)
+                        self._note("save_focus")
+                except Exception:
+                    self._note("focus_unavailable")
+            time.sleep(.08)
+        self._note("no_dialog")
+        return None
+
+    def _write_dialog(self, dlg, dialog, preview, folder):
+        import win32gui
+        edit = dlg.EditControl(AutomationId="1001", searchDepth=8)
+        if not edit.Exists(1.0):
+            edit = self.downloader._file_name_edit(dlg)
+            if edit is None or not any(x in (edit.Name or "") for x in ("文件名", "File name")):
+                self._note("missing_edit")
+                return None
+        ok = win32gui.GetDlgItem(dialog, 1)
+        field = edit.NativeWindowHandle
+        if (not ok or not field or not win32gui.IsChild(dialog, field) or not win32gui.IsChild(dialog, ok)
+                or not win32gui.GetWindowText(ok).replace("&", "").startswith(("保存", "Save"))
+                or not self._save_dialog(preview, dialog)):
+            self._note("wrong_controls")
+            return None
+        value = edit.GetValuePattern()
+        suffix = Path(value.Value or "").suffix.lower()
+        if suffix not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
+            suffix = ".jpg"
+        target = folder / f"image-{self.attempts}{suffix}"
+        if target.exists():
+            return None
+        try:
+            value.SetValue(str(target))
+        except Exception:
+            if not self._save_dialog(preview, dialog):
+                return None
+            win32gui.SendMessage(field, 0x000C, 0, str(target))  # WM_SETTEXT
+        if value.Value != str(target) or not self._save_dialog(preview, dialog):
+            self._note("rejected_path")
+            return None
+        # BM_CLICK on this dialog's Save button avoids all global pointer input.
+        win32gui.PostMessage(ok, 0x00F5, 0, 0)
+        self._note("confirm_save")
+        until = min(self.deadline, time.monotonic() + 3)
+        while time.monotonic() < until and not self.stop.is_set():
+            if target.is_file() and not win32gui.IsWindowVisible(dialog):
+                return target
+            if win32gui.GetForegroundWindow() not in (dialog, preview):
+                break
+            time.sleep(.08)
+        self._note("no_file")
         return None
 
     @staticmethod
@@ -816,12 +1111,15 @@ class RecordViewer:
 
     def _read(self, hwnd, panel, rows, record, folder):
         """Walk only subrecords known to contain a requested image. Never follow links."""
-        paths = [r.path for r in rows if r.kind == "2" and record.images.get(r.path)]
-        nested = [r for r in rows if r.children and any(p.startswith(r.path + ".") for p in record.paths)]
+        pending = set(record.paths) - self.accepted
+        paths = [r.path for r in rows if r.path in pending and r.kind == "2" and record.images.get(r.path)]
+        nested = [r for r in rows if r.children and any(p.startswith(r.path + ".") for p in pending)]
         seen = set()
         previous_photos = set()
         repeats = 0
         for page in range(34):
+            if not paths and not nested:
+                return
             if not self._owns(hwnd) or self.attempts >= 9:
                 return
             visible = [r for r in self._visible(panel) if r.ClassName != "mmui::ChatItemView"]
@@ -855,6 +1153,9 @@ class RecordViewer:
                     path = self._image(hwnd, row, folder)
                     if path:
                         yield tuple(paths), path
+                        paths = [p for p in paths if p not in self.accepted]
+                        if not paths and not nested:
+                            return
                     continue
                 sub = [r for r in nested if record_matches(row.ClassName, row.Name, r.title, r.desc)]
                 # Inside the verified record WeChat can abbreviate a nested
@@ -872,6 +1173,8 @@ class RecordViewer:
                             yield from self._read(*child, sub[0].children, record, folder)
                         finally:
                             self._close(child[0])
+                        if not paths and not nested:
+                            return
             previous_photos = photos
             if not self._page(hwnd, panel, -1):
                 self._note("record_scroll_blocked")
@@ -909,7 +1212,7 @@ class RecordViewer:
             seen = set()
             previous = 1
             steps = 6
-            for _ in range(28):
+            for _ in range(64):
                 if not self._owns(hwnd) or self.ui.current_chat() != self.title:
                     return
                 visible = [r for r in self._visible(panel) if r.ClassName != "mmui::ChatItemView"]
@@ -943,11 +1246,11 @@ class RecordViewer:
                         finally:
                             self._close(opened[0])
                     return
-                if previous != direction:
+                if scrolled and previous != direction:
                     steps = max(1, steps // 2)
                     self._note("reverse")
                 previous = direction
-                if not self._page(hwnd, panel, direction, steps):
+                if not self._page(hwnd, panel, direction, self._page_steps(rows, direction, steps)):
                     self._note("scroll_blocked")
                     return
                 scrolled = True

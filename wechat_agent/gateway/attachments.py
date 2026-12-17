@@ -2,9 +2,34 @@
 import base64
 import uuid
 
-from wechat_agent.core.forward_media import MAX_BYTES, MAX_IMAGES, MAX_TOTAL, archived_forward
+from wechat_agent.core.forward_media import MAX_BYTES, MAX_IMAGES, MAX_TOTAL, archived_forward, resolve_forward
 from wechat_agent.core.preprocess import MAX_RAW_PAYLOAD_CHARS, parse_wechat_appmsg_xml, preprocess_inbound
 from wechat_agent.types import MediaAttachment
+
+
+def cached_forward(runtime, body):
+    """A scoped yes/no probe so a repeated quote need not open the WeChat desktop."""
+    account = str(body.get("accountId") or "").strip()
+    cid = str(body.get("conversationId") or "").strip()
+    group = cid.endswith("@chatroom")
+    if (not cid or not account or group != bool(body.get("isGroup"))
+            or (group and not runtime.is_group_enabled(cid))):
+        return False
+    scope = ("group:" if group else "dm:") + cid
+    quote = preprocess_inbound(fallback_text="", raw_msg_type=str(body.get("rawMsgType") or ""),
+                               raw_payload=str(body.get("rawPayload") or "")[:MAX_RAW_PAYLOAD_CHARS], has_media=False)
+    if quote.msg_type != "quote" or not quote.refer_svrid:
+        return False
+    with runtime.db.read() as conn:
+        row = archived_forward(conn, account_id=account, scope_id=scope, server_id=quote.refer_svrid)
+        if not row or not row["handles"]:
+            return False
+        ref = resolve_forward(conn, event_id=row["event_id"], scope_id=scope, account_id=account,
+                              root=runtime.config.media_dir)
+    parsed = parse_wechat_appmsg_xml(row["raw_payload"])
+    if not parsed or not parsed.forward_paths:
+        return False
+    return tuple(img.forward_index for img in ref.images) == tuple(range(1, min(MAX_IMAGES, len(parsed.forward_paths)) + 1))
 
 
 def receive_quoted_images(runtime, body, scope_id):

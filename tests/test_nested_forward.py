@@ -219,6 +219,15 @@ def test_late_upload_through_http_and_windows_encoder(runtime, tmp_path):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
+        def cached(**changes):
+            probe = {k: v for k, v in event.items() if k not in ("forwardImages", "text")}
+            probe.update(changes)
+            response = httpx.post(f"http://127.0.0.1:{server.server_port}/wechat/agent/forward-policy",
+                                  json=probe, headers={"Authorization": "Bearer demo-token"}, trust_env=False)
+            assert response.status_code == 200
+            return response.json()
+
+        assert cached() == {"cached": False}
         res = httpx.post(f"http://127.0.0.1:{server.server_port}/wechat/agent/events", json=event,
                          headers={"Authorization": "Bearer demo-token"}, trust_env=False)
         assert res.json()["ok"]
@@ -227,6 +236,14 @@ def test_late_upload_through_http_and_windows_encoder(runtime, tmp_path):
             time.sleep(.02)
         assert attachments(provider) == [png]
         assert "1.2" in provider.calls[-1]["messages"][-1]["content"][0]["text"]
+        assert cached() == {"cached": True}
+        assert cached(accountId="different") == {"cached": False}
+        assert cached(conversationId=OTHER) == {"cached": False}
+        assert cached(rawPayload=xml.replace("9876", "1234")) == {"cached": False}
+        assert cached(rawMsgType="文本") == {"cached": False}
+        for path in rt.config.media_dir.glob("*.png"):
+            path.unlink()
+        assert cached() == {"cached": False}
     finally:
         server.shutdown()
         server.server_close()

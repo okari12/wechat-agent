@@ -32,7 +32,7 @@ from wechat_agent.providers.codex_responses import CodexResponsesProvider
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.all import register_all_tools
-from wechat_agent.gateway.attachments import receive_images, receive_quoted_images
+from wechat_agent.gateway.attachments import cached_forward, receive_images, receive_quoted_images
 from wechat_agent.types import InboundEvent, Scope
 
 
@@ -364,6 +364,10 @@ def make_http_server(
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "draft_not_found"})
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, "draft": updated.to_dict()})
+                return
+
+            if parsed.path == "/wechat/agent/forward-policy":
+                self._send_json(HTTPStatus.OK, {"cached": cached_forward(runtime, body)})
                 return
 
             if parsed.path == "/wechat/agent/voice-policy":

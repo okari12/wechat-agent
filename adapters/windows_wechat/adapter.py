@@ -24,12 +24,14 @@ from PIL import Image
 if __package__:
     from .delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
-    from .managed import CacheRetention, ForwardRecord, RecordViewer, attach_forward_images, lookup_forward, record_check
+    from .managed import (CacheRetention, ForwardRecord, RecordFiles, RecordReader, RecordSlot, RecordViewer,
+                         attach_forward_images, lookup_forward, needs_record_images, record_check)
     from .voice import VoiceChat, attach_voice, send_clips
 else:
     from delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
-    from managed import CacheRetention, ForwardRecord, RecordViewer, attach_forward_images, lookup_forward, record_check
+    from managed import (CacheRetention, ForwardRecord, RecordFiles, RecordReader, RecordSlot, RecordViewer,
+                         attach_forward_images, lookup_forward, needs_record_images, record_check)
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
@@ -1064,12 +1066,13 @@ def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str 
             and refer_svrid
             and ("<type>19</type>" in refer_content or "<type>40</type>" in refer_content)
         ):
-            anchors = {}
-            full_ref = lookup_forward(db, conv_id, refer_svrid, _decompress_db_content, anchors=anchors)
+            anchors, locations = {}, []
+            full_ref = lookup_forward(db, conv_id, refer_svrid, _decompress_db_content,
+                                      anchors=anchors, locations=locations)
             if full_ref:
                 refer_content = full_ref
                 if original is not None:
-                    original.append((refer_svrid, full_ref, anchors))
+                    original.append((refer_svrid, full_ref, anchors, locations[0] if locations else None))
         if "<msg" in refer_content or "<appmsg" in refer_content:
             refer_content = parse_appmsg_xml(refer_content, depth=depth + 1) or "[引用卡片]"
         max_ref = 6400 if refer_content.startswith("[转发聊天记录") else 180
@@ -1222,6 +1225,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
     group_unnamed: dict[str, bool] = {}
     group_ui_title: dict[str, str] = {}
     inbound_queue: queue.Queue[dict] = queue.Queue()
+    records = RecordSlot(inbound_queue, stop)
     handoff = UpdateHandoff(RELEASE_HOST, inbound_queue, journal, stop) if RELEASE_HOST else None
     saved_img_key = ""
     try:
@@ -1337,6 +1341,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             if allow_photo_gui_capture:
                 try:
                     time.sleep(0.5)
+                    records.yield_desktop()
                     with gui_lock:
                         cap_path = capture_inbound_emoji(get_gui(), chat_label)
                     if cap_path and cap_path.is_file():
@@ -1359,6 +1364,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
         try:
             b64, mime = "", "image/jpeg"
             for attempt in range(2):
+                records.yield_desktop()
                 with gui_lock:
                     cap_path = capture_inbound_emoji(get_gui(), chat_label)
                 if not cap_path or not cap_path.is_file():
@@ -1381,55 +1387,92 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
 
         return "[用户发送了一个动画表情，但未能截到画面]", "sticker", "", ""
 
-    def read_forward(payload, label, original):
-        # Keep ambient group cards cheap. Read them when a user quotes one.
-        if managed is not None or offline.is_set() or not label:
-            return
-        if payload.get("isGroup"):
-            if not original:
+    def record_reader(label, group, anchors, files, *, timeout=22):
+        def desktop(reader, record, folder):
+            if records.is_set() or offline.is_set() or not gui_lock.acquire(timeout=.5):
                 return
-            with groups_lock:
-                if sum(name == label for name in group_names.values()) != 1:
+            try:
+                import uiautomation as auto
+                with auto.UIAutomationInitializerInThread():
+                    viewer = RecordViewer(get_gui(), downloader, label, group, records,
+                                          anchors=anchors, timeout=timeout)
+                    viewer.accepted, viewer.stats = reader.accepted, reader.stats
+                    yield from viewer.export(record, folder)
+            finally:
+                gui_lock.release()
+
+        # Use only an already provisioned decoder. Do not start key discovery on a record read.
+        return RecordReader(files, downloader.decrypt_image if saved_img_key else None, desktop)
+
+    def read_forward(payload, label, original, msg):
+        if original:
+            probe = {key: payload.get(key) for key in ("accountId", "conversationId", "isGroup", "rawMsgType", "rawPayload")}
+            try:
+                if http_json("POST", "/wechat/agent/forward-policy", probe, timeout=2).get("cached") is True:
                     return
-        if not original and "<recorditem" not in payload["rawPayload"]:
-            return
-        if not gui_lock.acquire(timeout=.5):
-            return
+            except (OSError, ValueError):
+                pass
+            anchors, files = original[0][2:]
+        else:
+            room = payload["conversationId"]
+            row = db.get_message_row(room, int(msg.get("local_id") or 0), shard=msg.get("shard"))
+            anchors, files = {}, RecordFiles.from_row(db, room, row, payload.get("serverMsgId"))
+        reader = record_reader(label, bool(payload.get("isGroup")), anchors, files)
+        attach_forward_images(payload, reader, prepare_upload_image, INBOUND_MEDIA_DIR,
+                              source=original[0][:2] if original else None)
+
+    def run_record_check(item):
+        room, title, sid = item["_record_check"]
+        with groups_lock:
+            if room not in enabled_groups or group_names.get(room) != title:
+                return
+        # Local diagnostics never post an event, send a message or call the model.
+        anchors, locations = {}, []
+        raw = lookup_forward(db, room, sid, _decompress_db_content, anchors=anchors, locations=locations)
+        stats = {"found": bool(raw), "anchors": len(anchors)}
+        if raw:
+            reader = record_reader(title, True, anchors, locations[0] if locations else None, timeout=55)
+            sample = {"rawPayload": raw, "rawMsgType": "card"}
+            attach_forward_images(sample, reader, prepare_upload_image, INBOUND_MEDIA_DIR)
+            stats.update(reader.stats, verified=len(sample.get("forwardImages", ())))
+        print("[record-check]", json.dumps(stats, sort_keys=True), flush=True)
+
+    def upload_record(payload, label, original, msg):
         try:
-            viewer = RecordViewer(get_gui(), downloader, label, bool(payload.get("isGroup")), stop,
-                                  anchors=original[0][2] if original else {})
-            attach_forward_images(payload, viewer, prepare_upload_image, INBOUND_MEDIA_DIR,
-                                  source=original[0][:2] if original else None)
+            read_forward(payload, label, original, msg)
         except Exception as exc:
             print("[record] unavailable", type(exc).__name__, flush=True)
-        finally:
-            gui_lock.release()
+        if payload.get("isGroup"):
+            with groups_lock:
+                if payload["conversationId"] not in enabled_groups:
+                    return
+        retry_json("POST", "/wechat/agent/events", payload,
+                   timeout=25 if payload.get("forwardImages") else 12,
+                   attempts=4 if payload.get("isGroup") else 5)
+
+    def defer_record(payload, label, original, msg):
+        if managed is not None or offline.is_set() or not label:
+            return False
+        if payload.get("isGroup"):
+            with groups_lock:
+                if (payload["conversationId"] not in enabled_groups
+                        or sum(name == label for name in group_names.values()) != 1):
+                    return False
+        if not needs_record_images(payload, original[0][1] if original else ""):
+            return False
+        # If the desktop is already busy, still deliver the text and image positions.
+        return records.submit(upload_record, payload, label, original, msg)
 
     def inbound_worker() -> None:
         print("[inbound] worker ready (DM text+image+sticker + group ambient/@)", flush=True)
         while True:
             item = inbound_queue.get()
+            deferred = False
             try:
                 if "_record_check" in item:
-                    room, title, sid = item["_record_check"]
-                    with groups_lock:
-                        if room not in enabled_groups or group_names.get(room) != title:
-                            continue
-                    # Local diagnostics never post an event, send a message or call the model.
-                    anchors = {}
-                    raw = lookup_forward(db, room, sid, _decompress_db_content, anchors=anchors)
-                    stats = {"found": bool(raw), "anchors": len(anchors)}
-                    if raw and gui_lock.acquire(timeout=.5):
-                        try:
-                            viewer = RecordViewer(get_gui(), downloader, title, True, stop,
-                                                  anchors=anchors, timeout=35)
-                            sample = {"rawPayload": raw, "rawMsgType": "card"}
-                            attach_forward_images(sample, viewer, prepare_upload_image, INBOUND_MEDIA_DIR)
-                            stats.update(viewer.stats, verified=len(sample.get("forwardImages", ())))
-                            del sample
-                        finally:
-                            gui_lock.release()
-                    print("[record-check]", json.dumps(stats, sort_keys=True), flush=True)
+                    deferred = records.submit(run_record_check, item)
+                    if not deferred:
+                        print('[record-check] {"busy":true}', flush=True)
                     continue
                 is_group = bool(item.get("_is_group"))
                 conv_id = str(item.get("_conv_id") or TARGET)
@@ -1554,9 +1597,11 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         "rawPayload": stripped_raw[:120000],
                         "accountId": self_username,
                     }
-                    if original:
-                        read_forward(payload, g_name, original)
                     attach_voice(payload, msg, db, downloader, http_json)
+                    if original:
+                        deferred = defer_record(payload, g_name, original, msg)
+                        if deferred:
+                            continue
                     if media_kind:
                         payload["mediaKind"] = media_kind
                     if img_b64:
@@ -1638,8 +1683,10 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         continue
                     dm_raw_payload = expanded_dm[:120000]
                     payload = {**dm_base, "rawPayload": dm_raw_payload, "text": text or f"[{msg_type}]"}
-                    read_forward(payload, dm_base["senderName"], original)
                     attach_voice(payload, msg, db, downloader, http_json)
+                    deferred = defer_record(payload, dm_base["senderName"], original, msg)
+                    if deferred:
+                        continue
                     result = retry_json("POST", "/wechat/agent/events", payload,
                                         timeout=25 if payload.get("forwardImages") else 12, attempts=5)
                     print(
@@ -1652,7 +1699,8 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             except Exception as exc:
                 print("[inbound:error]", repr(exc), flush=True)
             finally:
-                inbound_queue.task_done()
+                if not deferred:
+                    inbound_queue.task_done()
 
     def on_message(msg, listener, peer=TARGET) -> None:
         if stop.is_set():
@@ -1720,6 +1768,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                 if not command:
                     continue
 
+                records.yield_desktop()
                 command_id = str(command.get("id") or "")
                 conversation_id = str(command.get("conversationId") or "")
                 kind = str(command.get("kind") or "text")

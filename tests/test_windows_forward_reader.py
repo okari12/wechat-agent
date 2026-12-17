@@ -257,3 +257,190 @@ def test_detail_click_retries_only_within_the_same_visible_row():
     assert viewer._content_points(9, row) == [(320, 200)]
     row.BoundingRectangle.right = 105
     assert viewer._content_points(7, row) == []
+
+
+def test_real_record_image_prefers_left_bubble_and_top_card_gets_bounded_retry():
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordViewer
+    v = RecordViewer(None, None, "t", True, None)
+    v.details.add(2)
+    v.ui = SimpleNamespace(_row_content_point=lambda r: (400, 195))
+    row = SimpleNamespace(ClassName="mmui::ChatImageItemView", Name="Alice 图片",
+                          BoundingRectangle=SimpleNamespace(left=50, right=600, top=140, bottom=260))
+    assert v._content_points(2, row)[0] == (160, 210)
+    row.ClassName, row.Name = "mmui::ChatBubbleItemView", "群聊的聊天记录"
+    assert v._content_points(1, row) == [(400, 195), (160, 210)]
+
+
+def test_preview_export_is_bound_to_active_preview_and_new_private_path(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordViewer
+    state = {"fg": 10, "owner": 10, "target": "", "click": []}
+
+    class Value:
+        Value = r"C:\ignore\..\sender-choice.png"
+
+        def SetValue(self, value):
+            self.Value = value
+            state["target"] = value
+
+    value = Value()
+    edit = SimpleNamespace(GetValuePattern=lambda: value, NativeWindowHandle=21, Exists=lambda *a: True)
+    dlg = SimpleNamespace(EditControl=lambda **k: edit)
+    monkeypatch.setitem(sys.modules, "uiautomation", SimpleNamespace(ControlFromHandle=lambda h: dlg))
+
+    def post(hwnd, msg, *_):
+        state["click"].append((hwnd, msg))
+        if hwnd == 10 and msg == 0x202:
+            state["fg"] = 20
+        if hwnd == 22 and msg == 0xf5:
+            Path(state["target"]).write_bytes(FIRST)
+            state["fg"] = 10
+
+    gui = SimpleNamespace(
+        GetForegroundWindow=lambda: state["fg"], GetWindow=lambda h, cmd: state["owner"] if h == 20 else 0,
+        GetClassName=lambda h: "#32770" if h == 20 else "Button", GetWindowText=lambda h: "保存(S)",
+        GetDlgItem=lambda h, i: 22, IsChild=lambda h, c: h == 20 and c in (21, 22),
+        IsWindowEnabled=lambda h: True, IsWindow=lambda h: h != 20 or state["fg"] == 20,
+        IsWindowVisible=lambda h: h != 20 or state["fg"] == 20, PostMessage=post,
+        ScreenToClient=lambda h, p: p, GetClientRect=lambda h: (0, 0, 800, 600))
+    monkeypatch.setitem(sys.modules, "win32gui", gui)
+    monkeypatch.setitem(sys.modules, "win32con", SimpleNamespace(GW_OWNER=4, WM_CLOSE=16))
+    button = SimpleNamespace(BoundingRectangle=SimpleNamespace(left=310, right=360, top=10, bottom=55))
+    dl = SimpleNamespace(_find_preview_button=lambda *a: button)
+    import threading
+    v = RecordViewer(None, dl, "group", True, threading.Event())
+    monkeypatch.setattr(v, "_owns", lambda h, point=None: h == state["fg"] and point is None)
+    v.attempts = 1
+    path = v._save_preview(10, object(), tmp_path)
+    assert path == tmp_path / "image-1.png" and path.read_bytes() == FIRST
+    assert state["click"][-1] == (22, 0xf5)
+    state.update(owner=77, target="", click=[])
+    assert v._save_preview(10, object(), tmp_path) is None
+    assert state["target"] == "" and not [x for x in state["click"] if x[0] in (20, 21, 22)]
+    state.update(fg=99, click=[])
+    assert v._save_preview(10, object(), tmp_path) is None
+    assert not state["click"]
+
+
+def test_blocking_export_leaves_inbound_free_and_cannot_race_handoff():
+    import queue
+    import threading
+    from adapters.windows_wechat.managed import RecordSlot
+    inbound = queue.Queue()
+    stop = threading.Event()
+    started, finished = threading.Event(), threading.Event()
+    slot = RecordSlot(inbound, stop)
+    seen = []
+
+    def work():
+        started.set()
+        assert finished.wait(2)
+        seen.append(slot.is_set())
+
+    inbound.put("record")
+    inbound.get()
+    assert slot.submit(work)
+    assert started.wait(1)
+    inbound.put("text")
+    assert inbound.get(timeout=.1) == "text"
+    inbound.task_done()
+    assert inbound.unfinished_tasks == 1
+    assert not slot.submit(work)
+    slot.yield_desktop()
+    finished.set()
+    inbound.join()
+    assert seen == [True] and not stop.is_set()
+    stop.set()
+    assert not slot.submit(work)
+
+
+def test_demand_uses_only_the_outer_question_and_can_use_archived_images():
+    from adapters.windows_wechat.managed import needs_record_images
+    mixed = card(record(nest(record(say("请识别截图"), image_file(FIRST))), say("周五发布")))
+    payload = dict(isGroup=True, mentioned=True, rawPayload="<msg><appmsg><type>57</type>"
+                   "<title>总结这段聊天记录</title></appmsg></msg>")
+    assert not needs_record_images(payload, mixed)
+    payload["rawPayload"] = payload["rawPayload"].replace("总结这段聊天记录", "看下里面的图")
+    assert needs_record_images(payload, mixed)
+    payload.update(mentioned=False)
+    assert not needs_record_images(payload, mixed)
+    assert not needs_record_images(dict(isGroup=False, rawPayload=mixed))
+    heavy = card(record(image_file(FIRST), image_file(SECOND), say("看看")))
+    assert needs_record_images(dict(isGroup=False, rawPayload=heavy))
+    assert not needs_record_images(dict(isGroup=True, mentioned=True, rawPayload=heavy))
+    assert not needs_record_images(dict(isGroup=False, rawPayload=card(record(say("只有文字")))))
+    assert not needs_record_images(dict(isGroup=True, mentioned=True, rawPayload=payload["rawPayload"]),
+                                   card(record(item(2))))
+
+
+def test_wechat_record_cache_exact_binding_nested_indices_and_no_desktop(tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordFiles, RecordReader
+    room = "demo-room"
+    db = SimpleNamespace(account_dir=tmp_path)
+    stamp = int(datetime(2025, 12, 31, 17, 0, tzinfo=timezone.utc).timestamp())
+    row = dict(packed_info=b"\x12\x10abc0123456789abc\x00", server_id=123, create_time=stamp)
+    files = RecordFiles.from_row(db, room, row, "123")
+    assert files is not None
+    parent = tmp_path / "msg/attach" / hashlib.md5(room.encode()).hexdigest() / "2026-01/Rec/abc0123456789abc/Img"
+    parent.mkdir(parents=True)
+    (parent / "0_1_0").write_bytes(b"client format")
+    (parent / "2").write_bytes(SECOND)
+    (parent / "1").write_bytes(b"unrelated")
+    seen = []
+
+    def decode(file):
+        seen.append(Path(file))
+        return FIRST
+
+    def unexpected(_):
+        raise AssertionError("cache hit cannot open WeChat")
+
+    reader = RecordReader(files, decode, unexpected)
+    data = payload(document())
+    attach_forward_images(data, reader, encode, tmp_path / "temp")
+    assert seen == [parent / "0_1_0"]
+    assert [a["recordPath"] for a in data["forwardImages"]] == ["1.2.1", "3"]
+    assert reader.stats["from_cache"] == 2
+    assert not list((tmp_path / "temp").iterdir())
+    assert (parent / "0_1_0").read_bytes() == b"client format"
+    assert RecordFiles.from_row(db, room, row, "124") is None
+    assert RecordFiles.from_row(db, room, {**row, "packed_info": b"../../abc"}, "123") is None
+    more = row["packed_info"] + b"\x00fedcba9876543210"
+    assert RecordFiles.from_row(db, room, {**row, "packed_info": more}, "123") is None
+
+    (parent / "0_1_0").unlink()
+    (parent / "0_1_0").symlink_to(parent / "1")
+    other = RecordFiles.from_row(db, "another-room", row, "123")
+    assert not list(other.read(ForwardRecord.parse(document()), tmp_path / "temp", decode, {}))
+    assert not list(files.read(ForwardRecord.parse(document()), tmp_path / "temp", decode, {}, skip={"3"}))
+    assert seen == [parent / "0_1_0"]
+
+
+def test_cache_ignores_wrong_content_and_does_not_probe_for_credentials(tmp_path):
+    from adapters.windows_wechat.managed import RecordFiles
+    record = ForwardRecord.parse(document())
+    folder = tmp_path / "cache"
+    folder.mkdir()
+    source = folder / "0_1_0"
+    source.write_bytes(b"client-format")
+    stats = {}
+    files = RecordFiles(tmp_path, ("cache",))
+    assert not list(files.read(record, tmp_path, None, stats))
+    assert stats["cache_unreadable"] == 1 and stats["cache_absent"] == 1
+    assert not list(files.read(record, tmp_path, lambda path: SECOND, stats))
+    assert source.exists()
+
+
+def test_fast_scroll_only_when_all_visible_anchors_agree_on_distance():
+    from adapters.windows_wechat.managed import RecordViewer
+    rows = [("mmui::ChatTextItemView", "Alice"), ("mmui::ChatTextItemView", "Bob")]
+    view = RecordViewer(None, None, "demo", True, None, anchors={"Alice": 145, "Bob": 146})
+    assert view._page_steps(rows, 1, 6) > 6
+    assert view._page_steps(rows, -1, 6) == 6
+    view.anchors["Bob"] = 2
+    assert view._page_steps(rows, 1, 6) == 6
+    assert view._page_steps([], 1, 6) == 6
