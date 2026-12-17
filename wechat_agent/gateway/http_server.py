@@ -32,8 +32,8 @@ from wechat_agent.providers.codex_responses import CodexResponsesProvider
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.all import register_all_tools
-from wechat_agent.gateway.attachments import receive_images
-from wechat_agent.types import InboundEvent
+from wechat_agent.gateway.attachments import receive_images, receive_quoted_images
+from wechat_agent.types import InboundEvent, Scope
 
 
 def build_runtime(config: AgentConfig, db: Database | None = None, *, hooks: SessionHooks | None = None) -> SessionRuntime:
@@ -404,7 +404,13 @@ def make_http_server(
                     self._send_json(HTTPStatus.OK, {"ok": True, "created": False, "ambient": True, "reason": "group_not_enabled"})
                     return
 
-                media_list = receive_images(body, runtime.config.media_dir)
+                quoted_images = ()
+                if "forwardSourceServerMsgId" in body:
+                    scope_id = Scope.make_id("group" if is_group else "dm", conv_id)
+                    quoted_images = receive_quoted_images(runtime, body, scope_id)
+                    media_list = ()
+                else:
+                    media_list = receive_images(body, runtime.config.media_dir)
 
                 raw_mentioned = body.get("mentionedUserIds")
                 mentioned_uids = (
@@ -442,6 +448,7 @@ def make_http_server(
                     mentioned=bool(body.get("mentioned")),
                     group_name=str(body.get("groupName") or ""),
                     media=media_list,
+                    quoted_forward_media=quoted_images,
                     timestamp=time.time(),
                     mentioned_user_ids=mentioned_uids,
                     sender_aliases=sender_aliases,

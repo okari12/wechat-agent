@@ -26,12 +26,13 @@ from typing import Any, Sequence
 from wechat_agent.core.links import ShareCard
 
 TZ_CN = timezone(timedelta(hours=8))
-PARSER_VERSION: int = 1
+PARSER_VERSION: int = 2
 MAX_RAW_PAYLOAD_CHARS: int = 120_000
-MAX_FORWARD_ITEMS: int = 80
+MAX_FORWARD_ITEMS: int = 160
+MAX_FORWARD_SCAN: int = 512
 MAX_FORWARD_CHARS: int = 6_000
 MAX_FORWARD_DEPTH: int = 4
-MAX_QUOTE_FORWARD_CHARS: int = 4_000
+MAX_QUOTE_FORWARD_CHARS: int = 6_400
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class ParsedInbound:
     parse_status: str = "ok"
     forward_images: int = 0
     card: ShareCard | None = None
+    forward_paths: tuple[str, ...] = ()
 
 
 def _xml_text(elem: ET.Element | None, path: str) -> str:
@@ -77,127 +79,102 @@ def _fmt_size(size_str: str) -> str:
     return f"{n} B"
 
 
-def _walk_recordinfo_elem(
-    root: ET.Element,
-    *,
-    lines: list[str],
-    budget: list[int],
-    depth: int = 0,
-) -> None:
-    """Recursively walk `<recordinfo>` / `<datalist>` including nested `datatype=17` `<recordxml>`."""
-    if depth > MAX_FORWARD_DEPTH or budget[0] <= 0 or budget[1] <= 0:
-        return
-    datalist = root.find("datalist")
-    if datalist is None:
-        datalist = root.find(".//datalist")
-    if datalist is None:
-        return
-
-    indent = "  " * depth
-    for item in datalist.findall("dataitem"):
-        if budget[0] <= 0 or budget[1] <= 0:
-            if not lines or "已截断" not in lines[-1]:
-                lines.append(f"{indent}...（转发记录过长，已截断）")
-            return
-        dtype = (item.attrib.get("datatype") or "").strip()
-        who = _xml_text(item, "sourcename") or "群友"
-        when = _xml_text(item, "sourcetime")
-        desc = _xml_text(item, "datadesc")
-        title = _xml_text(item, "datatitle")
-        link_url = _xml_text(item, "link") or _xml_text(item, "weburlitem/link")
-
-        if dtype == "17":
-            # Nested forwarded chat record (套娃聊天记录)
-            sub_info = item.find("recordxml/recordinfo")
-            if sub_info is None:
-                sub_info = item.find("recordinfo")
-            sub_xml_str = _xml_text(item, "recordxml") if sub_info is None else ""
-            if sub_info is None and sub_xml_str:
-                raw_sub = html.unescape(sub_xml_str).strip()
-                st = raw_sub.find("<recordinfo")
-                if st >= 0:
-                    try:
-                        sub_info = ET.fromstring(raw_sub[st:])
-                    except Exception:
-                        sub_info = None
-
-            sub_count = ""
-            if sub_info is not None:
-                dl = sub_info.find("datalist")
-                if dl is not None and dl.attrib.get("count"):
-                    sub_count = f"（共{dl.attrib.get('count')}条）"
-
-            prefix = f"{indent}[{when} {who}] " if when else f"{indent}[{who}] "
-            hdr = f"{prefix}[嵌套聊天记录] {title or '聊天记录'}{sub_count}".strip()
-            lines.append(hdr[:300])
-            budget[0] -= 1
-            budget[1] -= len(hdr[:300])
-
-            if sub_info is not None and depth < MAX_FORWARD_DEPTH:
-                before_len = len(lines)
-                _walk_recordinfo_elem(sub_info, lines=lines, budget=budget, depth=depth + 1)
-                if len(lines) == before_len and desc:
-                    fallback_line = f"{indent}  {desc[:300]}"
-                    lines.append(fallback_line)
-                    budget[0] -= 1
-                    budget[1] -= len(fallback_line)
-            elif desc:
-                fallback_line = f"{indent}  {desc[:300]}"
-                lines.append(fallback_line)
-                budget[0] -= 1
-                budget[1] -= len(fallback_line)
+def _record_info(node: ET.Element | None) -> ET.Element | None:
+    """Unwrap only structured nodes. Unescaping a complete document corrupts literal text."""
+    for _ in range(4):
+        if node is None:
+            return None
+        if node.tag == "recordinfo":
+            return node
+        child = node.find("recordinfo")
+        if child is not None:
+            return child
+        wrapper = node.find("recorditem")
+        if wrapper is not None:
+            node = wrapper
             continue
-
-        if dtype == "2":
-            budget[2] += 1
-            body = "[图片]"
-        elif dtype == "4":
-            body = "[视频]"
-        elif dtype == "5":
-            body = f"[链接] {title or desc}".strip()
-            if link_url:
-                body += f" ({link_url[:140]})"
-        elif dtype == "8":
-            body = f"[文件] {title or desc}".strip()
-        else:
-            body = desc or title or ""
-
-        if not body:
-            continue
-        prefix = f"{indent}[{when} {who}] " if when else f"{indent}[{who}] "
-        line = prefix + body[:280]
-        if budget[1] - len(line) < 0:
-            lines.append(f"{indent}...（转发记录过长，已截断）")
-            budget[1] = 0
-            return
-        lines.append(line)
-        budget[0] -= 1
-        budget[1] -= len(line)
+        raw = (node.text or "").strip()
+        for _ in range(2):
+            if not raw.startswith("&"):
+                break
+            raw = html.unescape(raw).strip()
+        if not raw.startswith("<") or "<!DOCTYPE" in raw or len(raw) > MAX_RAW_PAYLOAD_CHARS:
+            return None
+        try:
+            node = ET.fromstring(raw)
+        except (ET.ParseError, ValueError):
+            return None
+    return None
 
 
-def _parse_recorditem_xml(record_xml: str) -> tuple[list[str], int]:
-    """Parse nested `recorditem` XML inside a type=19 forwarded chat log (recursive, bounded & safe)."""
-    raw = html.unescape(record_xml or "").strip()
-    start = raw.find("<recordinfo")
-    if start < 0:
-        return [], 0
-    try:
-        root = ET.fromstring(raw[start:])
-    except Exception:
-        return [], 0
-
+def _parse_recorditem_xml(node: ET.Element | None) -> tuple[list[str], tuple[str, ...]]:
+    """Scan image positions independently of the display budget. Positions are 1-based."""
     lines: list[str] = []
-    # budget = [remaining_items, remaining_chars, image_count]
-    budget = [MAX_FORWARD_ITEMS, MAX_FORWARD_CHARS, 0]
-    _walk_recordinfo_elem(root, lines=lines, budget=budget, depth=0)
-    return lines, budget[2]
+    paths: list[str] = []
+    scanned = used = 0
+    clipped = False
+
+    def walk(info: ET.Element | None, parent: str = "", depth: int = 0) -> None:
+        nonlocal scanned, used, clipped
+        if info is None:
+            return
+        for index, item in enumerate(info.findall("datalist/dataitem"), 1):
+            if scanned >= MAX_FORWARD_SCAN:
+                clipped = True
+                return
+            scanned += 1
+            path = f"{parent}.{index}" if parent else str(index)
+            dtype = (item.get("datatype") or "").strip()
+            who = _xml_text(item, "sourcename")[:64] or "群友"
+            when = _xml_text(item, "sourcetime")[:32]
+            desc = _xml_text(item, "datadesc")
+            title = _xml_text(item, "datatitle")
+            nested = None
+            if dtype == "17":
+                if depth < MAX_FORWARD_DEPTH:
+                    nested = _record_info(item.find("recordxml"))
+                    if nested is None:
+                        nested = item.find("recordinfo")
+                body = "[嵌套聊天记录] " + (title or "聊天记录")
+                if nested is not None:
+                    body += f"（共{len(nested.findall('datalist/dataitem'))}条）"
+                else:
+                    body += " " + (desc or "（未展开）")
+                    clipped |= depth >= MAX_FORWARD_DEPTH
+            elif dtype == "2":
+                paths.append(path)
+                body = f"[图片]（图{len(paths)}，位置 {path}）"
+            elif dtype == "4":
+                body = "[视频]"
+            elif dtype == "5":
+                link = _xml_text(item, "link") or _xml_text(item, "weburlitem/link")
+                body = f"[链接] {title or desc}" + (f" ({link[:140]})" if link else "")
+            elif dtype == "8":
+                body = f"[文件] {title or desc}"
+            else:
+                body = desc or title
+            if body:
+                label = f"{when} {who}" if when else who
+                line = "  " * depth + f"[{label}] " + body[:280]
+                if len(lines) < MAX_FORWARD_ITEMS and used + len(line) + 1 <= MAX_FORWARD_CHARS:
+                    lines.append(line)
+                    used += len(line) + 1
+                else:
+                    clipped = True
+            if nested is not None:
+                walk(nested, path, depth + 1)
+
+    walk(_record_info(node))
+    if clipped:
+        lines.append("...（转发记录过长，已截断）")
+    return lines, tuple(paths)
 
 
 def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound | None:
     """Parse WeChat appmsg XML into structured Silver fields without losing svrid/URL/items."""
     if _depth > 2:
         return None
-    raw = (raw_xml or "").strip()
+    raw = (raw_xml or "")[:MAX_RAW_PAYLOAD_CHARS].strip()
     if not raw:
         return None
     xml_start = raw.find("<msg")
@@ -228,7 +205,10 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
         refer_svrid = _xml_text(appmsg, "refermsg/svrid") or _tag_fallback(fragment, "svrid")
         refer_type = _xml_text(appmsg, "refermsg/type")
         refer_name = _xml_text(appmsg, "refermsg/displayname") or _tag_fallback(fragment, "displayname")
-        refer_raw = _xml_text(appmsg, "refermsg/content") or _tag_fallback(fragment, "content")
+        refer_raw = appmsg.findtext("refermsg/content", "") if appmsg is not None else ""
+        refer_raw = refer_raw.strip() or _tag_fallback(fragment, "content")
+        if refer_raw.startswith("&lt;"):
+            refer_raw = html.unescape(refer_raw)
 
         if refer_type == "3":
             refer_clean = "[图片]"
@@ -256,9 +236,9 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
 
     # Type 19 (or Type 40 oversized wrapper for 19): Forwarded chat history (合并转发聊天记录)
     if app_type == "19" or (app_type == "40" and (_xml_text(appmsg, "realinnertype") or _tag_fallback(fragment, "realinnertype")) == "19"):
-        recorditem = _xml_text(appmsg, "recorditem") or _tag_fallback(fragment, "recorditem")
-        items, images = _parse_recorditem_xml(recorditem) if recorditem else ([], 0)
-        header = f"[转发聊天记录（随本消息收到的外部内容）] {title}".strip()
+        recorditem = appmsg.find("recorditem") if appmsg is not None else None
+        items, paths = _parse_recorditem_xml(recorditem)
+        header = f"[转发聊天记录（随本消息收到的外部内容）] {title[:180]}".strip()
         if items:
             body = "\n".join(items)
         elif des:
@@ -267,7 +247,8 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
             body = ""
         text = f"{header}\n{body}".strip() if body else header
         # The adapter supplies local handles separately. Never use paths from forwarded content.
-        return ParsedInbound(msg_type="forward", content=text, forward_images=images if items else body.count("[图片]"))
+        return ParsedInbound(msg_type="forward", content=text, forward_paths=paths,
+                             forward_images=len(paths) if items else body.count("[图片]"))
 
     # Type 6: File attachment (文件)
     if app_type == "6":

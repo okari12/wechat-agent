@@ -60,7 +60,7 @@ from wechat_agent.core.coalescer import (
     normalize_dedup_text as _normalize_dedup_text,
     stronger_planner_trigger as _stronger_planner_trigger,
 )
-from wechat_agent.core.forward_media import Reference, bundle_images, resolve_forward, store_forward
+from wechat_agent.core.forward_media import Reference, bundle_images, refresh_forward, resolve_forward, store_forward
 from wechat_agent.core.heartflow import HeartflowConfig, HeartflowEngine
 from wechat_agent.core.ingress import (
     BotIdentityRegistry,
@@ -72,6 +72,7 @@ from wechat_agent.core.planner import ReplyPlanner
 from wechat_agent.core.planning import Plan, plan_reply, revoked
 from wechat_agent.core.preprocess import (
     MAX_RAW_PAYLOAD_CHARS,
+    MAX_QUOTE_FORWARD_CHARS,
     PARSER_VERSION,
     preprocess_inbound,
     resolve_reference_in_scope,
@@ -1186,6 +1187,8 @@ class SessionRuntime:
 
             refer_event_id = ""
             if parsed.refer_svrid:
+                refresh_forward(conn, account_id=event.account_id, scope_id=scope.scope_id,
+                                server_id=parsed.refer_svrid, media=event.quoted_forward_media)
                 r_eid, r_sum, r_mid, r_mpath, r_mmime = resolve_reference_in_scope(
                     conn,
                     scope_id=scope.scope_id,
@@ -1220,7 +1223,7 @@ class SessionRuntime:
 
             if parsed.msg_type == "quote":
                 # Windows may resolve a stub from the same room to a fuller text-only record.
-                expanded = event.text.partition("\n[引用 ")[2].removesuffix("]")[:4000]
+                expanded = event.text.partition("\n[引用 ")[2].removesuffix("]")[:MAX_QUOTE_FORWARD_CHARS]
                 if not refer_event_id and "[转发聊天记录]" in expanded and len(expanded) > len(refer_summary):
                     refer_summary = expanded
                 forward_ref = resolve_forward(
@@ -1291,7 +1294,8 @@ class SessionRuntime:
             normalized_event_text = event.text if is_voice else (parsed.content or event.text)
             # A stale WeChat mention may omit the status suffix on the current display name.
             # Only infer an exact short token when no other recipient or namesake is known.
-            if scope.scope_type == "group" and "@" in normalized_event_text and not event.mentioned_user_ids:
+            if (scope.scope_type == "group" and parsed.msg_type != "forward"
+                    and "@" in normalized_event_text and not event.mentioned_user_ids):
                 tokens = {m.group(1) for m in _AT_MENTION_TOKEN_RE.finditer(normalized_event_text)}
                 candidates = {
                     token for token in tokens if len(token) >= 2 and token not in self_names
@@ -1319,7 +1323,7 @@ class SessionRuntime:
             effective_mentioned = bool(
                 event.mentioned
                 or (
-                    scope.scope_type == "group"
+                    scope.scope_type == "group" and parsed.msg_type != "forward"
                     and self._text_mentions_self(normalized_event_text, self_names)
                 )
             )
@@ -1357,6 +1361,8 @@ class SessionRuntime:
 
             if parsed.msg_type == "forward":
                 store_forward(conn, event.event_id, event.media, parsed.forward_images)
+                if ingest_mode == "live":
+                    forward_ref = Reference.from_card(parsed, event.media)
             if scope.scope_type == "group":
                 gm_content = (
                     f"{normalized_event_text}\n[引用 {refer_summary}]"
@@ -1433,7 +1439,7 @@ class SessionRuntime:
                     mentioned=effective_mentioned,
                     mentioned_other_ids=event.mentioned_user_ids,
                 )
-                if scope.scope_type == "group"
+                if scope.scope_type == "group" and parsed.msg_type != "forward"
                 else normalized_event_text.strip()
             )
             matched = None if is_voice else self.registry.match_command(clean_text)
@@ -1776,7 +1782,7 @@ class SessionRuntime:
                 )
 
             # In-chat sticker upload capture in DM when admin armed `/存表情 <tag>`
-            if scope.scope_type == "dm" and actor.is_admin and event.media:
+            if scope.scope_type == "dm" and actor.is_admin and event.media and parsed.msg_type != "forward":
                 for att in event.media:
                     if att.local_path and Path(att.local_path).is_file():
                         saved = consume_pending_sticker_upload(
@@ -1894,7 +1900,7 @@ class SessionRuntime:
 
                 model_input = model_event(
                     work, event, media=coalesced_media, mentioned=coalesced_mentioned,
-                    reference=refer_media_att, forwarded=forward_ref, quoted=parsed.msg_type == "quote",
+                    reference=refer_media_att, forwarded=forward_ref, quoted=parsed.msg_type in ("quote", "forward"),
                 )
                 reply = generate_reply(
                     work, model_input, persona=base_role, memory=memory, history=history, hint=plan.hint,

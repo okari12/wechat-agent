@@ -104,6 +104,10 @@ def route_message(
             "group_mention_feature_suggestion" if mentioned or quote_bot else ""
         ))
 
+    if parsed.msg_type == "forward":
+        # Inner mentions, URLs and commands belong to the original conversation.
+        return Route(stop="ambient_forward")
+
     if not stale and fold():
         engine.note_arrival(scope_id, arrival(event, text, has_media=has_media))
         return Route(stop="coalesced_into_empty_mention")

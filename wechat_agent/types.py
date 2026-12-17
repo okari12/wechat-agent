@@ -67,6 +67,7 @@ class MediaAttachment:
     local_path: str = ""
     caption: str = ""
     media_id: str = ""
+    forward_index: int = 0  # Original 1-based image ordinal, zero for ordinary attachments.
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,7 @@ class InboundEvent:
     bot_group_nick: str = ""
     voice_b64: str = field(default="", repr=False)
     voice_reference: str = ""
+    quoted_forward_media: tuple[MediaAttachment, ...] = ()
 
 
 @dataclass(frozen=True)

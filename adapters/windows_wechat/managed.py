@@ -1,5 +1,7 @@
 """Local Windows desktop operations and account-bound cache maintenance."""
+from dataclasses import dataclass
 import hashlib
+import html
 import io
 import json
 import multiprocessing
@@ -7,7 +9,9 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 import wave
 
 
@@ -341,3 +345,455 @@ class CacheRetention:
             self._reset()
             self._due = now + 300
         return None
+
+
+# Merged records are separate WeChat windows. A plain image or the last visible
+# bubble in the conversation must never serve as a fallback for an embedded image.
+def _record_xml(node):
+    for _ in range(4):
+        if node is None:
+            return None
+        if node.tag == "recordinfo":
+            return node
+        child = node.find("recordinfo")
+        if child is not None:
+            return child
+        if node.find("recorditem") is not None:
+            node = node.find("recorditem")
+            continue
+        raw = (node.text or "").strip()
+        for _ in range(2):
+            if not raw.startswith("&"):
+                break
+            raw = html.unescape(raw).strip()
+        if not raw.startswith("<") or "<!DOCTYPE" in raw or len(raw) > 120_000:
+            return None
+        try:
+            node = ET.fromstring(raw)
+        except (ET.ParseError, ValueError):
+            return None
+    return None
+
+
+def _app_message(raw):
+    if not raw or len(raw) > 120_000 or "<!DOCTYPE" in raw:
+        return None
+    offset = raw.find("<msg")
+    if offset < 0:
+        offset = raw.find("<appmsg")
+    if offset < 0:
+        return None
+    try:
+        root = ET.fromstring(re.sub(r"<\?xml[^?]*\?>", "", raw[offset:]))
+    except (ET.ParseError, ValueError):
+        return None
+    return root if root.tag == "appmsg" else root.find("appmsg")
+
+
+@dataclass(frozen=True)
+class _Entry:
+    path: str
+    kind: str
+    title: str
+    desc: str
+    sender: str
+    children: tuple
+
+
+@dataclass(frozen=True)
+class ForwardRecord:
+    title: str
+    preview: str
+    entries: tuple
+    images: dict
+
+    @property
+    def paths(self):
+        return tuple(self.images)
+
+    def summary(self):
+        """Compatibility text for older servers and unresolved quoted previews."""
+        def render(entries, indent=""):
+            for row in entries:
+                body = {"2": "[图片]", "4": "[视频]", "17": "[嵌套聊天记录] " + row.title}.get(
+                    row.kind, row.desc or row.title)
+                if body:
+                    yield f"{indent}[{row.sender}] {body[:280]}"
+                yield from render(row.children, indent + "  ")
+        text = "\n".join(render(self.entries)) or self.preview[:600]
+        return ("[转发聊天记录] " + self.title[:180] + "\n" + text[:6000]).strip()
+
+    @classmethod
+    def parse(cls, raw):
+        app = _app_message(raw)
+        if app is None or not (app.findtext("type") == "19" or (
+                app.findtext("type") == "40" and app.findtext("realinnertype") == "19")):
+            return None
+        images = {}
+        remaining = 512
+
+        def scan(info, parent="", depth=0):
+            nonlocal remaining
+            rows = []
+            if info is None:
+                return ()
+            for index, item in enumerate(info.findall("datalist/dataitem"), 1):
+                if remaining <= 0:
+                    break
+                remaining -= 1
+                path = f"{parent}.{index}" if parent else str(index)
+                kind = (item.get("datatype") or "").strip()
+                children = ()
+                checks = []
+                if kind == "17" and depth < 4:
+                    nested = _record_xml(item.find("recordxml"))
+                    if nested is None:
+                        nested = item.find("recordinfo")
+                    children = scan(nested, path, depth + 1)
+                elif kind == "2" and len(images) < 9:
+                    for md5, size in (("fullmd5", "datasize"), ("thumbfullmd5", "thumbsize")):
+                        digest = item.findtext(md5, "").strip().lower()
+                        length = item.findtext(size, "").strip()
+                        if re.fullmatch("[0-9a-f]{32}", digest) and re.fullmatch("[0-9]{1,9}", length):
+                            checks.append((int(length), digest))
+                    images[path] = tuple(checks)
+                name = item.findtext("sourcename", "").strip() or "群友"
+                when = item.findtext("sourcetime", "").strip()
+                sender = f"{when} {name}" if when else name
+                rows.append(_Entry(path, kind, item.findtext("datatitle", "").strip(),
+                                   item.findtext("datadesc", "").strip(), sender[:100], children))
+            return tuple(rows)
+
+        entries = scan(_record_xml(app.find("recorditem")))
+        return cls(app.findtext("title", "").strip(), app.findtext("des", "").strip(), entries, images)
+
+
+def attach_forward_images(payload, desktop, encode, temp_root, *, source=None):
+    """Validate a WeChat export before resizing. XML never provides a path or a download URL."""
+    if payload.get("rawMsgType") in ("文本", "text", "legacy_text", "1"):
+        return
+    raw = payload.get("rawPayload", "")
+    if source is not None:
+        sid, original = source
+        quote = _app_message(raw)
+        if (quote is None or quote.findtext("type") != "57" or quote.findtext("refermsg/type") != "49"
+                or not re.fullmatch(r"[1-9]\d{0,19}", sid) or quote.findtext("refermsg/svrid") != sid):
+            return
+        raw = original
+    record = ForwardRecord.parse(raw)
+    if not record or not any(record.images.values()):
+        return
+    result = {}
+    total = 0
+    try:
+        Path(temp_root).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="record-", dir=temp_root) as folder:
+            root = Path(folder).resolve()
+            for candidates, exported in desktop.export(record, root):
+                keys = (candidates,) if isinstance(candidates, str) else candidates
+                if not any(key not in result and record.images.get(key) for key in keys):
+                    continue
+                path = Path(exported)
+                if path.parent.resolve() != root or _redirect(path.lstat()) or not path.is_file():
+                    continue
+                length = path.stat().st_size
+                if not 0 < length <= 24 * 1024 * 1024:
+                    continue
+                # WeChat supplies MD5 for the original and thumbnail. Compare only
+                # a fresh, in-scope export, never use the digest to search storage.
+                digest = hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest()
+                matches = [key for key in keys if (length, digest) in record.images.get(key, ())]
+                if not matches:
+                    continue
+                data, mime = encode(path)
+                size = (len(data) * 3) // 4
+                if not 0 < size <= 8 * 1024 * 1024 or total + size > 24 * 1024 * 1024:
+                    continue
+                for key in matches:
+                    if key not in result and total + size <= 24 * 1024 * 1024:
+                        result[key] = dict(recordPath=key, imageBase64=data, imageMime=mime)
+                        total += size
+                if len(result) == len(record.images):
+                    break
+    except Exception as exc:
+        print("[record] export stopped", type(exc).__name__, flush=True)
+    if result:
+        payload["forwardImages"] = [result[key] for key in record.paths if key in result]
+        if source is not None:
+            payload["forwardSourceServerMsgId"] = sid
+    print("[record] readable", len(result), "of", len(record.paths), flush=True)
+
+
+def lookup_forward(db, room, sid, decode):
+    """Locate the earlier card by room, shard and server id. A timestamp is not an id."""
+    if not room or not re.fullmatch(r"[1-9]\d{0,19}", sid):
+        return ""
+    try:
+        for message in db.get_messages(room, limit=250):
+            if message.get("type") != "文件/链接/卡片":
+                continue
+            current_id = str(message.get("server_id") or "")
+            if current_id and current_id != sid:
+                continue
+            row = db.get_message_row(room, message["local_id"], shard=message.get("shard"))
+            if not row or str(row.get("server_id") or "") != sid:
+                continue
+            raw = decode(row["content"])
+            if "<recorditem" in raw and ForwardRecord.parse(raw):
+                return raw
+    except Exception as exc:
+        print("[record] lookup failed", type(exc).__name__, flush=True)
+    return ""
+
+
+def _compact(text):
+    return re.sub(r"\s+", "", text or "").replace("：", ":")
+
+
+def record_matches(kind, name, title, preview):
+    if kind not in ("mmui::ChatBubbleItemView", "mmui::ChatBubbleReferItemView",
+                    "mmui::ChatRecordItemView", "mmui::ChatHistoryItemView"):
+        return False
+    header, content = _compact(title), _compact(name)
+    if not header.endswith("聊天记录") or header not in content:
+        return False
+    # Do not click text, a quote, or a share that merely mentions a record.
+    anchors = [_compact(s) for s in preview.splitlines() if len(_compact(s)) >= 3]
+    return bool(anchors) and all(s[:16] in content for s in anchors[:2])
+
+
+class RecordViewer:
+    """Read only a matching card in a verified conversation, through WeChat's own preview."""
+
+    def __init__(self, gui, downloader, title, group, stop, *, timeout=18):
+        self.gui = gui
+        self.downloader = downloader
+        self.title, self.group = title, group
+        self.stop = stop
+        self.deadline = time.monotonic() + timeout
+        self.attempts = 0
+        self.stats = {}
+
+    def _note(self, name):
+        self.stats[name] = self.stats.get(name, 0) + 1
+
+    def _owns(self, hwnd, point=None):
+        import win32gui
+        import win32process
+        if self.stop.is_set() or time.monotonic() >= self.deadline:
+            return False
+        if not hwnd or win32gui.GetForegroundWindow() != hwnd:
+            return False
+        if win32process.GetWindowThreadProcessId(hwnd)[1] != self.gui.pid:
+            return False
+        if point is not None:
+            window = win32gui.WindowFromPoint(point)
+            if not window or win32gui.GetAncestor(window, 2) != hwnd:
+                return False
+        return True
+
+    @staticmethod
+    def _windows():
+        import uiautomation as auto
+        return {c.NativeWindowHandle: c for c in auto.GetRootControl().GetChildren() if c.NativeWindowHandle}
+
+    @staticmethod
+    def _close(hwnd):
+        import win32con
+        import win32gui
+        if win32gui.IsWindow(hwnd) and win32gui.GetForegroundWindow() == hwnd:
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+            time.sleep(.16)
+
+    def _page(self, hwnd, panel, direction):
+        r = panel.BoundingRectangle
+        point = ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        if not self._owns(hwnd, point):
+            return False
+        self.ui._set_cursor(*point)
+        self.ui._mouse_wheel(direction * 240)
+        time.sleep(.25)
+        return True
+
+    @staticmethod
+    def _visible(panel):
+        bounds = panel.BoundingRectangle
+        for row in panel.GetChildren():
+            r = row.BoundingRectangle
+            if r.height() > 8 and bounds.top < (r.top + r.bottom) // 2 < bounds.bottom:
+                yield row
+
+    def _open_record(self, hwnd, row, title, desc):
+        import win32gui
+        if not record_matches(row.ClassName, row.Name, title, desc):
+            return None
+        opened = self._windows()
+        point = self.ui._row_content_point(row.BoundingRectangle)
+        if not self._owns(hwnd, point) or not record_matches(row.ClassName, row.Name, title, desc):
+            return None
+        self._note("card_click")
+        self.gui._input.real_click(*point)
+        until = min(self.deadline, time.monotonic() + 2.0)
+        while time.monotonic() < until:
+            time.sleep(.12)
+            new = win32gui.GetForegroundWindow()
+            if new in opened or not self._owns(new):
+                continue
+            window = self._windows().get(new)
+            if not window or _compact(window.Name) not in (_compact(title), "聊天记录"):
+                self._note("different_window")
+                continue
+            self._note("viewer")
+            panel = self.ui._message_list(window)
+            if panel is not None:
+                return new, panel
+            self._close(new)
+            return None
+        return None
+
+    def _image(self, hwnd, row, folder):
+        dl = self.downloader
+        if dl._preview_windows(recheck=False) or not self._owns(hwnd):
+            return None
+        self.attempts += 1
+        point = self.ui._row_content_point(row.BoundingRectangle)
+        if not self._owns(hwnd, point) or not self._is_image(row):
+            return None
+        self.gui._input.real_click(*point)
+        until = min(self.deadline, time.monotonic() + 2)
+        while time.monotonic() < until:
+            time.sleep(.12)
+            for preview, control in dl._preview_windows(recheck=False):
+                if self._owns(preview):
+                    try:
+                        self._note("preview")
+                        path = dl._save_visible_preview(self.gui, preview, control, f"image-{self.attempts}", str(folder))
+                        if path:
+                            self._note("saved")
+                        return path
+                    finally:
+                        self._close(preview)
+        return None
+
+    @staticmethod
+    def _is_image(row):
+        return (row.ClassName in ("mmui::ChatBubbleReferItemView", "mmui::ChatImageItemView")
+                and _compact(row.Name) in ("图片", "[图片]"))
+
+    def _read(self, hwnd, panel, rows, record, folder):
+        """Walk only subrecords known to contain a requested image. Never follow links."""
+        paths = [r.path for r in rows if r.kind == "2" and record.images.get(r.path)]
+        nested = [r for r in rows if r.children and any(p.startswith(r.path + ".") for p in record.paths)]
+        seen = set()
+        for _ in range(34):
+            if not self._owns(hwnd) or self.attempts >= 9:
+                return
+            visible = list(self._visible(panel))
+            signature = tuple((c.ClassName, c.Name, c.BoundingRectangle.top) for c in visible)
+            if signature in seen:
+                return
+            seen.add(signature)
+            for row in visible:
+                if not self._owns(hwnd) or self.attempts >= 9:
+                    return
+                self._count_class("entry", row)
+                if paths and self._is_image(row):
+                    self._note("photo")
+                    path = self._image(hwnd, row, folder)
+                    if path:
+                        yield tuple(paths), path
+                    continue
+                sub = [r for r in nested if record_matches(row.ClassName, row.Name, r.title, r.desc)]
+                if len(sub) == 1:
+                    child = self._open_record(hwnd, row, sub[0].title, sub[0].desc)
+                    if child:
+                        nested.remove(sub[0])
+                        try:
+                            yield from self._read(*child, sub[0].children, record, folder)
+                        finally:
+                            self._close(child[0])
+            if not self._page(hwnd, panel, -1):
+                return
+
+    def _count_class(self, name, row):
+        kind = row.ClassName or ""
+        if re.fullmatch(r"mmui::[A-Za-z]{1,50}", kind):
+            self._note(name + ":" + kind[6:])
+
+    def export(self, record, folder):
+        import win32api
+        import win32gui
+        if not self.title or idle_seconds() < 2:
+            self._note("busy")
+            return
+        self.ui = self.gui._get_uia()
+        hwnd = self.gui.main_hwnd
+        if not self.ui.ensure_window(wake=False):
+            return
+        if self.ui.current_chat() != self.title:
+            if not self.ui.open_chat(self.title, section="群聊" if self.group else None, retries=1):
+                return
+        if self.ui.current_chat() != self.title or not self._owns(hwnd):
+            return
+        self._note("conversation")
+        panel = self.ui._message_list()
+        if panel is None or self.downloader._preview_windows(recheck=False):
+            return
+        cursor = win32gui.GetCursorPos()
+        scrolled = False
+        try:
+            for _ in range(14):
+                if not self._owns(hwnd) or self.ui.current_chat() != self.title:
+                    return
+                visible = list(self._visible(panel))
+                for row in visible:
+                    self._count_class("row", row)
+                    if record.title and _compact(record.title) in _compact(row.Name):
+                        self._count_class("title", row)
+                        self._note("title_hit")
+                hits = [r for r in visible if record_matches(r.ClassName, r.Name, record.title, record.preview)]
+                if hits:
+                    if len(hits) != 1:
+                        return
+                    opened = self._open_record(hwnd, hits[0], record.title, record.preview)
+                    if opened:
+                        try:
+                            yield from self._read(*opened, record.entries, record, folder)
+                        finally:
+                            self._close(opened[0])
+                    return
+                if not self._page(hwnd, panel, 1):
+                    return
+                scrolled = True
+        finally:
+            if (not self.stop.is_set() and win32gui.GetForegroundWindow() == hwnd
+                    and self.ui.current_chat() == self.title):
+                if scrolled:
+                    self.ui.scroll_message_list_to_bottom(max_rounds=8)
+                win32api.SetCursorPos(cursor)
+
+
+def record_check(folder, enabled, names, *, now=None):
+    """Consume a fresh, local, single-use operator request. No chat or gateway controls this."""
+    path = folder / "record-check.json"
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or _redirect(info) or info.st_size > 256:
+            return None
+        request = json.loads(path.read_text("utf8"))
+        if not isinstance(request, dict) or set(request) != {"room", "serverId"}:
+            return None
+        sid = str(request["serverId"])
+        if not re.fullmatch(r"[1-9]\d{0,19}", sid):
+            return None
+        path.unlink()
+        if not 0 <= (time.time() if now is None else now) - info.st_mtime < 120:
+            return None
+        for room in enabled:
+            if hashlib.sha256(room.encode()).hexdigest() == request["room"]:
+                title = names.get(room)
+                if title and list(names.values()).count(title) == 1:
+                    return room, title, sid
+    except (OSError, ValueError):
+        pass
+    return None

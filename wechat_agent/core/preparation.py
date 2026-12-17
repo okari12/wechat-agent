@@ -39,7 +39,7 @@ def model_event(work: TurnWork, source: InboundEvent, *, media, mentioned, refer
     attachments = list(media)
     if reference and not any(item.local_path == reference.local_path for item in attachments):
         attachments.append(reference)
-    attachments.extend(forwarded.images)
+    attachments.extend(item for item in forwarded.images if item not in attachments)
     if work.scope.scope_type == "group" and not attachments and not quoted:
         attachments = work.rt._pick_recent_group_images(
             scope_id=work.scope.scope_id, sender_id=work.actor.user_id, clean_text=work.text,

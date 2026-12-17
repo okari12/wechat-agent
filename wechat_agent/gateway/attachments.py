@@ -2,27 +2,57 @@
 import base64
 import uuid
 
-from wechat_agent.core.forward_media import MAX_BYTES, MAX_IMAGES, MAX_TOTAL
-from wechat_agent.core.preprocess import parse_wechat_appmsg_xml
+from wechat_agent.core.forward_media import MAX_BYTES, MAX_IMAGES, MAX_TOTAL, archived_forward
+from wechat_agent.core.preprocess import MAX_RAW_PAYLOAD_CHARS, parse_wechat_appmsg_xml, preprocess_inbound
 from wechat_agent.types import MediaAttachment
 
 
-def receive_images(body, folder):
+def receive_quoted_images(runtime, body, scope_id):
+    source = str(body.get("forwardSourceServerMsgId") or "")
+    account = str(body.get("accountId") or "").strip()
+    if not source or not account or not body.get("forwardImages"):
+        return ()
+    with runtime.db.read() as conn:
+        row = archived_forward(conn, account_id=account, scope_id=scope_id, server_id=source)
+    if not row:
+        return ()
+    parsed = parse_wechat_appmsg_xml(row["raw_payload"])
+    if not parsed or parsed.msg_type != "forward":
+        return ()
+    return receive_images(body, runtime.config.media_dir, archived=parsed)
+
+
+def receive_images(body, folder, *, archived=None):
     images = body.get("forwardImages")
     merged = isinstance(images, list) and bool(images)
     if merged:
-        raw = str(body.get("rawPayload") or "")[:120_000]
-        parsed = parse_wechat_appmsg_xml(raw)
-        if not parsed or parsed.msg_type != "forward" or not parsed.forward_images:
+        raw = str(body.get("rawPayload") or "")[:MAX_RAW_PAYLOAD_CHARS]
+        parsed = preprocess_inbound(fallback_text="", raw_msg_type=str(body.get("rawMsgType") or ""),
+                                    raw_payload=raw, has_media=False)
+        if archived is not None:
+            source = str(body.get("forwardSourceServerMsgId") or "")
+            if parsed.msg_type != "quote" or not source or source != parsed.refer_svrid:
+                return ()
+            parsed = archived
+        if parsed.msg_type != "forward" or not parsed.forward_paths:
             return ()
-        uploads = images[:min(MAX_IMAGES, parsed.forward_images)]
+        positions = {path: i for i, path in enumerate(parsed.forward_paths[:MAX_IMAGES], 1)}
+        # Old adapters supply an ordered list. New uploads are sparse and must all be labelled.
+        labelled = archived is not None or any(isinstance(x, dict) and "recordPath" in x for x in images[:MAX_IMAGES])
+        uploads = {}
+        for i, item in enumerate(images[:MAX_IMAGES], 1):
+            if not isinstance(item, dict):
+                continue
+            index = positions.get(str(item.get("recordPath") or "")) if labelled else i
+            if index and index <= len(positions):
+                uploads.setdefault(index, item)
     else:
-        uploads = [body]
+        if archived is not None:
+            return ()
+        uploads = {0: body}
     result = []
     total = 0
-    for item in uploads:
-        if not isinstance(item, dict):
-            continue
+    for index, item in sorted(uploads.items()):
         payload = str(item.get("imageBase64") or "").strip()
         if not payload or (merged and len(payload) > 4 * ((MAX_BYTES + 2) // 3)):
             continue
@@ -46,7 +76,9 @@ def receive_images(body, folder):
                 file.write(data)
             total += len(data)
             kind = "sticker" if not merged and item.get("mediaKind") == "sticker" else "image"
-            result.append(MediaAttachment(kind=kind, mime=mime, local_path=str(path), media_id=key))
+            caption = f"(转发记录第 {index} 张图，位置 {parsed.forward_paths[index - 1]})" if merged else ""
+            result.append(MediaAttachment(kind=kind, mime=mime, local_path=str(path), media_id=key,
+                                          forward_index=index, caption=caption))
         except (ValueError, OSError):
             continue
     return tuple(result)

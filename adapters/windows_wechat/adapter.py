@@ -24,12 +24,12 @@ from PIL import Image
 if __package__:
     from .delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
-    from .managed import CacheRetention
+    from .managed import CacheRetention, ForwardRecord, RecordViewer, attach_forward_images, lookup_forward, record_check
     from .voice import VoiceChat, attach_voice, send_clips
 else:
     from delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
-    from managed import CacheRetention
+    from managed import CacheRetention, ForwardRecord, RecordViewer, attach_forward_images, lookup_forward, record_check
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
@@ -990,7 +990,8 @@ def _decompress_db_content(raw) -> str:
     return str(raw or "")
 
 
-def _resolve_full_record_xml(db: WeChatDB, conv_id: str, local_id: int, raw_xml: str, wait_s: float = 5.0) -> str:
+def _resolve_full_record_xml(db: WeChatDB, conv_id: str, local_id: int, raw_xml: str, wait_s: float = 5.0,
+                             *, shard=None, server_id="") -> str:
     """For oversized forwarded chat logs (type=40 stub), poll WeChatDB until the full recorditem XML lands."""
     if not raw_xml or not local_id:
         return raw_xml
@@ -1001,8 +1002,8 @@ def _resolve_full_record_xml(db: WeChatDB, conv_id: str, local_id: int, raw_xml:
     deadline = time.time() + max(0.5, float(wait_s))
     while time.time() < deadline:
         try:
-            row = db.get_message_row(conv_id, local_id)
-            if row and row.get("content"):
+            row = db.get_message_row(conv_id, local_id, shard=shard)
+            if row and row.get("content") and (not server_id or str(row.get("server_id")) == server_id):
                 dec = _decompress_db_content(row.get("content"))
                 _, stripped = split_group_content(dec)
                 if "<recorditem" in stripped:
@@ -1013,163 +1014,11 @@ def _resolve_full_record_xml(db: WeChatDB, conv_id: str, local_id: int, raw_xml:
     return raw_xml
 
 
-def _lookup_full_record_by_svrid(
-    db: WeChatDB,
-    conv_id: str,
-    svrid: str,
-    *,
-    refer_createtime: str = "",
-) -> str:
-    """Locate an earlier forwarded chat log in WeChatDB by create_time / server_id and return its full XML."""
-    sv = (svrid or "").strip()
-    ct = (refer_createtime or "").strip()
-    if (not sv or sv == "0") and not ct:
-        return ""
-    try:
-        recent = db.get_messages(conv_id, limit=250)
-        # Fast path: match exact create_time on a card message whose decompressed content already has <recorditem>
-        if (not sv or sv == "0") and ct and ct.isdigit():
-            ct_int = int(ct)
-            for m in recent:
-                if int(m.get("create_time") or 0) != ct_int:
-                    continue
-                if str(m.get("type") or "") != "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247":
-                    continue
-                dec = _decompress_db_content(m.get("content"))
-                _, stripped = split_group_content(dec)
-                if "<recorditem" in stripped:
-                    return stripped
-                lid = int(m.get("local_id") or 0)
-                if lid > 0:
-                    row = db.get_message_row(conv_id, lid)
-                    if row and row.get("content"):
-                        dec2 = _decompress_db_content(row.get("content"))
-                        _, stripped2 = split_group_content(dec2)
-                        if "<recorditem" in stripped2:
-                            return stripped2
-        # Fallback: verify exact server_id via get_message_row on recent card rows
-        if sv and sv != "0":
-            for m in recent:
-                if str(m.get("type") or "") != "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247":
-                    continue
-                lid = int(m.get("local_id") or 0)
-                if lid <= 0:
-                    continue
-                sid = str(m.get("server_id") or "").strip()
-                if sid == sv:
-                    dec = _decompress_db_content(m.get("content"))
-                    _, stripped = split_group_content(dec)
-                    if "<recorditem" in stripped:
-                        return stripped
-                if not sid:
-                    row = db.get_message_row(conv_id, lid)
-                    if row and str(row.get("server_id") or "").strip() == sv and row.get("content"):
-                        dec = _decompress_db_content(row.get("content"))
-                        _, stripped = split_group_content(dec)
-                        if "<recorditem" in stripped:
-                            return stripped
-    except Exception:
-        pass
-    return ""
-
-
-def _walk_recordinfo_adapter(root: ET.Element, lines: list[str], budget: list[int], depth: int = 0) -> None:
-    if depth > 4 or budget[0] <= 0 or budget[1] <= 0:
-        return
-    dl = root.find("datalist")
-    if dl is None:
-        dl = root.find(".//datalist")
-    if dl is None:
-        return
-    indent = "  " * depth
-    for item in dl.findall("dataitem"):
-        if budget[0] <= 0 or budget[1] <= 0:
-            if not lines or "已截断" not in lines[-1]:
-                lines.append(f"{indent}...（转发记录过长，已截断）")
-            return
-        dtype = (item.attrib.get("datatype") or "").strip()
-        who = _xml_text(item, "sourcename") or "群友"
-        when = _xml_text(item, "sourcetime")
-        desc = _xml_text(item, "datadesc")
-        title = _xml_text(item, "datatitle")
-        if dtype == "17":
-            sub_info = item.find("recordxml/recordinfo") or item.find("recordinfo")
-            if sub_info is None:
-                sub_str = _xml_text(item, "recordxml")
-                if sub_str:
-                    raw_sub = html.unescape(sub_str).strip()
-                    st = raw_sub.find("<recordinfo")
-                    if st >= 0:
-                        try:
-                            sub_info = ET.fromstring(raw_sub[st:])
-                        except Exception:
-                            sub_info = None
-            cnt = ""
-            if sub_info is not None:
-                sdl = sub_info.find("datalist")
-                if sdl is not None and sdl.attrib.get("count"):
-                    cnt = f"（共{sdl.attrib.get('count')}条）"
-            prefix = f"{indent}[{when} {who}] " if when else f"{indent}[{who}] "
-            hdr = f"{prefix}[嵌套聊天记录] {title or '聊天记录'}{cnt}".strip()[:300]
-            lines.append(hdr)
-            budget[0] -= 1
-            budget[1] -= len(hdr)
-            if sub_info is not None and depth < 4:
-                before = len(lines)
-                _walk_recordinfo_adapter(sub_info, lines, budget, depth + 1)
-                if len(lines) == before and desc:
-                    fb = f"{indent}  {desc[:300]}"
-                    lines.append(fb)
-                    budget[0] -= 1
-                    budget[1] -= len(fb)
-            elif desc:
-                fb = f"{indent}  {desc[:300]}"
-                lines.append(fb)
-                budget[0] -= 1
-                budget[1] -= len(fb)
-            continue
-        if dtype == "2":
-            body = "[图片]"
-        elif dtype == "4":
-            body = "[视频]"
-        elif dtype == "5":
-            link_url = _xml_text(item, "link") or _xml_text(item, "weburlitem/link")
-            body = f"[链接] {title or desc}".strip()
-            if link_url:
-                body += f" ({link_url[:140]})"
-        elif dtype == "8":
-            body = f"[文件] {title or desc}".strip()
-        else:
-            body = desc or title or ""
-        if not body:
-            continue
-        prefix = f"{indent}[{when} {who}] " if when else f"{indent}[{who}] "
-        line = prefix + body[:280]
-        if budget[1] - len(line) < 0:
-            lines.append(f"{indent}...（转发记录过长，已截断）")
-            budget[1] = 0
-            return
-        lines.append(line)
-        budget[0] -= 1
-        budget[1] -= len(line)
-
-
-def _extract_recorditem_lines_adapter(record_xml: str) -> list[str]:
-    raw = html.unescape(record_xml or "").strip()
-    st = raw.find("<recordinfo")
-    if st < 0:
-        return []
-    try:
-        root = ET.fromstring(raw[st:])
-    except Exception:
-        return []
-    lines: list[str] = []
-    _walk_recordinfo_adapter(root, lines, [80, 6000], depth=0)
-    return lines
-
-
-def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str = "") -> str:
+def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str = "",
+                     original: list | None = None, depth=0) -> str:
     """Parse WeChat appmsg XML (share cards like Xiaohongshu/Bilibili, quote replies, nested chat logs)."""
+    if depth > 2:
+        return ""
     raw = (xml_text or "").strip()
     if not raw:
         return ""
@@ -1206,24 +1055,23 @@ def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str 
     if app_type == "57":
         refer_name = _xml_text(appmsg, "refermsg/displayname") or _fallback("displayname")
         refer_svrid = _xml_text(appmsg, "refermsg/svrid") or _fallback("svrid")
-        refer_ct = _xml_text(appmsg, "refermsg/createtime") or _fallback("createtime")
         refer_content = _xml_text(appmsg, "refermsg/content") or _fallback("content")
         # When quoting a forwarded chat log, <refermsg><content> often strips inner <recordxml>
         # or omits <recorditem>; always prefer the richer original XML from WeChatDB when available.
         if (
             db is not None
             and conv_id
-            and (refer_svrid or refer_ct)
+            and refer_svrid
             and ("<type>19</type>" in refer_content or "<type>40</type>" in refer_content)
         ):
-            full_ref = _lookup_full_record_by_svrid(
-                db, conv_id, refer_svrid, refer_createtime=refer_ct
-            )
-            if full_ref and len(full_ref) > len(refer_content):
+            full_ref = lookup_forward(db, conv_id, refer_svrid, _decompress_db_content)
+            if full_ref:
                 refer_content = full_ref
+                if original is not None:
+                    original.append((refer_svrid, full_ref))
         if "<msg" in refer_content or "<appmsg" in refer_content:
-            refer_content = parse_appmsg_xml(refer_content) or "[引用卡片]"
-        max_ref = 4000 if refer_content.startswith("[转发聊天记录") else 180
+            refer_content = parse_appmsg_xml(refer_content, depth=depth + 1) or "[引用卡片]"
+        max_ref = 6400 if refer_content.startswith("[转发聊天记录") else 180
         refer_short = refer_content[:max_ref]
         if title and refer_short:
             who = f"{refer_name}：" if refer_name else ""
@@ -1232,14 +1080,8 @@ def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str 
 
     # Type 19 (or Type 40 wrapper for 19): Forwarded chat history (合并转发聊天记录，支持递归拆套娃)
     if app_type == "19" or (app_type == "40" and (_xml_text(appmsg, "realinnertype") or _fallback("realinnertype")) == "19"):
-        recorditem = _xml_text(appmsg, "recorditem") or _fallback("recorditem")
-        rec_lines = _extract_recorditem_lines_adapter(recorditem) if recorditem else []
-        parts = [f"[转发聊天记录] {title}" if title else "[转发聊天记录]"]
-        if rec_lines:
-            parts.append("\n".join(rec_lines))
-        elif des:
-            parts.append(des[:600])
-        return "\n".join(parts)
+        record = ForwardRecord.parse(fragment)
+        return record.summary() if record else f"[转发聊天记录] {title}\n{des[:600]}".strip()
 
     # Share cards (Xiaohongshu, Bilibili, Zhihu, WeChat articles, mini-programs, etc.)
     if title or url or des:
@@ -1538,16 +1380,59 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
 
         return "[用户发送了一个动画表情，但未能截到画面]", "sticker", "", ""
 
+    def read_forward(payload, label, original):
+        # Keep ambient group cards cheap. Read them when a user quotes one.
+        if managed is not None or offline.is_set() or not label:
+            return
+        if payload.get("isGroup"):
+            if not original:
+                return
+            with groups_lock:
+                if sum(name == label for name in group_names.values()) != 1:
+                    return
+        if not original and "<recorditem" not in payload["rawPayload"]:
+            return
+        if not gui_lock.acquire(timeout=.5):
+            return
+        try:
+            viewer = RecordViewer(get_gui(), downloader, label, bool(payload.get("isGroup")), stop)
+            attach_forward_images(payload, viewer, prepare_upload_image, INBOUND_MEDIA_DIR,
+                                  source=original[0] if original else None)
+        except Exception as exc:
+            print("[record] unavailable", type(exc).__name__, flush=True)
+        finally:
+            gui_lock.release()
+
     def inbound_worker() -> None:
         print("[inbound] worker ready (DM text+image+sticker + group ambient/@)", flush=True)
         while True:
             item = inbound_queue.get()
             try:
+                if "_record_check" in item:
+                    room, title, sid = item["_record_check"]
+                    with groups_lock:
+                        if room not in enabled_groups or group_names.get(room) != title:
+                            continue
+                    # Local diagnostics never post an event, send a message or call the model.
+                    raw = lookup_forward(db, room, sid, _decompress_db_content)
+                    stats = {"found": bool(raw)}
+                    if raw and gui_lock.acquire(timeout=.5):
+                        try:
+                            viewer = RecordViewer(get_gui(), downloader, title, True, stop)
+                            sample = {"rawPayload": raw, "rawMsgType": "card"}
+                            attach_forward_images(sample, viewer, prepare_upload_image, INBOUND_MEDIA_DIR)
+                            stats.update(viewer.stats, verified=len(sample.get("forwardImages", ())))
+                            del sample
+                        finally:
+                            gui_lock.release()
+                    print("[record-check]", json.dumps(stats, sort_keys=True), flush=True)
+                    continue
                 is_group = bool(item.get("_is_group"))
                 conv_id = str(item.get("_conv_id") or TARGET)
                 if managed is not None and conv_id not in managed:
                     continue
                 msg = item.get("_msg") or item
+                original = []
                 msg_type = str(msg.get("type") or "")
                 server_msg_id = str(msg.get("server_id") or "").strip()
                 if server_msg_id == "0":
@@ -1595,7 +1480,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         local_id = int(msg.get("local_id") or 0)
                         if not server_msg_id and local_id > 0:
                             try:
-                                r_meta = db.get_message_row(conv_id, local_id)
+                                r_meta = db.get_message_row(conv_id, local_id, shard=msg.get("shard"))
                                 if r_meta and r_meta.get("server_id"):
                                     sid_cand = str(r_meta.get("server_id") or "").strip()
                                     if sid_cand and sid_cand != "0":
@@ -1603,11 +1488,13 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                             except Exception:
                                 pass
                         expanded_raw = _resolve_full_record_xml(
-                            db, conv_id, local_id, stripped_raw or raw_content, wait_s=5.0
+                            db, conv_id, local_id, stripped_raw or raw_content, wait_s=5.0,
+                            shard=msg.get("shard"), server_id=server_msg_id,
                         )
                         if expanded_raw and expanded_raw != stripped_raw:
                             stripped_raw = expanded_raw
-                        clean_text = parse_appmsg_xml(stripped_raw or raw_content, db=db, conv_id=conv_id)
+                        clean_text = parse_appmsg_xml(stripped_raw or raw_content, db=db, conv_id=conv_id,
+                                                       original=original)
                         # Preserve the original quote server id for strict scope-bound lookup.
                         if not clean_text and not stripped_raw:
                             continue
@@ -1626,7 +1513,10 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         )
                         if n
                     ]
-                    mentioned = any(f"@{bn}" in clean_text for bn in bot_mention_names)
+                    own_text = clean_text.partition("\n[引用 ")[0]
+                    if clean_text.startswith("[转发聊天记录]"):
+                        own_text = ""
+                    mentioned = any(f"@{bn}" in own_text for bn in bot_mention_names)
                     if TEST_TARGET:
                         if not sender_wxid or sender_wxid == self_username:
                             continue
@@ -1635,7 +1525,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         elif not managed[conv_id]["all"] and not mentioned and msg_type != "语音":
                             continue
                     mentioned_uids = _resolve_mentioned_user_ids(
-                        clean_text,
+                        own_text,
                         m_map,
                         member_aliases=m_aliases,
                         self_username=self_username,
@@ -1660,6 +1550,8 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         "rawPayload": stripped_raw[:120000],
                         "accountId": self_username,
                     }
+                    if original:
+                        read_forward(payload, g_name, original)
                     attach_voice(payload, msg, db, downloader, http_json)
                     if media_kind:
                         payload["mediaKind"] = media_kind
@@ -1670,7 +1562,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         "POST",
                         "/wechat/agent/events",
                         payload,
-                        timeout=25 if img_b64 else 12,
+                        timeout=25 if img_b64 or payload.get("forwardImages") else 12,
                         attempts=4,
                     )
                     print(
@@ -1735,14 +1627,17 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     )
                 else:
                     local_id = int(msg.get("local_id") or 0)
-                    expanded_dm = _resolve_full_record_xml(db, TARGET, local_id, raw_dm, wait_s=5.0)
-                    text = parse_appmsg_xml(expanded_dm, db=db, conv_id=TARGET)
+                    expanded_dm = _resolve_full_record_xml(db, conv_id, local_id, raw_dm, wait_s=5.0,
+                                                          shard=msg.get("shard"), server_id=server_msg_id)
+                    text = parse_appmsg_xml(expanded_dm, db=db, conv_id=conv_id, original=original)
                     if not text and not expanded_dm:
                         continue
                     dm_raw_payload = expanded_dm[:120000]
                     payload = {**dm_base, "rawPayload": dm_raw_payload, "text": text or f"[{msg_type}]"}
+                    read_forward(payload, dm_base["senderName"], original)
                     attach_voice(payload, msg, db, downloader, http_json)
-                    result = retry_json("POST", "/wechat/agent/events", payload, timeout=12, attempts=5)
+                    result = retry_json("POST", "/wechat/agent/events", payload,
+                                        timeout=25 if payload.get("forwardImages") else 12, attempts=5)
                     print(
                         "[inbound:card]",
                         event_id,
@@ -2678,6 +2573,11 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             if (now_wd - last_wd_check) < 15.0:
                 continue
             last_wd_check = now_wd
+            if not TEST_TARGET and not stop.is_set() and not offline.is_set() and inbound_queue.empty():
+                with groups_lock:
+                    check = record_check(LOCAL_DIR, enabled_groups, group_names)
+                if check:
+                    inbound_queue.put({"_record_check": check})
             # Watchdog 1: listener poll thread died unexpectedly
             l_th = getattr(listener, "_thread", None)
             if l_th is not None and not l_th.is_alive():
