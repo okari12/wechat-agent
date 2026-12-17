@@ -135,3 +135,23 @@ def test_diagnostic_can_only_select_exact_enabled_unique_room_and_expires(tmp_pa
     request.write_text(json.dumps(target))
     assert record_check(tmp_path, {room}, names) == (room, "Demo", "789")
     assert record_check(tmp_path, {room}, names) is None
+
+
+def test_locate_sparse_card_between_unique_neighbors_and_scroll_direction():
+    from adapters.windows_wechat.managed import locate_record, message_anchors
+    target = ForwardRecord.parse(document())
+    history = [dict(type="文本", content="msg-" + str(i)) for i in range(65)]
+    history[40] = dict(type="文件/链接/卡片", content=document())
+    marks = message_anchors(history, 40)
+    lines = lambda ids: [("mmui::ChatTextItemView", "msg-" + str(i)) for i in ids]
+    assert locate_record(lines([9, 8, 7]), target, marks) == (None, 1)
+    assert locate_record(lines([52, 51, 50]), target, marks) == (None, -1)
+    view = lines([42, 41]) + [("mmui::ChatBubbleItemView", "[聊天记录]")] + lines([39, 38])
+    assert locate_record(view, target, marks) == (2, 0)
+    view[2] = ("mmui::ChatTextItemView", "[聊天记录]")
+    assert locate_record(view, target, marks)[0] is None
+    view[2] = ("mmui::ChatBubbleItemView", "网页链接")
+    assert locate_record(view, target, marks)[0] is None
+    assert locate_record([("mmui::ChatBubbleItemView", "[聊天记录]")], target, marks)[0] is None
+    anchors = message_anchors([dict(type="文本", content="repeated")] * 6, 3)
+    assert not anchors

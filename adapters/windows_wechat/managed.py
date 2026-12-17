@@ -524,12 +524,13 @@ def attach_forward_images(payload, desktop, encode, temp_root, *, source=None):
     print("[record] readable", len(result), "of", len(record.paths), flush=True)
 
 
-def lookup_forward(db, room, sid, decode):
+def lookup_forward(db, room, sid, decode, *, anchors=None):
     """Locate the earlier card by room, shard and server id. A timestamp is not an id."""
     if not room or not re.fullmatch(r"[1-9]\d{0,19}", sid):
         return ""
     try:
-        for message in db.get_messages(room, limit=250):
+        recent = db.get_messages(room, limit=250)
+        for index, message in enumerate(recent):
             if message.get("type") != "文件/链接/卡片":
                 continue
             current_id = str(message.get("server_id") or "")
@@ -540,6 +541,8 @@ def lookup_forward(db, room, sid, decode):
                 continue
             raw = decode(row["content"])
             if "<recorditem" in raw and ForwardRecord.parse(raw):
+                if anchors is not None:
+                    anchors.update(message_anchors(recent, index))
                 return raw
     except Exception as exc:
         print("[record] lookup failed", type(exc).__name__, flush=True)
@@ -550,12 +553,52 @@ def _compact(text):
     return re.sub(r"\s+", "", text or "").replace("：", ":")
 
 
-def record_matches(kind, name, title, preview):
+def message_anchors(recent, target):
+    """Compare only unique adjacent texts from the same scoped DB query, never log them."""
+    offsets = {}
+    for i, row in enumerate(recent):
+        if row.get("type") == "文本":
+            value = re.sub(r"^[a-zA-Z0-9_-]{2,64}:\s*\n", "", str(row.get("content") or ""))
+            key = _compact(value)
+            if len(key) >= 3:
+                offsets[key] = target - i if key not in offsets else None
+    return {name: offset for name, offset in offsets.items() if offset is not None}
+
+
+def locate_record(rows, record, anchors):
+    """Infer where the card should be relative to the current WeChat viewport."""
+    votes = {}
+    hits = []
+    for i, (kind, name) in enumerate(rows):
+        if kind == "mmui::ChatTextItemView":
+            key = _compact(name)
+            if key in anchors:
+                votes.setdefault(i - anchors[key], set()).add(key)
+        elif record_matches(kind, name, record.title, record.preview):
+            hits.append(i)
+    best = max(map(len, votes.values()), default=0)
+    indices = [i for i, keys in votes.items() if len(keys) == best]
+    if best >= 2 and len(indices) == 1:
+        index = indices[0]
+        if index < 0 or index >= len(rows):
+            return None, 1 if index < 0 else -1
+        if index in hits or record_matches(*rows[index], record.title, record.preview, aligned=True):
+            return index, 0
+    if len(hits) == 1:
+        return hits[0], 0
+    return None, 1
+
+
+def record_matches(kind, name, title, preview, *, aligned=False):
     if kind not in ("mmui::ChatBubbleItemView", "mmui::ChatBubbleReferItemView",
                     "mmui::ChatRecordItemView", "mmui::ChatHistoryItemView"):
         return False
     header, content = _compact(title), _compact(name)
-    if not header.endswith("聊天记录") or header not in content:
+    if not header.endswith("聊天记录"):
+        return False
+    if aligned and (content in ("聊天记录", "[聊天记录]", header) or content.startswith(header)):
+        return True
+    if header not in content:
         return False
     # Do not click text, a quote, or a share that merely mentions a record.
     anchors = [_compact(s) for s in preview.splitlines() if len(_compact(s)) >= 3]
@@ -565,7 +608,8 @@ def record_matches(kind, name, title, preview):
 class RecordViewer:
     """Read only a matching card in a verified conversation, through WeChat's own preview."""
 
-    def __init__(self, gui, downloader, title, group, stop, *, timeout=18):
+    def __init__(self, gui, downloader, title, group, stop, *, anchors=None, timeout=22):
+        self.anchors = anchors or {}
         self.gui = gui
         self.downloader = downloader
         self.title, self.group = title, group
@@ -605,14 +649,20 @@ class RecordViewer:
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
             time.sleep(.16)
 
-    def _page(self, hwnd, panel, direction):
+    def _page(self, hwnd, panel, direction, steps=4):
+        import win32api
         r = panel.BoundingRectangle
         point = ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
         if not self._owns(hwnd, point):
             return False
-        self.ui._set_cursor(*point)
-        self.ui._mouse_wheel(direction * 240)
-        time.sleep(.25)
+        win32api.SetCursorPos(point)
+        time.sleep(.075)
+        for _ in range(steps):
+            if not self._owns(hwnd, point) or win32api.GetCursorPos() != point:
+                return False
+            self.ui._mouse_wheel(direction * 120)
+            time.sleep(.035)
+        time.sleep(.2)
         return True
 
     @staticmethod
@@ -623,13 +673,18 @@ class RecordViewer:
             if r.height() > 8 and bounds.top < (r.top + r.bottom) // 2 < bounds.bottom:
                 yield row
 
-    def _open_record(self, hwnd, row, title, desc):
+    def _open_record(self, hwnd, row, title, desc, *, verified=None):
         import win32gui
-        if not record_matches(row.ClassName, row.Name, title, desc):
+        if not record_matches(row.ClassName, row.Name, title, desc, aligned=verified is not None):
             return None
         opened = self._windows()
         point = self.ui._row_content_point(row.BoundingRectangle)
-        if not self._owns(hwnd, point) or not record_matches(row.ClassName, row.Name, title, desc):
+        if not self._owns(hwnd, point):
+            return None
+        if verified is not None:
+            if (row.ClassName, row.Name) != verified:
+                return None
+        elif not record_matches(row.ClassName, row.Name, title, desc):
             return None
         self._note("card_click")
         self.gui._input.real_click(*point)
@@ -640,7 +695,10 @@ class RecordViewer:
             if new in opened or not self._owns(new):
                 continue
             window = self._windows().get(new)
-            if not window or _compact(window.Name) not in (_compact(title), "聊天记录"):
+            if not window:
+                continue
+            self._count_class("window", window)
+            if _compact(window.Name) not in (_compact(title), "聊天记录"):
                 self._note("different_window")
                 continue
             self._note("viewer")
@@ -697,6 +755,10 @@ class RecordViewer:
                 if not self._owns(hwnd) or self.attempts >= 9:
                     return
                 self._count_class("entry", row)
+                if "聊天记录" in (row.Name or ""):
+                    self._count_class("embedded", row)
+                if "图片" in (row.Name or ""):
+                    self._count_class("picture", row)
                 if paths and self._is_image(row):
                     self._note("photo")
                     path = self._image(hwnd, row, folder)
@@ -719,6 +781,8 @@ class RecordViewer:
         kind = row.ClassName or ""
         if re.fullmatch(r"mmui::[A-Za-z]{1,50}", kind):
             self._note(name + ":" + kind[6:])
+        else:
+            self._note(name + ":other")
 
     def export(self, record, folder):
         import win32api
@@ -742,34 +806,56 @@ class RecordViewer:
         cursor = win32gui.GetCursorPos()
         scrolled = False
         try:
-            for _ in range(14):
+            seen = set()
+            previous = 1
+            steps = 6
+            for _ in range(28):
                 if not self._owns(hwnd) or self.ui.current_chat() != self.title:
                     return
-                visible = list(self._visible(panel))
-                for row in visible:
-                    self._count_class("row", row)
-                    if record.title and _compact(record.title) in _compact(row.Name):
-                        self._count_class("title", row)
-                        self._note("title_hit")
-                hits = [r for r in visible if record_matches(r.ClassName, r.Name, record.title, record.preview)]
-                if hits:
-                    if len(hits) != 1:
+                visible = [r for r in self._visible(panel) if r.ClassName != "mmui::ChatItemView"]
+                rows = [(r.ClassName, r.Name) for r in visible]
+                stamp = tuple(rows)
+                if stamp in seen:
+                    self._note("end_or_repeated")
+                    if steps <= 2:
                         return
-                    opened = self._open_record(hwnd, hits[0], record.title, record.preview)
+                    steps = 2
+                seen.add(stamp)
+                self._note("screens")
+                for row, (kind, name) in zip(visible, rows):
+                    self._count_class("row", row)
+                    if "聊天记录" in _compact(name):
+                        self._count_class("label", row)
+                    if record.title and _compact(record.title) in _compact(name):
+                        self._count_class("title", row)
+                    if kind == "mmui::ChatTextItemView" and _compact(name) in self.anchors:
+                        self._note("anchor")
+                        offset = self.anchors[_compact(name)]
+                        self.stats["min_offset"] = min(self.stats.get("min_offset", offset), offset)
+                        self.stats["max_offset"] = max(self.stats.get("max_offset", offset), offset)
+                index, direction = locate_record(rows, record, self.anchors)
+                if index is not None:
+                    opened = self._open_record(hwnd, visible[index], record.title, record.preview,
+                                               verified=rows[index])
                     if opened:
                         try:
                             yield from self._read(*opened, record.entries, record, folder)
                         finally:
                             self._close(opened[0])
                     return
-                if not self._page(hwnd, panel, 1):
+                if previous != direction:
+                    steps = max(1, steps // 2)
+                    self._note("reverse")
+                previous = direction
+                if not self._page(hwnd, panel, direction, steps):
+                    self._note("scroll_blocked")
                     return
                 scrolled = True
         finally:
             if (not self.stop.is_set() and win32gui.GetForegroundWindow() == hwnd
                     and self.ui.current_chat() == self.title):
                 if scrolled:
-                    self.ui.scroll_message_list_to_bottom(max_rounds=8)
+                    self.ui.scroll_message_list_to_bottom(max_rounds=16)
                 win32api.SetCursorPos(cursor)
 
 

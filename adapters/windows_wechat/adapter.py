@@ -1064,11 +1064,12 @@ def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str 
             and refer_svrid
             and ("<type>19</type>" in refer_content or "<type>40</type>" in refer_content)
         ):
-            full_ref = lookup_forward(db, conv_id, refer_svrid, _decompress_db_content)
+            anchors = {}
+            full_ref = lookup_forward(db, conv_id, refer_svrid, _decompress_db_content, anchors=anchors)
             if full_ref:
                 refer_content = full_ref
                 if original is not None:
-                    original.append((refer_svrid, full_ref))
+                    original.append((refer_svrid, full_ref, anchors))
         if "<msg" in refer_content or "<appmsg" in refer_content:
             refer_content = parse_appmsg_xml(refer_content, depth=depth + 1) or "[引用卡片]"
         max_ref = 6400 if refer_content.startswith("[转发聊天记录") else 180
@@ -1395,9 +1396,10 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
         if not gui_lock.acquire(timeout=.5):
             return
         try:
-            viewer = RecordViewer(get_gui(), downloader, label, bool(payload.get("isGroup")), stop)
+            viewer = RecordViewer(get_gui(), downloader, label, bool(payload.get("isGroup")), stop,
+                                  anchors=original[0][2] if original else {})
             attach_forward_images(payload, viewer, prepare_upload_image, INBOUND_MEDIA_DIR,
-                                  source=original[0] if original else None)
+                                  source=original[0][:2] if original else None)
         except Exception as exc:
             print("[record] unavailable", type(exc).__name__, flush=True)
         finally:
@@ -1414,11 +1416,13 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         if room not in enabled_groups or group_names.get(room) != title:
                             continue
                     # Local diagnostics never post an event, send a message or call the model.
-                    raw = lookup_forward(db, room, sid, _decompress_db_content)
-                    stats = {"found": bool(raw)}
+                    anchors = {}
+                    raw = lookup_forward(db, room, sid, _decompress_db_content, anchors=anchors)
+                    stats = {"found": bool(raw), "anchors": len(anchors)}
                     if raw and gui_lock.acquire(timeout=.5):
                         try:
-                            viewer = RecordViewer(get_gui(), downloader, title, True, stop)
+                            viewer = RecordViewer(get_gui(), downloader, title, True, stop,
+                                                  anchors=anchors, timeout=35)
                             sample = {"rawPayload": raw, "rawMsgType": "card"}
                             attach_forward_images(sample, viewer, prepare_upload_image, INBOUND_MEDIA_DIR)
                             stats.update(viewer.stats, verified=len(sample.get("forwardImages", ())))
