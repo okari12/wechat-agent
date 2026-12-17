@@ -16,6 +16,7 @@ from typing import Any, Callable, Sequence
 import httpx
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.reminder_guard import ReminderAttempt, is_add_attempt, reconcile_reminder_reply
 from wechat_agent.core.skills import SkillCatalog
 from wechat_agent.observability import point, span
 from wechat_agent.core.tools import ToolContext, ToolRegistry
@@ -120,6 +121,7 @@ class AgentLoop:
         turn_messages: list[dict[str, Any]] = [persisted_user_message]
         collected_media: list[OutboundItem] = []
         traces: list[ToolCallTrace] = []
+        reminder_attempts: list[ReminderAttempt] = []
         active_sink = trace_sink or self._trace_sink
         active_mounted: set[str] = set(mounted_tools)
 
@@ -217,6 +219,7 @@ class AgentLoop:
                 call_ok = False
                 call_error = ""
                 result_summary = ""
+                result_data: dict[str, Any] | None = None
 
                 if tc.name == "send_voice" and (
                     "send_voice" not in mounted_tools or collected_media or len(resp.tool_calls) != 1
@@ -311,6 +314,8 @@ class AgentLoop:
                             if executed:
                                 terminal = result.terminal
                                 result_summary = result.llm_summary or result.display_text
+                                if isinstance(result.data, dict):
+                                    result_data = result.data
                                 if result_summary:
                                     last_tool_summary = result_summary
                                 if result.ok and tc.name in {"web_search", "read_url"} and result.display_text:
@@ -368,6 +373,15 @@ class AgentLoop:
                     duration_ms=(time.monotonic() - t0) * 1000.0,
                 )
                 traces.append(trace)
+                if is_add_attempt(tc.name, tc.arguments):
+                    reminder_attempts.append(ReminderAttempt(
+                        executed=executed,
+                        authorized=authorized,
+                        ok=call_ok,
+                        error=call_error,
+                        result_data=result_data,
+                        result_summary=result_summary,
+                    ))
                 if not executed:
                     point("tool", name=tc.name, status="rejected", reason=deny_reason or "permission_denied",
                           started=time.time() - trace.duration_ms / 1000, duration=trace.duration_ms)
@@ -401,6 +415,17 @@ class AgentLoop:
             # Exhausted max_model_turns while still requesting tools; force clean text fallback
             if not final_text:
                 final_text = partial_reply() if findings else "工具调用达到上限，先帮你收个尾：如需进一步查询可以再告诉我～"
+                turn_messages.append({"role": "assistant", "content": final_text})
+
+        reconciled = reconcile_reminder_reply(final_text, reminder_attempts, self._db, scope, actor)
+        if reconciled != final_text:
+            final_text = reconciled
+            for index in range(len(turn_messages) - 1, -1, -1):
+                msg = turn_messages[index]
+                if msg.get("role") == "assistant" and not msg.get("tool_calls"):
+                    turn_messages[index] = {**msg, "content": final_text}
+                    break
+            else:
                 turn_messages.append({"role": "assistant", "content": final_text})
 
         outbound: list[OutboundItem] = []
