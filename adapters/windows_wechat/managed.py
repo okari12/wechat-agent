@@ -778,6 +778,7 @@ class RecordViewer:
         self.attempts = 0
         self.stats = {}
         self.details = set()
+        self.previous_previews = set()
         self.accepted = set()
 
     def _note(self, name):
@@ -810,6 +811,10 @@ class RecordViewer:
     def _close(hwnd):
         import win32con
         import win32gui
+        for _ in range(6):
+            if not win32gui.IsWindow(hwnd) or win32gui.GetForegroundWindow():
+                break
+            time.sleep(.05)
         if win32gui.IsWindow(hwnd) and win32gui.GetForegroundWindow() == hwnd:
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
             time.sleep(.16)
@@ -867,13 +872,13 @@ class RecordViewer:
             return True
         win32api.SetCursorPos(point)
         time.sleep(.075)
-        ticks = 3 if steps == 24 else 1
-        for _ in range(steps // ticks):
+        # WeChat coalesces a three-tick wheel delta into one scroll event.
+        for _ in range(steps):
             if not self._owns(hwnd, point) or win32api.GetCursorPos() != point:
                 return False
-            self.ui._mouse_wheel(direction * 120 * ticks)
-            time.sleep(.035)
-        time.sleep(.2)
+            self.ui._mouse_wheel(direction * 120)
+            time.sleep(.013 if steps >= 24 else .035)
+        time.sleep(.16)
         return True
 
     @staticmethod
@@ -946,7 +951,8 @@ class RecordViewer:
 
     def _image(self, hwnd, row, folder):
         dl = self.downloader
-        if dl._preview_windows(recheck=False) or not self._owns(hwnd):
+        before = {window for window, _ in dl._preview_windows(recheck=False)}
+        if before - self.previous_previews or not self._owns(hwnd):
             self._note("preview_busy")
             return None
         self.attempts += 1
@@ -961,7 +967,7 @@ class RecordViewer:
         until = min(self.deadline, time.monotonic() + 2)
         while time.monotonic() < until:
             time.sleep(.12)
-            previews = dl._preview_windows(recheck=False)
+            previews = [(h, ctrl) for h, ctrl in dl._preview_windows(recheck=False) if h not in before]
             if (not previews and fallback and until - time.monotonic() < 1
                     and self._owns(hwnd) and self._is_image(row)):
                 current = row.BoundingRectangle
@@ -1092,13 +1098,31 @@ class RecordViewer:
         # BM_CLICK on this dialog's Save button avoids all global pointer input.
         win32gui.PostMessage(ok, 0x00F5, 0, 0)
         self._note("confirm_save")
-        until = min(self.deadline, time.monotonic() + 3)
+        # While the picker is closing there can be no foreground window.
+        # From here on only observe our private output. Never confirm another prompt.
+        until = min(self.deadline, time.monotonic() + 5)
+        size = 0
         while time.monotonic() < until and not self.stop.is_set():
-            if target.is_file() and not win32gui.IsWindowVisible(dialog):
-                return target
-            if win32gui.GetForegroundWindow() not in (dialog, preview):
-                break
+            if not win32gui.IsWindowVisible(dialog):
+                if target.is_file():
+                    try:
+                        current = target.stat().st_size
+                        if size and size == current:
+                            return target
+                        size = current
+                    except OSError:
+                        pass
+                elif not self.stats.get("awaiting_file"):
+                    self._note("awaiting_file")
+            elif win32gui.GetForegroundWindow() not in (dialog, preview, 0):
+                child = win32gui.GetForegroundWindow()
+                if (child and self._owns(child) and win32gui.GetClassName(child) == "#32770"
+                        and win32gui.GetWindow(child, 4) == dialog):
+                    self._note("additional_dialog")
+                    self._close(child)
+                    break
             time.sleep(.08)
+        self._note("picker_open" if win32gui.IsWindowVisible(dialog) else "picker_closed")
         self._note("no_file")
         return None
 
@@ -1187,6 +1211,37 @@ class RecordViewer:
         else:
             self._note(name + ":other")
 
+    @staticmethod
+    def _abandoned(value, root):
+        path = Path(value or "")
+        return bool(path.is_absolute() and path.parent.parent == root
+                    and re.fullmatch(r"record-[a-z0-9_]{8}", path.parent.name)
+                    and re.fullmatch(r"image-[1-9]\.(?:jpe?g|png|gif|webp|bmp)", path.name)
+                    and not path.parent.exists())
+
+    def _check_previews(self, root):
+        """Ignore existing previews. Cancel only our own expired private save target."""
+        import win32gui
+        import win32process
+        import uiautomation as auto
+        for hwnd, _ in self.downloader._preview_windows(recheck=False):
+            self.previous_previews.add(hwnd)
+            self._note("prior_preview")
+            if not win32gui.IsWindow(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1] != self.gui.pid:
+                continue
+            dlg = win32gui.GetWindow(hwnd, 6)  # GW_ENABLEDPOPUP
+            if (not dlg or dlg == hwnd or win32gui.GetWindow(dlg, 4) != hwnd
+                    or win32gui.GetClassName(dlg) != "#32770"
+                    or win32process.GetWindowThreadProcessId(dlg)[1] != self.gui.pid):
+                continue
+            edit = auto.ControlFromHandle(dlg).EditControl(AutomationId="1001", searchDepth=8)
+            if (edit.Exists(.25) and win32gui.IsChild(dlg, edit.NativeWindowHandle)
+                    and self._abandoned(edit.GetValuePattern().Value, root)):
+                win32gui.PostMessage(dlg, 0x10, 0, 0)
+                self._note("cancelled_private_picker")
+                time.sleep(.25)
+                self._close(hwnd)
+
     def export(self, record, folder):
         import win32api
         import win32gui
@@ -1194,6 +1249,7 @@ class RecordViewer:
             self._note("busy")
             return
         self.ui = self.gui._get_uia()
+        self._check_previews(folder.parent)
         hwnd = self.gui.main_hwnd
         if not self.ui.ensure_window(wake=False):
             return
@@ -1204,7 +1260,8 @@ class RecordViewer:
             return
         self._note("conversation")
         panel = self.ui._message_list()
-        if panel is None or self.downloader._preview_windows(recheck=False):
+        if panel is None:
+            self._note("missing_panel")
             return
         cursor = win32gui.GetCursorPos()
         scrolled = False
@@ -1212,7 +1269,7 @@ class RecordViewer:
             seen = set()
             previous = 1
             steps = 6
-            for _ in range(64):
+            for _ in range(96):
                 if not self._owns(hwnd) or self.ui.current_chat() != self.title:
                     return
                 visible = [r for r in self._visible(panel) if r.ClassName != "mmui::ChatItemView"]

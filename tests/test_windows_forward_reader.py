@@ -316,6 +316,24 @@ def test_preview_export_is_bound_to_active_preview_and_new_private_path(monkeypa
     path = v._save_preview(10, object(), tmp_path)
     assert path == tmp_path / "image-1.png" and path.read_bytes() == FIRST
     assert state["click"][-1] == (22, 0xf5)
+    # Save closes the dialog before the file appears. Windows temporarily
+    # has no foreground window. Do not close any other window while waiting.
+    v.attempts = 2
+    def delayed(hwnd, msg, *args):
+        if hwnd == 22 and msg == 0xf5:
+            state["fg"] = 0
+            return
+        post(hwnd, msg, *args)
+
+    def flush(_):
+        if state["fg"] == 0:
+            Path(state["target"]).write_bytes(SECOND)
+            state["fg"] = 10
+
+    monkeypatch.setattr(gui, "PostMessage", delayed)
+    monkeypatch.setattr("adapters.windows_wechat.managed.time.sleep", flush)
+    path = v._save_preview(10, object(), tmp_path)
+    assert path == tmp_path / "image-2.png" and path.read_bytes() == SECOND
     state.update(owner=77, target="", click=[])
     assert v._save_preview(10, object(), tmp_path) is None
     assert state["target"] == "" and not [x for x in state["click"] if x[0] in (20, 21, 22)]
@@ -444,3 +462,32 @@ def test_fast_scroll_only_when_all_visible_anchors_agree_on_distance():
     view.anchors["Bob"] = 2
     assert view._page_steps(rows, 1, 6) == 6
     assert view._page_steps([], 1, 6) == 6
+
+
+def test_unfinished_record_dialog_must_target_a_vanished_private_folder(tmp_path):
+    from adapters.windows_wechat.managed import RecordViewer
+    parent = tmp_path / "record-a1b2c3d4"
+    target = parent / "image-1.jpg"
+    assert RecordViewer._abandoned(str(target), tmp_path)
+    assert not RecordViewer._abandoned(str(parent / "other.jpg"), tmp_path)
+    assert not RecordViewer._abandoned(str(target), tmp_path / "other")
+    assert not RecordViewer._abandoned(str(tmp_path / "record-abc" / "image-1.jpg"), tmp_path)
+    parent.mkdir()
+    assert not RecordViewer._abandoned(str(target), tmp_path)
+
+
+def test_fast_scroll_uses_distinct_wheel_steps_not_a_single_large_delta(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordViewer
+    wheel = []
+    pos = []
+    fake = SimpleNamespace(SetCursorPos=pos.append, GetCursorPos=lambda: pos[0])
+    monkeypatch.setitem(sys.modules, "win32api", fake)
+    monkeypatch.setattr("adapters.windows_wechat.managed.time.sleep", lambda delay: None)
+    view = RecordViewer(None, None, "demo", True, None)
+    monkeypatch.setattr(view, "_owns", lambda hwnd, point=None: True)
+    view.ui = SimpleNamespace(_mouse_wheel=wheel.append)
+    panel = SimpleNamespace(BoundingRectangle=SimpleNamespace(left=10, top=20, right=600, bottom=500))
+    assert view._page(1, panel, 1, 24)
+    assert wheel == [120] * 24
