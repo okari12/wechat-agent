@@ -68,15 +68,24 @@ def load_profile(config, persona):
             fields, _ = parse_persona_frontmatter(path.read_text("utf-8"))
             break
     display_name = persona_display_name(fields, persona)
-    fields.update(config.voice_profiles.get(persona, {}))
+    settings = config.voice_profiles.get(persona, {})
+    fields.update(settings)
+    selector = settings.get("online_voice")
     try:
-        rate = float(fields.get("voice_rate") or 1)
+        rate = float(settings.get("online_rate") or fields.get("voice_rate") or 1)
     except (ValueError, TypeError):
         rate = 1.0
     default = fields.get("voice_id") or config.voice_id
-    voice = binding or default
+    if selector:
+        voice = selector
+        fallback = ""
+        locked = selector not in SYSTEM_VOICES
+    else:
+        voice = binding or default
+        fallback = default if voice != default else fields.get("voice_fallback", "")
+        locked = persona in SAMPLE_PERSONAS and voice != default
     style = "，".join(filter(None, (fields.get("voice_style"), fields.get("voice_pitch"))))
-    return Profile(voice, default if voice != default else fields.get("voice_fallback", ""),
+    return Profile(voice, fallback,
                    rate if 0.5 <= rate <= 2 else 1.0, fields.get("voice_role", ""), style,
-                   locked=persona in SAMPLE_PERSONAS and voice != default,
+                   locked=locked,
                    display_name=display_name)

@@ -2,6 +2,7 @@
 from wechat_agent.core.video_limits import video_settings
 from wechat_agent.observability.reader import TraceReader
 
+from . import voices
 from .budgets import budget, report, restore
 from .diagnostics import inspect, summary
 from .policies import permissions, room
@@ -13,6 +14,7 @@ class OnlinePanel:
     def __init__(self, runtime):
         self.rt = runtime
         restore(runtime)
+        voices.restore(runtime)
         self.reader = TraceReader(runtime.config, runtime.db)
 
     def dispatch(self, action, args):
@@ -25,6 +27,8 @@ class OnlinePanel:
             return summary(rt)
         if action in ("traces", "compare", "detail", "deliveries", "messages"):
             return inspect(self.reader, action, args)
+        if action in ("voice", "register", "enroll"):
+            return voices.dispatch(rt, action, args)
         if action == "persona":
             return persona(rt, args)
         if action in ("preview", "simulate"):

@@ -91,3 +91,13 @@ def test_no_host_rebinding_cross_origin_form_posts_or_internal_errors(tmp_path):
         panel.dispatch.side_effect = RuntimeError("internal path")
         r = client.post("/api/load", json={})
         assert r.status_code >= 500 and "internal" not in r.text
+
+
+def test_only_authenticated_enrollment_accepts_larger_audio_payloads(tmp_path):
+    with running(tmp_path) as (client, panel, a):
+        body = {"authorized":True,"sample":"x"*1_200_000}
+        assert client.post("/api/enroll", json=body).status_code == 403
+        client.headers["Authorization"] = "Bearer " + a.redeem(a.ticket(), "mac")
+        assert client.post("/api/enroll", json=body).status_code == 200
+        assert client.post("/api/preview", json=body).status_code == 413
+        panel.dispatch.assert_called_once_with("enroll", body)

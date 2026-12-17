@@ -81,7 +81,8 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC):
                         or self.headers.get_content_type() != "application/json"):
                     return self.reply({}, 400)
                 size = int(lengths[0])
-                if size > (512 if action == "login" else MAX_BODY):
+                limit = {"login": 512, "enroll": 12 * MAX_BODY}.get(action, MAX_BODY)
+                if size > limit:
                     return self.reply({}, 413)
                 if size < 2:
                     return self.reply({}, 400)
