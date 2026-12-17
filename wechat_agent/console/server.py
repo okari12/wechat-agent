@@ -1,0 +1,112 @@
+"""Independent private web listener for one running agent. No gateway routes."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import re
+
+from wechat_agent.billing import BudgetExceeded
+
+STATIC = Path(__file__).resolve().parents[2] / "scripts/console"
+ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+          "/style.css": ("style.css", "text/css")}
+MAX_BODY = 1_048_576
+
+
+class PublicError(ValueError):
+    """An explicit operator message without internal or provider details."""
+
+
+class Conflict(PublicError):
+    """A stale form must be reloaded before saving."""
+
+
+def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC):
+    audience = "phone" if mobile_origin else "mac"
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "Console"
+        sys_version = ""
+        timeout = 8
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, data, status=200, mime="application/json"):
+            raw = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", mime + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "default-src 'self'; base-uri 'none'; form-action 'self'; "
+                             "frame-ancestors 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; "
+                             "img-src 'self' data:; media-src 'self' data: blob:")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def allowed(self, write=False):
+            origin = mobile_origin or f"http://127.0.0.1:{self.server.server_port}"
+            if self.headers.get_all("Host") != [origin.split("//")[1]]:
+                return False
+            if write and self.headers.get_all("Origin") != [origin]:
+                return False
+            return True
+
+        def do_GET(self):
+            if not self.allowed() or self.path not in ASSETS:
+                return self.reply({}, 404)
+            file, mime = ASSETS[self.path]
+            path = static / file
+            if path.is_symlink() or not path.is_file():
+                return self.reply({}, 404)
+            self.reply(path.read_bytes(), mime=mime)
+
+        def do_POST(self):
+            if not self.allowed(True):
+                return self.reply({"error": "管理地址无效"}, 403)
+            if not re.fullmatch(r"/api/[A-Za-z][A-Za-z0-9_-]{0,47}", self.path):
+                return self.reply({}, 404)
+            action = self.path[5:]
+            auth = self.headers.get_all("Authorization", [])
+            token = auth[0][7:] if len(auth) == 1 and auth[0].startswith("Bearer ") else ""
+            if action != "login" and not access.valid(token, audience):
+                return self.reply({"error": "请重新登录线上控制台"}, 403)
+            try:
+                lengths = self.headers.get_all("Content-Length", [])
+                if (len(lengths) != 1 or "Transfer-Encoding" in self.headers
+                        or self.headers.get_content_type() != "application/json"):
+                    return self.reply({}, 400)
+                size = int(lengths[0])
+                if size > (512 if action == "login" else MAX_BODY):
+                    return self.reply({}, 413)
+                if size < 2:
+                    return self.reply({}, 400)
+                args = json.loads(self.rfile.read(size))
+                if not isinstance(args, dict):
+                    return self.reply({}, 400)
+                if action == "login":
+                    session = (access.mobile(args.get("code")) if mobile_origin
+                               else access.redeem(args.get("ticket"), audience))
+                    if session:
+                        return self.reply({"token": session})
+                    return self.reply({"error": "登录已失效，请使用新的登录凭据"}, 403)
+                if action == "exit":
+                    access.revoke(token, audience)
+                    return self.reply({"ok": True})
+                self.reply(panel.dispatch(action, args))
+            except BudgetExceeded:
+                self.reply({"error": "本次调用超出预算，已拦截"}, 409)
+            except Conflict as exc:
+                self.reply({"error": str(exc)}, 409)
+            except PublicError as exc:
+                self.reply({"error": str(exc)}, 400)
+            except (ValueError, KeyError, TypeError, RecursionError):
+                self.reply({"error": "请检查输入格式和范围"}, 400)
+            except Exception:
+                self.reply({"error": "线上操作未完成，请稍后重试"}, 503)
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)

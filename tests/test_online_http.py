@@ -1,0 +1,93 @@
+"""Exercise the control plane through real HTTP on loopback."""
+from contextlib import contextmanager
+import threading
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+
+@contextmanager
+def running(tmp_path, phone=False):
+    from wechat_agent.console.access import Access
+    from wechat_agent.console.server import make_server
+    access = Access(tmp_path / ".console")
+    panel = Mock()
+    panel.dispatch.return_value = {"ok": True}
+    origin = "http://phone.invalid:8792" if phone else ""
+    with make_server(panel, access, port=0, mobile_origin=origin) as server:
+        assert server.server_address[0] == "127.0.0.1"
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        url = "http://127.0.0.1:%d" % server.server_port
+        origin = origin or url
+        try:
+            with httpx.Client(base_url=url, trust_env=False, headers={
+                "Origin": origin, "Host": origin.split("//")[1]
+            }) as client:
+                yield client, panel, access
+        finally:
+            server.shutdown()
+            thread.join(1)
+
+
+def test_mac_login_does_not_accept_gateway_credentials_or_leak_to_static_content(tmp_path):
+    with running(tmp_path) as (client, panel, a):
+        ticket = a.ticket()
+        for path in ("/", "/app.js", "/style.css"):
+            r = client.get(path)
+            assert r.status_code == 200 and ticket not in r.text
+            assert r.headers["cache-control"] == "no-store"
+            assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+            assert "access-control-allow-origin" not in r.headers
+        for path in ("/.env", "/app.js?secret", "/api/load", "/health", "/samples/private.wav"):
+            assert client.get(path).status_code == 404
+        assert client.post("/api/load", json={}, headers={"Authorization":"Bearer " + ticket}).status_code == 403
+        assert client.post("/api/login", json={"ticket":ticket}, headers={"Origin":"http://attacker.invalid"}).status_code == 403
+        assert client.post("/api/login", json={"ticket":ticket}, headers={"Host":"localhost"}).status_code == 403
+        assert client.post("/api/login", json={"code":"123456"}).status_code == 403
+        token = client.post("/api/login", json={"ticket":ticket}).json()["token"]
+        assert token and token != ticket
+        assert client.post("/api/login", json={"ticket":ticket}).status_code == 403
+        client.headers["Authorization"] = "Bearer " + token
+        assert client.post("/api/load", json={}).json() == {"ok": True}
+        panel.dispatch.assert_called_once_with("load", {})
+        assert client.post("/api/exit", json={}).status_code == 200
+        assert client.post("/api/load", json={}).status_code == 403
+        assert client.get("/").status_code == 200
+        panel.dispatch.assert_called_once()
+
+
+def test_private_phone_has_separate_sign_in_and_does_not_accept_ssh_tokens(tmp_path):
+    from wechat_agent.console.access import mobile_code
+    with running(tmp_path, True) as (client, panel, a):
+        ticket = a.ticket()
+        assert client.post("/api/login", json={"ticket":ticket}).status_code == 403
+        token = a.redeem(ticket, "mac")
+        assert client.post("/api/load", headers={"Authorization":"Bearer "+token}, json={}).status_code == 403
+        key = a.home / "mobile.key"
+        key.write_bytes(b"z"*20)
+        key.chmod(0o600)
+        code = mobile_code(key.read_bytes(), a.clock())
+        token = client.post("/api/login", json={"code":code}).json()["token"]
+        assert client.post("/api/login", json={"code":code}).status_code == 403
+        assert client.post("/api/load", headers={"Authorization":"Bearer "+token}, json={}).json()["ok"]
+
+
+def test_no_host_rebinding_cross_origin_form_posts_or_internal_errors(tmp_path):
+    with running(tmp_path) as (client, panel, a):
+        client.headers["Authorization"] = "Bearer " + a.redeem(a.ticket(), "mac")
+        for h in ({"Origin":"null"}, {"Host":"bad.example"}, {"Origin":"http://localhost"}, {"Origin":""}):
+            assert client.post("/api/load", headers=h, json={}).status_code == 403
+        for value in ([], 1, "hello"):
+            assert client.post("/api/load", json=value).status_code == 400
+        assert client.post("/api/load", content="{}").status_code == 400
+        assert client.post("/api/load", json={"value":"x" * 1_500_000}).status_code == 413
+        assert client.post("/wechat/agent/heartbeat", json={}).status_code == 404
+        panel.dispatch.assert_not_called()
+        panel.dispatch.side_effect = ValueError("private test content")
+        r = client.post("/api/load", json={})
+        assert r.status_code == 400 and "private" not in r.text
+        panel.dispatch.side_effect = RuntimeError("internal path")
+        r = client.post("/api/load", json={})
+        assert r.status_code >= 500 and "internal" not in r.text
