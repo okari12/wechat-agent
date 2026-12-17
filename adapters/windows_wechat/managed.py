@@ -675,7 +675,7 @@ class RecordViewer:
 
     def _open_record(self, hwnd, row, title, desc, *, verified=None):
         import win32gui
-        if not record_matches(row.ClassName, row.Name, title, desc, aligned=verified is not None):
+        if verified is None and not record_matches(row.ClassName, row.Name, title, desc):
             return None
         opened = self._windows()
         point = self.ui._row_content_point(row.BoundingRectangle)
@@ -698,7 +698,8 @@ class RecordViewer:
             if not window:
                 continue
             self._count_class("window", window)
-            if _compact(window.Name) not in (_compact(title), "聊天记录"):
+            if (window.ClassName != "mmui::RecordDetailWindow" or
+                    _compact(window.Name) not in (_compact(title), "聊天记录")):
                 self._note("different_window")
                 continue
             self._note("viewer")
@@ -712,11 +713,14 @@ class RecordViewer:
     def _image(self, hwnd, row, folder):
         dl = self.downloader
         if dl._preview_windows(recheck=False) or not self._owns(hwnd):
+            self._note("preview_busy")
             return None
         self.attempts += 1
         point = self.ui._row_content_point(row.BoundingRectangle)
         if not self._owns(hwnd, point) or not self._is_image(row):
+            self._note("invalid_point")
             return None
+        self._note("photo_click")
         self.gui._input.real_click(*point)
         until = min(self.deadline, time.monotonic() + 2)
         while time.monotonic() < until:
@@ -725,6 +729,12 @@ class RecordViewer:
                 if self._owns(preview):
                     try:
                         self._note("preview")
+                        # Wait for WeChat to finish materializing the image toolbar.
+                        while (time.monotonic() < until and self._owns(preview)
+                               and dl._find_preview_button(control, ("保存", "Save")) is None):
+                            time.sleep(.12)
+                        if not self._owns(preview):
+                            return None
                         path = dl._save_visible_preview(self.gui, preview, control, f"image-{self.attempts}", str(folder))
                         if path:
                             self._note("saved")
@@ -735,23 +745,33 @@ class RecordViewer:
 
     @staticmethod
     def _is_image(row):
-        return (row.ClassName in ("mmui::ChatBubbleReferItemView", "mmui::ChatImageItemView")
-                and _compact(row.Name) in ("图片", "[图片]"))
+        # RecordDetailWindow exposes sender and time alongside 图片. A quoted
+        # message shares the refer class, so keep its older exact-name check.
+        return ((row.ClassName == "mmui::ChatImageItemView" and "图片" in (row.Name or ""))
+                or (row.ClassName == "mmui::ChatBubbleReferItemView" and _compact(row.Name) in ("图片", "[图片]")))
 
     def _read(self, hwnd, panel, rows, record, folder):
         """Walk only subrecords known to contain a requested image. Never follow links."""
         paths = [r.path for r in rows if r.kind == "2" and record.images.get(r.path)]
         nested = [r for r in rows if r.children and any(p.startswith(r.path + ".") for p in record.paths)]
         seen = set()
-        for _ in range(34):
+        previous_photos = set()
+        repeats = 0
+        for page in range(34):
             if not self._owns(hwnd) or self.attempts >= 9:
                 return
-            visible = list(self._visible(panel))
+            visible = [r for r in self._visible(panel) if r.ClassName != "mmui::ChatItemView"]
             signature = tuple((c.ClassName, c.Name, c.BoundingRectangle.top) for c in visible)
             if signature in seen:
-                return
+                repeats += 1
+                if repeats >= 2 or not self._page(hwnd, panel, -1):
+                    self._note("record_end")
+                    return
+                continue
             seen.add(signature)
-            for row in visible:
+            repeats = 0
+            photos = set()
+            for index, row in enumerate(visible):
                 if not self._owns(hwnd) or self.attempts >= 9:
                     return
                 self._count_class("entry", row)
@@ -760,21 +780,37 @@ class RecordViewer:
                 if "图片" in (row.Name or ""):
                     self._count_class("picture", row)
                 if paths and self._is_image(row):
+                    if hasattr(row, "GetRuntimeId"):
+                        runtime_id = tuple(row.GetRuntimeId() or ())
+                        if runtime_id:
+                            identity = (runtime_id, row.Name)
+                            photos.add(identity)
+                            if identity in previous_photos:
+                                continue
                     self._note("photo")
                     path = self._image(hwnd, row, folder)
                     if path:
                         yield tuple(paths), path
                     continue
                 sub = [r for r in nested if record_matches(row.ClassName, row.Name, r.title, r.desc)]
+                # Inside the verified record WeChat can abbreviate a nested
+                # card to "[聊天记录]". Only trust that label at its exact row.
+                if (not sub and page == 0 and index < len(rows) and rows[index] in nested
+                        and row.ClassName == "mmui::ChatBubbleItemView" and "聊天记录" in (row.Name or "")):
+                    sub = [rows[index]]
                 if len(sub) == 1:
-                    child = self._open_record(hwnd, row, sub[0].title, sub[0].desc)
+                    self._note("nested")
+                    child = self._open_record(hwnd, row, sub[0].title, sub[0].desc,
+                                              verified=(row.ClassName, row.Name))
                     if child:
                         nested.remove(sub[0])
                         try:
                             yield from self._read(*child, sub[0].children, record, folder)
                         finally:
                             self._close(child[0])
+            previous_photos = photos
             if not self._page(hwnd, panel, -1):
+                self._note("record_scroll_blocked")
                 return
 
     def _count_class(self, name, row):

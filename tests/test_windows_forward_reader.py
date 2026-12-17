@@ -155,3 +155,59 @@ def test_locate_sparse_card_between_unique_neighbors_and_scroll_direction():
     assert locate_record([("mmui::ChatBubbleItemView", "[聊天记录]")], target, marks)[0] is None
     anchors = message_anchors([dict(type="文本", content="repeated")] * 6, 3)
     assert not anchors
+
+
+def test_record_window_recognizes_image_control_with_time_and_name_but_not_quotes():
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordViewer
+    assert RecordViewer._is_image(SimpleNamespace(ClassName="mmui::ChatImageItemView", Name="Alice 图片 18:00"))
+    assert not RecordViewer._is_image(SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="Alice 图片 18:00"))
+    assert not RecordViewer._is_image(SimpleNamespace(ClassName="mmui::ChatTextItemView", Name="[图片]"))
+
+
+def test_record_detail_multiple_levels_and_visible_scroll_overlap(tmp_path):
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordViewer
+    def sub(content):
+        return item(17, "<datatitle>群聊的聊天记录</datatitle><recordxml>" + content + "</recordxml>")
+    raw = card(record(sub(record(sub(record(image_file(FIRST))))), image_file(SECOND)))
+    photo = lambda top: SimpleNamespace(ClassName="mmui::ChatImageItemView", Name="Alice 图片 18:00",
+                                       BoundingRectangle=SimpleNamespace(top=top))
+    bubble = SimpleNamespace(ClassName="mmui::ChatBubbleItemView", Name="Alice [聊天记录] 17:00",
+                             BoundingRectangle=SimpleNamespace(top=0))
+
+    class Viewer(RecordViewer):
+        def __init__(self):
+            super().__init__(None, None, "Demo", True, None)
+            self.opened, self.closed = [], []
+
+        def _owns(self, hwnd, point=None):
+            return True
+
+        def _visible(self, panel):
+            return {1: [bubble, photo(100)], 2: [bubble], 3: [photo(0)]}[panel]
+
+        def _open_record(self, hwnd, row, title, desc, **kwargs):
+            self.opened.append(hwnd + 1)
+            return hwnd + 1, hwnd + 1
+
+        def _close(self, hwnd):
+            self.closed.append(hwnd)
+
+        def _image(self, hwnd, row, folder):
+            dest = folder / "image.jpg"
+            dest.write_bytes(FIRST if hwnd == 3 else SECOND)
+            return dest
+
+        def _page(self, *args):
+            return False
+
+        def export(self, record, folder):
+            yield from self._read(1, 1, record.entries, record, folder)
+
+    event = payload(raw)
+    viewer = Viewer()
+    attach_forward_images(event, viewer, encode, tmp_path)
+    assert viewer.opened == [2, 3] and viewer.closed == [3, 2]
+    assert [part["recordPath"] for part in event["forwardImages"]] == ["1.1.1", "2"]
+    assert not list(tmp_path.iterdir())
