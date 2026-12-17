@@ -5,7 +5,7 @@ from wechat_agent.observability.reader import TraceReader
 from . import voices
 from .budgets import budget, report, restore
 from .diagnostics import inspect, summary
-from .policies import permissions, room
+from .policies import check_version, permissions, room, version
 from .server import PublicError
 from .roles import people, persona, sample
 
@@ -50,6 +50,13 @@ class OnlinePanel:
         if action in ("permissions", "grant"):
             return permissions(rt, action, args)
         if action == "video":
-            with rt.db.transaction() as c:
-                return video_settings(c, rt.config, args)
+            read = {"with_read": args.get("with_read", False)}
+            write = bool(args.keys() - read.keys())
+            with (rt.db.transaction() if write else rt.db.read()) as c:
+                current = version(video_settings(c, rt.config, read))
+                if not write:
+                    return current
+                check_version(current, args)
+                updates = {k:v for k, v in args.items() if k != "revision"}
+                return version(video_settings(c, rt.config, updates))
         raise PublicError("线上控制台不支持此操作")

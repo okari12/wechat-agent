@@ -1,0 +1,119 @@
+/* Only loaded by the shared online shell. */
+:root{--muted:#586f69;--rust:#9b4119;--sand:#fff0df}
+body.dark{--rust:#ffbc8c;--sand:#472f26}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+label,button,small,select,input,textarea,.fields>*,.row>*,.between>*,.stack>*{min-width:0}
+#page,.stack{grid-template-columns:minmax(0,1fr)}
+:focus-visible{outline:3px solid #2cab85;outline-offset:2px}
+:focus:not(:focus-visible){outline:none}
+#refreshOnline{display:grid;place-items:center;padding:10px;border-radius:50%}
+button[aria-busy=true]{cursor:progress}
+.unsaved #crumb::after{content:"　·　有未保存的修改";color:var(--rust)}
+.loading{padding:56px 0;text-align:center;color:var(--muted)}
+#notice{position:sticky;top:8px;z-index:2}
+#toast{width:max-content;pointer-events:none;bottom:calc(20px + env(safe-area-inset-bottom))}
+.sign-in aside,.sign-in main>header,.sign-in #notice{display:none}
+.sign-in main{margin:0;max-width:none;display:grid;place-items:center;min-height:100vh;min-height:100svh;padding:24px 18px;background:radial-gradient(ellipse at top,var(--soft),transparent 70%),var(--bg)}
+.sign-in #page{width:min(404px,100%)}
+#onlineLogin{box-shadow:0 16px 50px #132a2210;padding:clamp(20px,6vw,34px);gap:24px}
+.access-brand{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:650}
+#onlineLogin h1{margin-top:4px;font-size:25px}
+#onlineLogin small{letter-spacing:.08em}
+#loginError{color:var(--rust);letter-spacing:0}
+#loginError:empty,#detailSlot:empty,#playback:empty,#usageReport:empty{display:none}
+#deviceCode{letter-spacing:.4em;font-size:24px;text-align:center;font-weight:600;padding-left:20px;font-variant-numeric:tabular-nums}
+#phoneLogin button{padding:13px}
+.metric .stat,.step small,.trace-row,.line,.stage{font-variant-numeric:tabular-nums}
+.versions,.settings-grid{display:grid;gap:18px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.versions>div>h3{color:var(--muted)}
+.settings-grid{row-gap:0}
+.line small{font-size:13px}
+.signal{display:inline-flex;gap:6px;align-items:center;font-size:12px;font-weight:550;border-radius:8px;padding:4px 8px;width:fit-content}
+.signal i{height:6px;width:6px;flex-shrink:0}
+.good{color:var(--green);background:var(--soft)}
+.bad,.badge.warn{color:var(--rust);background:var(--sand)}
+.signal.muted{background:var(--bg)}
+.steps{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));row-gap:18px}
+.step{display:flex;flex-direction:column;align-items:center;gap:7px;border-inline-start:1px solid var(--line);text-align:center;padding:0 5px}
+.step:first-child{border:none}
+.scope-bar{display:flex;align-items:end;gap:16px;flex-wrap:wrap}
+.scope-bar label{width:min(376px,100%)}
+.scope-bar small{padding-bottom:10px}
+.segmented{padding:4px;display:flex;background:var(--line);gap:2px;border-radius:12px}
+.segmented button{background:transparent;color:var(--muted);border:0}
+.segmented .active{background:var(--paper);color:var(--green);box-shadow:0 2px 6px #10282008}
+.trace-list{display:grid;gap:9px;grid-template-columns:minmax(0,1fr)}
+.trace-row,.trace-head{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.trace-row{text-align:left;font-weight:400;padding:14px;justify-content:space-between}
+.trace-head{flex:1 1 255px}
+.trace-row>small{min-width:85px;text-align:right}
+#traceDetail{scroll-margin:12px}
+.timeline{list-style:none;padding:0;margin:0 0 0 7px}
+.stage{position:relative;border-left:2px solid var(--line);padding:0 0 16px 22px}
+.stage:last-child{padding-bottom:0;border-color:transparent}
+.stage::before{content:'';position:absolute;width:9px;height:9px;left:-6px;top:9px;border-radius:50%;background:var(--green);outline:4px solid var(--soft)}
+.stage>small{display:block;margin-top:6px}
+label.option{border-radius:9px;background:var(--bg);padding:12px;font-size:14px}
+label.option+small{display:block;margin:5px 12px}
+input[type=checkbox]{flex-shrink:0}
+.action-bar{position:sticky;bottom:12px;display:flex;justify-content:flex-end;flex-wrap:wrap;gap:10px;background:var(--paper);border-radius:14px;border:1px solid var(--line);padding:12px;box-shadow:0 6px 24px #132f2a0d}
+#roleText{min-height:410px;line-height:1.9}
+#usageReport:not(:empty){display:grid;gap:6px}
+#message{min-height:150px}
+@media (min-width:761px) and (max-width:1080px){
+ .steps{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .step:nth-child(4n+1){border:none}
+ .versions{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:760px){
+ body{-webkit-text-size-adjust:100%}
+ main{padding:16px 13px calc(32px + env(safe-area-inset-bottom))}
+ aside{padding:14px 10px 10px}
+ #exit{font-size:13px;min-height:44px;padding:8px 10px;margin:0}
+ nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px;margin-top:11px}
+ nav button{font-size:13px;padding:8px 0;justify-content:center;width:100%;min-height:40px}
+ nav button:not(.active):hover{color:#b1c9c2;background:none}
+ header{gap:6px}
+ header h1{font-size:22px}
+ #crumb{font-size:11px}
+ #refreshOnline{min-width:40px;min-height:40px}
+ #status{white-space:nowrap}
+ button:not(.column){min-height:42px}
+ input,select,textarea{font-size:16px}
+ input[type=checkbox]{width:19px;height:19px}
+ .steps{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .step:nth-child(3n+1){border:none}
+ .step:last-child{grid-column:2;border:0}
+ .step{padding:0 3px}
+ .card h2{font-size:17px}
+ .stack,#page,.versions{gap:14px}
+ .versions,.settings-grid{grid-template-columns:minmax(0,1fr)}
+ .metric>small{margin-top:3px}
+ .metric .stat{font-size:22px}
+ .hero svg{opacity:.28}
+ .hero p{max-width:94%}
+ .scope-bar{gap:6px}
+ .scope-bar label{width:100%}
+ .scope-bar small{padding:0}
+ .segmented{width:100%;gap:0}
+ .segmented button{font-size:13px;padding:8px 1px;flex:1}
+ .trace-row,.trace-head{gap:6px}
+ .trace-head{flex-basis:100%}
+ .trace-head small{margin-left:auto}
+ .trace-row{padding:12px}
+ .trace-row>small{min-width:auto}
+ .action-bar{bottom:calc(8px + env(safe-area-inset-bottom));padding:10px}
+ .action-bar button{flex:1 1 auto}
+ #roleText{min-height:275px}
+ #simScope{width:100%}
+}
+@media (max-width:365px){
+ nav button,.segmented button{font-size:12px}
+ .card{padding:13px}
+ .badge{font-size:11px}
+ .hero{padding:16px}
+ .hero h2{font-size:19px}
+ .step strong{font-size:13px}
+ .signal{font-size:11px;padding:4px 6px}
+ .unsaved #crumb::after{display:block;content:"有未保存的修改"}
+}

@@ -1,8 +1,10 @@
 'use strict';
 const $ = s => document.querySelector(s), page = $('#page'), dialog = $('dialog');
-const token = location.hash.slice(1) || sessionStorage.getItem('login') || '';
+const onlineMode = document.documentElement.dataset.online || '';
+let invitation = location.hash.slice(1);
+let token = onlineMode ? sessionStorage.getItem('onlineLogin') || '' : invitation || sessionStorage.getItem('login') || '';
 history.replaceState(null,'','/');
-sessionStorage.setItem('login', token);
+if(!onlineMode)sessionStorage.setItem('login',token);
 document.body.classList.toggle('dark',localStorage.dark==='1');
 const tabs=['运行概览','会话管理','人设与音色','模拟聊天','费用与预算','运行记录','系统设置','权限管理'];
 const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M4 17V5h16v12H9l-5 4zM8 9h8M8 13h5','M3 10v4M7 6v12M12 3v18M17 6v12M21 10v4','M9 3h6M12 3v4M4 7h16v13H4zM8 12v2M16 12v2M1 12v4M23 12v4','M4 3v18h17M9 15V9M14 15V4M19 15v-4','M4 3h16v18H4zM8 8h8M8 12h8M8 16h4','M3 6h8m4 0h6M3 12h3m4 0h11M3 18h10m4 0h4M11 4v4h4V4zM6 10v4h4v-4zM13 16v4h4v-4z'];
@@ -28,6 +30,7 @@ const idle=()=>['stopped','paused'].includes(info.state);
 function toast(s){clearTimeout(timer);$('#toast').textContent=s;$('#toast').hidden=false;timer=setTimeout(()=>$('#toast').hidden=true,4500)}
 function ask(q,d){$('#question').textContent=q;$('#detail').textContent=d;dialog.returnValue='';dialog.showModal();return new Promise(resolve=>dialog.onclose=()=>resolve(dialog.returnValue==='ok'))}
 async function api(action,args={}){
+ if(onlineMode)return onlineRequest(action,args);
  const r=await fetch('/api/'+action,{method:'POST',headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(args)});
  const data=await r.json();if(!r.ok)throw Error(data.error||'请求失败');return data;
 }
@@ -57,9 +60,13 @@ function header(){
  if(warning?.includes('请检查')){$('#notice').textContent=warning;$('#notice').hidden=false;$('#save').hidden=!dirty;return}
  $('#save').hidden=!dirty;$('#notice').textContent=info.error||(!idle()&&tab===6?'视频设置可直接应用，修改其他配置需先暂停自动回复。':!idle()&&[1,2,4].includes(tab)?'配置修改需暂停自动回复后保存。':'');$('#notice').hidden=!$('#notice').textContent;
 }
-function render(){
- header();$('h1').textContent=tabs[tab];
+function renderNav(){
+ $('h1').textContent=tabs[tab];
  $('nav').innerHTML=tabs.map((s,i)=>'<button data-act="tab'+i+'" class="'+(i===tab?'active':'')+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="'+icons[i]+'"/></svg>'+s+'</button>').join('');
+ $('nav .active')?.setAttribute('aria-current','page');
+}
+function render(){
+ header();renderNav();
  page.innerHTML=[overview,peers,voices,simulate,costs,logs,settings,permissions][tab]();
  if(tab===0||tab===5)page.insertAdjacentHTML(tab===0?'beforeend':'afterbegin',activity());
  if(tab===6)videoSettings().catch(e=>toast(e.message));
@@ -97,7 +104,7 @@ function peers(){
 function picker(){return select('人设','selected',selected,personas())}
 function voiceLabel(voice){
  if(!voice)return '文字';
- if(voice===clones[selected])return library[voice]||((names[selected]||selected)+' · 复刻音色');
+ if(voice===clones?.[selected])return library[voice]||((names[selected]||selected)+' · 复刻音色');
  return labels[voice]||voice
 }
 function voices(){
@@ -227,7 +234,9 @@ async function videoSettings(action='read'){
  }
  box.setAttribute('aria-busy','true');
  try{
-  const {limits,overridden,read_limits:read,read_overridden}=await api('video',args);
+  if(onlineMode&&action!=='read')args.revision=box.dataset.revision;
+  const {limits,overridden,read_limits:read,read_overridden,revision}=await api('video',args);
+  if(onlineMode)box.dataset.revision=revision;
   const input=(key,name,value,min,max,factor=1)=>'<label>'+name+'<input required type="number" data-video="'+key+'" data-factor="'+factor+'" min="'+min+'" max="'+max+'" step="1" value="'+esc(value)+'"></label>';
   const duration=(key,name,max)=>'<div class="stack compact"><h3>'+name+' <small>最多 '+max+' 分钟</small></h3><div class="fields">'+
    input(key,name+' · 分',Math.floor(limits[key]/60),0,max,60)+input(key,name+' · 秒',limits[key]%60,0,59)+'</div></div>';
@@ -247,6 +256,7 @@ async function videoSettings(action='read'){
    '<small>下载可设 0–100 MB，填 0 关闭新的下载。时长可设 1–1800 秒。超时可设 0–120 秒，填 0 跟随当前对话。解读不会超过本轮剩余时间。</small></section>'+
    row(btn('applyVideo','应用视频设置','primary')+btn('readVideo','重新读取')+btn('resetVideo','恢复视频默认值'));
   if(action!=='read')toast('视频设置已生效');
+  return true;
  }catch(e){
   if(!box.querySelector('input'))box.innerHTML='<p>无法读取视频设置</p>'+row(btn('readVideo','重试'));
   throw e;
@@ -396,6 +406,7 @@ async function act(id){
   field.value=(await api('enroll',{persona:selected,sample,authorized:true,name})).id;library[field.value]=name;toast('已加入音色库，部署完成后点击检查并绑定')
  }
 }
+if(!onlineMode){
 document.addEventListener('input',e=>{
  if(e.target.id==='prompt')drafts[creating?'new':selected]=e.target.value;
  if(e.target.id==='newName')drafts.name=e.target.value
@@ -444,3 +455,4 @@ setInterval(poll,5000);
 setInterval(()=>{if(info?.state==='running'&&(tab===0||tab===5))poll()},750);
 setInterval(()=>{if(['starting','pausing','stopping'].includes(info?.state))poll()},350);
 document.addEventListener('visibilitychange',poll);
+}

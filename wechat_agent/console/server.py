@@ -12,7 +12,8 @@ from wechat_agent.billing import BudgetExceeded
 
 STATIC = Path(__file__).resolve().parents[2] / "scripts/console"
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-          "/style.css": ("style.css", "text/css")}
+          "/style.css": ("style.css", "text/css"), "/online.css": ("online.css", "text/css"),
+          "/online.js": ("online.js", "text/javascript")}
 MAX_BODY = 1_048_576
 
 
@@ -67,9 +68,22 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
             path = static / file
             if path.is_symlink() or not path.is_file():
                 return self.reply({}, 404)
-            content = path.read_bytes()
+            if self.path == "/online.js":
+                # All four parts come from a single release, even during a static switch.
+                root = static.resolve(strict=True)
+                parts = [root / n for n in ("online.js", "online-records.js", "online-controls.js", "online-system.js")]
+                if any(p.is_symlink() or not p.is_file() for p in parts):
+                    return self.reply({}, 404)
+                content = b"\n;\n".join(p.read_bytes() for p in parts)
+            else:
+                content = path.read_bytes()
             if self.path == "/":
                 content = content.replace(b"<html ", f'<html data-online="{audience}" '.encode(), 1)
+                content = content.replace(b"</head>", b'<link rel="stylesheet" href="/online.css">'
+                                          b'<script defer src="/online.js"></script></head>', 1)
+                content = content.replace("本机控制台".encode(), "线上控制台".encode())
+                content = content.replace("本机管理服务".encode(), "线上管理服务".encode())
+                content = content.replace("127.0.0.1 · 8790".encode(), "正在连接线上服务".encode())
             self.reply(content, mime=mime)
 
         def do_POST(self):

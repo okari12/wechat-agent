@@ -6,7 +6,7 @@ import pytest
 
 from console_fixtures import panel
 from wechat_agent.billing import BEIJING, YUAN
-from wechat_agent.console.server import PublicError
+from wechat_agent.console.server import Conflict, PublicError
 
 GROUP = "group:a@chatroom"
 OTHER = "group:b@chatroom"
@@ -91,11 +91,19 @@ def test_video_read_write_uses_existing_live_database_and_does_not_change_runtim
     initial = panel.dispatch("video", {"with_read": True})
     assert not initial["overridden"]
     limits = dict(initial["limits"], video_max_duration_s=333)
-    saved = panel.dispatch("video", dict(limits=limits, with_read=True, read_limits=initial["read_limits"]))
+    request = dict(limits=limits, with_read=True, read_limits=initial["read_limits"])
+    with pytest.raises(Conflict):
+        panel.dispatch("video", request)
+    saved = panel.dispatch("video", dict(request, revision=initial["revision"]))
     with panel.rt.db.read() as c:
         assert read_video_limits(c,panel.rt.config)[0].video_max_duration_s == 333
     assert saved["overridden"] and saved["limits"] == limits
-    assert panel.dispatch("video", {"reset":True, "with_read":True}) == initial
+    for stale in (dict(request, revision=initial["revision"]),
+                  dict(reset=True, with_read=True, revision=initial["revision"])):
+        with pytest.raises(Conflict):
+            panel.dispatch("video", stale)
+    assert panel.dispatch("video", {"with_read":True}) == saved
+    assert panel.dispatch("video", dict(reset=True, with_read=True, revision=saved["revision"])) == initial
 
 
 def test_overview_has_anonymous_stage_facts_and_ignores_invalid_release(panel):
