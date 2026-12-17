@@ -134,3 +134,23 @@ def test_only_static_assets_can_use_compression(tmp_path):
         response = web.post("/api/messages",json={},headers={"Accept-Encoding":"gzip",
                             "Authorization":"Bearer "+login.json()["token"]})
         assert response.status_code == 200 and "content-encoding" not in response.headers
+
+
+def test_rejected_upload_replies_before_the_body_and_bounds_the_wait(tmp_path):
+    import socket
+    from http.client import HTTPResponse
+    with running(tmp_path) as (client, panel, _):
+        host = client.headers["Host"]
+        with socket.create_connection(("127.0.0.1", client.base_url.port), timeout=2) as sock:
+            sock.sendall((f"POST /api/login HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+                          "Content-Type: application/json\r\nContent-Length: 1500000\r\n\r\n").encode())
+            with HTTPResponse(sock) as reply:
+                reply.begin()
+                assert reply.status == 413
+                assert reply.getheader("Connection") == "close"
+                assert reply.read() == b"{}"
+            # A client can stop sending on receipt of the error or finish its upload.
+            # Neither case may keep a slot until the normal 8-second read timeout.
+            assert client.get("/").status_code == 200
+            assert sock.recv(1) == b""
+        panel.dispatch.assert_not_called()

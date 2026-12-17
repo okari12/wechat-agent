@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import ssl
 import threading
+import time
 
 from wechat_agent.billing import BudgetExceeded
 
@@ -16,6 +17,29 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
           "/style.css": ("style.css", "text/css"), "/online.css": ("online.css", "text/css"),
           "/online.js": ("online.js", "text/javascript")}
 MAX_BODY = 1_048_576
+
+
+def _drain_rejected_upload(handler):
+    # Closing with unread data can reset the socket on Windows before the
+    # client sees the rejection. Discard in small chunks after the reply.
+    sizes = handler.headers.get_all("Content-Length", [])
+    if len(sizes) != 1 or not re.fullmatch("[0-9]{1,8}", sizes[0]) or "Transfer-Encoding" in handler.headers:
+        return
+    remaining = min(int(sizes[0]), 13 * 1024 * 1024)
+    deadline = time.monotonic() + 0.5
+    try:
+        handler.wfile.flush()
+        while remaining:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
+            handler.connection.settimeout(timeout)
+            chunk = handler.rfile.read1(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+    except OSError:
+        pass
 
 
 def _gzip_allowed(headers):
@@ -43,6 +67,7 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
     class Handler(BaseHTTPRequestHandler):
         server_version = "Console"
         sys_version = ""
+        reading_body = False
         timeout = 8
 
         def log_message(self, *args):
@@ -51,6 +76,9 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
         def reply(self, data, status=200, mime="application/json"):
             raw = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
             self.send_response(status)
+            rejected = status >= 400 and self.command == "POST" and not self.reading_body
+            if rejected:
+                self.send_header("Connection", "close")
             # Only the allowlisted, public UI files have a compressed representation.
             if self.command == "GET" and self.path in ASSETS and status == 200:
                 self.send_header("Vary", "Accept-Encoding")
@@ -68,6 +96,8 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
                              "img-src 'self' data:; media-src 'self' data: blob:")
             self.end_headers()
             self.wfile.write(raw)
+            if rejected:
+                _drain_rejected_upload(self)
 
         def allowed(self, write=False):
             origin = mobile_origin or f"http://127.0.0.1:{self.server.server_port}"
@@ -123,6 +153,7 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
                     return self.reply({}, 413)
                 if size < 2:
                     return self.reply({}, 400)
+                self.reading_body = True
                 args = json.loads(self.rfile.read(size))
                 if not isinstance(args, dict):
                     return self.reply({}, 400)

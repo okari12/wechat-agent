@@ -17,6 +17,7 @@ import re
 import socket
 import ssl
 import threading
+import time
 
 MAX_RESPONSE = 16 * 1024 * 1024
 STATIC = ("/", "/app.js", "/online.js", "/style.css", "/online.css")
@@ -24,6 +25,29 @@ PRIVATE = tuple(map(ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"
 RESPONSE_HEADERS = ("Content-Type", "Content-Security-Policy", "Cache-Control", "Referrer-Policy",
                     "X-Content-Type-Options", "X-Frame-Options")
 SERVICE = "WeChatAgentConsoleBridge"
+
+
+def _drain_rejected_upload(handler):
+    # Closing with unread data can reset the socket on Windows before the
+    # client sees the rejection. Discard in small chunks after the reply.
+    sizes = handler.headers.get_all("Content-Length", [])
+    if len(sizes) != 1 or not re.fullmatch("[0-9]{1,8}", sizes[0]) or "Transfer-Encoding" in handler.headers:
+        return
+    remaining = min(int(sizes[0]), 13 * 1024 * 1024)
+    deadline = time.monotonic() + 0.5
+    try:
+        handler.wfile.flush()
+        while remaining:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
+            handler.connection.settimeout(timeout)
+            chunk = handler.rfile.read1(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+    except OSError:
+        pass
 
 
 def _overlay(ip):
@@ -57,6 +81,7 @@ def make_bridge(home):
         timeout = 15
         server_version = "PrivateConsole"
         sys_version = ""
+        reading_body = False
 
         def log_message(self, *args):
             pass
@@ -64,11 +89,16 @@ def make_bridge(home):
         def fail(self, status):
             raw = '{"error":"线上控制台暂不可用"}'.encode()
             self.send_response(status)
+            rejected = status >= 400 and self.command == "POST" and not self.reading_body
+            if rejected:
+                self.send_header("Connection", "close")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+            if rejected:
+                _drain_rejected_upload(self)
 
         def handle_request(self):
             headers = {"Host": host}
@@ -94,6 +124,7 @@ def make_bridge(home):
                         return self.fail(403)
                     headers["Authorization"] = auth[0]
                 headers.update({"Origin":origin, "Content-Type":"application/json"})
+                self.reading_body = True
                 body = self.rfile.read(size)
                 if len(body) != size:
                     return self.fail(400)

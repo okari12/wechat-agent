@@ -129,3 +129,16 @@ def test_mobile_bridge_passes_compressed_static_resources_only(panel,mobile_setu
         code = mobile_code((home/"mobile.key").read_bytes(), time.time())
         login = web.post("/api/login", json={"code":code})
         assert login.status_code == 200 and "content-encoding" not in login.headers
+
+
+def test_bridge_rejects_uploads_without_opening_a_backend_connection(panel, mobile_setup, monkeypatch):
+    from unittest.mock import Mock
+    upstream = Mock(side_effect=AssertionError("unexpected upstream request"))
+    monkeypatch.setattr("scripts.console_bridge.HTTPSConnection", upstream)
+    with bridge(panel, *mobile_setup) as web:
+        body = {"sample":"x" * 1_500_000}
+        for path, status in (("preview", 413), ("enroll", 403)):
+            response = web.post("/api/" + path, json=body)
+            assert response.status_code == status
+            assert response.headers["connection"] == "close"
+    upstream.assert_not_called()
