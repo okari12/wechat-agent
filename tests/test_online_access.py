@@ -85,3 +85,76 @@ def test_access_refuses_a_linked_storage_directory(tmp_path):
     (tmp_path / ".console").symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises((RuntimeError, OSError, ValueError)):
         issuer(tmp_path)
+
+
+def test_mac_tunnel_follows_only_its_session_and_does_not_refresh_idle_time(tmp_path):
+    a = issuer(tmp_path)
+    ticket = a.ticket()
+    assert a.connected(ticket)
+    assert not issuer(tmp_path,1100).connected(ticket)
+    session = a.redeem(ticket, "mac")
+    other = a.redeem(a.ticket(), "mac")
+    assert issuer(tmp_path, 3600).connected(ticket)
+    assert not issuer(tmp_path, 3701).connected(ticket)
+    assert not a.connected(session)
+    a.detach(session)
+    assert a.valid(session, "mac")
+    a.detach(ticket)
+    assert not a.valid(session, "mac")
+    assert a.valid(other, "mac")
+    assert not a.connected(ticket)
+    unused = a.ticket()
+    a.detach(unused)
+    assert not a.redeem(unused, "mac")
+    ticket = a.ticket()
+    a.revoke(a.redeem(ticket, "mac"), "mac")
+    assert not a.connected(ticket)
+
+
+def test_ssh_command_closes_login_on_eof_and_browser_exit(tmp_path):
+    from wechat_agent.console.__main__ import attach
+    a = issuer(tmp_path)
+    sessions = []
+
+    def login(ticket):
+        sessions.append(a.redeem(ticket, "mac"))
+        assert a.valid(sessions[-1], "mac")
+
+    attach(a, login, lambda: True)
+    assert not a.valid(sessions[-1], "mac")
+
+    def logout():
+        a.revoke(sessions[-1], "mac")
+        return False
+
+    attach(a, login, logout)
+    assert len(sessions) == 2
+    assert not a.valid(sessions[-1], "mac")
+
+
+def test_pairing_only_reads_an_enabled_mobile_listener_on_the_management_host(tmp_path, monkeypatch):
+    import base64
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit, parse_qs
+    from wechat_agent.console import __main__ as cli, mobile
+    from wechat_agent.console.access import mobile_code
+    a = issuer(tmp_path)
+    key = a.home / "mobile.key"
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
+    monkeypatch.setattr(cli, "_config", lambda home:({}, None))
+    with pytest.raises(ValueError):
+        cli.pair(a.home)
+    origin = "http://127.0.0.1:8792"
+    monkeypatch.setattr(cli, "_config", lambda home:({"mobile": {"origin":origin}}, None))
+    monkeypatch.setattr(mobile, "load", lambda home, values: SimpleNamespace(**values))
+    data = cli.pair(a.home)
+    u = urlsplit(data["otp"])
+    assert u.scheme == "otpauth" and u.netloc == "totp" and u.path.endswith(":Owner")
+    q = parse_qs(u.query)
+    assert q["issuer"] == ["WeChat Agent"]
+    raw = q["secret"][0]
+    decoded = base64.b32decode(raw + "="*((-len(raw)) % 8))
+    assert a.mobile(mobile_code(decoded, 1000))
+    assert data["url"] == origin + "/"
+    assert raw not in data["url"]

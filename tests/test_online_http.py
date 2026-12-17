@@ -101,3 +101,15 @@ def test_only_authenticated_enrollment_accepts_larger_audio_payloads(tmp_path):
         assert client.post("/api/enroll", json=body).status_code == 200
         assert client.post("/api/preview", json=body).status_code == 413
         panel.dispatch.assert_called_once_with("enroll", body)
+
+
+def test_background_polling_does_not_extend_an_idle_session(tmp_path):
+    with running(tmp_path) as (client, panel, a):
+        a.clock = lambda:1000
+        session = a.redeem(a.ticket(), "mac")
+        client.headers["Authorization"] = "Bearer "+session
+        a.clock = lambda:3400
+        assert client.post("/api/state", json={}).status_code == 200
+        a.clock = lambda:3800
+        assert client.post("/api/state", json={}).status_code == 403
+        panel.dispatch.assert_called_once_with("state", {})

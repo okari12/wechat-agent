@@ -240,3 +240,37 @@ def test_preview_and_simulation_stay_on_the_panel(panel, monkeypatch):
         p.locator("#onlineLogin").wait_for()
         assert not p.evaluate("sessionStorage.getItem('onlineLogin')")
         assert "示例" not in p.locator("body").inner_text()
+
+
+def test_unlimited_deployment_default_does_not_block_other_edits(panel):
+    object.__setattr__(panel.rt.config, "group_hourly_cap", 0)
+    with browser(panel, 390) as (p, access):
+        go(p, 1, "#roomForm")
+        field = p.locator('[data-opt="hourly_cap"]')
+        assert field.evaluate("el=>el.checkValidity()")
+        assert "不限" in p.locator("#roomForm").inner_text()
+        field.fill("3")
+        assert not field.evaluate("el=>el.checkValidity()")
+        field.fill("")
+        p.locator('[data-opt="auto_url_summary"]').check()
+        p.locator("[data-act=saveRoom]").click()
+        p.get_by_text("会话设置已生效",exact=True).first.wait_for()
+        assert panel.dispatch("room",dict(scope=A))["group"]["hourly_cap"] == 0
+        assert panel.rt._group_settings(A)["auto_url_summary"] == 1
+        field.fill("15")
+        p.locator("[data-act=saveRoom]").click()
+        p.locator('[data-opt="hourly_cap"][value="15"]').wait_for()
+        assert panel.dispatch("room",dict(scope=A))["group"]["hourly_cap"] == 15
+
+
+def test_background_refresh_cannot_start_during_logout(panel):
+    with browser(panel,1280) as (p, access):
+        requests = []
+        p.on("request",lambda r:requests.append(r.url.split("/")[-1]))
+        p.evaluate("""async () => {
+          const exiting=document.querySelector('#exit');
+          exiting.click();
+          await pollOnline();
+        }""")
+        p.locator("#onlineLogin").wait_for()
+        assert "exit" in requests and "state" not in requests

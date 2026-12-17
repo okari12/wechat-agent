@@ -5,6 +5,15 @@ const voiceNames={input:'接收语音',output:'回复语音',all:'群内全量�
 const numberFields={cooldown_s:['回复冷却（秒）',0,120,0.1],hourly_cap:['每小时回复上限',5,200,1],
  reminder_user_limit:['每人提醒上限',1,20,1],reminder_group_limit:['全群提醒上限',5,100,1],
  auto_memory_user_limit:['每人自动记忆上限',0,30,1]};
+function groupNumber(key,value){
+ const [title,min,max,step]=numberFields[key];
+ // Deployment defaults can include limits outside the per-group edit range.
+ const keep=value<min||value>max||(step===1&&!Number.isInteger(value));
+ const current=key==='hourly_cap'&&value===0?'不限次数':String(value);
+ const attr=keep?'data-keep="true" placeholder="留空保留，修改范围 '+min+' – '+max+'"':'required';
+ return '<label>'+esc(title)+(keep?' · 当前'+esc(current):'')+'<input type="number" data-opt="'+key+'" '+attr+
+   ' min="'+min+'" max="'+max+'" step="'+step+'" value="'+(keep?'':esc(value))+'"></label>';
+}
 async function roomView(n){
  const d=await api('room',{scope:scopeKey});
  if(n!==serial)return '';
@@ -23,8 +32,7 @@ async function roomView(n){
   const g=d.group;
   policy=card('<h2>群聊行为</h2><div class="fields">'+Object.entries(switchNames).map(([k,s])=>opt(s,k,g[k])).join('')+'</div>'+
    '<div class="fields"><label>每日日报（北京时间）<input type="time" data-opt="digest_time" value="'+esc(g.digest_time)+'"></label>'+
-   Object.entries(numberFields).map(([k,[title,min,max,step]])=>'<label>'+title+'<input type="number" required data-opt="'+k+
-   '" min="'+min+'" max="'+max+'" step="'+step+'" value="'+esc(g[k])+'"></label>').join('')+'</div><small>清空时间即可关闭每日日报。</small>')+
+   Object.keys(numberFields).map(k=>groupNumber(k,g[k])).join('')+'</div><small>清空时间即可关闭每日日报。</small>')+
    card('<h2>允许群成员使用的功能</h2><div class="fields">'+Object.entries(d.features).map(([k,f])=>opt(f.label,'f.'+k,f.enabled)).join('')+
     '</div><small>群内普通成员受这些开关限制，单独授权可在权限管理中查看。</small>');
  }
@@ -35,6 +43,7 @@ async function saveRoom(){
  const prior=work.room,changes={};
  for(const field of document.querySelectorAll('#roomForm [data-opt]')){
   if(!field.reportValidity())return;
+  if(field.dataset.keep&&field.value==='')continue;
   const key=field.dataset.opt;
   const value=field.type==='checkbox'?field.checked:field.type==='number'?field.valueAsNumber:field.value;
   if(key.startsWith('f.')){

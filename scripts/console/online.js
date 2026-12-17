@@ -148,7 +148,7 @@ async function switchTab(next){
  await showPage();
 }
 async function pollOnline(force=false){
- if(loading||!info||!token||document.hidden&&!force)return;
+ if(loading||!info||!token||(!force&&(busy||document.hidden)))return;
  loading=true;
  const n=serial;
  try{

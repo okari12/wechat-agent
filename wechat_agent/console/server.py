@@ -94,7 +94,7 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
             action = self.path[5:]
             auth = self.headers.get_all("Authorization", [])
             token = auth[0][7:] if len(auth) == 1 and auth[0].startswith("Bearer ") else ""
-            if action != "login" and not access.valid(token, audience):
+            if action != "login" and not access.valid(token, audience, touch=action != "state"):
                 return self.reply({"error": "请重新登录线上控制台"}, 403)
             try:
                 lengths = self.headers.get_all("Content-Length", [])

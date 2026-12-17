@@ -43,6 +43,7 @@ class Access:
         with self._db() as c:
             c.execute("CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, audience TEXT,"
                       " created REAL, expiry REAL, seen REAL)")
+            c.execute("CREATE TABLE IF NOT EXISTS connections (ticket TEXT PRIMARY KEY, session TEXT UNIQUE)")
             c.execute("CREATE TABLE IF NOT EXISTS mobile (id INTEGER PRIMARY KEY, used INTEGER,"
                       " start REAL, failures INTEGER)")
             c.execute("INSERT OR IGNORE INTO mobile VALUES (1,-1,0,0)")
@@ -57,6 +58,7 @@ class Access:
         token = secrets.token_urlsafe(32)
         now = self.clock()
         c.execute("DELETE FROM tokens WHERE expiry<=? OR seen<=?", (now, now-IDLE_TTL))
+        c.execute("DELETE FROM connections WHERE session NOT IN (SELECT digest FROM tokens)")
         ttl = TICKET_TTL if audience == "ticket" else SESSION_TTL
         c.execute("INSERT INTO tokens VALUES(?,?,?,?,?)", (_hash(token), audience, now, now + ttl, now))
         return token
@@ -73,9 +75,28 @@ class Access:
         with self._db() as c:
             if c.execute("DELETE FROM tokens WHERE digest=? AND audience='ticket' AND created<=? AND expiry>?",
                          (digest, now, now)).rowcount:
-                return self._issue(c, audience)
+                session = self._issue(c, audience)
+                c.execute("INSERT INTO connections VALUES(?,?)", (digest, _hash(session)))
+                return session
 
-    def valid(self, token, audience):
+    def connected(self, ticket):
+        """Follow a single SSH session through redemption, without extending its expiry."""
+        key = _hash(ticket)
+        now = self.clock()
+        with self._db() as c:
+            return c.execute("SELECT 1 FROM tokens WHERE created<=? AND expiry>? AND seen>? AND "
+                             "((digest=? AND audience='ticket') OR (audience='mac' AND digest="
+                             "(SELECT session FROM connections WHERE ticket=?)))",
+                             (now, now, now-IDLE_TTL, key, key)).fetchone() is not None
+
+    def detach(self, ticket):
+        key = _hash(ticket)
+        with self._db() as c:
+            c.execute("DELETE FROM tokens WHERE (digest=? AND audience='ticket') OR "
+                      "(audience='mac' AND digest=(SELECT session FROM connections WHERE ticket=?))", (key, key))
+            c.execute("DELETE FROM connections WHERE ticket=?", (key,))
+
+    def valid(self, token, audience, *, touch=True):
         digest = _hash(token)
         if not digest or audience not in ("mac", "phone"):
             return False
@@ -83,7 +104,7 @@ class Access:
         with self._db() as c:
             row = c.execute("SELECT seen FROM tokens WHERE digest=? AND audience=? AND expiry>? AND seen>? "
                             "AND created<=?", (digest, audience, now, now - IDLE_TTL, now)).fetchone()
-            if row and now - row[0] >= 15:
+            if row and touch and now - row[0] >= 15:
                 c.execute("UPDATE tokens SET seen=? WHERE digest=?", (now, digest))
             return bool(row)
 
@@ -94,6 +115,7 @@ class Access:
     def revoke_all(self):
         with self._db() as c:
             c.execute("DELETE FROM tokens")
+            c.execute("DELETE FROM connections")
 
     def mobile(self, code):
         if not isinstance(code, str) or not re.fullmatch("[0-9]{6}", code):
