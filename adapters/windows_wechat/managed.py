@@ -730,6 +730,59 @@ def record_matches(kind, name, title, preview, *, aligned=False):
     return bool(anchors) and all(s[:16] in content for s in anchors[:2])
 
 
+class PictureSave:
+    """WeChat may ignore the requested path and create a new file in Pictures."""
+    _name = re.compile(r"微信图片_(\d{4}-\d\d-\d\d_\d{6})_\d{3}\.(?:jpe?g|png|webp|gif|bmp)", re.I)
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.started = time.time()
+        self.before = self._names()
+        self.new = set()
+
+    def _names(self):
+        try:
+            if _directory(self.directory):
+                return {name for name in os.listdir(self.directory) if self._name.fullmatch(name)}
+        except OSError:
+            pass
+        return None
+
+    def collect(self, target, checks):
+        if self.before is None or not checks or target.exists() or target.is_symlink():
+            return False
+        now = self._names()
+        if now is None:
+            return False
+        self.new.update(now - self.before)
+        # Never pick an existing file or choose between candidates by searching for a digest.
+        if len(self.new) != 1:
+            return False
+        name, = self.new
+        path = self.directory / name
+        try:
+            info = path.lstat()
+            created = time.mktime(time.strptime(self._name.fullmatch(name)[1], "%Y-%m-%d_%H%M%S"))
+            if (not stat.S_ISREG(info.st_mode) or _redirect(info) or info.st_nlink != 1
+                    or not 0 < info.st_size <= 24 << 20 or info.st_ctime < self.started - .25
+                    or not self.started - 12 <= created <= time.time() + 1
+                    or info.st_size not in {size for size, _ in checks}):
+                return False
+            with path.open("rb") as stream:
+                data = stream.read(info.st_size + 1)
+            if (len(data), hashlib.md5(data, usedforsecurity=False).hexdigest()) not in checks:
+                return False
+            current = path.lstat()
+            if (not os.path.samestat(info, current) or current.st_mtime_ns != info.st_mtime_ns
+                    or _redirect(current) or self._names() != now):
+                return False
+            # Move only the new, verified WeChat export. The encrypted source stays put.
+            path.rename(target)
+            return True
+        except (OSError, OverflowError, ValueError):
+            return False
+
+
 class RecordSlot:
     """At most one slow export. Retain its original queue receipt until delivery."""
     def __init__(self, inbound, stop):
@@ -779,6 +832,7 @@ class RecordViewer:
         self.stats = {}
         self.details = set()
         self.previous_previews = set()
+        self.expected_files = ()
         self.reused = {}
         self.accepted = set()
 
@@ -1130,11 +1184,12 @@ class RecordViewer:
         if value.Value != str(target) or not self._save_dialog(preview, dialog):
             self._note("rejected_path")
             return None
+        fallback = PictureSave(Path.home() / "Pictures") if self.expected_files else None
         # BM_CLICK on this dialog's Save button avoids all global pointer input.
         win32gui.PostMessage(ok, 0x00F5, 0, 0)
         self._note("confirm_save")
         # While the picker is closing there can be no foreground window.
-        # From here on only observe our private output. Never confirm another prompt.
+        # The client may choose its own default filename. Observe only this save operation.
         until = min(self.deadline, time.monotonic() + 5)
         size = 0
         while time.monotonic() < until and not self.stop.is_set():
@@ -1147,6 +1202,9 @@ class RecordViewer:
                         size = current
                     except OSError:
                         pass
+                elif fallback and fallback.collect(target, self.expected_files):
+                    self._note("default_save")
+                    return target
                 elif not self.stats.get("awaiting_file"):
                     self._note("awaiting_file")
             elif win32gui.GetForegroundWindow() not in (dialog, preview, 0):
@@ -1209,6 +1267,7 @@ class RecordViewer:
                             if identity in previous_photos:
                                 continue
                     self._note("photo")
+                    self.expected_files = tuple(pair for key in paths for pair in record.images[key])
                     path = self._image(hwnd, row, folder)
                     if path:
                         yield tuple(paths), path

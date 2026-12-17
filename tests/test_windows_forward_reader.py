@@ -530,3 +530,54 @@ def test_reactivated_preview_requires_a_verified_click_and_stays_open(monkeypatc
     viewer.details.clear()
     assert viewer._image(3, row, tmp_path) is None
     assert ui["saves"] == 1
+
+
+def test_windows_default_export_requires_a_single_new_verified_wechat_file(tmp_path):
+    import time
+    from adapters.windows_wechat.managed import PictureSave
+    root = tmp_path / "Pictures"
+    root.mkdir()
+    target = tmp_path / "private" / "image-1.jpg"
+    target.parent.mkdir()
+    stamp = time.strftime("%Y-%m-%d_%H%M%S")
+    name = lambda n: root / f"微信图片_{stamp}_{n:03d}.jpg"
+    old = name(100)
+    old.write_bytes(FIRST)
+    rec = ForwardRecord.parse(document())
+    checks = rec.images["1.2.1"]
+    save = PictureSave(root)
+    assert not save.collect(target, checks)
+    new = name(101)
+    new.write_bytes(SECOND)
+    assert not save.collect(target, checks)
+    new.write_bytes(FIRST)
+    assert save.collect(target, checks)
+    assert target.read_bytes() == FIRST and old.read_bytes() == FIRST
+    assert not new.exists()
+
+
+def test_default_export_never_selects_between_two_new_files_or_follows_links(tmp_path):
+    import time
+    from adapters.windows_wechat.managed import PictureSave
+    root = tmp_path / "Pictures"
+    root.mkdir()
+    dest = tmp_path / "received.jpg"
+    other = tmp_path / "elsewhere.jpg"
+    other.write_bytes(FIRST)
+    checks = ForwardRecord.parse(document()).images["1.2.1"]
+    ready = PictureSave(root)
+    stamp = time.strftime("%Y-%m-%d_%H%M%S")
+    a, b = (root / f"微信图片_{stamp}_{i}.jpg" for i in ("001", "002"))
+    (root / "holiday.jpg").write_bytes(FIRST)
+    assert not ready.collect(dest, checks)
+    a.symlink_to(other)
+    assert not ready.collect(dest, checks)
+    a.unlink()
+    a.write_bytes(FIRST)
+    b.write_bytes(SECOND)
+    assert not ready.collect(dest, checks)
+    assert a.is_file() and b.is_file() and not dest.exists()
+    b.unlink()
+    dest.write_bytes(b"user data")
+    assert not ready.collect(dest, checks)
+    assert dest.read_bytes() == b"user data" and a.is_file() and other.is_file()
