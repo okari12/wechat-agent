@@ -1,6 +1,7 @@
 """Independent private web listener for one running agent. No gateway routes."""
 from __future__ import annotations
 
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -15,6 +16,15 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
           "/style.css": ("style.css", "text/css"), "/online.css": ("online.css", "text/css"),
           "/online.js": ("online.js", "text/javascript")}
 MAX_BODY = 1_048_576
+
+
+def _gzip_allowed(headers):
+    for value in headers.get_all("Accept-Encoding", []):
+        for item in value.lower().split(","):
+            option = re.fullmatch(r"gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", item.strip())
+            if option and (option[1] is None or float(option[1]) > 0):
+                return True
+    return False
 
 
 class PublicError(ValueError):
@@ -41,6 +51,12 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
         def reply(self, data, status=200, mime="application/json"):
             raw = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
             self.send_response(status)
+            # Only the allowlisted, public UI files have a compressed representation.
+            if self.command == "GET" and self.path in ASSETS and status == 200:
+                self.send_header("Vary", "Accept-Encoding")
+                if _gzip_allowed(self.headers):
+                    raw = gzip.compress(raw, compresslevel=5, mtime=0)
+                    self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Type", mime + "; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")

@@ -99,6 +99,10 @@ def make_bridge(home):
                     return self.fail(400)
             elif self.path not in STATIC:
                 return self.fail(404)
+            else:
+                encoding = ", ".join(self.headers.get_all("Accept-Encoding", []))
+                if re.fullmatch(r"[a-zA-Z0-9 ,.*;=_-]{1,256}", encoding):
+                    headers["Accept-Encoding"] = encoding
             try:
                 with closing(HTTPSConnection(str(server), server_port, timeout=5, context=ctx)) as conn:
                     conn.connect()
@@ -110,7 +114,8 @@ def make_bridge(home):
                     data = response.read(MAX_RESPONSE + 1)
                     if len(data) > MAX_RESPONSE:
                         return self.fail(502)
-                    copied = {k:response.getheader(k) for k in RESPONSE_HEADERS}
+                    fields = RESPONSE_HEADERS + (("Content-Encoding", "Vary") if self.command == "GET" else ())
+                    copied = {k:response.getheader(k) for k in fields}
             except (OSError, HTTPException, ValueError):
                 return self.fail(503)
             self.send_response(response.status)

@@ -114,3 +114,18 @@ def test_untrusted_client_is_rejected_over_a_real_connection(panel,mobile_setup)
                 thread.join(1)
     finally:
         app.close()
+
+
+def test_mobile_bridge_passes_compressed_static_resources_only(panel,mobile_setup):
+    home, cfg = mobile_setup
+    with bridge(panel, home, cfg) as web:
+        raw = web.get("/online.js", headers={"Accept-Encoding":"gzip;q=0"})
+        packed = web.get("/online.js", headers={"Accept-Encoding":"gzip, deflate"})
+        assert packed.headers.get("content-encoding") == "gzip"
+        assert packed.headers["vary"] == "Accept-Encoding"
+        assert "content-encoding" not in raw.headers
+        assert packed.content == raw.content and b"launchOnline" in packed.content
+        assert int(packed.headers["content-length"]) < 0.5 * len(raw.content)
+        code = mobile_code((home/"mobile.key").read_bytes(), time.time())
+        login = web.post("/api/login", json={"code":code})
+        assert login.status_code == 200 and "content-encoding" not in login.headers

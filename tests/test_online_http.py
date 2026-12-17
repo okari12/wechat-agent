@@ -113,3 +113,24 @@ def test_background_polling_does_not_extend_an_idle_session(tmp_path):
         a.clock = lambda:3800
         assert client.post("/api/state", json={}).status_code == 403
         panel.dispatch.assert_called_once_with("state", {})
+
+
+def test_only_static_assets_can_use_compression(tmp_path):
+    with running(tmp_path) as (web, panel, access):
+        for path in ("/", "/app.js", "/online.js", "/style.css", "/online.css"):
+            plain = web.get(path, headers={"Accept-Encoding":"identity"})
+            packed = web.get(path, headers={"Accept-Encoding":"br, gzip, deflate"})
+            assert packed.headers.get("content-encoding") == "gzip"
+            assert packed.headers["vary"] == "Accept-Encoding"
+            assert packed.headers["cache-control"] == "no-store"
+            assert int(packed.headers["content-length"]) < len(plain.content)
+            assert packed.content == plain.content and "content-encoding" not in plain.headers
+        for unsupported in ("br, gzip;q=0", "xgzip", "gzip;q=0.00", "identity", "*"):
+            raw = web.get("/online.js", headers={"Accept-Encoding":unsupported})
+            assert "content-encoding" not in raw.headers
+        login = web.post("/api/login",json={"ticket":access.ticket()},headers={"Accept-Encoding":"gzip"})
+        assert login.status_code == 200 and "content-encoding" not in login.headers
+        panel.dispatch.return_value={"text":"private content"*10000}
+        response = web.post("/api/messages",json={},headers={"Accept-Encoding":"gzip",
+                            "Authorization":"Bearer "+login.json()["token"]})
+        assert response.status_code == 200 and "content-encoding" not in response.headers
