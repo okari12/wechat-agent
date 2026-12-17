@@ -2,7 +2,7 @@
 import base64
 import uuid
 
-from wechat_agent.core.forward_media import MAX_BYTES, MAX_IMAGES, MAX_TOTAL, archived_forward, resolve_forward
+from wechat_agent.core.forward_media import MAX_BYTES, MAX_ARCHIVE_IMAGES, MAX_TOTAL, archived_forward, resolve_forward
 from wechat_agent.core.preprocess import MAX_RAW_PAYLOAD_CHARS, parse_wechat_appmsg_xml, preprocess_inbound
 from wechat_agent.types import MediaAttachment
 
@@ -25,11 +25,15 @@ def cached_forward(runtime, body):
         if not row or not row["handles"]:
             return False
         ref = resolve_forward(conn, event_id=row["event_id"], scope_id=scope, account_id=account,
-                              root=runtime.config.media_dir)
+                              root=runtime.config.media_dir, question=quote.content)
     parsed = parse_wechat_appmsg_xml(row["raw_payload"])
     if not parsed or not parsed.forward_paths:
         return False
-    return tuple(img.forward_index for img in ref.images) == tuple(range(1, min(MAX_IMAGES, len(parsed.forward_paths)) + 1))
+    eligible = range(1, min(MAX_ARCHIVE_IMAGES, len(parsed.forward_paths)) + 1)
+    targets = set(eligible)
+    if ref.requested:
+        targets.intersection_update(ref.requested)
+    return targets.issubset(ref.available_indices)
 
 
 def receive_quoted_images(runtime, body, scope_id):
@@ -61,11 +65,11 @@ def receive_images(body, folder, *, archived=None):
             parsed = archived
         if parsed.msg_type != "forward" or not parsed.forward_paths:
             return ()
-        positions = {path: i for i, path in enumerate(parsed.forward_paths[:MAX_IMAGES], 1)}
+        positions = {path: i for i, path in enumerate(parsed.forward_paths[:MAX_ARCHIVE_IMAGES], 1)}
         # Old adapters supply an ordered list. New uploads are sparse and must all be labelled.
-        labelled = archived is not None or any(isinstance(x, dict) and "recordPath" in x for x in images[:MAX_IMAGES])
+        labelled = archived is not None or any(isinstance(x, dict) and "recordPath" in x for x in images[:MAX_ARCHIVE_IMAGES])
         uploads = {}
-        for i, item in enumerate(images[:MAX_IMAGES], 1):
+        for i, item in enumerate(images[:MAX_ARCHIVE_IMAGES], 1):
             if not isinstance(item, dict):
                 continue
             index = positions.get(str(item.get("recordPath") or "")) if labelled else i

@@ -83,7 +83,7 @@ def generate_reply(
         sections.append(hot)
     voice = voice_delivery.plan(
         rt.speech, scope, actor, event.text, incoming_voice, skills.mounted(event.text, tuple(active)),
-        permitted=allow_tools and not forwarded.missing and single_sender,
+        permitted=allow_tools and not forwarded.incomplete and single_sender,
     )
     schemas = rt.registry.llm_tool_schemas(
         scope=scope, actor=actor, db=rt.db, mounted_tools=voice.mounted,

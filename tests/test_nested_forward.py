@@ -147,8 +147,8 @@ def test_direct_forward_missing_images_never_borrows_an_unrelated_image(runtime)
 
 def test_invalid_images_duplicate_and_limit(runtime):
     rt, _ = runtime
-    raw = card(record(*[item(2)] * 12))
-    uploads = [{"imageBase64": "junk", "recordPath": "1"}, upload("2"), upload("2"), upload("10"),
+    raw = card(record(*[item(2)] * 26))
+    uploads = [{"imageBase64": "junk", "recordPath": "1"}, upload("2"), upload("2"), upload("25"),
                upload(".."), upload(None), upload("4"), {"imageBase64": upload("3")["imageBase64"]}]
     media = receive_images({"rawPayload": raw, "forwardImages": uploads}, rt.config.media_dir)
     assert [m.forward_index for m in media] == [2, 4]
@@ -248,3 +248,66 @@ def test_late_upload_through_http_and_windows_encoder(runtime, tmp_path):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.parametrize(("question", "wanted"), [
+    ("总结一下", list(range(1, 10))),
+    ("看最后两张", [10, 11]),
+    ("看第10张", [10]),
+    ("第十一张讲了什么", [11]),
+    ("比较第10和11张", [10, 11]),
+    ("第12张", []),
+])
+def test_archive_is_independent_of_one_turn_and_only_outer_question_selects(runtime, question, wanted):
+    from wechat_agent.gateway.attachments import cached_forward
+    rt, provider = runtime
+    raw = card(record(*[item(2)] * 6, say("只看第十一张"), *[item(2)] * 5))
+    uploads = [upload(str(i + (i > 6)), bytes([i])) for i in range(1, 12)]
+    media = receive_images(dict(rawPayload=raw, forwardImages=uploads), rt.config.media_dir)
+    rt.handle_event(InboundEvent("many", ROOM, True, "alice", "Alice", "", account_id=ACCOUNT,
+                                 server_msg_id="9876", raw_msg_type="card", raw_payload=raw,
+                                 ingest_mode="backfill", media=media))
+    xml = (f"<msg><appmsg><type>57</type><title>{question}</title><refermsg><type>49</type>"
+           "<svrid>9876</svrid><content>第3张</content></refermsg></appmsg></msg>")
+    probe = dict(rawPayload=xml, rawMsgType="card", accountId=ACCOUNT, isGroup=True, conversationId=ROOM)
+    with rt.db.read() as db:
+        handles = json.loads(db.execute("SELECT handles FROM forward_media WHERE event_id='many'").fetchone()[0])
+    assert len(handles) == 11 and cached_forward(rt, probe)
+    result = rt.handle_event(InboundEvent("ask", ROOM, True, "bob", "Bob", "", mentioned=True, account_id=ACCOUNT,
+                                          raw_payload=xml, raw_msg_type="card"))
+    assert attachments(provider) == [b"\xff\xd8\xff" + bytes([i]) for i in wanted]
+    if wanted:
+        assert "图片无法读取" not in result.reply_text
+    if len(wanted) == 9:
+        assert "9" in result.reply_text and "11" in result.reply_text
+    Path(handles[10][1]).unlink()
+    assert not cached_forward(rt, {**probe, "rawPayload": xml.replace(question, "总结所有图片")})
+
+
+def test_direct_record_turn_budget_does_not_truncate_archive(runtime):
+    rt, provider = runtime
+    raw = card(record(*[item(2)] * 26))
+    uploads = [upload(str(i), bytes([i])) for i in range(1, 27)]
+    media = receive_images(dict(rawPayload=raw, forwardImages=uploads), rt.config.media_dir)
+    rt.handle_event(InboundEvent("direct", ROOM, True, "alice", "Alice", "", mentioned=True,
+                                 account_id=ACCOUNT, raw_msg_type="card", raw_payload=raw, media=media))
+    assert len(media) == 24
+    assert attachments(provider) == [b"\xff\xd8\xff" + bytes([i]) for i in range(1, 10)]
+
+
+def test_explicitly_cached_image_needs_no_desktop_when_other_images_expired(runtime):
+    from wechat_agent.core.forward_media import resolve_forward
+    from wechat_agent.gateway.attachments import cached_forward
+    from test_forward_media import forward
+    rt, _ = runtime
+    media = forward(rt, count=11)
+    with rt.db.read() as db:
+        ref = resolve_forward(db, event_id="f", account_id=ACCOUNT, scope_id="group:" + ROOM, root=rt.config.media_dir)
+    assert ref.available == 11 and not ref.missing and ref.notice
+    Path(media[0].local_path).unlink()
+    xml = ("<msg><appmsg><type>57</type><title>最后两张</title><refermsg><type>49</type>"
+           "<svrid>9876</svrid></refermsg></appmsg></msg>")
+    probe = dict(accountId=ACCOUNT, conversationId=ROOM, isGroup=True, rawMsgType="card", rawPayload=xml)
+    assert cached_forward(rt, probe)
+    assert not cached_forward(rt, {**probe, "rawPayload": xml.replace("最后两张", "第一张")})
+    assert not cached_forward(rt, {**probe, "rawPayload": xml.replace("最后两张", "总结所有图片")})

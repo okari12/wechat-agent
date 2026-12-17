@@ -402,6 +402,9 @@ class _Entry:
     children: tuple
 
 
+MAX_ARCHIVE_IMAGES = 24  # Protocol limit shared with the gateway. Model turns have their own cap.
+
+
 @dataclass(frozen=True)
 class ForwardRecord:
     title: str
@@ -452,7 +455,7 @@ class ForwardRecord:
                     if nested is None:
                         nested = item.find("recordinfo")
                     children = scan(nested, path, depth + 1)
-                elif kind == "2" and len(images) < 9:
+                elif kind == "2" and len(images) < MAX_ARCHIVE_IMAGES:
                     for md5, size in (("fullmd5", "datasize"), ("thumbfullmd5", "thumbsize")):
                         digest = item.findtext(md5, "").strip().lower()
                         length = item.findtext(size, "").strip()
@@ -575,7 +578,7 @@ def needs_record_images(payload, original=""):
         return False
     if re.search(r"只(?:看|读|要|总结)文字|忽略(?:图片|截图)|不用看图", question):
         return False
-    if re.search(r"图片|图[里中上片文表像]|[这那的看读识配截张]图|第.{1,4}张|照片|相片|画面|识图|OCR|image|photo|screenshot", question, re.I):
+    if re.search(r"图片|图[里中上片文表像]|[这那的看读识配截张]图|(?:第|最后).{1,4}张|照片|相片|画面|识图|OCR|image|photo|screenshot", question, re.I):
         return True
 
     def texts(entries):
@@ -975,6 +978,20 @@ class RecordViewer:
                     points.reverse()
         return [(x, y) for x, y in points if rect.left < x < rect.right and rect.top < y < rect.bottom]
 
+    def _rewind(self, hwnd, panel):
+        """A raised WeChat detail keeps its old scroll position, even across quotes."""
+        previous = None
+        for _ in range(5):
+            if not self._owns(hwnd):
+                return False
+            stamp = tuple((r.ClassName, r.Name, r.BoundingRectangle.top) for r in self._visible(panel))
+            if stamp and stamp == previous:
+                return True
+            previous = stamp
+            if not self._page(hwnd, panel, 1, 24):
+                return False
+        return False
+
     def _open_record(self, hwnd, row, title, desc, *, verified=None):
         import win32gui
         if verified is None and not record_matches(row.ClassName, row.Name, title, desc):
@@ -1020,6 +1037,10 @@ class RecordViewer:
             panel = self.ui._message_list(window)
             if panel is not None and self._owns(new):
                 self.details.add(new)
+                if new in self.reused and not self._rewind(new, panel):
+                    self._note("rewind_blocked")
+                    self._leave(new)
+                    return None
                 self.stats.setdefault("remaining_ms", round((self.deadline - time.monotonic()) * 1000))
                 return new, panel
             self._leave(new)
@@ -1237,7 +1258,7 @@ class RecordViewer:
         for page in range(34):
             if not paths and not nested:
                 return
-            if not self._owns(hwnd) or self.attempts >= 9:
+            if not self._owns(hwnd) or self.attempts >= MAX_ARCHIVE_IMAGES:
                 return
             visible = [r for r in self._visible(panel) if r.ClassName != "mmui::ChatItemView"]
             signature = tuple((c.ClassName, c.Name, c.BoundingRectangle.top) for c in visible)
@@ -1251,7 +1272,7 @@ class RecordViewer:
             repeats = 0
             photos = set()
             for index, row in enumerate(visible):
-                if not self._owns(hwnd) or self.attempts >= 9:
+                if not self._owns(hwnd) or self.attempts >= MAX_ARCHIVE_IMAGES:
                     return
                 self._count_class("entry", row)
                 if "聊天记录" in (row.Name or ""):
@@ -1308,9 +1329,10 @@ class RecordViewer:
     @staticmethod
     def _abandoned(value, root):
         path = Path(value or "")
+        match = re.fullmatch(r"image-([1-9][0-9]?)\.(?:jpe?g|png|gif|webp|bmp)", path.name)
         return bool(path.is_absolute() and path.parent.parent == root
                     and re.fullmatch(r"record-[a-z0-9_]{8}", path.parent.name)
-                    and re.fullmatch(r"image-[1-9]\.(?:jpe?g|png|gif|webp|bmp)", path.name)
+                    and match and int(match[1]) <= MAX_ARCHIVE_IMAGES
                     and not path.parent.exists())
 
     def _check_previews(self, root):

@@ -1228,9 +1228,11 @@ class SessionRuntime:
                     refer_summary = expanded
                 forward_ref = resolve_forward(
                     conn, event_id=refer_event_id, scope_id=scope.scope_id, account_id=event.account_id,
-                    root=self.config.media_dir, fallback=refer_summary, current=event.media,
+                    root=self.config.media_dir, fallback=refer_summary, current=event.media, question=parsed.content,
                 )
-                if forward_ref.missing:
+                if forward_ref.expected:
+                    refer_media_att = None
+                if forward_ref.incomplete:
                     refer_summary = (forward_ref.notice + " " + refer_summary).strip()
 
             # Only fall back to quote-sender name matching when svrid wasn't resolved in Silver
@@ -1363,6 +1365,7 @@ class SessionRuntime:
                 store_forward(conn, event.event_id, event.media, parsed.forward_images)
                 if ingest_mode == "live":
                     forward_ref = Reference.from_card(parsed, event.media)
+                    event = replace(event, media=forward_ref.images)
             if scope.scope_type == "group":
                 gm_content = (
                     f"{normalized_event_text}\n[引用 {refer_summary}]"

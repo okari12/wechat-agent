@@ -581,3 +581,33 @@ def test_default_export_never_selects_between_two_new_files_or_follows_links(tmp
     dest.write_bytes(b"user data")
     assert not ready.collect(dest, checks)
     assert dest.read_bytes() == b"user data" and a.is_file() and other.is_file()
+
+
+def test_reader_verifies_up_to_archive_boundary_and_keeps_original_positions(tmp_path):
+    from adapters.windows_wechat.managed import RecordViewer, needs_record_images
+    sources = {str(i): FIRST + bytes([i]) for i in range(1, 27)}
+    raw = card(record(*(image_file(data) for data in sources.values())))
+    event = payload(raw)
+    attach_forward_images(event, Desktop(sources), encode, tmp_path)
+    assert [a["recordPath"] for a in event["forwardImages"]] == list(sources)[:24]
+    base = tmp_path / "record-a1b2c3d4"
+    assert RecordViewer._abandoned(str(base / "image-24.jpg"), tmp_path)
+    assert not RecordViewer._abandoned(str(base / "image-25.jpg"), tmp_path)
+    mixed = card(record(*[say("文字")] * 5, image_file(FIRST), image_file(SECOND)))
+    xml = "<msg><appmsg><type>57</type><title>看最后两张</title></appmsg></msg>"
+    assert needs_record_images(dict(isGroup=True, mentioned=True, rawPayload=xml), mixed)
+
+
+def test_reused_detail_rewinds_but_never_scrolls_after_focus_changes(monkeypatch):
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordViewer
+    view = RecordViewer(None, None, "demo", True, None)
+    marks = iter([100, 200, 200])
+    pages = []
+    monkeypatch.setattr(view, "_visible", lambda _: [
+        SimpleNamespace(ClassName="text", Name="row", BoundingRectangle=SimpleNamespace(top=next(marks)))])
+    monkeypatch.setattr(view, "_page", lambda h, p, direction, steps: pages.append((h, direction)) or True)
+    monkeypatch.setattr(view, "_owns", lambda h: h == 2)
+    assert view._rewind(2, None)
+    assert not view._rewind(3, None)
+    assert pages == [(2, 1), (2, 1)]
