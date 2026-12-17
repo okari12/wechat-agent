@@ -1087,12 +1087,14 @@ class SessionRuntime:
                 self._inflight_cond.notify_all()
 
     def drain(self, timeout_s=25.0):
-        """Stop new scheduled jobs, then join URL workers before closing shared data."""
-        self.scheduler.stop()
+        """Do not close shared data while a scheduler or inbound worker still uses it."""
+        deadline = time.monotonic() + max(0, timeout_s)
+        self.scheduler.stop(timeout_s=0)
         self.media_jobs.stop()
-        drained = self.wait_for_inflight(timeout_s)
+        self.scheduler.wait_for_idle(deadline - time.monotonic())
+        drained = self.wait_for_inflight(deadline - time.monotonic())
         self._url_executor.shutdown(wait=drained)
-        drained = drained or self.wait_for_inflight(0)
+        drained = (drained or self.wait_for_inflight(0)) and self.scheduler.wait_for_idle(0)
         if drained and self.telemetry is not None:
             self.telemetry.close()
         return drained

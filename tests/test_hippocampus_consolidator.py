@@ -799,9 +799,7 @@ def test_scheduler_stop_abandons_inflight_consolidation_without_writes(tmp_path:
     sched.stop()
     assert time.monotonic() - t0 < 1.0
     release.set()
-    thread = sched._consolidation_thread
-    if thread is not None:
-        thread.join(timeout=5.0)
+    assert sched.wait_for_idle(5.0)
 
     assert results and results[0]["ok"] is False and results[0]["reason"] == "stopped"
     with db.read() as conn:

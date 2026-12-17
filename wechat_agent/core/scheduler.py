@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from itertools import islice
 from typing import Callable
 
 from wechat_agent.core.reminder_time import TZ_CN, next_trigger
@@ -76,40 +77,40 @@ def fire_due_reminders(db: Database, *, now: float | None = None, allowed_peers=
     return enqueued
 
 
-def claim_due_digests(db: Database, *, now_dt: datetime | None = None, allowed_peers=None) -> list[tuple[str, str, str]]:
-    """Atomically claim groups whose daily digest HH:MM has arrived today.
+def _due_digests(conn, dt, allowed_peers):
+    today = dt.date().isoformat()
+    rows = conn.execute(
+        """
+        SELECT gs.scope_id, gs.conversation_id, gs.digest_time
+        FROM group_settings gs
+        JOIN scopes s ON s.scope_id = gs.scope_id AND s.conversation_id = gs.conversation_id
+        WHERE s.enabled=1 AND s.scope_type='group' AND s.scope_id='group:' || s.conversation_id
+          AND gs.digest_time!='' AND gs.digest_last_date < ? AND trim(gs.digest_time)<=?
+        ORDER BY gs.digest_time, gs.scope_id
+        """,
+        (today, dt.strftime("%H:%M")),
+    )
+    for row in rows:
+        if allowed_peers is not None and row["conversation_id"] not in allowed_peers:
+            continue
+        if re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", row["digest_time"].strip()):
+            yield row["scope_id"], row["conversation_id"], today
 
-    Returns list of `(scope_id, conversation_id, biz_date)`.
-    """
+
+def claim_due_digests(db: Database, *, now_dt: datetime | None = None, allowed_peers=None,
+                      one: bool = False) -> list[tuple[str, str, str]]:
+    """Claim (scope_id, conversation_id, biz_date) atomically. Workers take one at a time."""
     dt = now_dt or datetime.now(TZ_CN)
     dt = dt.astimezone(TZ_CN) if dt.tzinfo else dt.replace(tzinfo=TZ_CN)
-    today_str = dt.strftime("%Y-%m-%d")
-    hhmm_now = dt.strftime("%H:%M")
-    claimed: list[tuple[str, str, str]] = []
-
     with db.transaction() as conn:
-        rows = conn.execute(
-            """
-            SELECT gs.scope_id, gs.conversation_id, gs.digest_time, gs.digest_last_date
-            FROM group_settings gs
-            JOIN scopes s ON s.scope_id = gs.scope_id AND s.conversation_id = gs.conversation_id
-            WHERE s.enabled=1 AND s.scope_type='group' AND s.scope_id='group:' || s.conversation_id
-            AND gs.digest_time!='' AND gs.digest_last_date < ?
-            """,
-            (today_str,),
-        ).fetchall()
-        for r in rows:
-            if allowed_peers is not None and r["conversation_id"] not in allowed_peers:
-                continue
-            target_hhmm = str(r["digest_time"]).strip()
-            if (re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", target_hhmm)
-                    and hhmm_now >= target_hhmm):
-                conn.execute(
-                    "UPDATE group_settings SET digest_last_date = ?, updated_at = ? WHERE scope_id = ?",
-                    (today_str, dt.timestamp(), r["scope_id"]),
-                )
-                claimed.append((str(r["scope_id"]), str(r["conversation_id"]), today_str))
-    return claimed
+        due = _due_digests(conn, dt, allowed_peers)
+        claimed = list(islice(due, 1)) if one else list(due)
+        for scope, _, date in claimed:
+            conn.execute(
+                "UPDATE group_settings SET digest_last_date=?, updated_at=? WHERE scope_id=?",
+                (date, dt.timestamp(), scope),
+            )
+        return claimed
 
 
 class BackgroundScheduler:
@@ -142,9 +143,9 @@ class BackgroundScheduler:
         self._on_consolidation_due = on_consolidation_due
         self._consolidation_interval_s = max(0.0, float(consolidation_interval_s))
         self._last_consolidation_ts: float = time.time()
-        self._consolidation_join_timeout_s = max(0.0, float(consolidation_join_timeout_s))
-        self._consolidation_thread: threading.Thread | None = None
-        self._consolidation_lock = threading.Lock()
+        self._join_timeout_s = max(0.0, float(consolidation_join_timeout_s))
+        self._workers: dict[str, threading.Thread] = {}
+        self._workers_lock = threading.Lock()
         self._interval_s = max(1.0, interval_s)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -161,43 +162,57 @@ class BackgroundScheduler:
         self._thread = threading.Thread(target=self._run, name="agent-scheduler", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, *, timeout_s: float | None = None) -> None:
         self._stop.set()
-        if self._thread and self._thread is not threading.current_thread():
-            self._thread.join(timeout=5)
-        with self._consolidation_lock:
-            thread = self._consolidation_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=self._consolidation_join_timeout_s)
+        self.wait_for_idle(self._join_timeout_s if timeout_s is None else timeout_s)
 
-    def _start_consolidation(self) -> None:
-        """Start the single-flight consolidation worker without blocking `tick_once`."""
-        with self._consolidation_lock:
-            if self._stop.is_set():
-                return
-            if self._consolidation_thread is not None and self._consolidation_thread.is_alive():
-                return
-            thread = threading.Thread(
-                target=self._run_consolidation,
-                name="agent-consolidation",
-                daemon=True,
-            )
-            self._consolidation_thread = thread
+    def wait_for_idle(self, timeout_s: float) -> bool:
+        """Wait on one deadline. After stop(), no new worker can be admitted."""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        with self._workers_lock:
+            threads = (self._thread, *self._workers.values())
+        for thread in threads:
+            if thread is None or not thread.is_alive():
+                continue
+            if thread is threading.current_thread():
+                return False
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return False
+        return True
+
+    def _launch_once(self, name: str, work: Callable[[], None]) -> bool:
+        """Each slow callback can have at most one live thread, with no in-memory backlog."""
+        def run():
+            try:
+                if not self.stopping:
+                    work()
+            except Exception as exc:
+                print(f"[scheduler:{name}-err] {type(exc).__name__}", flush=True)
+
+        with self._workers_lock:
+            previous = self._workers.get(name)
+            if self.stopping or (previous is not None and previous.is_alive()):
+                return False
+            thread = threading.Thread(target=run, name=f"agent-{name}", daemon=True)
+            self._workers[name] = thread
             thread.start()
+            return True
 
-    def _run_consolidation(self) -> None:
-        try:
-            if self._on_consolidation_due is not None and not self._stop.is_set():
-                self._on_consolidation_due()
-        except Exception as exc:  # noqa: BLE001 - background task must never crash the ticker
-            # Never log provider payloads or raw identifiers.
-            print(f"[scheduler:consolidation-err] {type(exc).__name__}", flush=True)
-        finally:
-            with self._consolidation_lock:
-                if self._consolidation_thread is threading.current_thread():
-                    self._consolidation_thread = None
+    def _run_digests(self) -> None:
+        # Claim only when a worker is ready. A restart leaves other groups eligible.
+        while not self.stopping:
+            due = claim_due_digests(self._db, allowed_peers=self.allowed_peers, one=True)
+            if not due:
+                return
+            try:
+                self._on_digest_due(*due[0])
+            except Exception as exc:
+                print(f"[scheduler:digest-err] {type(exc).__name__}", flush=True)
 
     def tick_once(self) -> None:
+        if self.stopping:
+            return
         fired = fire_due_reminders(self._db, allowed_peers=self.allowed_peers, admin_user_id=self._admin_user_id)
         if fired:
             self._on_outbound_added()
@@ -206,30 +221,26 @@ class BackgroundScheduler:
                 self._on_recover_links()
             except Exception as exc:
                 print(f"[scheduler:link-recovery] {type(exc).__name__}", flush=True)
-        if self._on_digest_due is not None:
-            for scope_id, conv_id, biz_date in claim_due_digests(self._db, allowed_peers=self.allowed_peers):
-                try:
-                    self._on_digest_due(scope_id, conv_id, biz_date)
-                except Exception as exc:
-                    print(f"[scheduler:digest-err] {type(exc).__name__}", flush=True)
-        if self._on_diagnosis_due is not None and self._diagnosis_interval_s > 0:
-            now_ts = time.time()
-            if (now_ts - self._last_diagnosis_ts) >= self._diagnosis_interval_s:
+        if self._on_digest_due is not None and not self.stopping:
+            # A read-only preflight keeps idle ticks cheap. The worker rechecks in its write transaction.
+            with self._db.read() as conn:
+                ready = next(_due_digests(conn, datetime.now(TZ_CN), self.allowed_peers), None)
+            if ready:
+                self._launch_once("digest", self._run_digests)
+        now_ts = time.time()
+        if (self._on_diagnosis_due is not None and self._diagnosis_interval_s > 0
+                and now_ts - self._last_diagnosis_ts >= self._diagnosis_interval_s):
+            if self._launch_once("diagnosis", self._on_diagnosis_due):
                 self._last_diagnosis_ts = now_ts
-                try:
-                    self._on_diagnosis_due()
-                except Exception as exc:
-                    print(f"[scheduler:diagnosis-err] {exc!r}", flush=True)
-        if self._on_consolidation_due is not None and self._consolidation_interval_s > 0:
-            now_ts = time.time()
-            if (now_ts - self._last_consolidation_ts) >= self._consolidation_interval_s:
+        if (self._on_consolidation_due is not None and self._consolidation_interval_s > 0
+                and now_ts - self._last_consolidation_ts >= self._consolidation_interval_s):
+            if self._launch_once("consolidation", self._on_consolidation_due):
                 self._last_consolidation_ts = now_ts
-                self._start_consolidation()
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
                 self.tick_once()
             except Exception as exc:
-                print(f"[scheduler:err] {exc!r}", flush=True)
+                print(f"[scheduler:err] {type(exc).__name__}", flush=True)
             self._stop.wait(self._interval_s)
