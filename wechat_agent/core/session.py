@@ -1908,15 +1908,7 @@ class SessionRuntime:
                 total_in_tok = loop_res.input_tokens + plan.input_tokens
                 total_out_tok = loop_res.output_tokens + plan.output_tokens
 
-                # Output content deduplication for group plain-text LLM replies (never blocks tool/media replies)
-                if (
-                    scope.scope_type == "group"
-                    and not voice_plan.requested
-                    and loop_res.tool_calls_executed == 0
-                    and not any(it.kind != "text" for it in loop_res.outbound_items)
-                    and loop_res.final_text
-                    and self._is_duplicate_outbound(scope.scope_id, loop_res.final_text)
-                ):
+                if reply.duplicate(self, scope, event, loop_res):
                     if planner_trigger in ("group_repeater", "ambient_bubble"):
                         self.heartflow.mark_reply(scope.scope_id, proactive=True)
                         self.heartflow.finish_turn(scope.scope_id, replied=False)

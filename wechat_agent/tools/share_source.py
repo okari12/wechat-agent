@@ -127,13 +127,16 @@ def _one(items):
 
 def resolve_source(ctx) -> Source | None:
     """Current message, its explicit quote, or one unambiguous recent post in this account."""
-    if not getattr(ctx, "event_id", ""):
+    return source_for_event(ctx.db, ctx.scope.scope_id, getattr(ctx, "event_id", ""))
+
+
+def source_for_event(db, scope_id: str, event_id: str) -> Source | None:
+    if not event_id:
         return None
-    scope_id = ctx.scope.scope_id
-    with ctx.db.read() as conn:
+    with db.read() as conn:
         row = conn.execute(
             "SELECT id,event_id,account_id,content,msg_type,refer_event_id,refer_svrid,refer_summary,created_at "
-            "FROM normalized_messages WHERE event_id=? AND scope_id=?", (ctx.event_id, scope_id)
+            "FROM normalized_messages WHERE event_id=? AND scope_id=?", (event_id, scope_id)
         ).fetchone()
         if not row:
             return None

@@ -1,6 +1,7 @@
 """Exercise the local console without real credentials, sessions or paid requests."""
 import io
 import json
+import os
 import shutil
 import threading
 import time
@@ -343,7 +344,7 @@ def test_console_legacy_worker_poll(panel, monkeypatch):
 
     monkeypatch.setattr(panel, "dispatch", legacy)
     with local_http(panel, monkeypatch) as url, pw.sync_playwright() as runner:
-        browser = runner.chromium.launch(channel="msedge", headless=True)
+        browser = runner.chromium.launch(channel=os.environ.get("CONSOLE_BROWSER", "msedge"), headless=True)
         page = browser.new_page()
         page.set_default_timeout(5000)
         errors = []
@@ -360,10 +361,10 @@ def test_console_legacy_worker_poll(panel, monkeypatch):
 
 
 def test_console_browser(panel, monkeypatch, tmp_path):
-    """Optional local Edge test. Use the Playwright Python package on Windows."""
+    """Optional Playwright test. Select the installed browser via CONSOLE_BROWSER."""
     pw = pytest.importorskip("playwright.sync_api")
     with local_http(panel, monkeypatch) as url, pw.sync_playwright() as runner:
-        browser = runner.chromium.launch(channel="msedge", headless=True)
+        browser = runner.chromium.launch(channel=os.environ.get("CONSOLE_BROWSER", "msedge"), headless=True)
         page = browser.new_page(viewport={"width": 1280, "height": 900})
         page.set_default_timeout(10000)
         errors = []
@@ -684,7 +685,7 @@ def test_console_browser_link_settings(panel, monkeypatch, viewport):
     pw = pytest.importorskip("playwright.sync_api")
     restricted = ui.VideoPanel(panel.cfg)
     with local_http(restricted, monkeypatch) as url, pw.sync_playwright() as runner:
-        browser = runner.chromium.launch(channel="msedge", headless=True)
+        browser = runner.chromium.launch(channel=os.environ.get("CONSOLE_BROWSER", "msedge"), headless=True)
         page = browser.new_page(viewport={"width": viewport, "height": 844})
         page.set_default_timeout(4000)
         page.goto(url + "/#test-only")

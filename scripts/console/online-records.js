@@ -9,6 +9,18 @@ const words={
  ingress:'接收',route:'决策',model:'模型',tool:'工具',enqueue:'生成命令',lease:'领取',receipt:'回执',begin:'提交',
  prompt:'提示词',request:'调用',turn_commit:'回合保存',speech:'语音合成',transcribe:'语音识别',policy:'策略',
  link:'链接',cache:'缓存',fetch:'读取',download:'下载',transcode:'转码',frames:'提取画面',context:'上下文',
+ review_model:'模型审核',review_rule:'本地规则',review_input:'审核材料检查',review_cache:'审核缓存',video_frame:'视频抽帧',
+ planner_agent:'Planner → AgentLoop',direct_agent:'直接进入 AgentLoop',planner_only:'仅 Planner',
+ automatic_link:'自动解析链接',direct_command:'命令处理',review_only:'链接预检',
+ media_placeholder_without_image:'只收到图片或表情占位',auto_url_filtered:'分享已拦截',auto_url_unverified:'分享待核实',
+ auto_url_async_dispatched:'已提交解析',outbound_deduped:'已抑制重复回复',
+ safe:'通过',cn_politics:'中国政治',explicit_sexual:'露骨色情',minor_safety:'未成年人保护',
+ sexual_services:'性交易',excluded_topic:'自定义排除话题',clear:'允许分享',configured_topic:'命中自定义排除话题',
+ political_figure:'涉及政治人物',political_event:'涉及政治事件',political_issue:'涉及政治议题',
+ explicit_act:'露骨性行为',explicit_nudity:'私密部位裸露',explicit_material:'露骨色情内容',
+ sexualized_minor:'未成年人性化',sexual_solicitation:'性交易招揽',insufficient_evidence:'材料不足',
+ review_invalid:'审核结果格式异常',review_unavailable:'审核服务异常',review_media_missing:'审核材料不可用',
+ review_uncategorized:'旧记录未保留原因',
  caption:'识图',queue:'排队',planner:'规划',expire:'过期',merge:'合并',duplicate:'重复',render:'回复格式',
  text:'文字',image:'图片',sticker:'表情',voice:'语音',file:'文件',card:'卡片',video:'视频',forward_bundle:'合并转发',
  image_batch:'组图',quote:'引用',turn_timeout_exceeded:'回合超时',group_ambient_recorded:'群聊背景记录',
@@ -95,11 +107,20 @@ function commandSummary(c){
     (c.reason||c.error?chip(zh(c.reason||c.error)):'')+(c.trace?btn('inspect-'+c.trace,'看轨迹'):'')
   )+'</div>';
 }
+function reviewSummary(review){
+ if(!review)return '';
+ const action=review.status==='ok'?'允许分享':review.status==='rejected'?'分享已拦截':'暂时无法判断';
+ const stage=review.stage==='review_cache'?(review.status==='ok'?'命中通过缓存':'命中拦截缓存'):zh(review.stage);
+ return [action,review.category==='unknown'||review.category==='safe'?'':zh(review.category),
+  review.source==='unknown'?'':zh(review.source),review.status==='ok'?'':zh(review.reason),stage]
+  .filter(Boolean).join(' · ');
+}
 function traceRow(rowData){
  const t=rowData;
  return '<button class="trace-row" data-act="inspect-'+esc(t.id)+'"><span class="trace-head">'+signal(t.status)+
   '<strong>'+esc(zh(t.kind))+'</strong><small>'+localTime(t.started,true)+'</small></span>'+
-  '<span>'+esc(t.reason?zh(t.reason):'已确认 '+t.confirmed+' / '+t.commands.length)+' '+(t.incomplete?' · 记录不完整':'')+
+  '<span>'+esc([t.flow?zh(t.flow):'',reviewSummary(t.review)||(t.reason?zh(t.reason):'已确认 '+t.confirmed+' / '+t.commands.length)]
+   .filter(Boolean).join(' · '))+(t.incomplete?' · 记录不完整':'')+
   '</span><small>'+duration(t.elapsed_ms)+'　›</small></button>';
 }
 function traceDetail(t){
@@ -108,7 +129,8 @@ function traceDetail(t){
   (s.name||s.reason?'<small>'+[s.name,s.reason].filter(Boolean).map(x=>esc(zh(x))).join(' · ')+'</small>':'')+'</li>').join('');
  return '<section class="card stack" id="traceDetail" tabindex="-1">'+titleRow('消息轨迹',btn('closeTrace','关闭明细'))+
   between(shortCode(t.id),signal(t.status))+row(chip('服务 '+(t.version||'未知'))+chip('适配器 '+(t.adapter||'未知'))+
-    chip('总耗时 '+duration(t.elapsed_ms)))+(t.reason?'<p>'+esc(zh(t.reason))+'</p>':'')+
+    chip('总耗时 '+duration(t.elapsed_ms)))+(t.flow?line('处理流程',zh(t.flow)):'')+
+  (t.review?line('分享审核',reviewSummary(t.review)):'')+(t.reason?'<p>'+esc(zh(t.reason))+'</p>':'')+
   (t.leader?row(btn('inspect-'+t.leader,'查看合并后的主消息')):'')+
   (t.incomplete?'<p>缺少部分阶段记录，下方只显示已采集步骤。</p>':'')+
   (spans?'<ol class="timeline">'+spans+'</ol>':noData('没有保留分阶段明细'))+

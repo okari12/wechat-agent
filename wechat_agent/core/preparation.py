@@ -22,6 +22,16 @@ class GeneratedReply:
     voice: voice_delivery.VoicePlan
     lessons: tuple[str, ...]
 
+    def duplicate(self, rt, scope, event, rendered: LoopResult) -> bool:
+        if (scope.scope_type != "group" or self.voice.requested or not rendered.final_text
+                or any(item.kind != "text" for item in rendered.outbound_items)):
+            return False
+        if rendered.final_text == share_policy.SKIP:
+            read = next((t for t in reversed(rendered.tool_traces) if t.executed and t.tool_name == "read_url"), None)
+            url = str(read.arguments.get("url") or "").strip() if read else ""
+            return rt.link_jobs.repeated_notice(scope, event, url=url)
+        return rendered.tool_calls_executed == 0 and rt._is_duplicate_outbound(scope.scope_id, rendered.final_text)
+
 
 def model_event(work: TurnWork, source: InboundEvent, *, media, mentioned, reference,
                 forwarded, quoted: bool) -> InboundEvent:

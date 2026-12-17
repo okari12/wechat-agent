@@ -65,6 +65,18 @@ def fixtures(panel):
         c.execute("INSERT INTO outbound_commands(command_id,conversation_id,trace_id,status,attempts,created_at,"
                   "updated_at,text) VALUES('out','a@chatroom',?,'sent',1,?,?,?)", (TRACE, now, now+0.7,
                   "<img src=x onerror=alert(1)>"))
+    from wechat_agent.observability.writer import Recorder
+    from wechat_agent.observability.events import record
+
+    recorder = Recorder(rt.config)
+    try:
+        record(recorder, TRACE, "ingress", name="text")
+        record(recorder, TRACE, "planner")
+        record(recorder, TRACE, "model")
+        record(recorder, TRACE, "review_cache", status="rejected", name="video_frame", reason="political_event")
+        record(recorder, TRACE, "route", reason="agent_replied", status="queued")
+    finally:
+        recorder.close()
     root = rt.config.data_dir / "deploy_state"
     root.mkdir(exist_ok=True)
     (root/"release.json").write_text(json.dumps(dict(phase="active", target="1"*40, active="1"*40,
@@ -140,8 +152,13 @@ def test_same_eight_tabs_show_real_data_and_live_writes(panel, width):
         p.get_by_text("预算已生效",exact=True).first.wait_for()
         assert panel.dispatch("budget",{})["daily"] == "1.5"
         go(p, 5, "[data-act^=inspect-]")
-        p.locator("[data-act^=inspect-]").first.click()
+        item = p.locator("[data-act^=inspect-]").first
+        assert "中国政治" in item.inner_text()
+        item.click()
         p.locator("#traceDetail").wait_for()
+        details = p.locator("#traceDetail").inner_text()
+        for expected in ("Planner → AgentLoop", "视频抽帧", "涉及政治事件", "命中拦截缓存"):
+            assert expected in details
         fit(p)
         p.locator("[data-act=records-deliveries]").click()
         p.locator("#deliveryList").wait_for()

@@ -13,11 +13,13 @@ from functools import wraps
 
 import httpx
 
+from wechat_agent.core import share_review
+
 STAGES = frozenset("""
 ingress duplicate caption cleanup route context policy planner model request retry tool speech transcribe link
 cache fetch download transcode frames enqueue lease begin receipt expire turn_commit command_commit
 queue voice_ready merge render defer wait prompt assembly media charge
-""".split())
+""".split()) | share_review.STAGES
 LABELS = frozenset("""
 dm group text image media sticker voice card quote file forward video system image_batch forward_bundle
 codex openai_compat planner agent summary caption digest memory analysis unknown
@@ -29,7 +31,7 @@ group_digest group_chime group_proactive group_auto_url group_free_reply grant_p
 list_permissions update_group_policy toggle_group_feature upgrade_feature evolution_checkup evolution_status_report
 run_code group_wordcloud save_quote random_quote send_voice group_summary group_report member_profile
 url_summary summarize_recent_share x xiaohongshu bilibili public_page web weibo asr tts transfer interpret
-""".split())
+""".split()) | share_review.SOURCES
 REASONS = frozenset("""
 other queue_full timeout connection rejected budget_exceeded forbidden unauthorized unavailable disabled
 error invalid empty duplicate_event backfill_ingested admin_dm_only voice_skipped cooldown hourly_cap
@@ -48,7 +50,8 @@ preview frame_missing hit miss missing skipped late_completed late_ack failed_be
 cjk_font_missing voice_too_long voice_download_failed voice_audio_invalid voice_provider_failed
 voice_not_configured voice_network_failed voice_budget_failed voice_storage_failed
 missing_credentials invalid_input link_timeout partial_result share_unavailable tool_call_budget_exceeded tools_disabled_for_turn
-""".split())
+media_placeholder_without_image
+""".split()) | share_review.ERRORS | frozenset(share_review.CATEGORIES)
 STATES = frozenset("ok failed skipped pending inflight queued sent running uncertain rejected retry partial".split())
 
 

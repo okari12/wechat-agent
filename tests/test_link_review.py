@@ -12,6 +12,9 @@ from wechat_agent.tools import web
 from wechat_agent.types import LLMResponse
 
 TOPICS = "中国政治"
+ALLOW = '{"action":"allow","category":"safe","reason":"clear","source":"unknown"}'
+DENY = '{"action":"skip","category":"cn_politics","reason":"political_event","source":"text"}'
+UNKNOWN = '{"action":"unknown","category":"unknown","reason":"insufficient_evidence","source":"unknown"}'
 
 
 def transfer(ctx, url=OTHER, **kw):
@@ -57,7 +60,7 @@ def test_hard_blocks_stop_before_downloading_or_asking_the_model(ctx, monkeypatc
 
 
 def test_flagged_caption_can_pass_review_but_not_when_quoted_subject_is_restricted(ctx, monkeypatch):
-    ctx.provider.chat.return_value = LLMResponse(content="ALLOW")
+    ctx.provider.chat.return_value = LLMResponse(content=ALLOW)
     post(monkeypatch, "泳装写真，轻度暧昧", possibly_sensitive=True)
     text, _, record = transfer(ctx)
     assert "泳装写真" in text and not record.get("nsfw_blocked")
@@ -69,16 +72,16 @@ def test_flagged_caption_can_pass_review_but_not_when_quoted_subject_is_restrict
     assert ctx.provider.chat.call_count == 1
 
 
-@pytest.mark.parametrize("verdict", ["SKIP", "ALLOW and SKIP", "", TimeoutError()])
+@pytest.mark.parametrize("verdict", [DENY, UNKNOWN, "SKIP", "ALLOW", "ALLOW and SKIP", "", TimeoutError()])
 def test_model_denial_or_outage_never_publishes_or_caches_raw_text(ctx, monkeypatch, verdict):
     body = "一段没有明显标记的外部原文"
     fetch = post(monkeypatch, body)
     ctx.provider.chat.side_effect = [verdict if isinstance(verdict, Exception) else LLMResponse(content=verdict),
-                                     LLMResponse(content="ALLOW")]
+                                     LLMResponse(content=ALLOW)]
     text, files, rec = transfer(ctx)
     assert text and not files and body not in text and body not in str(rec)
     assert not web.lookup_cached_url_record(OTHER)
-    if verdict == "SKIP":
+    if verdict == DENY:
         assert transfer(ctx)[0] == text and fetch.call_count == 1
     else:
         assert body in transfer(ctx)[0] and fetch.call_count == 2
@@ -87,14 +90,14 @@ def test_model_denial_or_outage_never_publishes_or_caches_raw_text(ctx, monkeypa
 def test_policy_change_cannot_use_old_verdict_or_cached_images(ctx, monkeypatch):
     post(monkeypatch, "今天的私房照")
     web.remember_blocked_url(ctx.db, "g", OTHER, "x")
-    ctx.provider.chat.return_value = LLMResponse(content="ALLOW")
+    ctx.provider.chat.return_value = LLMResponse(content=ALLOW)
     assert "私房照" in transfer(ctx)[0]
 
     render = Mock(return_value="原始材料")
     monkeypatch.setattr(web, "render_public_share", render)
     assert "原始材料" in web.build_auto_url_reply(provider=ctx.provider, url=WEIBO,
                                                   media_dir=ctx.config.media_dir)[0]
-    ctx.provider.chat.return_value = LLMResponse(content="SKIP")
+    ctx.provider.chat.return_value = LLMResponse(content=DENY)
     text, media, _ = transfer(ctx, WEIBO)
     assert "原始材料" not in text and not media
     assert render.call_count == 2
@@ -113,7 +116,7 @@ def test_manual_and_recent_reads_do_not_pass_unapproved_sources_to_vision(ctx, m
     add(ctx, "a", OTHER)
     add(ctx, "q", "总结一下", ref="a", when=3)
     post(monkeypatch, "原始材料")
-    ctx.provider.chat.return_value = LLMResponse(content="SKIP")
+    ctx.provider.chat.return_value = LLMResponse(content=DENY)
     for args in ({"url": OTHER}, {}):
         result = web._h_read_url(ctx, args)
         assert result.terminal and not result.outbound_media
@@ -132,7 +135,7 @@ def test_real_thumbnail_review_and_policy_cache_separation(ctx, monkeypatch):
          media={"photos": [{"url": "https://example.org/swimsuit.png"}]})
     download = Mock(return_value=img.getvalue())
     monkeypatch.setattr(web, "_share_image", download)
-    ctx.provider.chat.return_value = LLMResponse(content="ALLOW")
+    ctx.provider.chat.return_value = LLMResponse(content=ALLOW)
     first, items, rec = transfer(ctx)
     assert len(items) == 1 and items[0].kind == "image"
     assert Path(rec["image_paths"][0]).is_file()
@@ -165,9 +168,16 @@ def test_blocked_previews_never_reach_media_root_or_cache(ctx, monkeypatch, mode
                                             media_file=item.name),), record
 
     monkeypatch.setattr(web, "parse_twitter_rich", parse)
-    ctx.provider.chat.return_value = LLMResponse(content="SKIP")
+    source = "image" if mode == "image" else "video_frame"
+    ctx.provider.chat.return_value = LLMResponse(content=DENY.replace('"text"', json.dumps(source)))
     text, media, record = transfer(ctx)
     assert not media and record["filtered"] and "配文" not in text
+    if mode != "missing_frames":
+        assert not record.get("unverified")
+        material = ctx.provider.chat.call_args.kwargs["messages"][0]["content"]
+        assert json.loads(material[0]["text"])["visual_sources"] == [source]
+    else:
+        assert record.get("unverified")
     assert ctx.provider.chat.call_count == (mode != "missing_frames")
     assert not any(p.suffix in (".jpg", ".mp4") or p.name.startswith(".review-")
                    for p in ctx.config.media_dir.rglob("*"))
@@ -255,7 +265,7 @@ def test_real_video_frames_are_reviewed_before_mp4_reuse(ctx, monkeypatch):
 
     fetch = Mock(side_effect=local_video)
     monkeypatch.setattr(web, "_download_video_to_file", fetch)
-    ctx.provider.chat.return_value = LLMResponse(content="ALLOW")
+    ctx.provider.chat.return_value = LLMResponse(content=ALLOW)
     _, media, rec = transfer(ctx)
     assert len(media) == 1 and media[0].kind == "video" and Path(rec["keyframe_sheet"]).is_file()
     reviewed = ctx.provider.chat.call_args.kwargs["messages"][0]["content"]
@@ -270,7 +280,7 @@ def test_bad_card_cannot_poison_the_canonical_url(ctx, monkeypatch):
     render = Mock(return_value=None)
     monkeypatch.setattr(web, "render_public_share", render)
     card = ShareCard(url=WEIBO, title="一张无关的卡片", description="不可信的卡片内容")
-    ctx.provider.chat.side_effect = [LLMResponse(content="SKIP"), LLMResponse(content="ALLOW")]
+    ctx.provider.chat.side_effect = [LLMResponse(content=DENY), LLMResponse(content=ALLOW)]
     assert transfer(ctx, WEIBO, card=card)[2]["filtered"]
     render.return_value = "北京商场的服装新品上架"
     assert render.return_value in transfer(ctx, WEIBO)[0]
@@ -289,7 +299,7 @@ def test_blocked_web_previews_are_temporary_and_cannot_be_summarized(ctx, monkey
         url=page, title="图文速览", content="不应展示的正文", image_urls=["one", "two"])))
     monkeypatch.setattr(web, "_build_url_vision_images", images)
     ctx.config.link_review_topics = TOPICS
-    ctx.provider.chat.return_value = LLMResponse(content="SKIP")
+    ctx.provider.chat.return_value = LLMResponse(content=DENY)
     outcome = web._h_read_url(ctx, {"url": page})
     assert outcome.terminal and "正文" not in outcome.display_text
     assert not list(ctx.config.media_dir.rglob("stitch.jpg"))

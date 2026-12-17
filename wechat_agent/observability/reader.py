@@ -6,6 +6,8 @@ import sqlite3
 from collections import defaultdict
 from contextlib import closing, contextmanager
 
+from wechat_agent.core import share_review
+
 from .events import LABELS, STATES, code, token
 
 _FACTS = """
@@ -73,6 +75,36 @@ def _status(commands, confirmed, event, route):
     return "unknown"
 
 
+def _flow(spans, reason):
+    """Summarize observed stages without inferring a model turn from a provider request."""
+    stages = {s["stage"] for s in spans}
+    if "planner" in stages:
+        return "planner_agent" if "model" in stages else "planner_only"
+    if "model" in stages:
+        return "direct_agent"
+    if "link" in stages or reason.startswith("auto_url_"):
+        return "automatic_link"
+    if "command_commit" in stages or reason == "command_handled":
+        return "direct_command"
+    if stages & share_review.STAGES:
+        return "review_only"
+    if "transcribe" in stages:
+        return "transcribe"
+    return ""
+
+
+def _review(spans):
+    # One turn can read several links. Surface a refusal before any successful read.
+    reviews = [s for s in spans if s["stage"] in share_review.STAGES]
+    if not reviews:
+        return None
+    event = max(reversed(reviews), key=lambda s: {"rejected": 2, "uncertain": 1}.get(s["status"], 0))
+    reason = code(event["reason"])
+    return dict(stage=event["stage"], category=share_review.CATEGORIES.get(reason, "unknown"),
+                source=code(event["name"], share_review.SOURCES, "unknown"), reason=reason,
+                status=code(event["status"], STATES, "uncertain"))
+
+
 def _view(event, commands, spans):
     ingress = next((s for s in spans if s["stage"] == "ingress"), {})
     route = next((s for s in spans if s["stage"] == "route"), {})
@@ -94,6 +126,7 @@ def _view(event, commands, spans):
                 kind=ingress.get("name") or code(event["msg_type"], LABELS, "unknown"),
                 version=ingress.get("version", ""), adapter=ingress.get("adapter", ""),
                 reason=reason, status=status, commands=commands, confirmed=confirmed,
+                flow=_flow(spans, reason), review=_review(spans),
                 duplicates=sum(s["stage"] == "duplicate" for s in spans),
                 elapsed_ms=elapsed, incomplete=incomplete, spans=spans)
 

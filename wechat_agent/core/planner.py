@@ -6,13 +6,12 @@ from "how should the persona reply?" (Right-Brain AgentLoop with full persona + 
 
 from __future__ import annotations
 
-from wechat_agent.observability import timed
-
-import json
 import re
 from dataclasses import dataclass
 from typing import Any, Literal, Sequence
 
+from wechat_agent.core.decisions import InvalidDecision, decision_object
+from wechat_agent.observability import timed
 from wechat_agent.providers.base import CONNECTION_ERRORS, LLMProvider
 
 PlannerTrigger = Literal[
@@ -83,58 +82,16 @@ def _sanitize_mood(raw: str) -> str:
     return s[:24].strip()
 
 
-def _strip_code_fence(text: str) -> str:
-    s = text.strip()
-    if s.startswith("```"):
-        lines = s.splitlines()
-        if len(lines) >= 2 and lines[-1].strip() == "```":
-            return "\n".join(lines[1:-1]).strip()
-    return s
-
-
-def _extract_json_objects(text: str) -> list[dict]:
-    """Extract top-level JSON dict objects cleanly without greedy regex over-spanning."""
-    cleaned = _strip_code_fence(text)
-    try:
-        direct = json.loads(cleaned)
-        if isinstance(direct, dict):
-            return [direct]
-    except Exception:
-        pass
-
-    decoder = json.JSONDecoder()
-    objs: list[dict] = []
-    idx = 0
-    n = len(cleaned)
-    while idx < n:
-        pos = cleaned.find("{", idx)
-        if pos < 0:
-            break
-        try:
-            obj, end = decoder.raw_decode(cleaned, pos)
-            if isinstance(obj, dict):
-                objs.append(obj)
-            idx = max(pos + 1, end)
-        except Exception:
-            idx = pos + 1
-    return objs
-
-
 def parse_planner_decision(raw_text: str) -> PlannerDecision:
     """Strictly parse Left-Brain JSON decision; fail closed to `skip` on any malformed/ambiguous output."""
     text = (raw_text or "").strip()
     if not text or text == "[[SKIP]]":
         return PlannerDecision(action="skip", reason="explicit_skip")
 
-    objs = _extract_json_objects(text)
-    if not objs:
-        return PlannerDecision(action="skip", reason="malformed_planner_json")
-
-    action_objs = [o for o in objs if "action" in o]
-    if len(action_objs) != 1:
-        return PlannerDecision(action="skip", reason="ambiguous_planner_json")
-
-    obj = action_objs[0]
+    try:
+        obj = decision_object(text, allow_wrapped=True)
+    except InvalidDecision as exc:
+        return PlannerDecision(action="skip", reason=f"{exc}_planner_json")
     raw_action = str(obj.get("action") or "").strip().lower()
     reason = _sanitize_untrusted(str(obj.get("reason") or ""), 60)
     hint = _sanitize_untrusted(str(obj.get("hint") or ""), 120)

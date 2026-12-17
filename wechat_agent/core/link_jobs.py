@@ -19,7 +19,7 @@ from wechat_agent.core.video_limits import read_video_limits
 from wechat_agent.core.wechat_text import wechat_text
 from wechat_agent.tools import share_policy
 from wechat_agent.tools.share_cache import publish_files
-from wechat_agent.tools.share_source import Target, canonicalize_social_url
+from wechat_agent.tools.share_source import Target, canonicalize_social_url, source_for_event
 from wechat_agent.tools.web import UnavailableShare, lookup_blocked_url, save_last_share
 from wechat_agent.types import OutboundItem, Scope
 
@@ -89,6 +89,31 @@ class LinkJobs:
             return share_policy.blocked(text=text) or any(
                 lookup_blocked_url(self.rt.db, scope_id, url) for url in urls
             )
+
+    def repeated_notice(self, scope, event, *, url=""):
+        """Compare the actual scoped targets, not the generic text of two refusal notices."""
+        window = self.rt.config.output_dedup_window_s
+        if scope.scope_type != "group" or not self.review_version or window <= 0:
+            return False
+        db = self.rt.db
+        with db.read() as conn:
+            recent = conn.execute(
+                "SELECT substr(m.event_id, 5) FROM normalized_messages m "
+                "JOIN outbound_commands c ON c.command_id=m.outbound_command_id "
+                "WHERE m.scope_id=? AND m.account_id=? AND m.is_bot=1 AND m.content=? "
+                "AND m.source_time>=? AND c.conversation_id=? AND c.status IN ('pending','inflight','sent') "
+                "ORDER BY m.source_time DESC LIMIT 10",
+                (scope.scope_id, event.account_id, share_policy.SKIP, time.time() - window, scope.conversation_id),
+            ).fetchall()
+        if not recent:
+            return False
+
+        def target(event_id):
+            source = source_for_event(db, scope.scope_id, event_id)
+            return canonicalize_social_url(source.url) if source else ""
+
+        key = canonicalize_social_url(url) if url else target(event.event_id)
+        return bool(key and any(target(row[0]) == key for row in recent))
 
     def seen_key(self, scope_id):
         suffix = f":{self.review_version}" if self.review_version else ""
@@ -238,6 +263,8 @@ class LinkJobs:
                     return self._drop(job, "auto_url_unreadable_skipped", "done")
                 media, share = publish_files(work, cfg.media_dir, media, share, published)
             with rt._scope_lock(job.scope.scope_id):
+                if text == share_policy.SKIP and self.repeated_notice(job.scope, job, url=job.url):
+                    return self._drop(job, "outbound_deduped", "done")
                 result = self._commit(job, text, media, share, readable=not isinstance(reply, UnavailableShare))
                 committed = result.reason == "auto_url_summary" and bool(result.outbound_ids)
                 return result

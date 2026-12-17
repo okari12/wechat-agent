@@ -28,12 +28,13 @@ import httpx
 
 from wechat_agent.config import DEFAULT_VIDEO_SEND_MAX_MB
 from wechat_agent.core.links import ShareCard, extract_urls
+from wechat_agent.core.share_review import ReviewDecision
 from wechat_agent.observability import point, span, timed
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
 from wechat_agent.tools import link_budget as budget, share_cache, share_policy
-from wechat_agent.tools.share_policy import blocked as _is_nsfw_social_content
+from wechat_agent.tools.share_policy import screen_source as _is_nsfw_social_content
 from wechat_agent.tools.public_share import public_target, render_public_share
 from wechat_agent.tools.share_source import (
     Target, account_for, canonicalize_social_url, host_matches, resolve_source, share_target as _share_target,
@@ -394,7 +395,7 @@ def _card_fallback(card: ShareCard | None, url: str, target: str = "") -> Unavai
     suffix = f"\n{target}" if target and not share_policy.enabled() else ""
     if card is None or card.url != url:
         return UnavailableShare(f"{_UNAVAILABLE}{suffix}")
-    if _is_nsfw_social_content(title=card.title, text=card.description, url=url):
+    if _is_nsfw_social_content(title=card.title, text=card.description, url=url, cacheable=False):
         return UnavailableShare(_NSFW_BLOCK_MESSAGE, (), _make_blocked_record("web", target or url))
     lines = []
     for label, field, limit in (("标题", card.title, 120), ("描述", card.description, 400)):
@@ -1006,14 +1007,20 @@ def _load_blocked_url_map(db: Database, scope_id: str) -> dict[str, dict[str, An
         return {}
 
 
-def remember_blocked_url(db: Database | None, scope_id: str, url: str, platform: str = "web") -> None:
+def remember_blocked_url(db: Database | None, scope_id: str, url: str, platform: str = "web",
+                         *, decision: ReviewDecision | None = None) -> None:
     digest = _blocked_url_digest(url)
     if db is None or not scope_id or not digest:
         return
     now = time.time()
     try:
         data = _load_blocked_url_map(db, scope_id)
-        data.setdefault(digest, {"ts": now, "platform": platform})
+        entry = {"ts": now, "platform": platform}
+        if decision is not None:
+            if decision.action != "skip":
+                return
+            entry.update(reason=decision.reason, source=decision.source)
+        data.setdefault(digest, entry)
         if len(data) > _BLOCKED_URL_MAX_PER_SCOPE:
             keep = sorted(
                 data, key=lambda k: float(data[k].get("ts") or 0.0), reverse=True
@@ -1029,11 +1036,20 @@ def remember_blocked_url(db: Database | None, scope_id: str, url: str, platform:
         pass
 
 
+def _remember_review(db, scope_id, url, decision):
+    address = Target.parse(url)
+    remember_blocked_url(db, scope_id, url, address.platform if address else "web", decision=decision)
+
+
 def lookup_blocked_url(db: Database | None, scope_id: str, url: str) -> str | None:
     digest = _blocked_url_digest(url)
     if db is None or not scope_id or not digest:
         return None
     entry = _load_blocked_url_map(db, scope_id).get(digest)
+    if entry and share_policy.enabled():
+        decision = ReviewDecision.from_cache(entry)
+        point("review_cache", status="rejected", name=decision.source if decision else "unknown",
+              reason=decision.reason if decision else "review_uncategorized")
     return str(entry.get("platform") or "web") if entry else None
 
 
@@ -1896,10 +1912,11 @@ def _parse_rich(address: Target, media_dir: Path, **kwargs):
         paths = list(record.get("image_paths") or ())
         if any(i.kind == "video" for i in media):
             if record.get("missing_video") or not record.get("keyframe_sheet"):
-                raise share_policy.Unverified()
+                share_policy.unavailable()
             paths.append(record["keyframe_sheet"])
         paths.extend(str(work / i.media_file) for i in media if i.kind == "image")
-        share_policy.confirm(text, paths=list(dict.fromkeys(paths)), media_dir=work)
+        share_policy.confirm(text, paths=list(dict.fromkeys(paths)), media_dir=work,
+                             frame_sheet=record.get("keyframe_sheet"))
         budget.timeout(1)
         published = []
         try:
@@ -1943,7 +1960,7 @@ def build_auto_url_reply(*, provider, url, media_dir, review_topics="", **kwargs
             return answer
         except share_policy.Filtered as exc:
             if exc.cacheable:
-                remember_blocked_url(kwargs.get("db"), kwargs.get("scope_id", ""), url)
+                _remember_review(kwargs.get("db"), kwargs.get("scope_id", ""), url, exc.decision)
             return UnavailableShare(share_policy.SKIP, (), {"nsfw_blocked": True, "filtered": True})
         except share_policy.Unverified:
             return UnavailableShare(share_policy.UNVERIFIED, (), {"filtered": True, "unverified": True})
@@ -1985,6 +2002,7 @@ def _build_auto_url_reply(
     policy = () if target or address.platform == "web" else video_policy
     with share_cache.acquire(address, cache_ttl_s, policy=policy, media_dir=media_dir) as lease:
         if lease.hit:
+            share_policy.approved_cache_hit()
             point("cache", name="transfer", reason="hit")
             if any(item.kind == "video" for item in lease.files):
                 point("media", name="transfer", reason="hit")
@@ -2303,6 +2321,7 @@ def _read_source(ctx, address, ttl_s):
                              max_wait=budget.timeout(120)) as lease:
         budget.timeout(120)
         if lease.hit:
+            share_policy.approved_cache_hit()
             point("cache", name="interpret", reason="hit")
             return _Reading(lease.hit.text, lease.hit.copy_record(), cached=True)
 
@@ -2312,6 +2331,7 @@ def _read_source(ctx, address, ttl_s):
             previous = Target.parse(str(last.get("url") or "")) if last else None
             if (previous and previous.cache_key == address.cache_key and last.get("text")
                     and share_cache.previews_available(last)):
+                share_policy.approved_cache_hit()
                 point("cache", name="interpret", reason="hit")
                 return _Reading(last["text"], last, cached=True)
         point("cache", name="interpret", reason="miss" if lease.owner else "disabled")
@@ -2363,12 +2383,12 @@ def _review_read(handler):
                 if result.data.get("nsfw_blocked"):
                     raise share_policy.Filtered()
                 if result.error == "link_timeout":
-                    raise share_policy.Unverified()
+                    share_policy.unavailable("link_timeout")
                 share_policy.check_text(result.display_text)
                 return result
             except share_policy.Filtered as exc:
                 if urls and exc.cacheable:
-                    remember_blocked_url(ctx.db, ctx.scope.scope_id, urls[0])
+                    _remember_review(ctx.db, ctx.scope.scope_id, urls[0], exc.decision)
                 msg = share_policy.SKIP
             except share_policy.Unverified:
                 msg = share_policy.UNVERIFIED
