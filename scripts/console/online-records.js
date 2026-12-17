@@ -18,6 +18,9 @@ const words={
  connection:'连接异常',cooldown:'冷却中',hourly_cap:'达到每小时上限',planner_skip:'规划器决定跳过',
  voice_not_configured:'缺少语音配置',voice_provider_failed:'语音服务失败',auto_url_summary:'自动摘要',
  auto_url_unreadable_skipped:'链接内容不可读',link_timeout:'链接处理超时',missing_credentials:'缺少凭据',
+ text_input_empty:'粘贴后输入框为空',text_input_changed:'会话或内容发生变化',text_input_focus:'输入框未获焦点',
+ text_input_missing:'输入框不可用',text_input_draft:'已保留原有草稿',text_window_blocked:'微信主窗口被阻挡',
+ text_input_retries_exhausted:'旧驱动输入重试已耗尽',group_msg_unverified:'提交后未确认',group_chat_open_failed:'群聊未打开',
  share_unavailable:'分享不可访问',disabled:'已停用',other:'其他',unavailable:'不可用',error:'异常',
 };
 const zh=x=>typeof words[x]==='string'?words[x]:(x||'—');
@@ -33,7 +36,8 @@ function dashboard(){
  const count=cfg.peers.filter(p=>p.group&&p.enabled).length;
  const issue=!a.fresh?'心跳已延迟':a.wechatLogin==='offline'?'微信已退出登录':!a.protocolCompatible?'投递协议不兼容':
   a.listenerActive===false?'消息监听已停止':a.receivingPaused?'适配器已暂停接收':info.paused?'正在暂停领取':
-  a.wechatLogin!=='online'||a.listenerActive!==true?'正在确认微信状态':q.uncertain?'有待核对的发送记录':'';
+  a.wechatLogin!=='online'||a.listenerActive!==true?'正在确认微信状态':
+  a.textInput&&!['sent','unknown'].includes(a.textInput)?'上次群文字投递 · '+zh(a.textInput):q.uncertain?'有待核对的发送记录':'';
  const hero='<section class="hero">'+scene+'<small>WECHAT AGENT　/　线上</small><h2>'+esc(issue||'微信在线，正在监听 '+count+' 个群')+'</h2>'+
   '<p>'+esc(issue?'服务在线，可查看各环节的最近状态。':info.model+' · '+(a.pendingReceipts?'有 '+a.pendingReceipts+' 条回执待补':'心跳 '+age(a.lastHeartbeat)))+'</p>'+
   row(btn('tab5','查看运行记录','primary')+btn('tab1','管理会话'))+'</section>';
@@ -46,7 +50,7 @@ function dashboard(){
    '<small>近 24 小时各环节最后一次记录，时间为北京时间。不同环节可能来自不同消息。</small>');
  const adapter=card(titleRow('Windows 与微信',a.fresh?label('心跳正常'):label('心跳延迟','bad'))+
    '<div>'+line('微信登录',zh(a.wechatLogin))+line('消息监听',readable(a.listenerActive,'监听中','已停止'))+
-   line('桌面状态',zh(a.desktopState))+line('最后心跳',age(a.lastHeartbeat))+
+   line('上次群文字投递',zh(a.textInput))+line('桌面状态',zh(a.desktopState))+line('最后心跳',age(a.lastHeartbeat))+
    line('适配器实例',a.instanceTag||'未知')+line('待补回执',number(a.pendingReceipts,' 条'))+
    line('协议 '+a.deliveryProtocol,a.protocolCompatible?'兼容':'不兼容')+'</div>');
  const service=card(titleRow('Linux 服务',label('运行中'))+'<div>'+line('数据库','就绪')+

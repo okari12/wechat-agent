@@ -6,6 +6,8 @@ import time
 
 FRESH_SECONDS = 45
 PROTOCOLS = (1, 2)
+INPUT_STATES = ("sent", "text_input_missing", "text_input_focus", "text_input_draft", "text_input_empty",
+                "text_input_changed", "text_window_blocked", "group_msg_unverified")
 UPDATE_STATES = ("active", "waiting", "staged", "invalid", "trial", "rolled_back", "incompatible")
 
 
@@ -33,6 +35,7 @@ def _flags(raw):
         **protocol_info(raw),
         "updateState": raw.get("updateState") if raw.get("updateState") in UPDATE_STATES else "",
         "updateBuild": update if re.fullmatch("[a-f0-9]{16}", update) else "",
+        "textInput":raw.get("textInput") if raw.get("textInput") in INPUT_STATES else "unknown",
         "pendingReceipts": pending if type(pending) is int and 0 <= pending <= 10_000_000 else None,
         "wechatLogin": raw.get("wechatLogin") if raw.get("wechatLogin") in ("online", "offline") else "unknown",
         "listenerActive": raw.get("listenerActive") if type(raw.get("listenerActive")) is bool else None,
@@ -62,7 +65,7 @@ def read_status(conn, *, now=None):
     data["instanceTag"] = tag if isinstance(tag, str) and re.fullmatch("[0-9a-f]{12}", tag) else ""
     fresh = bool(row and 0 <= now - row[1] <= FRESH_SECONDS)
     if not fresh:
-        data.update(wechatLogin="unknown", desktopState="unknown", listenerActive=None)
+        data.update(wechatLogin="unknown", desktopState="unknown", listenerActive=None, textInput="unknown")
     return dict(data, fresh=fresh, lastHeartbeat=row[1] if row else None)
 
 

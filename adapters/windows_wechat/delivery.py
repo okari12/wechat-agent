@@ -172,6 +172,69 @@ def begin_delivery(command, journal, instance, request):
     return result.get("ok") is True
 
 
+def submit_group_text(ui, text, matches, active, allowed, *, settle=lambda:time.sleep(0.25), gate=lambda:None):
+    """One verified group input. No OCR fallback, no typing into a different window."""
+    def normalize(value):
+        return value.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") if isinstance(value, str) else None
+
+    def current():
+        return allowed() and active() and matches((ui.current_chat() or "").strip())
+
+    def focused():
+        return current() and field.IsEnabled and not field.IsOffscreen and field.HasKeyboardFocus
+
+    submitted = False
+    try:
+        if not ui or not allowed() or not ui.ensure_window(wake=False):
+            return "text_input_missing"
+        if not current():
+            return "text_input_changed"
+        field = ui._chat_input()
+        if field is None or not field.IsEnabled or field.IsOffscreen or not normalize(text):
+            return "text_input_missing"
+        if not field.HasKeyboardFocus:
+            field.SetFocus()
+            settle()
+        if not focused():
+            return "text_input_focus"
+        prior = normalize(ui._read_edit_value(field))
+        if prior is None:
+            return "text_input_missing"
+        if prior:
+            return "text_input_draft"
+        if not focused():
+            return "text_input_changed"
+        ui._paste_into(field, text, clear=False)
+        settle()
+        if not focused():
+            return "text_input_changed"
+        seen = normalize(ui._read_edit_value(field))
+        if seen == "":
+            # Clipboard delivery can fail even after the driver found the right edit.
+            # Use the edit's own API only when the field is still verified and empty.
+            if not focused():
+                return "text_input_changed"
+            try:
+                field.GetValuePattern().SetValue(text)
+            except Exception:
+                return "text_input_empty"
+            settle()
+            seen = normalize(ui._read_edit_value(field))
+        if not seen:
+            return "text_input_empty"
+        if seen != normalize(text):
+            return "text_input_changed"
+        gate()
+        if (not focused() or normalize(ui._read_edit_value(field)) != normalize(text)
+                or not active() or not allowed()):
+            return "text_input_changed"
+        submitted = True
+        field.SendKeys("{Enter}", waitTime=0.05)
+        return "submitted"
+    except Exception:
+        return "group_msg_unverified" if submitted else "text_input_missing"
+
+
 def allow_direct_fallback(response):
     """Only staging and selection errors are provably before the final send."""
     if not isinstance(response, dict) or response.get("status") != "error":

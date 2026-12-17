@@ -261,3 +261,44 @@ def test_pause_exclusion_starts_before_submit_and_survives_old_heartbeat(rt):
     assert not rt.begin_outbound("a", cmd["attemptId"], "one")
     rt.sync_heartbeat(startup=False, adapter={"deliveryProtocol": 2, "instanceId": "one"})
     assert rt.begin_outbound("a", cmd["attemptId"], "one")
+
+
+def test_bad_text_input_is_distinct_from_login_and_redacts_driver_details(rt):
+    from wechat_agent.core.adapter_status import read_status
+    from wechat_agent.observability.events import code
+    for value in ("text_input_empty","text_input_focus","text_input_draft","text_input_missing",
+                  "text_input_changed","text_window_blocked","group_msg_unverified","sent","private"):
+        rt.sync_heartbeat(startup=False,adapter={"textInput":value,"wechatLogin":"online"})
+        with rt.db.read() as c:
+            status=read_status(c)
+            assert status["textInput"] == (value if value!="private" else "unknown")
+            assert status["wechatLogin"] == "online"
+            assert read_status(c,now=time.time()+60)["textInput"]=="unknown"
+        if value not in {"sent","private"}:
+            assert code(value)==value
+    enqueue(rt,"blocked","text")
+    enqueue(rt,"next","text")
+    assert rt.poll_next_outbound(0)["id"]=="blocked"
+    rt.ack_outbound("blocked",ok=False,error="text_input_draft")
+    assert row(rt,"blocked")["status"]=="failed"
+    assert rt.poll_next_outbound(0)["id"]=="next"
+
+
+def test_driver_reports_possible_text_submit_as_uncertain_not_retry(rt):
+    for n,reason in enumerate(["group_msg_unverified","已尝试发送但结果未确认，为避免重复发送不再自动重试"]):
+        key=str(n)
+        enqueue(rt,key,"text")
+        assert rt.poll_next_outbound(0)["id"]==key
+        rt.ack_outbound(key,ok=False,error=reason)
+        assert row(rt,key)["status"]=="uncertain"
+        assert rt.poll_next_outbound(0) is None
+
+
+def test_legacy_driver_exhausted_retries_does_not_block_next_group_message(rt):
+    enqueue(rt,"old","text")
+    enqueue(rt,"new","text")
+    assert rt.poll_next_outbound(0)["id"]=="old"
+    rt.ack_outbound("old",ok=False,error="发送失败：多次重试未完成（最后一次卡在：输入框没定位到（主窗可能不在聊天页））")
+    assert row(rt,"old")["status"]=="failed" and row(rt,"old")["attempts"]==1
+    assert row(rt,"old")["last_error"]=="text_input_retries_exhausted"
+    assert rt.poll_next_outbound(0)["id"]=="new"

@@ -31,10 +31,12 @@ def _retry_status(row, now):
 
 def _failure_status(row, error, now):
     if (error.endswith(("_uncertain", "_unverified")) or "数据库未确认" in error
+            or "已尝试发送但结果未确认" in error
             or (row["kind"] in ("image_batch", "forward_bundle") and not error.endswith("before_submit"))):
         return "uncertain"
     if (row["kind"] == "voice" or error.startswith("managed_")
-            or error in {"conversation_not_whitelisted", "outside_voice_test"}):
+            or error in {"conversation_not_whitelisted", "outside_voice_test", "text_input_draft",
+                         "text_window_blocked", "text_input_changed", "text_input_retries_exhausted"}):
         return "failed"
     return _retry_status(row, now)
 
@@ -189,6 +191,8 @@ class DeliveryQueue:
                 if (row["status"] != "inflight" or row["instance_id"] != instance_id
                         or ((instance_id or attempt_id) and row["attempt_id"] != attempt_id)):
                     return True, False
+                if row["kind"] == "text" and error.startswith("发送失败：多次重试未完成（最后一次卡在：输入框没定位到"):
+                    error = "text_input_retries_exhausted"
                 if error == "managed_voice_before_submit" and row["kind"] != "voice":
                     return True, False
                 if (error == "managed_voice_before_submit" and now - row["created_at"] < 30

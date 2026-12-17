@@ -23,11 +23,11 @@ from PIL import Image
 
 if __package__:
     from .delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
-                           login_state, verified_forward_id)
+                           login_state, submit_group_text, verified_forward_id)
     from .voice import VoiceChat, attach_voice, send_clips
 else:
     from delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
-                           login_state, verified_forward_id)
+                           login_state, submit_group_text, verified_forward_id)
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
@@ -1845,14 +1845,14 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                 if offline.is_set():
                     acknowledge_failure(command, "offline_before_submit")
                     continue
+                input_deadline = time.monotonic() + 17
                 if stop.is_set() or not begin_delivery(command, journal, INSTANCE_ID, http_json):
                     continue
                 print(
                     "[outbound]",
                     command_id,
                     "kind=" + kind,
-                    "to=" + display_name,
-                    repr(text),
+                    "target=" + ("group" if conversation_id.endswith("@chatroom") else "dm"),
                     flush=True,
                 )
 
@@ -1928,7 +1928,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         return str(resp.get("status") or "").lower() in ("success", "ok", "\u6210\u529f")
                     return bool(resp)
 
-                def _open_group_ui(gui: WeChatGUI) -> bool:
+                def _open_group_ui(gui: WeChatGUI, *, send_text=False):
                     with groups_lock:
                         g_name = group_names.get(conversation_id) or ""
                         is_un = group_unnamed.get(conversation_id, g_name.endswith("@chatroom"))
@@ -1970,6 +1970,26 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                             if cur_t:
                                 return _title_matches_group(cur_t)
                         return _title_matches_group(fallback_label)
+
+                    if send_text:
+                        # The control can retain a stale title while the editor is blocked.
+                        # Recheck both the actual group and the active window on each write.
+                        import win32gui
+                        hwnd = gui.main_hwnd
+
+                        def active():
+                            return (win32gui.GetForegroundWindow() == hwnd and win32gui.IsWindowEnabled(hwnd)
+                                    and not win32gui.IsIconic(hwnd))
+
+                        def allowed():
+                            return not offline.is_set() and not stop.is_set() and time.monotonic() < input_deadline
+
+                        if not win32gui.IsWindowEnabled(hwnd):
+                            return "text_window_blocked"
+                        if not allowed() or not _open_group_ui(gui):
+                            return "group_chat_open_failed"
+                        return submit_group_text(uia, text, _title_matches_group, active, allowed,
+                                                 gate=lambda:wx_rhythm.gate("send"))
 
                     if TEST_TARGET:
                         expected = managed[conversation_id]["name"] if managed else os.environ.get("WECHAT_TEST_GROUP")
@@ -2304,14 +2324,19 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     else:
                         with gui_lock:
                             gui_inst = get_gui()
-                            if _open_group_ui(gui_inst):
-                                response = gui_inst.send_msg(text, who=None, verify=False)
-                            else:
-                                response = {"status": "error", "message": "group_chat_open_failed"}
-                        if _is_ok(response) and _verify_in_db("text", text, timeout_s=5.0):
-                            response = {"status": "success", "message": "group_msg_verified"}
-                        elif _is_ok(response):
-                            response = {"status": "error", "message": "group_msg_unverified"}
+                            try:
+                                stage = _open_group_ui(gui_inst, send_text=True)
+                            except Exception:
+                                stage = "text_input_missing"
+                        if stage in ("submitted", "group_msg_unverified"):
+                            stage = ("sent" if _verify_in_db("text", text, timeout_s=5.0)
+                                     else "group_msg_unverified")
+                        if stage != "sent":
+                            print("[group-text]", stage, flush=True)
+                            with gui_lock:
+                                gui_holder["gui"] = None
+                        desktop_status["textInput"] = stage
+                        response = {"status": "success" if stage == "sent" else "error", "message": stage}
                 elif kind == "video" and command.get("mediaUrl"):
                     media_url = str(command.get("mediaUrl"))
                     media_file = str(command.get("mediaFile") or "video.mp4")
@@ -2544,6 +2569,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             "adapterVersion": BUILD_ID,
             "wechatLogin": status.get("login", "unknown"),
             "desktopState": status.get("desktop", "unknown"),
+            "textInput": status.get("textInput", "unknown"),
             "listenerActive": thread.is_alive() if thread is not None else None,
             "receivingPaused": offline.is_set(),
             "startup": startup,
