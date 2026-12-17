@@ -2,13 +2,16 @@
 from wechat_agent.core.video_limits import video_settings
 from wechat_agent.observability.reader import TraceReader
 
+from .budgets import budget, report, restore
 from .diagnostics import inspect, summary
+from .policies import permissions, room
 from .server import PublicError
 
 
 class OnlinePanel:
     def __init__(self, runtime):
         self.rt = runtime
+        restore(runtime)
         self.reader = TraceReader(runtime.config, runtime.db)
 
     def dispatch(self, action, args):
@@ -20,6 +23,14 @@ class OnlinePanel:
             return summary(rt)
         if action in ("traces", "compare", "detail", "deliveries", "messages"):
             return inspect(self.reader, action, args)
+        if action == "budget":
+            return budget(rt, args)
+        if action == "report":
+            return report(rt, args)
+        if action == "room":
+            return room(rt, args)
+        if action in ("permissions", "grant"):
+            return permissions(rt, action, args)
         if action == "video":
             with rt.db.transaction() as c:
                 return video_settings(c, rt.config, args)
