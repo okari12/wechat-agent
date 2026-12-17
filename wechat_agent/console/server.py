@@ -5,6 +5,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import ssl
+import threading
 
 from wechat_agent.billing import BudgetExceeded
 
@@ -22,7 +24,9 @@ class Conflict(PublicError):
     """A stale form must be reloaded before saving."""
 
 
-def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC):
+def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, relay=None):
+    if relay is not None:
+        mobile_origin = relay.origin
     audience = "phone" if mobile_origin else "mac"
 
     class Handler(BaseHTTPRequestHandler):
@@ -63,7 +67,10 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC):
             path = static / file
             if path.is_symlink() or not path.is_file():
                 return self.reply({}, 404)
-            self.reply(path.read_bytes(), mime=mime)
+            content = path.read_bytes()
+            if self.path == "/":
+                content = content.replace(b"<html ", f'<html data-online="{audience}" '.encode(), 1)
+            self.reply(content, mime=mime)
 
         def do_POST(self):
             if not self.allowed(True):
@@ -110,4 +117,41 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC):
             except Exception:
                 self.reply({"error": "线上操作未完成，请稍后重试"}, 503)
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class ManagementServer(ThreadingHTTPServer):
+        # Complete the handshake in the request thread so a slow client never
+        # blocks accept(), and cap outstanding connections per interface.
+        slots = threading.BoundedSemaphore(16)
+
+        def verify_request(self, request, client_address):
+            return relay is None or client_address[0] == relay.peer
+
+        def process_request(self, request, client_address):
+            if not self.slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                self.slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                if relay is not None:
+                    request.settimeout(5)
+                    request = relay.context.wrap_socket(request, server_side=True)
+                    if request.getpeercert(binary_form=True) != relay.pin:
+                        request.close()
+                        return
+                super().process_request_thread(request, client_address)
+            except (OSError, ssl.SSLError):
+                request.close()
+            finally:
+                self.slots.release()
+
+        def handle_error(self, request, client_address):
+            # Never let a malformed request reach stderr with its contents.
+            pass
+
+    address = (relay.bind, relay.port) if relay else ("127.0.0.1", port)
+    return ManagementServer(address, Handler)

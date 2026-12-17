@@ -143,3 +143,16 @@ def test_message_text_requires_explicit_scope_and_omits_forgotten_and_attachment
     assert "internal-id" not in text and "secret-attachment" not in text
     assert sorted(x["text"] for x in first["items"] + last["items"] if x["direction"] == "in") == sorted(
         f"body-{i}" for i in range(22))
+
+
+def test_system_configuration_projects_only_public_sources_and_bounded_feature_counts(panel):
+    view = panel.dispatch("system", {})
+    assert view["settings"]["voice_input"]["value"] is True
+    assert "agent_token" not in view["settings"]
+    assert "private-" not in json.dumps(view)
+    data = panel.dispatch("usage", {"days":7})
+    assert data["groups"] == 1 and data["days"] == 7 and "features" in data
+    assert "private-" not in json.dumps(data)
+    for days in (0, 31, True, "today"):
+        with pytest.raises(ValueError):
+            panel.dispatch("usage", {"days":days})

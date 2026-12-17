@@ -23,6 +23,14 @@ class OnlinePanel:
             view = summary(rt)
             return dict(online=True, summary=view, settings=dict(peers=view["peers"]),
                         people=people(rt.config), defaultPersona=rt.config.default_persona)
+        if action == "system":
+            cfg = rt.config
+            return dict(settings=cfg.public_settings(), voice=bool(cfg.dashscope_api_key),
+                        search=bool(cfg.tavily_api_key), sandbox=bool(cfg.sandbox_bay_url),
+                        planner=bool(cfg.planner_model), admin=bool(cfg.admin_user_id))
+        if action == "usage":
+            from wechat_agent.observability.feature_usage import report as feature_usage
+            return feature_usage(rt.config, days=args.get("days", 7))
         if action == "state":
             return summary(rt)
         if action in ("traces", "compare", "detail", "deliveries", "messages"):

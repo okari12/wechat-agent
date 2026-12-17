@@ -469,13 +469,15 @@ def make_http_server(
 
 
 def main() -> None:
+    from wechat_agent.console.hosting import start as start_console
     config = AgentConfig.from_env()
     runtime = build_runtime(config)
+    server = make_http_server(runtime)
+    console = start_console(runtime)
     runtime.scheduler.start()
     replayed = runtime.replay_orphaned_tasks_async(max_age_s=60.0)
     if replayed:
         print(f"[wechat-agent] replaying {replayed} orphaned recent task(s)", flush=True)
-    server = make_http_server(runtime)
 
     def _handle_sigterm(_signum: int, _frame: Any) -> None:
         print("[wechat-agent] SIGTERM received, draining in-flight turns...", flush=True)
@@ -496,6 +498,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        console.close()
         server.server_close()
         if runtime.drain(timeout_s=25.0):
             runtime.db.close()
