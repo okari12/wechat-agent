@@ -6,87 +6,111 @@ import hashlib
 import json
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
+from wechat_agent.core.reminder_time import TZ_CN, next_monthly, repeat_label
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.types import ToolResult
 
-TZ_CN = timezone(timedelta(hours=8))
+_NUMBER = r"(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})"
+_CALENDAR = re.compile(
+    rf"^(?:每个?月\s*(?:(?P<day>{_NUMBER})\s*[号日]|(?P<end>最后一天|底|末))"
+    r"|每个?(?:周|星期|礼拜)\s*(?P<week>[一二三四五六日天1-7])"
+    r"|(?P<other>每天|明天|今天))\s*"
+)
+_PERIOD = r"凌晨|早上|上午|中午|下午|傍晚|晚上"
+_CLOCK = re.compile(
+    rf"^(?:(?P<period>{_PERIOD})\s*)?(?P<hour>{_NUMBER})"
+    rf"(?:[:：.](?P<minute>\d{{1,2}})(?!\d)|点(?:(?P<half>半)|(?P<part>{_NUMBER})分?)?)"
+)
+_DIGITS = "零一二三四五六七八九"
 
 
-def parse_reminder_spec(raw: str, *, now_dt: datetime | None = None) -> tuple[float, str, str] | None:
-    """Parse Chinese/simple reminder time + content -> `(trigger_ts, repeat_spec, content)`.
+def _number(raw: str) -> int:
+    if raw.isdecimal():
+        return int(raw)
+    raw = raw.replace("两", "二")
+    if re.fullmatch("[一二三四五]?十[一二三四五六七八九]?", raw):
+        tens, _, units = raw.partition("十")
+        return 10 * _DIGITS.index(tens or "一") + _DIGITS.index(units or "零")
+    return _DIGITS.find(raw) if len(raw) == 1 else -1
 
-    Supports natural Chinese variants (with or without space):
-    - `10分钟后 喝水` / `30分钟后喝水` / `2小时后 开会`
-    - `明天 09:00 打卡` / `明天9点半开会` / `每天 20:30 刷题`
-    - `20:30 刷题` / `5.30提醒我下班打卡` / `下午5点半下班打卡` / `今天17:30开会`
-    """
-    s = raw.strip()
+
+def _body(raw: str, provided: str | None) -> str:
+    remaining = re.sub(r"^提醒(?:一下)?(?:大家|我们|我)?(?:一下)?\s*", "", raw.strip()).strip(" ，,：:")
+    if provided is None:
+        return remaining
+    return "" if remaining else provided.strip()
+
+
+def parse_reminder_spec(
+    raw: str, *, now_dt: datetime | None = None, provided_content: str | None = None,
+) -> tuple[float, str, str] | None:
+    """Parse a tool/command argument. All wall clocks use Beijing time."""
     now = now_dt or datetime.now(TZ_CN)
+    now = now.astimezone(TZ_CN) if now.tzinfo else now.replace(tzinfo=TZ_CN)
+    s = raw.strip()
+    relative = re.match(r"^(\d{1,6})\s*(分钟|分|小时|时)后\s*", s)
+    if relative:
+        content = _body(s[relative.end():], provided_content)
+        value = int(relative[1])
+        if not content or not value:
+            return None
+        delta = timedelta(minutes=value) if "分" in relative[2] else timedelta(hours=value)
+        return (now + delta).timestamp(), "", content
 
-    # Relative time: 10分钟后 / 2小时后 (space optional)
-    m = re.match(r"^(\d+)\s*(分钟|分|小时|时)后\s*(.+)$", s)
-    if m:
-        val = int(m.group(1))
-        unit = m.group(2)
-        delta = timedelta(minutes=val) if "分" in unit else timedelta(hours=val)
-        return (now + delta).timestamp(), "", m.group(3).strip()
-
-    # Optional day/repeat prefix + optional period (上午/下午/晚上) + time (HH:MM / HH.MM / HH点半 / HH点MM) + content
-    m = re.match(
-        r"^(?:(每天|明天|今天)\s*)?"
-        r"(?:(凌晨|早上|上午|中午|下午|傍晚|晚上)\s*)?"
-        r"(\d{1,2})(?:[:：.](\d{1,2})|点(?:(半)|(\d{1,2})分?)?)\s*(.+)$",
-        s,
-    )
-    if m:
-        day_kw = m.group(1) or ""
-        period = m.group(2) or ""
-        hh = int(m.group(3))
-        if m.group(4) is not None:
-            mm = int(m.group(4))
-        elif m.group(5) == "半":
-            mm = 30
-        elif m.group(6) is not None:
-            mm = int(m.group(6))
-        else:
-            mm = 0
-        content = m.group(7).strip()
-        # Strip leading "提醒我" / "提醒大家" boilerplate if user wrote e.g. "5.30提醒我下班打卡"
-        content = re.sub(r"^(?:提醒(?:我|大家|我们|一下)?)\s*", "", content) or content
-
+    calendar = _CALENDAR.match(s)
+    day = calendar["other"] if calendar else None
+    if calendar:
+        s = s[calendar.end():]
+    clock = _CLOCK.match(s)
+    if clock:
+        hh = _number(clock["hour"])
+        mm = 30 if clock["half"] else _number(clock["minute"] or clock["part"] or "0")
+        period = clock["period"]
         if period in ("下午", "傍晚", "晚上") and 1 <= hh <= 11:
             hh += 12
         elif period == "中午" and 1 <= hh <= 5:
             hh += 12
-
-        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        elif period == "凌晨" and hh == 12:
+            hh = 0
+        if not 0 <= hh <= 23 or not 0 <= mm <= 59:
             return None
+        s = s[clock.end():]
+    elif calendar and day not in ("今天", "明天") and not re.match(rf"(?:{_PERIOD}|\d|{_NUMBER}点)", s):
+        hh, mm, period = 9, 0, None
+    else:
+        return None
+    content = _body(s, provided_content)
+    if not content:
+        return None
 
-        if day_kw == "每天":
-            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-            if target <= now:
-                target += timedelta(days=1)
-            return target.timestamp(), "daily", content
+    if calendar and (calendar["day"] or calendar["end"]):
+        dom = "last" if calendar["end"] else str(_number(calendar["day"]))
+        if dom != "last" and not 1 <= int(dom) <= 31:
+            return None
+        return next_monthly(now, dom, hh, mm).timestamp(), "monthly:" + dom, content
 
-        if day_kw == "明天":
-            target = (now + timedelta(days=1)).replace(hour=hh, minute=mm, second=0, microsecond=0)
-            return target.timestamp(), "", content
-
-        # Today / unspecified day: if 1<=hh<=11 without explicit AM period and AM time already passed,
-        # prefer today's PM (hh+12) when still in the future (e.g. at 16:15 saying "5.30" -> 17:30 today!)
-        target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if calendar and calendar["week"]:
+        token = calendar["week"].replace("天", "日")
+        weekday = int(token) - 1 if token.isdecimal() else "一二三四五六日".index(token)
+        target += timedelta(days=(weekday - now.weekday()) % 7)
         if target <= now:
-            if not period and 1 <= hh <= 11:
-                pm_target = now.replace(hour=hh + 12, minute=mm, second=0, microsecond=0)
-                if pm_target > now:
-                    return pm_target.timestamp(), "", content
-            target += timedelta(days=1)
-        return target.timestamp(), "", content
+            target += timedelta(days=7)
+        return target.timestamp(), "weekly", content
 
-    return None
+    if day == "明天":
+        target += timedelta(days=1)
+    elif target <= now:
+        # Preserve the existing afternoon interpretation of e.g. "5.30" at 16:00.
+        pm = target + timedelta(hours=12)
+        if day != "每天" and not period and 1 <= hh <= 11 and pm > now:
+            target = pm
+        else:
+            target += timedelta(days=1)
+    return target.timestamp(), "daily" if day == "每天" else "", content
 
 
 def _ensure_group_settings_row(ctx: ToolContext) -> None:
@@ -117,10 +141,11 @@ def _reminder_limits(ctx: ToolContext) -> tuple[int, int]:
 def _h_add_reminder(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     when_arg = str(args.get("when") or "").strip()
     content_arg = str(args.get("content") or "").strip()
-    raw_spec = f"{when_arg} {content_arg}".strip() if (when_arg and content_arg) else ctx.raw_args
-    parsed = parse_reminder_spec(raw_spec)
+    structured = ctx.source == "llm"
+    raw_spec = when_arg if structured else ctx.raw_args
+    parsed = parse_reminder_spec(raw_spec, provided_content=content_arg if structured else None)
     if parsed is None:
-        msg = "时间格式没识别出来～例如：「30分钟后 喝水」「明天 09:00 开会」「每天 20:30 刷题」"
+        msg = "请写清时间和事项，例如「30分钟后 喝水」「每周一 10:00 开会」「每个月4号提醒发月报」。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="invalid_time")
 
     trigger_ts, repeat_spec, content = parsed
@@ -128,7 +153,11 @@ def _h_add_reminder(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     # Key the requested schedule, never a moving "now + 5 minutes" timestamp.
     request_key = ""
     if ctx.event_id:
-        values = [ctx.scope.scope_id, ctx.actor.user_id, ctx.event_id, raw_spec.strip()]
+        key = [raw_spec.strip(), content]
+        if repeat_spec:
+            dt = datetime.fromtimestamp(trigger_ts, TZ_CN)
+            key = [repeat_spec, dt.weekday() if repeat_spec == "weekly" else None, dt.strftime("%H:%M"), content]
+        values = [ctx.scope.scope_id, ctx.actor.user_id, ctx.event_id, key]
         request_key = hashlib.sha256(json.dumps(values).encode()).hexdigest()
     with ctx.db.transaction() as conn:
         if request_key:
@@ -149,7 +178,7 @@ def _create_reminder(ctx, trigger_ts, repeat_spec, content):
     can_repeat = ctx.actor.has_capability("repeat_reminder")
 
     if ctx.scope.scope_type == "group" and repeat_spec and not can_repeat:
-        msg = "普通群友只能设一次性提醒哦，每天重复提醒需要「重复提醒」权限或管理员身份。"
+        msg = "普通群友只能设一次性提醒哦，按天、周、月循环需要「重复提醒」权限或管理员身份。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="repeat_forbidden")
 
     if ctx.scope.scope_type == "group" and not can_repeat:
@@ -195,10 +224,13 @@ def _create_reminder(ctx, trigger_ts, repeat_spec, content):
 
 
 def _created(rid, trigger_ts, repeat_spec, content):
-    dt_str = datetime.fromtimestamp(trigger_ts, TZ_CN).strftime("%Y-%m-%d %H:%M")
-    rep_tag = "（每天重复）" if repeat_spec == "daily" else ""
+    dt = datetime.fromtimestamp(trigger_ts, TZ_CN)
+    dt_str = dt.strftime("%Y-%m-%d %H:%M")
+    label = repeat_label(repeat_spec, dt)
+    rep_tag = f"（{label}，北京时间）" if label else ""
     msg = f"⏰ 已设定提醒 #{rid}：{dt_str}{rep_tag}\n内容：{content[:240]}"
-    return ToolResult(ok=True, data={"id": rid, "trigger_at": trigger_ts}, display_text=msg, llm_summary=msg)
+    return ToolResult(ok=True, data={"id": rid, "trigger_at": trigger_ts, "repeat": label, "next_local": dt_str},
+                      display_text=msg, llm_summary=msg)
 
 
 def _h_list_reminders(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
@@ -218,8 +250,10 @@ def _h_list_reminders(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
         return ToolResult(ok=True, data={"reminders": []}, display_text=msg, llm_summary=msg)
     lines = ["⏰ 待触发提醒："]
     for r in rows:
-        dt_str = datetime.fromtimestamp(float(r["trigger_at"]), TZ_CN).strftime("%m-%d %H:%M")
-        rep = " [每天]" if r["repeat_spec"] == "daily" else ""
+        dt = datetime.fromtimestamp(float(r["trigger_at"]), TZ_CN)
+        dt_str = dt.strftime("%m-%d %H:%M")
+        label = repeat_label(r["repeat_spec"], dt)
+        rep = f" [{label}]" if label else ""
         who = f" ({r['creator_name']})" if (ctx.scope.scope_type == "group" and r["creator_name"]) else ""
         lines.append(f"#{r['id']} {dt_str}{rep}{who} — {r['content']}")
     text = "\n".join(lines)
@@ -320,8 +354,9 @@ def register_schedule_tools(registry: ToolRegistry) -> None:
             name="reminder",
             expose_to_llm=True,
             description=(
-                "管理当前会话的定时提醒：add=新增提醒（支持 '30分钟后'/'2小时后'/'明天 09:00'/'20:30'/'每天 20:30'）；"
-                "list=查看待触发提醒；delete=按编号取消提醒（群内普通成员仅可设一次性提醒且仅可删自己的）。"
+                "管理当前会话的定时提醒。明确要求提醒时用 add，保留用户说的每天、每周、每月周期，勿自行换算成一次性日期。"
+                "如「每个月4号提醒发月报」传 when=每月4号、content=发月报，周期未指定时刻默认为北京时间09:00。"
+                "按工具结果告知下次日期、时刻与周期。list=查看待触发提醒；delete=按编号取消提醒（群内普通成员仅可设一次性提醒且仅可删自己的）。"
             ),
             parameters_schema={
                 "type": "object",
@@ -333,7 +368,7 @@ def register_schedule_tools(registry: ToolRegistry) -> None:
                     },
                     "when": {
                         "type": "string",
-                        "description": "add 时必填：时间表达式，如 '30分钟后' / '明天 09:00' / '20:30'",
+                        "description": "add 时必填：时间表达式，如 30分钟后、明天 09:00、每天 20:30、每周一 10:00、每月4号、每月最后一天 18:00",
                     },
                     "content": {
                         "type": "string",
@@ -355,7 +390,7 @@ def register_schedule_tools(registry: ToolRegistry) -> None:
             expose_to_llm=False,
             help_group="提醒",
             help_usage="/提醒 <时间> <内容>",
-            help_desc="设定定时提醒（如 30分钟后 / 明天 09:00）",
+            help_desc="设定提醒（如 30分钟后、每周一 10:00、每月4号）",
             handler=_h_add_reminder,
         ),
         ToolSpec(

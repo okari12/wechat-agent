@@ -12,20 +12,11 @@ import re
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Callable
 
+from wechat_agent.core.reminder_time import TZ_CN, next_trigger
 from wechat_agent.storage.db import Database
-
-TZ_CN = timezone(timedelta(hours=8))
-
-
-def _next_trigger(prev_ts: float, repeat_spec: str) -> float | None:
-    if repeat_spec == "daily":
-        return prev_ts + 86400.0
-    if repeat_spec == "weekly":
-        return prev_ts + 7 * 86400.0
-    return None
 
 
 def fire_due_reminders(db: Database, *, now: float | None = None, allowed_peers=None,
@@ -59,11 +50,8 @@ def fire_due_reminders(db: Database, *, now: float | None = None, allowed_peers=
             who = str(r["creator_name"] or "").strip()
             tag = f"（{who} 设定）" if (is_group and who) else ""
             text = f"⏰ 定时提醒{tag}：{r['content']}"
-            nxt = _next_trigger(float(r["trigger_at"]), str(r["repeat_spec"] or ""))
+            nxt = next_trigger(float(r["trigger_at"]), str(r["repeat_spec"] or ""), ts)
             if nxt is not None:
-                if nxt <= ts:
-                    interval = nxt - float(r["trigger_at"])
-                    nxt += (int((ts - nxt) / interval) + 1) * interval
                 conn.execute(
                     "UPDATE reminders SET trigger_at = ?, updated_at = ? WHERE id = ?",
                     (nxt, ts, rid),
