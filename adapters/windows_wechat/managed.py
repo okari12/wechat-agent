@@ -1,6 +1,12 @@
-"""Managed sender. Probe the existing UIA tree before accepting live messages."""
+"""Local Windows desktop operations and account-bound cache maintenance."""
+import hashlib
 import io
+import json
 import multiprocessing
+import os
+from pathlib import Path
+import re
+import stat
 import time
 import wave
 
@@ -201,3 +207,137 @@ class DesktopSender:
             if not self.connect(True) or attempt:
                 break
         return "managed_target_unavailable"
+
+
+# Never accept a path from a chat, the server, or the policy file.
+_CACHE_DATE = r"cache/\d{4}-(?:0[1-9]|1[0-2])"
+_HASH = r"[a-fA-F0-9]{32}"
+_CACHE_BRANCH = re.compile(
+    rf"(?:temp/head_image|{_CACHE_DATE}(?:/HttpResource|/Emoticon(?:/[a-fA-F0-9]{{2}})?"
+    rf"|/Message(?:/{_HASH}(?:/Thumb|/Bubble)?)?)?)"
+)
+_DISPOSABLE = re.compile(
+    rf"(?:temp/(?:[a-zA-Z0-9_-]{{1,100}}\.(?:tmp|temp)|head_image/{_HASH})"
+    rf"|{_CACHE_DATE}/(?:(?:HttpResource|Emoticon/[a-fA-F0-9]{{2}})/{_HASH}"
+    rf"|Message/{_HASH}/(?:Bubble/(?:{_HASH}|\d{{1,12}}_\d{{10}})_b\.dat|Thumb/\d{{1,12}}_\d{{10}}_thumb\.jpg)))"
+)
+
+
+def _redirect(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _directory(path):
+    st = path.lstat()
+    return stat.S_ISDIR(st.st_mode) and not _redirect(st)
+
+
+class CacheRetention:
+    """Bounded maintenance on the existing heartbeat. A missing/invalid opt-in does nothing."""
+
+    def __init__(self, local, account):
+        self.local = local
+        self.account = account
+        self.key = hashlib.sha256(account.encode()).hexdigest()
+        self._scan = None
+        self._due = 0
+
+    def _enabled(self, root):
+        policy = self.local / "cache-retention.json"
+        if not self.account or not policy.exists():
+            return False
+        meta = policy.lstat()
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size > 256 or _redirect(meta):
+            return False
+        if json.loads(policy.read_bytes()) != {"days": 30, "account": self.key}:
+            return False
+        if (self.local / "delivery-account").read_text("ascii").strip() != self.key:
+            return False
+        docs = Path.home() / "Documents"
+        return (root.parent == docs / "xwechat_files"
+                and re.fullmatch(re.escape(self.account) + r"_[A-Za-z0-9]{4}", root.name)
+                and all(_directory(p) for p in (docs, root.parent, root, root / "db_storage"))
+                and root.resolve(strict=True) == root)
+
+    def _walk(self, directory):
+        try:
+            if not _directory(directory) or directory.resolve(strict=True) != directory:
+                return
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    rel = path.relative_to(self.root).as_posix()
+                    if _CACHE_BRANCH.fullmatch(rel):
+                        yield None
+                        yield from self._walk(path)
+                    else:
+                        yield path if _DISPOSABLE.fullmatch(rel) else None
+        except FileNotFoundError:
+            return
+        except OSError:
+            self.stats["errors"] += 1
+
+    def _files(self):
+        for branch in ("cache", "temp"):
+            yield from self._walk(self.root / branch)
+
+    def _consider(self, path, dry_run):
+        st = path.lstat()
+        if (_redirect(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or max(st.st_mtime, st.st_atime, st.st_ctime, getattr(st, "st_birthtime", 0)) >= self.cutoff):
+            return
+        # A parent or file may have been replaced while this scan yielded to a heartbeat.
+        branch = (p for p in path.parents if self.root in p.parents)
+        if path.resolve(strict=True) != path or not all(_directory(p) for p in branch):
+            return
+        current = path.lstat()
+        if (_redirect(current) or current.st_nlink != 1 or current != st
+                or current.st_mtime_ns != st.st_mtime_ns or current.st_atime_ns != st.st_atime_ns):
+            return
+        self.stats["eligible"] += 1
+        if not dry_run:
+            path.unlink()
+            self.stats["removed"] += 1
+            self.stats["bytes"] += st.st_size
+
+    def _reset(self):
+        if self._scan:
+            self._scan.close()
+        self._scan = None
+
+    def step(self, account_dir, *, now=None, dry_run=False, limit=256):
+        """Process at most one slice. Recheck the account and policy before every slice."""
+        now = time.time() if now is None else now
+        if not account_dir or now < self._due:
+            return None
+        try:
+            root = Path(account_dir)
+            if not self._enabled(root):
+                self._reset()
+                return None
+            if self._scan is None or (root, dry_run) != (self.root, self.dry_run):
+                self._reset()
+                self.root, self.dry_run = root, dry_run
+                self.cutoff = now - 30 * 86400
+                self.stats = dict(checked=0, eligible=0, removed=0, bytes=0, errors=0)
+                self._scan = self._files()
+            until = time.monotonic() + 0.08
+            for _ in range(limit):
+                try:
+                    path = next(self._scan)
+                except StopIteration:
+                    self._reset()
+                    self._due = now + 86400
+                    return dict(self.stats)
+                if path is not None:
+                    self.stats["checked"] += 1
+                    try:
+                        self._consider(path, dry_run)
+                    except OSError:
+                        self.stats["errors"] += 1
+                if time.monotonic() >= until:
+                    break
+        except (ValueError, RuntimeError, OSError):
+            self._reset()
+            self._due = now + 300
+        return None

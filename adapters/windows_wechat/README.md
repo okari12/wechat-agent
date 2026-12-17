@@ -18,6 +18,18 @@ Deploy `adapter.py`, `delivery.py`, `voice.py` and `managed.py` together. Instal
 Keep the DashScope key on the Agent server. See [voice setup and verification](../../docs/voice_message.md).
 The adapter checks the server policy before extracting audio and requires exclusive access to the virtual input for playback.
 
+## Optional 30-day cache cleanup
+
+This is disabled by default. For the current account, create `.local/cache-retention.json` beside the delivery journal. Use the complete hash in `.local/delivery-account` as the account value. No account identifier or path belongs in source control.
+
+```json
+{"days": 30, "account": "paste the hash from delivery-account here"}
+```
+
+During normal online heartbeats the desktop client checks a small batch of files at a time. Each completed sweep waits a day before the next one. Removing the policy stops cleanup. The log entry `[cache-retention]` reports counts and bytes without names or paths.
+
+Only the active profile under the standard Windows Documents directory is eligible. The allowlist covers known preview, HTTP, emoticon and avatar cache names, plus ordinary temporary files directly under `temp`. Files with a creation, access or modification time within the last 30 days are retained. Message, attachment, video, chat database and unknown directories are excluded. Links, junctions, multi-link files and unfamiliar names are skipped. Moving the profile or changing accounts requires a fresh check.
+
 ## Delivery and upgrades
 
 Upgrade the gateway first. An updated adapter requests a separate, single-use send permission after claiming a command. A failed permission request never triggers a WeChat action. A missing receipt after permission was issued leaves the command awaiting confirmation. The adapter retries the receipt independently. Switch to direct delivery only when the staging flow failed before submission.

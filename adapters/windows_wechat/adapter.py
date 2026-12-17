@@ -24,10 +24,12 @@ from PIL import Image
 if __package__:
     from .delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
+    from .managed import CacheRetention
     from .voice import VoiceChat, attach_voice, send_clips
 else:
     from delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
+    from managed import CacheRetention
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
@@ -1343,6 +1345,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
     else:
         home = Path(os.environ["LOCALAPPDATA"]) / "WeChatAgent" / "receipts"
         journal = DeliveryJournal.for_account(home, account, JOURNAL_PATH)
+    cache_retention = CacheRetention(LOCAL_DIR, account) if not TEST_TARGET else None
     desktop_status = {}
     offline = threading.Event()
     if not TEST_TARGET:
@@ -2608,6 +2611,14 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             if isinstance(cid, str) and cid.endswith("@chatroom")
         }
         sync_group_listeners(new_enabled)
+        if (cache_retention and not startup and not stop.is_set() and hb.get("ok")
+                and status.get("login") == "online" and not journal.pending_receipts()):
+            try:
+                result = cache_retention.step(getattr(db, "account_dir", None))
+                if result:
+                    print("[cache-retention]", json.dumps(result, sort_keys=True), flush=True)
+            except Exception as exc:
+                print("[cache-retention:error]", type(exc).__name__, flush=True)
 
     def heartbeat_loop() -> None:
         while not stop.is_set():
