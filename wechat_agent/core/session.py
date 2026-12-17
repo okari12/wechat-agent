@@ -33,6 +33,7 @@ from typing import Any, Sequence
 
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.link_jobs import LinkJobs
+from wechat_agent.core import generated_media
 from wechat_agent.core.media_jobs import MediaJobs
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.storage import turns
@@ -687,6 +688,7 @@ class SessionRuntime:
         conversation_id: str,
         items: Sequence[OutboundItem],
     ) -> list[str]:
+        items = generated_media.before_queue(self.db, items)
         packed = pack_for_chat(items, conversation_id, self.config)
         now = time.time()
         ids: list[str] = []
@@ -1058,7 +1060,7 @@ class SessionRuntime:
         try:
             observe("progress", self.progress, event.event_id, "收到消息")
             scope_id = Scope.make_id("group" if event.is_group else "dm", event.conversation_id)
-            with self.billing.scope(scope_id, event_id=event.event_id):
+            with self.billing.scope(scope_id, event_id=event.event_id), generated_media.pending(self.db):
                 result = self._handle_event_inner(event, completion)
                 return result
         except BudgetExceeded:

@@ -27,7 +27,7 @@ remember_group forget persona list_groups enable_group disable_group status voic
 delete_quote list_stickers save_sticker delete_sticker add_reminder list_reminders delete_reminder
 group_digest group_chime group_proactive group_auto_url group_free_reply grant_permission revoke_permission
 list_permissions update_group_policy toggle_group_feature upgrade_feature evolution_checkup evolution_status_report
-run_code group_wordcloud save_quote random_quote send_voice group_summary member_profile
+run_code group_wordcloud save_quote random_quote send_voice group_summary group_report member_profile
 url_summary summarize_recent_share x xiaohongshu bilibili public_page web weibo asr tts transfer interpret
 """.split())
 REASONS = frozenset("""

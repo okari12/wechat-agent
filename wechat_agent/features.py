@@ -20,6 +20,8 @@ FEATURE_ALIASES: dict[str, str] = {
     "词云": "group_wordcloud",
     "group_wordcloud": "group_wordcloud",
     "总结": "group_summary",
+    "群报": "group_summary",
+    "group_report": "group_summary",
     "group_summary": "group_summary",
     "榜单": "group_stats",
     "group_stats": "group_stats",

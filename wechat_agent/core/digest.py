@@ -60,7 +60,7 @@ def _current(runtime, conn, scope_id, conversation_id, date):
 
 def _discard(runtime, items):
     for item in items:
-        if re.fullmatch(r"wc_[0-9a-f]{12}\.png", item.media_file or ""):
+        if re.fullmatch(r"(?:wc_[0-9a-f]{12}|gr_[0-9a-f]{32})\.png", item.media_file or ""):
             try:
                 (runtime.config.media_dir / item.media_file).unlink(missing_ok=True)
             except OSError:
@@ -103,7 +103,8 @@ def run_daily_digest(runtime, scope_id, conversation_id, biz_date):
             )
             try:
                 with runtime.billing.scope(scope_id, event_id=ctx.event_id):
-                    result = runtime.registry.get(name).handler(ctx, {})
+                    options = {"format": "image"} if name == "group_summary" else {}
+                    result = runtime.registry.get(name).handler(ctx, options)
                 if result.ok:
                     text = (OutboundItem(kind="text", text=wechat_text(result.display_text)),) if result.display_text else ()
                     generated[name] = (*text, *result.outbound_media)
@@ -114,10 +115,13 @@ def run_daily_digest(runtime, scope_id, conversation_id, biz_date):
             current, active = _current(runtime, conn, *args)
             if current != digest:
                 return
-            items = tuple(item for name, part in generated.items() if name in active for item in part)
-            if not items:
+            # Publish each image as its own chat item, in the same transaction.
+            # Otherwise the link packer hides both pictures in a forwarded conversation.
+            parts = [part for name, part in generated.items() if name in active and part]
+            if not parts:
                 return
-            runtime._enqueue_outbound_in_tx(conn, conversation_id=conversation_id, items=items)
+            for part in parts:
+                runtime._enqueue_outbound_in_tx(conn, conversation_id=conversation_id, items=part)
             runtime._wake_on_commit()
         kept = active
     finally:

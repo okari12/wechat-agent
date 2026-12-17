@@ -11,7 +11,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from wechat_agent.core import generated_media
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
+from wechat_agent.reports.group import make_report, scrub, text_version
+from wechat_agent.reports.notebook import render_group_report
 from wechat_agent.storage.group_history import GroupHistory, TZ_CN, period_since
 from wechat_agent.types import OutboundItem, ToolResult
 
@@ -115,6 +118,19 @@ def render_wordcloud_png(
     return out_path, top_words
 
 
+def _permitted(ctx, name):
+    if not getattr(ctx, "registry", None):
+        return True  # standalone rendering
+    spec = ctx.registry.get(name)
+    with ctx.registry.execution(spec, scope=ctx.scope, actor=ctx.actor, source=ctx.source,
+                                db=ctx.db, args={}, mounted_tools=frozenset({name})) as (current, _):
+        return current is not None
+
+
+def _track_image(ctx, path, name):
+    generated_media.track(path, lambda: _permitted(ctx, name))
+
+
 def _h_wordcloud(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     since, label = period_since(str(args.get("period") or ctx.raw_args))
     rows = GroupHistory.for_request(ctx).recent(since=since, limit=1500)
@@ -122,10 +138,11 @@ def _h_wordcloud(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         return ToolResult(ok=False, display_text=f"{label}本群还没有足够的聊天记录生成词云哦～", error="no_data")
 
     media_dir = ctx.config.media_dir if ctx.config else Path("./data/media")
-    gname = ctx.scope.display_name or ctx.scope.conversation_id
+    gname = scrub(ctx.scope.display_name) if ctx.scope.display_name != ctx.scope.conversation_id else ""
+    gname = gname or "本群"
     try:
         png_path, top_words = render_wordcloud_png(
-            [str(r["content"]) for r in rows],
+            [scrub(str(r["content"])) for r in rows],
             output_dir=media_dir,
             title=f"{gname} · {label}词云",
             font_path=getattr(ctx.config, "wordcloud_font_path", None),
@@ -139,6 +156,7 @@ def _h_wordcloud(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     except Exception as exc:
         return ToolResult(ok=False, display_text=f"词云生成失败：{exc}", error=str(exc))
 
+    _track_image(ctx, png_path, "group_wordcloud")
     hot = "、".join(f"{w}({c})" for w, c in top_words[:6])
     media_item = OutboundItem(
         kind="image",
@@ -155,7 +173,41 @@ def _h_wordcloud(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     )
 
 
+def _h_report(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    if any(item.media_file.startswith("gr_") for item in getattr(ctx, "pending_media", None) or ()):
+        return ToolResult(ok=True, llm_summary="群报长图已附在本次回复中。")
+    raw = str(args.get("period") or ctx.raw_args).strip()
+    if raw.lower() not in {"", "今日", "今天", "today", "本周", "近7天", "7天", "week", "7d"}:
+        return ToolResult(ok=False, display_text="群报可选今日或近 7 天，例如 /群报 本周。", error="invalid_period")
+    since, label = period_since("7天" if raw == "近7天" else raw)
+    stats = GroupHistory.for_request(ctx).report(since)
+    if stats.total < 2:
+        return ToolResult(ok=False, display_text=f"{label}本群可用消息太少，暂时无法生成群报。", error="too_few")
+    deadline = getattr(ctx, "deadline_monotonic", 0)
+    group = ctx.scope.display_name
+    report = make_report(stats, group=group if group and group != ctx.scope.conversation_id else "本群",
+                         period=label, now=datetime.fromtimestamp(time.time(), TZ_CN), provider=ctx.provider,
+                         timeout=deadline - time.monotonic() - 3 if deadline else 30)
+    try:
+        directory = ctx.config.media_dir if ctx.config else Path("./data/media")
+        png = render_group_report(report, directory, find_cjk_font(getattr(ctx.config, "wordcloud_font_path", None)))
+    except (ImportError, OSError, ValueError, RuntimeError):
+        if not _permitted(ctx, "group_report"):
+            return ToolResult(ok=False, display_text="本群已关闭该功能。", error="disabled")
+        text = text_version(report)
+        return ToolResult(ok=True, display_text=text, llm_summary=text)
+    _track_image(ctx, png, "group_report")
+    image = OutboundItem(kind="image", media_url=f"/wechat/agent/media/{png.name}", media_file=png.name)
+    detail = "含话题小结" if report.topics else "仅包含统计"
+    return ToolResult(ok=True, outbound_media=(image,), data={"messages": stats.total, "people": stats.people},
+                      llm_summary=f"{label}群报长图已生成并附在回复中，{detail}，尚待微信确认。")
+
+
 def _h_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    tokens = ctx.raw_args.split()
+    if args.get("format") == "image" or "图片" in tokens or "长图" in tokens:
+        period = args.get("period") or " ".join(x for x in tokens if x not in ("图片", "长图")) or "今日"
+        return _h_report(ctx, {"period": period})
     if ctx.provider is None:
         return ToolResult(ok=False, display_text="模型后端未就绪。", error="no_provider")
     raw = str(args.get("period") or args.get("count") or ctx.raw_args).strip()
@@ -235,8 +287,26 @@ def register_analytics_tools(registry: ToolRegistry) -> None:
             expensive=True,
             help_group="群聊",
             help_usage="/总结 [条数|今日|本周]",
-            help_desc="AI 提炼本群近期聊天要点",
+            help_desc="AI 提炼本群聊天要点，可加「图片」生成长图",
             handler=_h_summary,
+        ),
+        ToolSpec(
+            name="group_report",
+            commands=("/群报",),
+            scopes=("group",),
+            expose_to_llm=True,
+            skill_scoped=True,
+            expensive=True,
+            help_group="群聊",
+            help_usage="/群报 [今日|本周]",
+            help_desc="生成本群统计、话题和原话长图",
+            description="仅在明确要求群报或聊天总结图片时，生成当前群的群报长图。不会开启或更改定时日报。",
+            parameters_schema={
+                "type": "object",
+                "properties": {"period": {"type": "string", "enum": ["今日", "本周"]}},
+                "additionalProperties": False,
+            },
+            handler=_h_report,
         ),
         ToolSpec(
             name="group_wordcloud",

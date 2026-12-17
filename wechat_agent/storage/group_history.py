@@ -23,6 +23,20 @@ _NEWEST = "created_at DESC, current_copy DESC, id DESC"
 
 
 @dataclass(frozen=True)
+class ReportData:
+    total: int
+    people: int
+    characters: int
+    hours: tuple[int, ...]
+    formats: tuple[int, ...]  # text, shared links/cards, other media, stickers
+    sample: tuple[dict, ...]
+
+    @property
+    def stickers(self):
+        return self.formats[3]
+
+
+@dataclass(frozen=True)
 class Window:
     source: str
     params: tuple
@@ -67,6 +81,7 @@ class Transcript:
     db: Database
     scope_id: str
     event_id: str = ""
+    scheduled: bool = False
 
     def window(self, conn, *, since=0, quote=False):
         # Use insertion ids as well as source time: backfills received during a
@@ -75,7 +90,20 @@ class Transcript:
         live = ["scope_id=?", "source_time BETWEEN ? AND ?"]
         older = ["scope_id=?", "created_at BETWEEN ? AND ?"]
         current, legacy = list(args), list(args)
-        if self.event_id:
+        if self.scheduled:
+            # No triggering message to bind a digest to an account. Never join two histories.
+            accounts = conn.execute(
+                "SELECT DISTINCT account_id FROM normalized_messages "
+                "WHERE scope_id=? AND source_time BETWEEN ? AND ? AND is_bot=0 LIMIT 2", args,
+            ).fetchall()
+            if len(accounts) > 1:
+                live.append("0")
+                older.append("0")
+            elif accounts and accounts[0][0]:
+                live.append("account_id=?")
+                current.append(accounts[0][0])
+                older.append("0")
+        elif self.event_id:
             key = (self.scope_id, self.event_id)
             anchor = conn.execute(
                 "SELECT id,account_id,msg_type,refer_event_id,refer_svrid,refer_summary "
@@ -103,9 +131,9 @@ class Transcript:
         source = (
             "(SELECT id,1 AS current_copy,sender_id,sender_name,is_bot,source_time AS created_at,"
             "coalesce(nullif(n.content,''),(SELECT content FROM group_messages g WHERE g.scope_id=n.scope_id "
-            "AND g.event_id=n.event_id),'') AS content,refer_summary,media_id,media_summary "
+            "AND g.event_id=n.event_id),'') AS content,refer_summary,media_id,media_summary,msg_type "
             "FROM normalized_messages n WHERE " + " AND ".join(live) +
-            " UNION ALL SELECT id,0,sender_id,sender_name,is_bot,created_at,content,'','','' "
+            " UNION ALL SELECT id,0,sender_id,sender_name,is_bot,created_at,content,'','','','text' "
             "FROM group_messages g WHERE " + " AND ".join(older) +
             " AND NOT EXISTS (SELECT 1 FROM normalized_messages n "
             "WHERE n.scope_id=g.scope_id AND n.event_id=g.event_id))"
@@ -118,7 +146,8 @@ class GroupHistory(Transcript):
     def for_request(cls, ctx):
         if ctx.scope.scope_type != "group":
             raise ValueError("group required")
-        return cls(ctx.db, ctx.scope.scope_id, ctx.event_id)
+        return cls(ctx.db, ctx.scope.scope_id, ctx.event_id,
+                   scheduled=getattr(getattr(ctx, "actor", None), "kind", "") == "system")
 
     def recent(self, *, since=None, sender_id=None, limit=200, quote=False):
         with self.db.read() as conn:
@@ -131,6 +160,41 @@ class GroupHistory(Transcript):
             rows = conn.execute(sql + " ORDER BY " + _NEWEST + " LIMIT ?",
                                 (*args, max(1, min(1500, int(limit))))).fetchall()
         return list(reversed(rows))
+
+    def report(self, since):
+        """Aggregate all eligible rows. Only send a bounded, time-spread sample to the model."""
+        hours = [0] * 24
+        formats = [0] * 4
+        characters = 0
+        with self.db.read() as conn:
+            window = self.window(conn, since=since)
+            base = (
+                "WITH human AS (SELECT *,CASE "
+                "WHEN msg_type='sticker' OR content IN ('[表情包]','[动画表情]','[表情]') THEN 3 "
+                "WHEN msg_type IN ('image','voice','video','file') OR content IN ('[图片]','[语音]','[视频]') THEN 2 "
+                "WHEN msg_type IN ('card','forward') OR content LIKE '%https://%' OR content LIKE '%http://%' THEN 1 "
+                "ELSE 0 END AS category FROM " + window.source + " WHERE " + _HUMAN + ") "
+            )
+            people = conn.execute(
+                base + "SELECT count(DISTINCT coalesce(nullif(sender_id,''),sender_name)) FROM human", window.params,
+            ).fetchone()[0]
+            for hour, kind, count, chars in conn.execute(
+                base + "SELECT cast(strftime('%H',created_at,'unixepoch','+8 hours') AS integer),category,"
+                "count(*),sum(CASE WHEN category=0 THEN length(trim(content)) ELSE 0 END) "
+                "FROM human GROUP BY 1,2", window.params,
+            ):
+                formats[kind] += count
+                hours[hour] += count
+                characters += chars
+            # Integer buckets retain both endpoints even when a group has thousands of rows.
+            sample = conn.execute(
+                base + ", ordered AS (SELECT sender_id,substr(sender_name,1,48) AS sender_name,"
+                "substr(content,1,200) AS content,created_at,category,count(*) OVER () AS n,"
+                "row_number() OVER (ORDER BY created_at,current_copy,id) AS pos FROM human WHERE category IN (0,1)) "
+                "SELECT sender_id,sender_name,content,created_at,category FROM ordered "
+                "WHERE n<=240 OR pos=1 OR (pos-1)*239/(n-1) > (pos-2)*239/(n-1) ORDER BY pos", window.params,
+            ).fetchall()
+        return ReportData(sum(hours), people, characters, tuple(hours), tuple(formats), tuple(dict(r) for r in sample))
 
     def ranking(self, since):
         with self.db.read() as conn:
