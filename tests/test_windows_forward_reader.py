@@ -211,3 +211,49 @@ def test_record_detail_multiple_levels_and_visible_scroll_overlap(tmp_path):
     assert viewer.opened == [2, 3] and viewer.closed == [3, 2]
     assert [part["recordPath"] for part in event["forwardImages"]] == ["1.1.1", "2"]
     assert not list(tmp_path.iterdir())
+
+
+def test_scroll_through_an_image_only_screen_keeps_direction():
+    from adapters.windows_wechat.managed import locate_record
+    target = ForwardRecord.parse(document())
+    images = [("mmui::ChatImageItemView", "图片")] * 6
+    assert locate_record(images, target, {}, last=-1) == (None, -1)
+    assert locate_record(images, target, {}, last=1) == (None, 1)
+    assert locate_record([("mmui::ChatTextItemView", "after")], target, {"after": 40}, last=-1) == (None, 1)
+
+
+def test_record_input_is_confined_to_the_requested_wechat_detail_window(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordViewer
+    posts = []
+    fake = SimpleNamespace(GetClientRect=lambda hwnd: (0, 0, 400, 600),
+                           ScreenToClient=lambda hwnd, point: (point[0] - 100, point[1] - 100),
+                           PostMessage=lambda *args: posts.append(args), IsWindowEnabled=lambda hwnd: True)
+    monkeypatch.setitem(sys.modules, "win32gui", fake)
+    view = RecordViewer(None, None, "test", True, None)
+    view.details.add(7)
+    monkeypatch.setattr(view, "_owns", lambda hwnd, point=None: hwnd in (7, 9))
+    assert not view._detail_input(9, (120, 120))
+    assert not view._detail_input(7, (510, 110))
+    assert not posts
+    assert view._detail_input(7, (110, 150))
+    assert [row[1] for row in posts][-2:] == [0x201, 0x202]
+    assert all(row[0] == 7 and row[-1] == 10 + (50 << 16) for row in posts)
+    assert view._detail_input(7, (110, 150), wheel=-120)
+    assert posts[-1] == (7, 0x20a, ((-120 & 0xffff) << 16), 110 + (150 << 16))
+    monkeypatch.setattr(view, "_owns", lambda *args: False)
+    assert not view._detail_input(7, (110, 150))
+
+
+def test_detail_click_retries_only_within_the_same_visible_row():
+    from types import SimpleNamespace
+    from adapters.windows_wechat.managed import RecordViewer
+    viewer = RecordViewer(None, None, "test", True, None)
+    viewer.details.add(7)
+    viewer.ui = SimpleNamespace(_row_content_point=lambda r: (320, 200))
+    row = SimpleNamespace(BoundingRectangle=SimpleNamespace(left=50, right=600, top=140, bottom=260))
+    assert viewer._content_points(7, row) == [(320, 200), (160, 210)]
+    assert viewer._content_points(9, row) == [(320, 200)]
+    row.BoundingRectangle.right = 105
+    assert viewer._content_points(7, row) == []

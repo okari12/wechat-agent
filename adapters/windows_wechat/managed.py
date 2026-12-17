@@ -565,7 +565,7 @@ def message_anchors(recent, target):
     return {name: offset for name, offset in offsets.items() if offset is not None}
 
 
-def locate_record(rows, record, anchors):
+def locate_record(rows, record, anchors, *, last=1):
     """Infer where the card should be relative to the current WeChat viewport."""
     votes = {}
     hits = []
@@ -586,7 +586,11 @@ def locate_record(rows, record, anchors):
             return index, 0
     if len(hits) == 1:
         return hits[0], 0
-    return None, 1
+    if votes and all(i < 0 for i in votes):
+        return None, 1
+    if votes and all(i >= len(rows) for i in votes):
+        return None, -1
+    return None, last
 
 
 def record_matches(kind, name, title, preview, *, aligned=False):
@@ -617,6 +621,7 @@ class RecordViewer:
         self.deadline = time.monotonic() + timeout
         self.attempts = 0
         self.stats = {}
+        self.details = set()
 
     def _note(self, name):
         self.stats[name] = self.stats.get(name, 0) + 1
@@ -625,14 +630,17 @@ class RecordViewer:
         import win32gui
         import win32process
         if self.stop.is_set() or time.monotonic() >= self.deadline:
+            self._note("stopped" if self.stop.is_set() else "deadline")
             return False
         if not hwnd or win32gui.GetForegroundWindow() != hwnd:
+            self._note("focus_changed")
             return False
         if win32process.GetWindowThreadProcessId(hwnd)[1] != self.gui.pid:
             return False
         if point is not None:
             window = win32gui.WindowFromPoint(point)
             if not window or win32gui.GetAncestor(window, 2) != hwnd:
+                self._note("overlay")
                 return False
         return True
 
@@ -649,12 +657,45 @@ class RecordViewer:
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
             time.sleep(.16)
 
+    def _detail_input(self, hwnd, point, *, wheel=0):
+        """Qt may draw a transparent layer over the detail. Never click through to another app."""
+        import win32gui
+        if hwnd not in self.details or not self._owns(hwnd) or not win32gui.IsWindowEnabled(hwnd):
+            return False
+        x, y = win32gui.ScreenToClient(hwnd, point)
+        _, _, width, height = win32gui.GetClientRect(hwnd)
+        if not (0 < x < width and 0 < y < height):
+            self._note("outside_detail")
+            return False
+        if wheel:
+            screen = (point[0] & 0xffff) | ((point[1] & 0xffff) << 16)
+            win32gui.PostMessage(hwnd, 0x020A, (wheel & 0xffff) << 16, screen)  # WM_MOUSEWHEEL
+        else:
+            client = x | (y << 16)
+            win32gui.PostMessage(hwnd, 0x0200, 0, client)  # WM_MOUSEMOVE
+            win32gui.PostMessage(hwnd, 0x0201, 1, client)  # WM_LBUTTONDOWN
+            win32gui.PostMessage(hwnd, 0x0202, 0, client)  # WM_LBUTTONUP
+            self._note("detail_click")
+        return True
+
+    def _click(self, hwnd, point):
+        if self._owns(hwnd, point):
+            self.gui._input.real_click(*point)
+            return True
+        return self._detail_input(hwnd, point)
+
     def _page(self, hwnd, panel, direction, steps=4):
         import win32api
         r = panel.BoundingRectangle
         point = ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
         if not self._owns(hwnd, point):
-            return False
+            for _ in range(steps):
+                if not self._detail_input(hwnd, point, wheel=direction * 120):
+                    return False
+                time.sleep(.04)
+            self._note("detail_wheel")
+            time.sleep(.2)
+            return True
         win32api.SetCursorPos(point)
         time.sleep(.075)
         for _ in range(steps):
@@ -673,25 +714,41 @@ class RecordViewer:
             if r.height() > 8 and bounds.top < (r.top + r.bottom) // 2 < bounds.bottom:
                 yield row
 
+    def _content_points(self, hwnd, row):
+        rect = row.BoundingRectangle
+        points = [self.ui._row_content_point(rect)]
+        if hwnd in self.details:
+            # The sender and timestamp can skew the pixel centroid. Record
+            # bubbles are left-aligned, even when the original sender was self.
+            alt = (rect.left + 110, rect.top + (rect.bottom - rect.top) * 7 // 12)
+            if abs(alt[0] - points[0][0]) >= 16:
+                points.append(alt)
+        return [(x, y) for x, y in points if rect.left < x < rect.right and rect.top < y < rect.bottom]
+
     def _open_record(self, hwnd, row, title, desc, *, verified=None):
         import win32gui
         if verified is None and not record_matches(row.ClassName, row.Name, title, desc):
             return None
         opened = self._windows()
-        point = self.ui._row_content_point(row.BoundingRectangle)
-        if not self._owns(hwnd, point):
-            return None
+        points = self._content_points(hwnd, row)
         if verified is not None:
             if (row.ClassName, row.Name) != verified:
                 return None
         elif not record_matches(row.ClassName, row.Name, title, desc):
             return None
+        if not points or not self._click(hwnd, points[0]):
+            self._note("card_point_blocked")
+            return None
         self._note("card_click")
-        self.gui._input.real_click(*point)
         until = min(self.deadline, time.monotonic() + 2.0)
         while time.monotonic() < until:
             time.sleep(.12)
             new = win32gui.GetForegroundWindow()
+            if (new == hwnd and len(points) > 1 and until - time.monotonic() < 1
+                    and verified and (row.ClassName, row.Name) == verified
+                    and points[1] in self._content_points(hwnd, row)):
+                if self._click(hwnd, points.pop()):
+                    self._note("card_retry")
             if new in opened or not self._owns(new):
                 continue
             window = self._windows().get(new)
@@ -702,9 +759,13 @@ class RecordViewer:
                     _compact(window.Name) not in (_compact(title), "聊天记录")):
                 self._note("different_window")
                 continue
+            # A new detail window initially reports the pre-animation coordinates.
+            time.sleep(.4)
             self._note("viewer")
             panel = self.ui._message_list(window)
-            if panel is not None:
+            if panel is not None and self._owns(new):
+                self.details.add(new)
+                self.stats.setdefault("remaining_ms", round((self.deadline - time.monotonic()) * 1000))
                 return new, panel
             self._close(new)
             return None
@@ -716,16 +777,20 @@ class RecordViewer:
             self._note("preview_busy")
             return None
         self.attempts += 1
-        point = self.ui._row_content_point(row.BoundingRectangle)
-        if not self._owns(hwnd, point) or not self._is_image(row):
+        points = self._content_points(hwnd, row)
+        if not points or not self._is_image(row) or not self._click(hwnd, points[0]):
             self._note("invalid_point")
             return None
         self._note("photo_click")
-        self.gui._input.real_click(*point)
         until = min(self.deadline, time.monotonic() + 2)
         while time.monotonic() < until:
             time.sleep(.12)
-            for preview, control in dl._preview_windows(recheck=False):
+            previews = dl._preview_windows(recheck=False)
+            if (not previews and len(points) > 1 and until - time.monotonic() < 1
+                    and self._owns(hwnd) and self._is_image(row) and points[1] in self._content_points(hwnd, row)):
+                if self._click(hwnd, points.pop()):
+                    self._note("photo_retry")
+            for preview, control in previews:
                 if self._owns(preview):
                     try:
                         self._note("preview")
@@ -736,8 +801,7 @@ class RecordViewer:
                         if not self._owns(preview):
                             return None
                         path = dl._save_visible_preview(self.gui, preview, control, f"image-{self.attempts}", str(folder))
-                        if path:
-                            self._note("saved")
+                        self._note("saved" if path else "save_failed")
                         return path
                     finally:
                         self._close(preview)
@@ -853,7 +917,7 @@ class RecordViewer:
                 stamp = tuple(rows)
                 if stamp in seen:
                     self._note("end_or_repeated")
-                    if steps <= 2:
+                    if self.stats["end_or_repeated"] >= 4:
                         return
                     steps = 2
                 seen.add(stamp)
@@ -869,7 +933,7 @@ class RecordViewer:
                         offset = self.anchors[_compact(name)]
                         self.stats["min_offset"] = min(self.stats.get("min_offset", offset), offset)
                         self.stats["max_offset"] = max(self.stats.get("max_offset", offset), offset)
-                index, direction = locate_record(rows, record, self.anchors)
+                index, direction = locate_record(rows, record, self.anchors, last=previous)
                 if index is not None:
                     opened = self._open_record(hwnd, visible[index], record.title, record.preview,
                                                verified=rows[index])
