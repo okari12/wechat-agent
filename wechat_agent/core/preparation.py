@@ -1,17 +1,19 @@
 """Prepare a model turn from the authorized actor, scoped media and enabled skills."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from wechat_agent.core import voice_delivery
 from wechat_agent.core.hooks import observe
+from wechat_agent.core.links import extract_urls
 from wechat_agent.core.loop import LoopResult
 from wechat_agent.core.skills import SkillCatalog
 from wechat_agent.core.turn import TurnWork
 from wechat_agent.features import lesson_tools
 from wechat_agent.memory.context import PersonaSource
 from wechat_agent.memory.hot_context import build_hot_memory_section
-from wechat_agent.types import InboundEvent
+from wechat_agent.tools import share_policy
+from wechat_agent.types import InboundEvent, OutboundItem
 
 
 @dataclass(frozen=True)
@@ -41,11 +43,25 @@ def model_event(work: TurnWork, source: InboundEvent, *, media, mentioned, refer
     )
 
 
+def _skipped_share(result=None):
+    # Keep the inbound archive intact. Do not feed drafts or untrusted material back into chat history.
+    messages = ({"role": "user", "content": "[分享链接]"}, {"role": "assistant", "content": share_policy.SKIP})
+    items = (OutboundItem(kind="text", text=share_policy.SKIP),)
+    if result is None:
+        result = LoopResult(share_policy.SKIP, items, messages, 0, 0)
+    else:
+        result = replace(result, final_text=share_policy.SKIP, outbound_items=items, turn_messages=messages)
+    return GeneratedReply(result, voice_delivery.VoicePlan(False, False, frozenset(), "", 0), ())
+
+
 def generate_reply(
     work: TurnWork, event: InboundEvent, *, persona: PersonaSource, memory, history, hint,
     trigger, incoming_voice: bool, forwarded, single_sender: bool,
 ) -> GeneratedReply:
     rt, scope, actor = work.rt, work.scope, work.actor
+    links = extract_urls(event.text) if rt.config.link_review_topics else ()
+    if links and rt.link_jobs.excluded(scope.scope_id, event.text, links):
+        return _skipped_share()
     allow_tools = trigger not in ("group_repeater", "ambient_bubble")
     active, skills = {}, SkillCatalog()
     if allow_tools:
@@ -70,12 +86,17 @@ def generate_reply(
         memory=memory, history=history, active_lessons=lessons, extra_sections=tuple(sections),
         skill_catalog=skills.render(), allow_skip=False, planner_hint=hint,
     )
+    guidance = ""
+    if links and allow_tools:
+        guidance = "\n涉及链接正文时先用 read_url 核实。不要复述或另找途径展开已跳过的分享。"
     observe("progress", rt.progress, event.event_id, "生成回复")
     result = rt.agent_loop.run(
-        scope=scope, actor=actor, memory=memory, instructions=context.system_instructions + voice.hint + forwarded.guidance,
+        scope=scope, actor=actor, memory=memory, instructions=context.system_instructions + voice.hint + forwarded.guidance + guidance,
         voice_input=voice.incoming, messages=context.messages, persisted_user_message=context.persisted_user_message,
         event_id=event.event_id, trace_sink=rt._trace_sink, allow_tools=allow_tools,
         initial_schemas=schemas, mounted_tools=voice.mounted, skills=skills,
     )
     rt._record_connection(False)
+    if links and (result.final_text == share_policy.SKIP or rt.link_jobs.excluded(scope.scope_id, result.final_text)):
+        return _skipped_share(result)
     return GeneratedReply(voice_delivery.explicit_fallback(result, voice, schemas), voice, context.rendered_lesson_refs)

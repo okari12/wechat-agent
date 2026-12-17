@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from wechat_agent.observability import span
+from wechat_agent.tools import share_policy
 from wechat_agent.tools.share_source import Target, host_matches
 from wechat_agent.types import OutboundItem
 
@@ -76,6 +77,46 @@ def materialize(media_dir, media):
         for item in files:
             (media_dir / item.media_file).unlink(missing_ok=True)
         return None
+
+
+def publish_files(work, root, media, share, published):
+    """Only promote files created by this job. Never overwrite an earlier delivery."""
+    mapping = {}
+    paths = (share or {}).get("image_paths") or []
+    names = {i.media_file for i in media if i.media_file}
+    names.update(Path(p).name for p in paths if Path(p).parent == work)
+    for name in names:
+        if Path(name).name != name:
+            raise ValueError("invalid attachment")
+        src = work / name
+        if src.is_symlink():
+            raise ValueError("symlink attachment")
+        if not src.is_file():
+            if (root / name).exists():
+                raise ValueError("foreign attachment")
+            continue
+        dest = root / name
+        try:
+            os.link(src, dest)
+        except FileExistsError:
+            dest = root / f"share_{uuid.uuid4().hex}{src.suffix}"
+            os.link(src, dest)
+        published.append(dest)
+        mapping[name] = dest
+    items = tuple(OutboundItem(kind=item.kind, text=item.text, media_file=mapping[item.media_file].name,
+                               media_url="/wechat/agent/media/" + mapping[item.media_file].name)
+                  if item.media_file in mapping else item for item in media)
+    if share and paths:
+        share = dict(share)
+
+        def relocated(value):
+            p = Path(value)
+            return str(mapping[p.name]) if p.parent == work and p.name in mapping else value
+
+        share["image_paths"] = [relocated(p) for p in paths]
+        if share.get("keyframe_sheet"):
+            share["keyframe_sheet"] = relocated(share["keyframe_sheet"])
+    return items, share
 
 
 def _prune(directory, protected):
@@ -155,7 +196,7 @@ def clear():
 
 
 def _fresh(target, ttl):
-    key = target.cache_key
+    key = share_policy.key(target.cache_key)
     entry = _ENTRIES.get(key)
     if entry and 0 <= time.time() - entry.created < min(entry.ttl, ttl):
         _ENTRIES.move_to_end(key)
@@ -202,16 +243,17 @@ class Lease:
         except (ValueError, OSError):
             return  # An optional cache failure must not cancel the original delivery.
         entry = Entry(time.time(), self.ttl, self.policy, text, copy, files)
-        keys = [address.cache_key]
+        primary = share_policy.key(address.cache_key)
+        keys = [primary]
         if (resolved and resolved.platform == address.platform
                 and host_matches(urlsplit(address.url).hostname or "", "b23.tv", "xhslink.com")
                 and resolved.identity.startswith(("xhs:", "bili:"))):
-            keys.append(resolved.cache_key)
+            keys.append(share_policy.key(resolved.cache_key))
         with _LOCK:
-            if _FLIGHTS.get(address.cache_key) is not self.owner:
+            if _FLIGHTS.get(primary) is not self.owner:
                 return
             for key in keys:
-                if key != address.cache_key and (key in _FLIGHTS or _fresh(resolved, self.ttl)):
+                if key != primary and (key in _FLIGHTS or _fresh(resolved, self.ttl)):
                     continue
                 _ENTRIES[key] = entry
                 _ENTRIES.move_to_end(key)
@@ -223,7 +265,7 @@ class Lease:
 def acquire(address, ttl, *, policy=None, media_dir=None, max_wait=120.0):
     """Only lookup and reservation hold the mutex. Files and waiting are outside."""
     ttl = address.ttl(ttl)
-    key = address.cache_key
+    key = share_policy.key(address.cache_key)
     lease = Lease(address, ttl, policy)
     until = time.monotonic() + max_wait
     try:

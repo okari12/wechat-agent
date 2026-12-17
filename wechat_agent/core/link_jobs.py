@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 import time
 import uuid
@@ -18,8 +17,10 @@ from wechat_agent.observability import events
 from wechat_agent.core.outcome import ProcessOutcome
 from wechat_agent.core.video_limits import read_video_limits
 from wechat_agent.core.wechat_text import wechat_text
+from wechat_agent.tools import share_policy
+from wechat_agent.tools.share_cache import publish_files
 from wechat_agent.tools.share_source import Target, canonicalize_social_url
-from wechat_agent.tools.web import UnavailableShare, save_last_share
+from wechat_agent.tools.web import UnavailableShare, lookup_blocked_url, save_last_share
 from wechat_agent.types import OutboundItem, Scope
 
 LEASE_S = 600
@@ -77,49 +78,21 @@ def _outbound(config, text, media):
     return (OutboundItem(kind="forward_bundle", text=json.dumps(data, ensure_ascii=False)),)
 
 
-def _publish_files(work, root, media, share, published):
-    """Only promote files created by this job. Never overwrite an earlier delivery."""
-    mapping = {}
-    paths = (share or {}).get("image_paths") or []
-    names = {i.media_file for i in media if i.media_file}
-    names.update(Path(p).name for p in paths if Path(p).parent == work)
-    for name in names:
-        if Path(name).name != name:
-            raise ValueError("invalid attachment")
-        src = work / name
-        if src.is_symlink():
-            raise ValueError("symlink attachment")
-        if not src.is_file():
-            if (root / name).exists():
-                raise ValueError("foreign attachment")
-            continue
-        dest = root / name
-        try:
-            os.link(src, dest)
-        except FileExistsError:
-            dest = root / f"share_{uuid.uuid4().hex}{src.suffix}"
-            os.link(src, dest)
-        published.append(dest)
-        mapping[name] = dest
-    items = tuple(OutboundItem(kind=item.kind, text=item.text, media_file=mapping[item.media_file].name,
-                               media_url="/wechat/agent/media/" + mapping[item.media_file].name)
-                  if item.media_file in mapping else item for item in media)
-    if share and paths:
-        share = dict(share)
-
-        def relocated(value):
-            p = Path(value)
-            return str(mapping[p.name]) if p.parent == work and p.name in mapping else value
-
-        share["image_paths"] = [relocated(p) for p in paths]
-        if share.get("keyframe_sheet"):
-            share["keyframe_sheet"] = relocated(share["keyframe_sheet"])
-    return items, share
-
-
 class LinkJobs:
     def __init__(self, runtime):
         self.rt = runtime
+        self.review_version = share_policy.version(runtime.config.link_review_topics)
+
+    def excluded(self, scope_id, text, urls=()):
+        """Local checks also apply when a question with a URL goes straight to the model."""
+        with share_policy.reviewing(self.rt.provider, self.rt.config.link_review_topics):
+            return share_policy.blocked(text=text) or any(
+                lookup_blocked_url(self.rt.db, scope_id, url) for url in urls
+            )
+
+    def seen_key(self, scope_id):
+        suffix = f":{self.review_version}" if self.review_version else ""
+        return f"auto_url_seen:{scope_id}{suffix}"
 
     def duplicate(self, scope, event, task_id, key, *, explicit):
         """An explicit re-share gets one text receipt, without another model or media request."""
@@ -196,7 +169,7 @@ class LinkJobs:
                 stage = "解析失败"
                 if result and result.outbound_ids:
                     stage = "等待发送"
-                elif result and result.reason != "auto_url_skipped":
+                elif result and result.reason not in ("auto_url_skipped", "auto_url_unverified"):
                     stage = "无需回复"
                 if not result or result.reason != "auto_url_superseded":
                     observe("progress", self.rt.progress, job.event_id, stage, result.outbound_ids if result else ())
@@ -225,7 +198,7 @@ class LinkJobs:
             outcome = self._parse_and_commit(job, parser)
             stage.update(reason=outcome.reason, count=len(outcome.outbound_ids),
                          status="queued" if outcome.outbound_ids else
-                         "failed" if outcome.reason == "auto_url_skipped" else "skipped")
+                         "failed" if outcome.reason in ("auto_url_skipped", "auto_url_unverified") else "skipped")
             return outcome
 
     def _parse_and_commit(self, job, parser):
@@ -246,7 +219,7 @@ class LinkJobs:
                 work = Path(folder)
                 reply = parser(
                     provider=rt.provider, url=job.url, fallback_text=job.text,
-                    card=job.card,
+                    card=job.card, review_topics=cfg.link_review_topics,
                     media_dir=work, cache_root=cfg.media_dir,
                     max_video_bytes=limits.max_video_mb * 1024 * 1024,
                     video_target_bytes=limits.video_target_mb * 1024 * 1024,
@@ -256,10 +229,14 @@ class LinkJobs:
                     cache_ttl_s=max(0.0, float(cfg.url_cache_ttl_s)), db=rt.db, scope_id=job.scope.scope_id,
                 )
                 text, media, share = reply
+                if (share or {}).get("filtered") and not job.explicit:
+                    if share.get("unverified"):
+                        return self._drop(job, "auto_url_unverified", "failed")
+                    return self._drop(job, "auto_url_filtered", "done")
                 text = wechat_text(text)
                 if not text and not media:
                     return self._drop(job, "auto_url_unreadable_skipped", "done")
-                media, share = _publish_files(work, cfg.media_dir, media, share, published)
+                media, share = publish_files(work, cfg.media_dir, media, share, published)
             with rt._scope_lock(job.scope.scope_id):
                 result = self._commit(job, text, media, share, readable=not isinstance(reply, UnavailableShare))
                 committed = result.reason == "auto_url_summary" and bool(result.outbound_ids)
@@ -303,7 +280,8 @@ class LinkJobs:
                 outcome = self._duplicate_in_tx(conn, job, persona, stamp is not None)
             else:
                 source = Target.parse(job.url)
-                if share is not None and source and source.cache_key and rt.config.url_cache_ttl_s > 0:
+                if (share is not None and not share.get("filtered") and source
+                        and source.cache_key and rt.config.url_cache_ttl_s > 0):
                     save_last_share(rt.db, scope.scope_id, share, account_id=job.account_id)
                 ids = rt._enqueue_outbound_in_tx(conn, conversation_id=scope.conversation_id, items=items)
                 rt._record_bot_silver_in_tx(

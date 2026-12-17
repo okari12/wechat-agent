@@ -194,6 +194,7 @@ class AgentConfig:
     video_max_duration_s: int = 480
     bilibili_video_max_duration_s: int = 300
     auto_url_async: bool = False
+    link_review_topics: str = field(default="", repr=False)
     url_cache_ttl_s: float = 3600.0
     auto_url_dedup_window_s: float = 1800.0
     dashscope_api_key: str = field(default="", repr=False)

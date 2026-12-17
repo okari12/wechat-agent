@@ -14,11 +14,13 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -30,7 +32,8 @@ from wechat_agent.observability import point, span, timed
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
-from wechat_agent.tools import link_budget as budget, share_cache
+from wechat_agent.tools import link_budget as budget, share_cache, share_policy
+from wechat_agent.tools.share_policy import blocked as _is_nsfw_social_content
 from wechat_agent.tools.public_share import public_target, render_public_share
 from wechat_agent.tools.share_source import (
     Target, account_for, canonicalize_social_url, host_matches, resolve_source, share_target as _share_target,
@@ -388,7 +391,7 @@ class UnavailableShare(NamedTuple):
 
 
 def _card_fallback(card: ShareCard | None, url: str, target: str = "") -> UnavailableShare:
-    suffix = f"\n{target}" if target else ""
+    suffix = f"\n{target}" if target and not share_policy.enabled() else ""
     if card is None or card.url != url:
         return UnavailableShare(f"{_UNAVAILABLE}{suffix}")
     if _is_nsfw_social_content(title=card.title, text=card.description, url=url):
@@ -401,6 +404,7 @@ def _card_fallback(card: ShareCard | None, url: str, target: str = "") -> Unavai
     if not lines:
         return UnavailableShare(f"{_UNAVAILABLE}{suffix}")
     details = _neutralize_external_mentions("\n".join(lines))
+    share_policy.confirm(details, cacheable=False)
     return UnavailableShare(f"信息来自分享卡片\n{details}\n{_UNAVAILABLE}{suffix}")
 
 
@@ -416,6 +420,7 @@ def _public_record(target: str, *, deadline: float = 0) -> dict[str, Any] | None
     platform = "xiaohongshu" if goods else "weibo"
     if _is_nsfw_social_content(text=body, url=target):
         return _make_blocked_record(platform, target)
+    share_policy.confirm(body)
     label = "小红书商品" if goods else "微博原文"
     text = _neutralize_external_mentions(f"{label}\n{body}\n🔗 {target}")
     return {"platform": platform, "url": target, "text": text, "ts": time.time(),
@@ -461,13 +466,16 @@ def summarize_url(
          and not page.get("image_urls"))
             or _looks_like_access_wall(page_title, page_content, page_url)):
         return _UNAVAILABLE
-    budget.checkpoint(page_url, f"{page_title}\n{page_content}")
-    img_data_urls = _build_url_vision_images(
-        list(page.get("image_urls") or ()),
-        referer=str(page.get("url") or url),
-        media_dir=media_dir,
-    )
+    if not share_policy.enabled():
+        budget.checkpoint(page_url, f"{page_title}\n{page_content}")
+    image_urls = list(page.get("image_urls") or ())
+    if share_policy.enabled() and len(image_urls) > 1:
+        with tempfile.TemporaryDirectory(prefix="page-preview-") as tmp:
+            img_data_urls = _build_url_vision_images(image_urls, referer=page_url, media_dir=Path(tmp))
+    else:
+        img_data_urls = _build_url_vision_images(image_urls, referer=page_url, media_dir=media_dir)
     text_block = f"标题：{page['title'] or '无'}\n链接：{page['url']}\n正文：\n{page['content'] or '（正文极少，请重点看附带配图）'}"
+    share_policy.confirm(f"{page_title}\n{page_content}", images=img_data_urls)
     if img_data_urls:
         user_content: Any = [{"type": "text", "text": text_block}] + [
             {"type": "image_url", "image_url": {"url": u}} for u in img_data_urls
@@ -485,6 +493,7 @@ def summarize_url(
         tools=(),
         timeout_s=budget.timeout(35.0, 0.8),
     )
+    share_policy.check_text(resp.content)
     title_line = f"🔗 {page['title']}\n" if page["title"] else f"🔗 {page['url']}\n"
     img_note = "（已读图文）\n" if img_data_urls else ""
     return _neutralize_external_mentions(title_line + img_note + (resp.content.strip() or "摘要生成为空。"))
@@ -946,37 +955,9 @@ def _prepare_clip(
     return final_path, orig_b, final_b, keyframe_sheet, "", duration
 
 
-_NSFW_HANDLE_RE = re.compile(
-    r"(?:^|[_\-.])(?:porn|pron|nsfw|hentai|r18|av\d{2,}|onlyfans|jav|xxx)(?:$|[_\-.\d])",
-    re.IGNORECASE,
-)
-_NSFW_TEXT_RE = re.compile(
-    r"(?:射到内内|内射|颜射|口爆|中出|约炮|约啪|约p|裸聊|裸照|裸体|裸露(?:视频|照|图片|内容|直播)|自慰|黄片|黄图|黄网|黄色网站|黄播|裸播|色情视频|色情片|色情网站|成人视频|成人内容|成人向|成人漫画|成人小说|成人网站|成人论坛|成人图片|成人片|情色|色情|艳照|做爱|性爱|性交|性服务|性交易|性暗示|操逼|肏逼|逼里|肉棒|鸡巴|阴茎|奶子大|福利姬|福利视频|福利图|私房照|av女优|换妻|人妻互换|绿帽|调教|乱伦|潮吹|高潮|无码|有码|里番|嫖娼|卖淫|招嫖|援交|包夜|楼凤|外围女|不雅视频|不雅照|大尺度(?:视频|照|图片|内容|直播|表演)|无遮挡(?:视频|照|图片|内容|直播)|18禁|十八禁|18\+|毛片|骚逼|#nsfw|#r18|#porn|#hentai|#sm\b|onlyfans\.com|fansly\.com|pornhub\.com|xvideos\.com|xnxx\.com|redtube\.com|(?<![A-Za-z0-9_])(?:nsfw|porn|pornography|hentai|r18|r-18|xxx|onlyfans|fansly|nudes?|naked\s+(?:content|video|videos|photos?|pics?|girls?|women)|sexy\s+(?:content|videos?|photos?|pics?|girls?)|sex\s+(?:tape|videos?|content|chat|cam|party|toy)|adult\s+content|explicit\s+content|sensitive\s+content)(?![A-Za-z0-9_]))",
-    re.IGNORECASE,
-)
 _NSFW_BLOCK_MESSAGE = "🛡️ 该链接包含成人/敏感内容，为保护群聊与微信号安全已自动跳过搬运。"
 _NSFW_BLOCK_TITLE = "敏感内容已拦截"
 _AT_MENTION_NEUTRALIZE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@(?=[^\s@])")
-
-
-def _is_nsfw_social_content(
-    *,
-    handle: str = "",
-    author: str = "",
-    title: str = "",
-    text: str = "",
-    url: str = "",
-    possibly_sensitive: bool = False,
-) -> bool:
-    """Detect explicit adult/NSFW content before downloading any media or calling a model."""
-    if possibly_sensitive:
-        return True
-    if handle and _NSFW_HANDLE_RE.search(handle.strip()):
-        return True
-    combined = "\n".join(part for part in (author, title, text, url) if part)
-    if combined.strip() and _NSFW_TEXT_RE.search(combined):
-        return True
-    return False
 
 
 def _neutralize_external_mentions(text: str) -> str:
@@ -999,7 +980,7 @@ def _make_blocked_record(platform: str, url: str) -> dict[str, Any]:
 
 def _blocked_url_digest(url: str) -> str:
     key = canonicalize_social_url(url) or (url or "").strip()
-    return hashlib.sha256(key.encode("utf-8")).hexdigest() if key else ""
+    return hashlib.sha256(share_policy.key(key).encode("utf-8")).hexdigest() if key else ""
 
 
 def _load_blocked_url_map(db: Database, scope_id: str) -> dict[str, dict[str, Any]]:
@@ -1032,7 +1013,7 @@ def remember_blocked_url(db: Database | None, scope_id: str, url: str, platform:
     now = time.time()
     try:
         data = _load_blocked_url_map(db, scope_id)
-        data[digest] = {"ts": now, "platform": platform}
+        data.setdefault(digest, {"ts": now, "platform": platform})
         if len(data) > _BLOCKED_URL_MAX_PER_SCOPE:
             keep = sorted(
                 data, key=lambda k: float(data[k].get("ts") or 0.0), reverse=True
@@ -1261,7 +1242,8 @@ def parse_xiaohongshu_rich(
     if _is_nsfw_social_content(author=author, title=title, text=desc, url=final_url):
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("xiaohongshu", final_url)
 
-    budget.checkpoint(final_url, f"{title}\n{desc}")
+    if not share_policy.enabled():
+        budget.checkpoint(final_url, f"{title}\n{desc}")
     img_urls: list[str] = []
     for item in note.get("imageList") or ():
         if not isinstance(item, dict):
@@ -1387,7 +1369,7 @@ def parse_xiaohongshu_rich(
             lines.append(f"🎬 已附带视频（原 {orig_mb:.1f}MB → 压后 {sz_mb:.1f}MB）")
         else:
             lines.append(f"🎬 已附带原视频（{sz_mb:.1f}MB）")
-    elif video_url and not budget.active():
+    elif video_url and not budget.active() and not share_policy.enabled():
         lines.append(f"🎬 视频直链：{video_url}")
         if video_note:
             lines.append(video_note)
@@ -1473,7 +1455,8 @@ def parse_bilibili_rich(
         url=url,
     ):
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("bilibili", canonical)
-    budget.checkpoint(url, f"{title}\n{desc}")
+    if not share_policy.enabled():
+        budget.checkpoint(url, f"{title}\n{desc}")
 
     video_path: Path | None = None
     video_orig_bytes = 0
@@ -1608,6 +1591,8 @@ def _account_tag(account_id: str) -> str:
 
 def save_last_share(db: Database, scope_id: str, record: dict[str, Any], *, account_id: str = "") -> None:
     record = dict(record, _account=_account_tag(account_id))
+    if share_policy.enabled():
+        record["_review"] = share_policy.key("approved")
     with db.transaction() as conn:
         conn.execute(
             """
@@ -1631,6 +1616,9 @@ def load_last_share(db: Database, scope_id: str, *, account_id: str | None = Non
     except ValueError:
         return None
     if not isinstance(record, dict):
+        return None
+    expected = share_policy.key("approved") if share_policy.enabled() else ""
+    if record.pop("_review", "") != expected:
         return None
     tag = record.pop("_account", "")
     if account_id is not None and _account_tag(account_id) != tag:
@@ -1729,7 +1717,8 @@ def parse_twitter_rich(
     ):
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x", url)
 
-    budget.checkpoint(url, body)
+    if not share_policy.enabled():
+        budget.checkpoint(url, body)
     img_urls: list[str] = []
     video_objs: list[dict[str, Any]] = []
     for container in (tweet, quote):
@@ -1889,10 +1878,40 @@ def _prepend_post_summary(provider: LLMProvider, text: str, record: dict[str, An
     except Exception:
         # Optional summary failures must not discard successfully parsed media.
         return text
+    share_policy.check_text(brief)
     return f"摘要（原帖观点）\n{brief}\n\n原文\n{text}" if brief else text
 
 
-def _parse_rich(address: Target, media_dir: Path, *, max_video_bytes: int, max_video_duration_s: int,
+def _parse_rich(address: Target, media_dir: Path, **kwargs):
+    if not share_policy.enabled():
+        return _fetch_rich(address, media_dir, **kwargs)
+    # Stage files in a private subdirectory. Only approved basenames become downloadable.
+    media_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=media_dir, prefix=".review-") as directory:
+        work = Path(directory)
+        result = _fetch_rich(address, work, **kwargs)
+        if not result or result[2].get("nsfw_blocked"):
+            return result
+        text, media, record = result
+        paths = list(record.get("image_paths") or ())
+        if any(i.kind == "video" for i in media):
+            if record.get("missing_video") or not record.get("keyframe_sheet"):
+                raise share_policy.Unverified()
+            paths.append(record["keyframe_sheet"])
+        paths.extend(str(work / i.media_file) for i in media if i.kind == "image")
+        share_policy.confirm(text, paths=list(dict.fromkeys(paths)), media_dir=work)
+        budget.timeout(1)
+        published = []
+        try:
+            items, meta = share_cache.publish_files(work, media_dir, media, record, published)
+        except Exception:
+            for path in published:
+                path.unlink(missing_ok=True)
+            raise
+        return text, items, meta
+
+
+def _fetch_rich(address: Target, media_dir: Path, *, max_video_bytes: int, max_video_duration_s: int,
                 bilibili_max_duration_s: int, **transfer_options):
     kwargs = dict(transfer_options, max_video_bytes=max_video_bytes)
     if address.platform == "bilibili":
@@ -1904,7 +1923,33 @@ def _parse_rich(address: Target, media_dir: Path, *, max_video_bytes: int, max_v
     return None
 
 
-def build_auto_url_reply(
+def build_auto_url_reply(*, provider, url, media_dir, review_topics="", **kwargs):
+    """Review before a share can reach the media cache or the outbound queue."""
+    with share_policy.reviewing(provider, review_topics):
+        try:
+            share_policy.check_text(url)
+            card = kwargs.get("card")
+            if card and card.url == url:
+                share_policy.check_text(card.title, card.description)
+            answer = _build_auto_url_reply(provider=provider, url=url, media_dir=media_dir, **kwargs)
+            if not share_policy.enabled():
+                return answer
+            text, media, record = answer
+            if (record or {}).get("nsfw_blocked"):
+                raise share_policy.Filtered()
+            share_policy.check_text(text)
+            if record:
+                record["_review"] = share_policy.key("approved")
+            return answer
+        except share_policy.Filtered as exc:
+            if exc.cacheable:
+                remember_blocked_url(kwargs.get("db"), kwargs.get("scope_id", ""), url)
+            return UnavailableShare(share_policy.SKIP, (), {"nsfw_blocked": True, "filtered": True})
+        except share_policy.Unverified:
+            return UnavailableShare(share_policy.UNVERIFIED, (), {"filtered": True, "unverified": True})
+
+
+def _build_auto_url_reply(
     *,
     provider: LLMProvider,
     url: str,
@@ -1981,6 +2026,7 @@ def build_auto_url_reply(
             resolved_url = str(rec_out.get("url") or "")
             if resolved_url and resolved_url != url:
                 remember_blocked_url(db, scope_id, resolved_url, platform)
+        share_policy.check_text(text_out)
         lease.save(text_out, rec_out, media=media_out, media_dir=media_dir, cache_root=cache_root)
         return text_out, media_out, rec_out
 
@@ -2189,6 +2235,7 @@ def _vision_summarize_share(
         tools=(),
         timeout_s=budget.timeout(45.0, minimum=1.0),
     )
+    share_policy.check_text(resp.content)
     summary = _neutralize_external_mentions(resp.content.strip() or "未能提炼出图文摘要。")
     return summary, attached
 
@@ -2301,6 +2348,36 @@ def _read_source(ctx, address, ttl_s):
         return _Reading(text, record, media)
 
 
+def _review_read(handler):
+    """Do not let another tool or a second model turn expand an excluded link."""
+    @wraps(handler)
+    def wrapped(ctx, args):
+        with share_policy.reviewing(ctx.provider, getattr(ctx.config, "link_review_topics", "")):
+            if not share_policy.enabled():
+                return handler(ctx, args)
+            raw = str(args.get("url") or ctx.raw_args or "")
+            urls = extract_urls(raw)
+            try:
+                share_policy.check_text(raw)
+                result = handler(ctx, args)
+                if result.data.get("nsfw_blocked"):
+                    raise share_policy.Filtered()
+                if result.error == "link_timeout":
+                    raise share_policy.Unverified()
+                share_policy.check_text(result.display_text)
+                return result
+            except share_policy.Filtered as exc:
+                if urls and exc.cacheable:
+                    remember_blocked_url(ctx.db, ctx.scope.scope_id, urls[0])
+                msg = share_policy.SKIP
+            except share_policy.Unverified:
+                msg = share_policy.UNVERIFIED
+            return ToolResult(ok=True, data={"filtered": True}, display_text=msg, llm_summary=msg, terminal=True)
+
+    return wrapped
+
+
+@_review_read
 @budget.with_budget
 def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if ctx.provider is None:
@@ -2341,7 +2418,7 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 "available": ["text" if record else "summary"], "partial": False, "missing": [],
                 "platform": (record or {}).get("platform", "web")}
         return ToolResult(ok=True, data=data, display_text=text, llm_summary=text)
-    except (TimeoutError, httpx.TimeoutException):
+    except (TimeoutError, httpx.TimeoutException, share_policy.Filtered, share_policy.Unverified):
         raise
     except Exception:
         msg = "暂时无法读取这个链接。"
@@ -2429,6 +2506,7 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     return ToolResult(ok=True, data=data, display_text=text, llm_summary=text)
 
 
+@_review_read
 @budget.with_budget
 def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if ctx.provider is None:

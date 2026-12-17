@@ -145,6 +145,8 @@ class ToolResult:
     llm_summary: str = ""
     outbound_media: tuple[OutboundItem, ...] = ()
     error: str = ""
+    # A policy decision can end this turn without sending source material back to the model.
+    terminal: bool = False
 
 
 @dataclass(frozen=True)

@@ -931,7 +931,7 @@ class SessionRuntime:
             with self.db.read() as conn:
                 row = conn.execute(
                     "SELECT value FROM kv_state WHERE key = ?",
-                    (f"auto_url_seen:{scope_id}",),
+                    (self.link_jobs.seen_key(scope_id),),
                 ).fetchone()
             if row is None:
                 return {}
@@ -957,7 +957,7 @@ class SessionRuntime:
             with self.db.transaction() as conn:
                 row = conn.execute(
                     "SELECT value FROM kv_state WHERE key = ?",
-                    (f"auto_url_seen:{scope_id}",),
+                    (self.link_jobs.seen_key(scope_id),),
                 ).fetchone()
                 data: dict[str, float] = {}
                 if row is not None:
@@ -982,7 +982,7 @@ class SessionRuntime:
                     INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, ?)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
                     """,
-                    (f"auto_url_seen:{scope_id}", json.dumps(data, ensure_ascii=False), now),
+                    (self.link_jobs.seen_key(scope_id), json.dumps(data, ensure_ascii=False), now),
                 )
         except Exception:
             pass

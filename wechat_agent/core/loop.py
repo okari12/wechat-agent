@@ -208,6 +208,7 @@ class AgentLoop:
             working_messages.append(assistant_tc_msg)
             turn_messages.append(assistant_tc_msg)
 
+            terminal = False
             for tc in resp.tool_calls:
                 t0 = time.monotonic()
                 authorized = False
@@ -308,6 +309,7 @@ class AgentLoop:
                                         if not call_ok:
                                             stats.update(status="failed", reason="tool_error")
                             if executed:
+                                terminal = result.terminal
                                 result_summary = result.llm_summary or result.display_text
                                 if result_summary:
                                     last_tool_summary = result_summary
@@ -376,6 +378,12 @@ class AgentLoop:
                         # Observer failure must never abort a committed tool execution or turn persist
                         pass
 
+                if terminal:
+                    # Drop any speculative text, media and unpaired tool calls from the turn.
+                    final_text = result.display_text
+                    collected_media.clear()
+                    turn_messages = [persisted_user_message, {"role": "assistant", "content": final_text}]
+                    break
                 tool_msg = {
                     "role": "tool",
                     "tool_call_id": tc.call_id,
@@ -383,6 +391,8 @@ class AgentLoop:
                 }
                 working_messages.append(tool_msg)
                 turn_messages.append(tool_msg)
+            if terminal:
+                break
             if any(item.kind == "voice" for item in collected_media):
                 final_text = "\n".join(item.text for item in collected_media)
                 turn_messages.append({"role": "assistant", "content": final_text})
