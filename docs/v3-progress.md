@@ -2,7 +2,7 @@
 
 2026-12-18 · 旧版对照 `c0af6fb` · 本地开发分支 `feat/v3-agent-foundation` · 尚未上线
 
-按[原设计](v3-design.md)的阶段 0 至 5 记录。设计、旧版样本和三个主流程已有验证结果。阶段 3 在补齐日常能力和控制台，阶段 4 的扩展已开始测效果。阶段 5 已有[迁移与回退的隔离演练](v3-handoff.md)。仍需同负载对照、真实设备和独占切换验证。
+按[原设计](v3-design.md)的阶段 0 至 5 记录。设计、旧版样本和三个主流程已有验证结果。阶段 3 在补齐日常能力和控制台，阶段 4 的扩展已开始测效果。阶段 5 已有[迁移与回退的隔离演练](v3-handoff.md)。[同输入对照](v3-comparison.md)已覆盖五类请求和主动任务。回答盲评、部分场景的效率、真实设备和独占切换仍待验证。
 
 [原验收表](v3-acceptance.md)共 85 项。各项只记一次，优先列阻碍放行的因素。下列数字用于追踪证据，不能当作发布通过率。
 
@@ -94,10 +94,10 @@
 |---|---|---|---|
 | T01 | 有隔离验证 | 连续改期、跳过与取消复用原计划 | [flows](../tests/v3/test_flows.py)、[semantic_eval](../tests/v3/test_semantic_eval.py) |
 | T02 | 有隔离验证 | 按所有人和版本暂停、恢复与作废旧执行者 | [control](../tests/v3/test_control.py)、[actions](../tests/v3/test_actions.py)、[recovery](../tests/v3/test_recovery.py) |
-| T03 | 有隔离验证 | 短月、月末、跨年与并发领取，固定提醒到点不调模型 | [calendar](../tests/v3/test_calendar.py)、[flows](../tests/v3/test_flows.py)、[recovery](../tests/v3/test_recovery.py) |
+| T03 | 有隔离验证 | 短月、月末、跨年与并发领取，固定提醒到点不调模型 | [calendar](../tests/v3/test_calendar.py)、[flows](../tests/v3/test_flows.py)、[recovery](../tests/v3/test_recovery.py)、[proactive_eval](../tests/v3/test_proactive_eval.py) |
 | T04 | 有隔离验证 | 群报生成和入队中断可恢复，开始提交后结果未知则停止重发 | [flows](../tests/v3/test_flows.py)、[recovery](../tests/v3/test_recovery.py)、[device](../tests/v3/test_device.py) |
 | T05 | 有隔离验证 | 单独授权委托，静默与查证失败分别记账 | [scheduled_tasks](../tests/v3/test_scheduled_tasks.py) |
-| T06 | 有隔离验证 | 同一来源只登记一次，迟到的图片能唤醒原任务 | [event_watch](../tests/v3/test_event_watch.py) |
+| T06 | 有隔离验证 | 同一来源只登记一次，迟到的图片能唤醒原任务，逐条统计漏报与误报 | [event_watch](../tests/v3/test_event_watch.py)、[proactive_eval](../tests/v3/test_proactive_eval.py) |
 | T07 | 有隔离验证 | 第501条触发，同日一次，跨日再计数 | [conditions](../tests/v3/test_conditions.py) |
 | T08 | 有隔离验证 | 手动与定时使用独立请求，停用后核对进行中项 | [triggers](../tests/v3/test_triggers.py)、[control](../tests/v3/test_control.py) |
 | T09 | 有隔离验证 | 反复离线轮询不消耗发送次数，已领取项最多三次 | [flows](../tests/v3/test_flows.py)、[recovery](../tests/v3/test_recovery.py)、[device](../tests/v3/test_device.py) |
