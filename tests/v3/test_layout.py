@@ -73,19 +73,47 @@ def test_ascii_word_longer_than_the_line_can_still_be_split():
 
 @pytest.mark.parametrize("theme", ["paper", "ink"])
 def test_empty_topic_note_never_overlaps_the_quote_heading(monkeypatch, theme):
+    labels = _drawn_text(monkeypatch, dict(sample(), topics=[]), theme)
+    boxes = {part: box for part in ("话题", "原话回放") for text, box in labels if part in text and box[1] > 600}
+    assert boxes["话题"][3] + 16 <= boxes["原话回放"][1]
+
+
+def _drawn_text(monkeypatch, report, theme):
     drawing = pytest.importorskip("PIL.ImageDraw")
     if not any(Path(p).is_file() for p in FONTS):
         pytest.skip("CJK font required")
-    boxes = {}
+    boxes = []
     original = drawing.ImageDraw.text
 
     def record(draw, xy, text, *args, **kw):
-        for part in ("话题", "原话回放"):
-            if part in text and xy[1] > 600:
-                boxes[part] = draw.textbbox(xy, text, font=kw["font"], anchor=kw["anchor"])
+        box = draw.textbbox(xy, text, font=kw["font"], anchor=kw["anchor"])
+        boxes.append((text, box))
         return original(draw, xy, text, *args, **kw)
 
     monkeypatch.setattr(drawing.ImageDraw, "text", record)
-    report = dict(sample(), topics=[])
     image_bytes(report, theme=theme)
-    assert boxes["话题"][3] + 16 <= boxes["原话回放"][1]
+    return boxes
+
+
+def test_a_quiet_day_has_no_invented_peak(monkeypatch):
+    start = stamp(MONDAY)
+    report = interpret(select([]), start, start + 3600000, {})
+    labels = _drawn_text(monkeypatch, report, "paper")
+    assert not any("最高" in text or "最活跃" in text for text, _ in labels)
+    assert any("没有可用" in text for text, _ in labels)
+
+
+@pytest.mark.parametrize("theme", ["paper", "ink"])
+def test_hourly_figure_shows_counts_and_does_not_clip_timestamps_or_author_names(monkeypatch, theme):
+    report = sample()
+    report.update(total=3712, people=200, hours=[113, 1000, 507, 91, 991, 800, 210] + [0] * 17)
+    for topic in report["topics"]:
+        topic.update(members=["很长的作者昵称例子"] * 2 + ["测试小组同学乙丙丁", "小莫", "其他成员"],
+                     last_at=topic["first_at"] + 36000000)
+    labels = _drawn_text(monkeypatch, report, theme)
+    assert {"113", "1000", "507", "91", "991", "800", "210"}.issubset(text for text, _ in labels)
+    assert any("参与发言" in text for text, _ in labels)
+    for i, (text, (x1, y1, x2, y2)) in enumerate(labels):
+        assert 0 <= x1 < x2 <= 1080, text
+        for other, (a, b, c, d) in labels[:i]:
+            assert x1 >= c or a >= x2 or y1 >= d or b >= y2, (text, other)
