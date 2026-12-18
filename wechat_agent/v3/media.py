@@ -130,28 +130,31 @@ def _finish(db, row, state, sha, now):
     )
 
 
+def configure(db, s, *, enabled, indexing="off"):
+    if type(enabled) is not bool or indexing not in ("off", "new", "all") or not enabled and indexing != "off":
+        raise Rejected("invalid_media_policy")
+    policy(db, s)
+    if db.execute(
+        "INSERT INTO media_policy VALUES(?,?,?,1) ON CONFLICT(s) DO UPDATE SET enabled=excluded.enabled,"
+        "indexing=excluded.indexing,generation=generation+(enabled!=excluded.enabled) "
+        "WHERE enabled!=excluded.enabled OR indexing!=excluded.indexing", (s, int(enabled), indexing)
+    ).rowcount:
+        invalidate(db, s)
+    if not enabled:
+        features.pause_image_watches(db, s)
+        db.execute("UPDATE media SET state='disabled' WHERE s=? AND state='pending'", (s,))
+    if indexing == "off":
+        db.execute("DELETE FROM media_vectors WHERE s=?", (s,))
+        db.execute("DELETE FROM media_gaps WHERE s=?", (s,))
+
+
 class Library:
     def __init__(self, store, clock):
         self.store, self.clock = store, clock
 
     def configure(self, scope, *, enabled, indexing="off"):
-        if type(enabled) is not bool or indexing not in ("off", "new", "all") or not enabled and indexing != "off":
-            raise Rejected("invalid_media_policy")
         with self.store.write() as db:
-            s = scope.key
-            policy(db, s)
-            if db.execute(
-                "INSERT INTO media_policy VALUES(?,?,?,1) ON CONFLICT(s) DO UPDATE SET enabled=excluded.enabled,"
-                "indexing=excluded.indexing,generation=generation+(enabled!=excluded.enabled) "
-                "WHERE enabled!=excluded.enabled OR indexing!=excluded.indexing", (s, int(enabled), indexing)
-            ).rowcount:
-                invalidate(db, s)
-            if not enabled:
-                features.pause_image_watches(db, s)
-                db.execute("UPDATE media SET state='disabled' WHERE s=? AND state='pending'", (s,))
-            if indexing == "off":
-                db.execute("DELETE FROM media_vectors WHERE s=?", (s,))
-                db.execute("DELETE FROM media_gaps WHERE s=?", (s,))
+            configure(db, scope.key, enabled=enabled, indexing=indexing)
 
     def status(self, scope):
         with self.store.read() as db:

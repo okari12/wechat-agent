@@ -36,11 +36,15 @@ def configure(db, scope: Scope, *, enabled: bool):
                    (scope.key,))
 
 
+CAPABILITIES = frozenset({
+    "schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch", "history.read", "memory.manage",
+    "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.media", "web.search",
+})
+
+
 def grant(db, scope, actor, caps):
     identifier(actor)
-    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch",
-                                                "history.read", "memory.manage",
-                                                "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.media", "web.search"}:
+    if not isinstance(caps, set) or caps - CAPABILITIES:
         raise Rejected("invalid_grants")
     s = scope.key
     policy(db, s)
