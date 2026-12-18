@@ -15,10 +15,11 @@ from wechat_agent.memory.service import prompt_exclusions
 from wechat_agent.storage.db import Database
 
 HOT_MEMORY_SECTION_ID = "hot_memory"
-HOT_MEMORY_MAX_CHARS = 260
-_MAX_PROFILE_CHARS = 120
-_MAX_EPISODE_CHARS = 120
-_MAX_STYLE_CHARS = 60
+HOT_MEMORY_MAX_CHARS = 800
+_MAX_PROFILE_CHARS = 360
+_MAX_EPISODE_CHARS = 200
+_MAX_STYLE_CHARS = 80
+_HOT_MEMORY_DISCLAIMER = "（仅本群闲聊片段，不含成员真实工作与产出，不可据此评价个人能力）"
 
 
 def _clip(text: str, limit: int) -> str:
@@ -121,7 +122,7 @@ def build_hot_memory_section(
 
     parts: list[str] = []
     if profile is not None and fresh(profile["source_event_ids_json"]):
-        text = _first_sentence(profile["profile_text"], _MAX_PROFILE_CHARS, runtime_names)
+        text = _safe(profile["profile_text"], _MAX_PROFILE_CHARS, runtime_names)
         if text:
             name = _safe(profile["display_name"], 40, runtime_names) or "当前发言人"
             parts.append(f"{name}：{text}")
@@ -130,7 +131,7 @@ def build_hot_memory_section(
     for row in episodes:
         if not fresh(row["source_event_ids_json"]):
             continue
-        summary = _first_sentence(row["summary"], _MAX_EPISODE_CHARS, runtime_names)
+        summary = _safe(row["summary"], _MAX_EPISODE_CHARS, runtime_names)
         if summary:
             episode_texts.append(summary)
         if len(episode_texts) >= 2:
@@ -155,7 +156,7 @@ def build_hot_memory_section(
 
     if not parts:
         return None
-    content = "｜".join(parts)
+    content = _HOT_MEMORY_DISCLAIMER + "｜" + "｜".join(parts)
     budget = max(1, int(max_chars))
     content = redact_text(content, runtime_names=runtime_names)
     if len(content) > budget:

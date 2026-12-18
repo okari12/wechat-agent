@@ -370,14 +370,36 @@ _ACCESS_WALL_PROMPT_RE = re.compile(
 )
 
 
+_X_ACCESS_WALL_TITLE_RE = re.compile(
+    r"^(?:X(?:\s*[-–—|｜·]\s*(?:包罗万象的应用|It['’]s what['’]s happening(?:\s*/\s*X)?))?"
+    r"|(?:Log in|Sign in) to X(?:\s*/\s*X)?|登录\s*X(?:\s*/\s*X)?)$",
+    re.IGNORECASE,
+)
+_X_ACCESS_WALL_BODY_RE = re.compile(
+    r"SEE WHAT['’]S HAPPENING|Don['’]t miss what['’]s happening|People on X are the first to know"
+    r"|正发生的事|不错过正在发生的事|登录后(?:查看|继续|使用)|包罗万象的应用",
+    re.IGNORECASE,
+)
+
+
 def _looks_like_access_wall(page_title: str, page_content: str, page_url: str) -> bool:
     """Match interstitials, not an article mentioning a login or verification code."""
-    host = (urllib.parse.urlsplit(page_url).hostname or "").lower()
+    parsed = urllib.parse.urlsplit(page_url)
+    host = (parsed.hostname or "").lower()
     if host == "passport.weibo.com":
         return True
     title = page_title.strip()
     parts = re.split(r"\s*(?:[|｜·—]|\s-\s)\s*", title)
     body = page_content.strip().removeprefix(title).lstrip()
+    if host in ("x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"):
+        path = (parsed.path or "").lower()
+        if "/i/flow/login" in path or path.rstrip("/") in ("/login", "/i/login"):
+            return True
+        if len(body) <= 700 and (
+            _X_ACCESS_WALL_TITLE_RE.fullmatch(title)
+            or _X_ACCESS_WALL_BODY_RE.search(body[:600])
+        ):
+            return True
     if len(body) <= 450 and any(_ACCESS_WALL_TITLE_RE.fullmatch(part) for part in parts):
         return True
     # Ignore footer/login controls following a substantial article.
@@ -1675,6 +1697,34 @@ def _extract_twitter_video_candidates(video_obj: dict[str, Any]) -> list[str]:
     return out
 
 
+def _extract_fxtwitter_article_text(container: dict[str, Any] | None) -> str:
+    """Extract X Article title/preview/blocks when FxTwitter embeds an `article` object."""
+    if not isinstance(container, dict):
+        return ""
+    article = container.get("article")
+    if not isinstance(article, dict):
+        return ""
+    pieces: list[str] = []
+    title = str(article.get("title") or "").strip()
+    if title:
+        pieces.append(f"《{title}》")
+    content = article.get("content")
+    blocks: list[str] = []
+    if isinstance(content, dict) and isinstance(content.get("blocks"), list):
+        for blk in content["blocks"]:
+            if isinstance(blk, dict):
+                txt = str(blk.get("text") or "").strip()
+                if txt:
+                    blocks.append(txt)
+    if blocks:
+        pieces.append("\n".join(blocks)[:2500])
+    else:
+        preview = str(article.get("preview_text") or "").strip()
+        if preview:
+            pieces.append(preview[:1200])
+    return "\n".join(pieces).strip()
+
+
 @timed("fetch", name="x")
 def parse_twitter_rich(
     url: str,
@@ -1688,9 +1738,13 @@ def parse_twitter_rich(
     """Parse X/Twitter status via public FxTwitter JSON API -> full text + original images & MP4 videos."""
     parsed = urllib.parse.urlparse(url)
     m = re.search(r"/([^/]+)/status/(\d+)", parsed.path or "")
-    if not m:
-        return None
-    user_handle, status_id = m.group(1), m.group(2)
+    if m:
+        user_handle, status_id = m.group(1), m.group(2)
+    else:
+        ma = re.search(r"/i/article/(\d+)", parsed.path or "")
+        if not ma:
+            return None
+        user_handle, status_id = "i", ma.group(1)
     # Fast handle-level NSFW gate before even hitting FxTwitter
     if _is_nsfw_social_content(handle=user_handle):
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x", url)
@@ -1714,10 +1768,17 @@ def parse_twitter_rich(
     screen_name = str(author_obj.get("screen_name") or user_handle)
     author = str(author_obj.get("name") or screen_name or user_handle)
     body = str(tweet.get("text") or "").strip()
+    tweet_article = _extract_fxtwitter_article_text(tweet)
+    if tweet_article:
+        body = f"{body}\n\n[X 长文]\n{tweet_article}".strip() if body else f"[X 长文]\n{tweet_article}"
     quote = tweet.get("quote") if isinstance(tweet.get("quote"), dict) else None
-    if quote and quote.get("text"):
-        q_author = str((quote.get("author") or {}).get("name") or "引用")
-        body = f"{body}\n\n[引用 @{q_author}]：{str(quote.get('text') or '').strip()}".strip()
+    if quote:
+        q_text = str(quote.get("text") or "").strip()
+        q_article = _extract_fxtwitter_article_text(quote)
+        q_combined = f"{q_text}\n{q_article}".strip() if (q_text and q_article) else (q_text or q_article)
+        if q_combined:
+            q_author = str((quote.get("author") or {}).get("name") or "引用")
+            body = f"{body}\n\n[引用 @{q_author}]：{q_combined}".strip()
 
     is_sensitive = any(
         isinstance(o, dict)
@@ -2302,7 +2363,12 @@ def _limited_read(ctx, address):
         return ToolResult(ok=True, data={"source": "share_card", "partial": True, "available": available,
                                          "missing": ["body"], "reason": "share_unavailable"},
                           display_text=reply.text, llm_summary=reply.text)
-    return ToolResult(ok=False, error="share_unavailable", display_text=_UNAVAILABLE, llm_summary=_UNAVAILABLE)
+    llm_hint = (
+        f"{_UNAVAILABLE} 若需分析该链接/文章内容，请去掉原始数字 ID 和精确引号，"
+        "改用作者、标题或核心主题等宽泛关键词调用 web_search 检索公开转述或摘要；"
+        "若仍无法获取正文，请直接告知用户未能读到原文，严禁假设正文内容硬编分析。"
+    )
+    return ToolResult(ok=False, error="share_unavailable", display_text=_UNAVAILABLE, llm_summary=llm_hint)
 
 
 class _Reading(NamedTuple):

@@ -222,7 +222,7 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
         else:
             refer_clean = refer_raw
 
-        max_ref_len = MAX_QUOTE_FORWARD_CHARS if refer_clean.startswith("[转发聊天记录") else 300
+        max_ref_len = MAX_QUOTE_FORWARD_CHARS if refer_clean.startswith("[转发聊天记录") else 1000
         refer_short = refer_clean[:max_ref_len]
         who = f"{refer_name}：" if refer_name else ""
         fallback = f"{who}{refer_short}".strip() if refer_short else ""
@@ -366,7 +366,7 @@ def resolve_reference_in_scope(
         if content and content not in ("[图片]", "[用户发送了一张图片]"):
             summary += f" {content[:200]}"
     else:
-        max_len = MAX_QUOTE_FORWARD_CHARS if str(row["msg_type"] or "") == "forward" else 300
+        max_len = MAX_QUOTE_FORWARD_CHARS if str(row["msg_type"] or "") == "forward" else 1000
         summary = f"{who}：{content[:max_len]}"
     return str(row["event_id"]), summary, media_id, media_path, media_mime
 

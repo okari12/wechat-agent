@@ -16,7 +16,7 @@ from wechat_agent.core.session import SessionRuntime
 from wechat_agent.core.tools import ToolRegistry
 from wechat_agent.memory.consolidator import run_memory_consolidation
 from wechat_agent.memory.context import ContextBuilder, ContextSection
-from wechat_agent.memory.hot_context import build_hot_memory_section
+from wechat_agent.memory.hot_context import HOT_MEMORY_MAX_CHARS, build_hot_memory_section
 from wechat_agent.memory.service import ScopedHistory, ScopedMemory
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.all import register_all_tools
@@ -634,7 +634,8 @@ def test_hot_context_is_bounded_scope_isolated_and_rendered_as_untrusted(tmp_pat
     section = build_hot_memory_section(db, G1, "u1", "今晚打游戏吗")
     assert isinstance(section, ContextSection)
     assert section.trust == "untrusted_user" and section.section_id == "hot_memory"
-    assert len(section.content) <= 260
+    assert len(section.content) <= HOT_MEMORY_MAX_CHARS
+    assert "不含成员真实工作与产出" in section.content
     assert "爬山" in section.content and "打游戏" in section.content
     assert "清茶画像" not in section.content
 

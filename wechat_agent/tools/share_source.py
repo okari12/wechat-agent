@@ -65,6 +65,10 @@ class Target:
             m = re.search(r"/status/(\d+)(?:/|$)", parts.path)
             if m:
                 identity = f"x:{m[1]}"
+            else:
+                ma = re.search(r"/i/article/(\d+)(?:/|$)", parts.path)
+                if ma:
+                    identity = f"x_article:{ma[1]}"
         elif platform == "bilibili" and host_matches(host, "bilibili.com"):
             m = re.fullmatch(r"/(?:video/)?(BV[0-9A-Za-z]{10})/?", parts.path)
             if m:
@@ -82,7 +86,7 @@ class Target:
         # signed/share-specific URLs stay local to the request.
         shared = public or (not parts.fragment and all(
             k.lower().startswith("utm_") or k.lower() in ("spm", "vd_source")
-            or (platform == "x" and k.lower() in ("s", "t"))
+            or (platform == "x" and k.lower() in ("s", "t", "a", "ref_src", "ref_url", "mx"))
             or (platform == "bilibili" and k == "p" and v.isdigit()) for k, v in query
         ))
         volatile = bool(public or host_matches(host, "t.cn", "xhslink.com"))

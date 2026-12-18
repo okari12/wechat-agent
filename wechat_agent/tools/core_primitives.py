@@ -102,7 +102,8 @@ def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     header = (
         f"🔎 共命中 {total_matched} 条本会话记录（{range_label}，东八区时间，库中最早命中：{earliest_ts}，"
-        f"当前返回最新 {len(budgeted)} 条；所有发言人均按真实微信账号落库，若群友复制复读机器人的话仍属该群友本人发出）："
+        f"当前返回最新 {len(budgeted)} 条；所有发言人均按真实微信账号落库，若群友复制复读机器人的话仍属该群友本人发出；"
+        f"以上仅本群闲聊片段，不含成员真实工作与产出，不可据此贬低个人能力）："
     )
     if stat_rows and not query and not sender_name:
         top_str = "、".join(f"{name[:64]}({cnt})" for name, cnt in stat_rows)

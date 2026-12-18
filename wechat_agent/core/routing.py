@@ -17,6 +17,26 @@ _DISMISS_DIALOG_RE = re.compile(r"^(?:没事了|退下吧?|闭嘴|好了没事|�
 _BLIND_MEDIA_PLACEHOLDER_RE = re.compile(
     r"^\[(?:表情包|图片|动画表情|用户发送了一个表情包|用户发送了一张图片|用户发送了一个动画表情[^\]]*|用户发送了一张图片[^\]]*)\]$"
 )
+_URL_PROMPT_INTENT_RE = re.compile(
+    r"[?？]|分析|总结|评价|翻译|解释|对比|帮我|给我|请问|怎么看|什么意思|找一下|查一下|根据你对我的了解|不要粉饰"
+)
+
+
+def _is_auto_url_candidate(text: str, msg_type: str, urls: Sequence[str]) -> bool:
+    """Only bare links, share cards, or brief non-directive captions should bypass AgentLoop into auto_url."""
+    if not urls:
+        return False
+    if msg_type == "card":
+        return True
+    residual = text or ""
+    for u in urls:
+        residual = residual.replace(u, " ")
+    residual = " ".join(residual.split()).strip(" \t\r\n,，.。:：;；!！-—~～")
+    if not residual:
+        return True
+    if len(residual) > 24 or _URL_PROMPT_INTENT_RE.search(residual):
+        return False
+    return True
 
 
 def build_dynamic_candidate_terms(
@@ -114,7 +134,13 @@ def route_message(
 
     options = settings()
     urls = message_urls(text, parsed.msg_type, getattr(parsed, "card", None))
-    target = urls[0] if urls and options.get("auto_url_summary") else None
+    target = (
+        urls[0]
+        if urls
+        and options.get("auto_url_summary")
+        and _is_auto_url_candidate(text, parsed.msg_type, urls)
+        else None
+    )
     alias_hit = not target and matches_candidate_terms(text, terms())
     decision = engine.observe(
         scope_id, arrival(event, text, has_url=bool(urls)),
