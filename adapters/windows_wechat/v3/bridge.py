@@ -10,7 +10,8 @@ import httpx
 
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.devices import READ_STATES
-from .inbound import Inbox
+from ..managed import CacheRetention
+from .inbound import Inbox, check_account
 from .media_worker import MediaPump
 
 
@@ -37,6 +38,7 @@ class Bridge:
     def __init__(self, device, chat, desktop=None, *, export_factory=None, voice_factory=None):
         self.device, self.desktop = device, desktop
         self.inbox = Inbox(device, chat)
+        self.retention = CacheRetention(device.path.parent, device.scope.account) if desktop else None
         self.media = MediaPump(device, export_factory)
         self.voice = MediaPump(device, voice_factory, voice=True)
         self._last = None
@@ -50,6 +52,20 @@ class Bridge:
                 self.media.cancel.set()
             self._next = time.monotonic() + min(1 if desktop == "reading_media" else 10, valid / 3000)
             self._last = data
+
+    def _idle_cache(self):
+        if not self.retention or self.device.yield_preview or self.media.busy or self.voice.busy:
+            return None
+        try:
+            if (not (self.retention.local / "cache-retention.json").is_file()
+                    or self.device.media_pending() or any(self.device.counters().values())):
+                return None
+            chat = self.inbox.chat
+            check_account(chat, self.device.scope)
+            return self.retention.step(getattr(chat, "account_dir", None))
+        except Exception:
+            # Cleanup is optional. Never log a file name or stop message intake on failure.
+            return {"errors": 1}
 
     def tick(self):
         read = "ok"
@@ -73,13 +89,15 @@ class Bridge:
         elif self.desktop is not None:
             desktop = self.desktop.state() if read == "ok" else "desktop_unavailable"
         self._heartbeat(read, desktop)
-        uploaded, delivery = 0, None
+        uploaded, delivery, cache = 0, None, None
         if read == "ok":
             uploaded = self.device.upload()
             if desktop == "ready":
                 formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"))
                                 if getattr(self.desktop, flag, False))
                 delivery = self.device.poll(self.desktop.ready, self.desktop.submit, formats=formats)
+                if not uploaded and delivery is None:
+                    cache = self._idle_cache()
             self.voice.advance()
             if desktop != "reading_media" and not getattr(self.desktop, "recording_unresolved", False):
                 self.media.advance()
@@ -87,7 +105,7 @@ class Bridge:
                 desktop = "reading_media"
         self._heartbeat(read, desktop)
         return {"read": read, "desktop": desktop, "uploaded": uploaded, "delivery": delivery,
-                **self.device.counters()}
+                **self.device.counters(), **({"cache": cache} if cache else {})}
 
     def close(self):
         self.voice.close()
@@ -105,6 +123,8 @@ class Bridge:
                 try:
                     result = self.tick()
                     state = {k: result[k] for k in ("read", "desktop", "blocked", "receipts")}
+                    if "cache" in result:
+                        state["cache"] = result["cache"]
                     delay = interval if result["read"] == "ok" else min(10, 2 * delay)
                 except httpx.HTTPStatusError as exc:
                     self._next = 0
