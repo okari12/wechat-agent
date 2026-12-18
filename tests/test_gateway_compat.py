@@ -50,7 +50,7 @@ def test_adapter_http_protocol_roundtrip(tmp_path: Path) -> None:
 
     server = make_http_server(rt, host="127.0.0.1", port=0)
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
 
     base = f"http://127.0.0.1:{port}"

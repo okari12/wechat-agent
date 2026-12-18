@@ -216,7 +216,7 @@ def test_late_upload_through_http_and_windows_encoder(runtime, tmp_path):
     attach_forward_images(event, Preview(), encode, tmp_path, source=("9876", raw))
     rt.config = replace(rt.config, agent_token="demo-token")
     server = make_http_server(rt, host="127.0.0.1", port=0)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
     try:
         def cached(**changes):

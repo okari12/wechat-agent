@@ -55,7 +55,7 @@ def local_http(panel, monkeypatch):
     server = ui.make_server(panel, "test-only", port=0)
     url = f"http://127.0.0.1:{server.server_port}"
     monkeypatch.setattr(ui, "URL", url)
-    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     t.start()
     try:
         yield url
@@ -158,7 +158,7 @@ def test_gateway_limits_both_friends_and_groups(panel):
     rt.handle_event = Mock()
     peers = frozenset(("123@chatroom", "wxid_test", "wxid_friend"))
     server = ui.make_http_server(rt, host="127.0.0.1", port=0, allowed_peers=peers)
-    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     th.start()
     try:
         with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}", trust_env=False,

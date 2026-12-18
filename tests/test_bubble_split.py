@@ -138,23 +138,22 @@ def _drain_outbound(rt: SessionRuntime) -> list[dict[str, Any]]:
         assert rt.ack_outbound(cmd["id"], ok=True) is True
 
 
-def test_fixture_texts_meet_bubble_thresholds() -> None:
-    assert len(LONG_THREE.strip()) >= BUBBLE_MIN_TOTAL_CHARS
-    assert len(LONG_TWO.strip()) >= BUBBLE_MIN_TOTAL_CHARS
-    for text in (CODE_TEXT, LIST_TEXT, NUMBERED_LIST_TEXT, URL_TEXT, PREFIX_TEXT):
-        assert len(text.strip()) >= BUBBLE_MIN_TOTAL_CHARS
-
-
 def test_split_into_two_and_three_bubbles() -> None:
+    assert len(LONG_TWO.strip()) >= BUBBLE_MIN_TOTAL_CHARS
+    assert len(LONG_THREE.strip()) >= BUBBLE_MIN_TOTAL_CHARS
     assert split_conversational_bubbles(LONG_TWO) == [
         "这家店的牛肉面味道真的很不错，汤头浓郁面条筋道。",
         "下次我们一起去试试看吧，我请你吃！",
     ]
-    assert split_conversational_bubbles(LONG_THREE) == [
+    first = split_conversational_bubbles(LONG_THREE)
+    assert first == [
         "今天下午的会议改到三点了。",
         "记得提前十分钟到会议室准备材料！",
         "另外把上周的进度报告也带上。",
     ]
+    second = split_conversational_bubbles(LONG_THREE)
+    third = split_conversational_bubbles(LONG_THREE)
+    assert first == second == third
 
 
 def test_split_caps_at_max_bubbles() -> None:
@@ -194,18 +193,12 @@ def test_blank_line_splitting_preserves_content() -> None:
     assert "".join(bubbles) == text.replace("\n\n", "")
 
 
-def test_split_is_deterministic() -> None:
-    first = split_conversational_bubbles(LONG_THREE)
-    second = split_conversational_bubbles(LONG_THREE)
-    third = split_conversational_bubbles(LONG_THREE)
-    assert first == second == third
-
-
 @pytest.mark.parametrize(
     "text",
     [CODE_TEXT, LIST_TEXT, NUMBERED_LIST_TEXT, URL_TEXT, PREFIX_TEXT],
 )
 def test_structured_or_rich_text_is_never_split(text: str) -> None:
+    assert len(text.strip()) >= BUBBLE_MIN_TOTAL_CHARS
     assert split_conversational_bubbles(text) == [text]
 
 

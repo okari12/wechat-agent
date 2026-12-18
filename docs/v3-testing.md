@@ -84,7 +84,17 @@
 
 ## 执行分层与反馈时间
 
-**当前可用。** 以下命令从旧版仓库根目录运行，使用已安装项目依赖的 Python。单项开发先跑受影响的文件，不用为每次本地修改都启动全部浏览器或平台测试。对照组保留[现行 CI](../.github/workflows/ci.yml)的完整 pytest 与隐私扫描。
+**V3 日常开发。** 从仓库根目录按改动选一行。先用失败用例定位，再跑这一组。跨模块改动和发布前按下文扩大范围。
+
+| 变更范围 | 本地命令 |
+|---|---|
+| 群报取材、来源和长图 | `python -m pytest -q tests/v3/test_report_sampling.py tests/v3/test_snapshot.py tests/v3/test_layout.py` |
+| 词云、图表与文字回退 | `python -m pytest -q tests/v3/test_actions.py tests/v3/test_cloud.py tests/v3/test_charts.py` |
+| 日程、重试与掉线恢复 | `python -m pytest -q tests/v3/test_calendar.py tests/v3/test_flows.py tests/v3/test_recovery.py` |
+| 控制台运行轨迹 | `python -m pytest -q tests/v3/test_operator_records.py`，改到页面再补 `tests/v3/test_operator_browser.py` |
+| 站点扩展和通用读取 | `python -m pytest -q tests/v3/test_social_sources.py tests/v3/test_web_boundaries.py tests/v3/test_shares.py` |
+
+**旧版与集成。** 对照组保留[现行 CI](../.github/workflows/ci.yml)的完整 pytest 与隐私扫描。以下定向组合仅用于旧版。
 
 ```sh
 python -m pytest --collect-only -q -p no:cacheprovider

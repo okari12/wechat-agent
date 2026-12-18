@@ -144,7 +144,7 @@ def test_wire_protocol_only_allows_lease_owner_and_permitted_peer(rt):
         conn.execute("UPDATE outbound_commands SET conversation_id='bob'")
     enqueue(rt)
     server = make_http_server(rt, host="127.0.0.1", port=0, allowed_peers=frozenset({"alice"}))
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
     try:
         with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}/wechat/agent/", trust_env=False) as client:

@@ -424,7 +424,7 @@ def test_http_voice_roundtrip(rt):
     from wechat_agent.gateway.http_server import make_http_server
     rt.provider.chat.return_value = voice_call()
     server = make_http_server(rt, host="127.0.0.1", port=0, test_peer="admin")
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
     try:
         with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}/wechat/agent/",

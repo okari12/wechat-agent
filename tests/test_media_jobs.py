@@ -152,7 +152,7 @@ def test_service_diagnostics_require_auth_and_only_expose_counters(make):
     rt = setup(make)
     enable(rt)
     srv = make_http_server(rt, host="127.0.0.1", port=0)
-    worker = threading.Thread(target=srv.serve_forever, daemon=True)
+    worker = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     worker.start()
     try:
         address = "http://127.0.0.1:%d/wechat/agent/diagnostics" % srv.server_port

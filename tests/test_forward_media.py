@@ -195,7 +195,7 @@ def test_gateway_preserves_verified_id_and_verified_local_uploads(runtime):
     rt, provider = runtime
     rt.config = replace(rt.config, agent_token="demo-token")
     server = make_http_server(rt, host="127.0.0.1", port=0)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
     cmd = sent(rt, [photo(rt, 4), photo(rt, 5)])
     try:

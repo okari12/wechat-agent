@@ -424,6 +424,7 @@ def _make_runtime(
     mode: str,
     planner_responses: Sequence[LLMResponse],
     reply_responses: Sequence[LLMResponse],
+    empty_mention_quiet_s: float = AgentConfig.empty_mention_quiet_s,
 ) -> tuple[SessionRuntime, _SeqProvider, _SeqProvider]:
     personas_dir = tmp_path / f"personas-{mode}"
     personas_dir.mkdir()
@@ -441,6 +442,7 @@ def _make_runtime(
         output_dedup_window_s=0.0,
         group_prompt_dedup_window_s=0.0,
         burst_quiet_s=0.0,
+        empty_mention_quiet_s=empty_mention_quiet_s,
         in_dialog_window_s=0.0,
         proactive_cooldown_s=0.0,
         heartflow_mode=mode,
@@ -575,6 +577,7 @@ def test_decorated_group_nickname_mention_strip_and_quote_match(tmp_path: Path) 
         mode="soft",
         planner_responses=[LLMResponse(content='{"action":"skip","reason":"already_answered"}')],
         reply_responses=[],
+        empty_mention_quiet_s=0.05,  # The actual wait floor is checked separately above.
     )
     runtime.sync_heartbeat(startup=False, self_nick="星际派蒙")
     assert runtime._strip_mention("@星际派蒙（升级中）") == ""

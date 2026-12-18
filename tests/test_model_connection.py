@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
@@ -17,18 +18,30 @@ def provider(tmp_path, monkeypatch):
     p.close()
 
 
-def test_reconnect(provider):
+@pytest.fixture
+def retry_delays(monkeypatch):
+    from wechat_agent.providers import base
+
+    delays = []
+    clock = SimpleNamespace(monotonic=lambda: sum(delays), sleep=delays.append)
+    monkeypatch.setattr(base, "time", clock)
+    return delays
+
+
+def test_reconnect(provider, retry_delays):
     provider._send_sse.side_effect = [httpx.ConnectError("EOF"), LLMResponse(content="ok")]
     assert provider.chat(instructions="", messages=[]).content == "ok"
-    assert provider._send_sse.call_args.args[-1] < 40
+    assert retry_delays == [0.3]
+    assert provider._send_sse.call_args.args[-1] == pytest.approx(39.7)
 
 
 @pytest.mark.parametrize("error, calls", [(httpx.ConnectTimeout, 3), (httpx.ReadError, 1)])
-def test_bounded(provider, error, calls):
+def test_bounded(provider, error, calls, retry_delays):
     provider._send_sse.side_effect = error("EOF")
     with pytest.raises(error):
         provider.chat(instructions="", messages=[])
     assert provider._send_sse.call_count == calls
+    assert retry_delays == ([0.3, 0.9] if calls == 3 else [])
 
 
 def test_alerts(tmp_path):
@@ -45,13 +58,14 @@ def test_alerts(tmp_path):
         assert conn.execute("select count(*) from inbox_tasks where status='failed'").fetchone()[0] == 4
 
 
-def test_compatible(tmp_path, monkeypatch):
+def test_compatible(tmp_path, monkeypatch, retry_delays):
     from wechat_agent.providers.openai_compat import OpenAICompatProvider
     p = OpenAICompatProvider(base_url="https://example.invalid", api_key="", model="test")
     response = httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
     monkeypatch.setattr(p._client, "post", Mock(side_effect=[httpx.ConnectError("EOF"), response]))
     try:
         assert p.chat(instructions="", messages=[]).content == "ok"
+        assert retry_delays == [0.3]
     finally:
         p.close()
 
@@ -64,11 +78,12 @@ def test_planner_failure(tmp_path):
         assert conn.execute("select count(*) from outbound_commands").fetchone()[0] == 1
 
 
-def test_short_deadline(provider):
+def test_short_deadline(provider, retry_delays):
     provider._send_sse.side_effect = httpx.ConnectError("EOF")
     with pytest.raises(httpx.ConnectError):
         provider.chat(instructions="", messages=[], timeout_s=0.1)
     assert provider._send_sse.call_count == 1
+    assert retry_delays == []
 
 
 def test_no_ambient_notice_and_reset(tmp_path):
