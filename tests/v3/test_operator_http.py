@@ -81,3 +81,17 @@ def test_unknown_cross_scope_and_malformed_inputs_stay_closed(panel):
         assert client.post("/api/control", json={"body": "a"*70_000}).status_code == 413
         assert client.get(PATH, headers={"Host":"localhost"}).status_code in (403,404)
         assert not r.model.calls
+
+
+def test_background_status_checks_never_extend_an_idle_session(panel):
+    from wechat_agent.console.access import IDLE_TTL
+    r = panel
+    with running(r) as mac:
+        login(mac,r)
+        args = {"method":"GET","path":"/v3/live/"+ROOM.key,"args":{}}
+        r.now[0] += (IDLE_TTL-10)*1000
+        status = mac.post("/api/control", json=args)
+        assert status.status_code == 200 and "settings" not in status.json()["data"]
+        assert status.json()["data"]["now"] == r.now[0]
+        r.now[0] += 10_000
+        assert mac.post("/api/control", json=args).status_code == 403

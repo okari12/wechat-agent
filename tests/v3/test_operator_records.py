@@ -97,3 +97,16 @@ def test_traces_support_incremental_pages_without_duplicates_when_new_messages_a
     last = r.mac.request("GET", path, {"before": first["before"]})["data"]
     assert len(first["items"]) == 30 and len(last["items"]) == 2
     assert len({k["id"] for k in first["items"]+last["items"]}) == 32
+
+
+def test_inbound_metadata_links_both_fragments_of_a_burst_to_its_one_run(panel):
+    r = panel
+    r.app.merge_ms = 1500
+    r.app.backfill(ROOM, [Message("old", ALICE, "仅补录", r.now[0]-8000)])
+    first = r.app.receive(ROOM, Message("initial", ALICE, "统计一下", r.now[0], True))
+    r.now[0] += 100
+    assert r.app.receive(ROOM, Message("follow", ALICE, "就看本周", r.now[0])) == first
+    recent = r.mac.show()["data"]["monitor"]["recent"]
+    assert [v["run"] for v in recent] == [first,first,None]
+    assert [v["route"] for v in recent] == ["fragment","direct","history"]
+    assert "统计" not in str(recent) and "follow" not in str(recent)

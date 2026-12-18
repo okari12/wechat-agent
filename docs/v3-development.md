@@ -114,12 +114,12 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 - [应用入口](../wechat_agent/v3/app.py)组合服务。[运行时](../wechat_agent/v3/runtime.py)负责去重、领取、修订和停止，[存储](../wechat_agent/v3/storage.py)维护隔离、权限版本和轨迹。投递与执行分别最多三次，计数跨重启保留。
 - [决策内核](../wechat_agent/v3/agent.py)只处理受限 JSON 和按需展开的 [Skill](../wechat_agent/v3/skills.py)。授权和写入由程序检查。[上下文 Hook](../wechat_agent/v3/hooks.py)只选择已授权的提示。单项最多等 50 ms，合计最多 100 ms。仅注册受信的本地代码。
 - [群报](../wechat_agent/v3/reporting.py)把时间窗、入库位置和授权版本绑定到一次任务。话题有可追溯编号，无法据此自动判定语义正确。模型分析异常时保留统计。启动清理只处理本服务生成、超过 30 天且没有待投或待查引用的缓存。
-- [日程](../wechat_agent/v3/jobs.py)支持单次、固定间隔、每天、每周、每月及每月最后一天。短月没有指定日期时跳过。管理入口 `Application.preview` 和 `manage` 与聊天共用规则和版本检查。管理入口只供可信宿主调用。完整控制台尚未接入。
+- [日程](../wechat_agent/v3/jobs.py)支持单次、固定间隔、每天、每周、每月及每月最后一天。短月没有指定日期时跳过。管理入口 `Application.preview` 和 `manage` 与聊天共用规则和版本检查。[双端控制台](v3-console.md)复用这些业务命令，支持定时文字、长图和词云。
 - [发送](../wechat_agent/v3/delivery.py)和[设备日志](../wechat_agent/v3/device.py)分别记录服务端许可与设备端尝试。两侧分别使用 `v3.sqlite3` 和 `v3-device.sqlite3`。生成结果与微信确认分开统计。
 
 ## 切换前的缺口
 
-还需用隔离测试会话验证 Windows 原生适配器、双端凭据、真实回执、媒体和模型表现。其余日常能力、Mac 与手机控制台、历史迁移、回退演练按[验收清单](v3-acceptance.md)逐项推进。演练阶段停止前台进程即可停止处理，保留专用目录用于恢复测试。V2 不读取这些文件。
+还需用隔离测试会话验证 Windows 原生适配器、双端凭据、真实回执、媒体和模型表现。其余日常能力、真实设备私网接入、历史迁移和回退演练按[验收清单](v3-acceptance.md)逐项推进。演练阶段停止前台进程即可停止处理，保留专用目录用于恢复测试。V2 不读取这些文件。
 
 
 ## 连续请求

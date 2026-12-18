@@ -116,13 +116,17 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
             path = static / file
             if path.is_symlink() or not path.is_file():
                 return self.reply({}, 404)
-            if self.path == "/online.js":
-                # All four parts come from a single release, even during a static switch.
+            bundles = control.BUNDLES if control else {
+                "/online.js": ("online.js", "online-records.js", "online-controls.js", "online-system.js")
+            }
+            if self.path in bundles:
+                # Resolve all parts against one release, including during a static switch.
                 root = static.resolve(strict=True)
-                parts = [root / n for n in ("online.js", "online-records.js", "online-controls.js", "online-system.js")]
+                parts = [root / n for n in bundles[self.path]]
                 if any(p.is_symlink() or not p.is_file() for p in parts):
                     return self.reply({}, 404)
-                content = b"\n;\n".join(p.read_bytes() for p in parts)
+                separator = b"\n;\n" if self.path.endswith(".js") else b"\n"
+                content = separator.join(p.read_bytes() for p in parts)
             else:
                 content = path.read_bytes()
             if self.path == "/":

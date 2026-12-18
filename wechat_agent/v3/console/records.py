@@ -92,7 +92,14 @@ def overview(db, s, now):
     queue = db.execute("SELECT state,count(*) FROM runs WHERE s=? AND state IN ('queued','running') GROUP BY state", (s,))
     outbox = db.execute("SELECT state,count(*) FROM outbox WHERE s=? AND (ready>=? OR "
                         "state IN ('leased','pending','submitting','uncertain')) GROUP BY state", (s, start))
-    events = db.execute("SELECT seq,at,origin,kind,category,request FROM events WHERE s=? AND NOT excluded "
-                        "ORDER BY seq DESC LIMIT 12", (s,))
+    events = db.execute(
+        "SELECT e.seq,e.at,e.received,e.origin,e.kind,e.category,e.request,coalesce(r.id,f.run,a.run) AS run,"
+        "CASE WHEN e.origin='history' THEN 'history' WHEN f.run IS NOT NULL THEN 'fragment' "
+        "WHEN a.run IS NOT NULL THEN 'amendment' WHEN r.id IS NULL THEN 'archived' "
+        "WHEN r.request_key LIKE 'auto-share:%' THEN 'auto_share' WHEN r.request_key LIKE 'join:%' THEN 'join' "
+        "WHEN r.request_key LIKE 'ambient:%' THEN 'ambient' ELSE 'direct' END AS route "
+        "FROM events e LEFT JOIN runs r ON r.s=e.s AND r.event=e.key "
+        "LEFT JOIN fragments f ON f.s=e.s AND f.event=e.key LEFT JOIN amendments a ON a.s=e.s AND a.event=e.key "
+        "WHERE e.s=? AND NOT e.excluded ORDER BY e.seq DESC LIMIT 12", (s,))
     return {"adapter": state, "inbound": inbound.fetchone()[0], "queue": dict(queue), "outbox": dict(outbox),
             "recent": [dict(r) for r in events], "input": usage[0], "output": usage[1], "calls": usage[2]}

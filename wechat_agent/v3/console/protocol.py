@@ -6,6 +6,10 @@ from urllib.parse import parse_qsl
 from ..contracts import Rejected, encode, identity
 from .panel import Stale
 
+BUNDLES = {
+    "/online.js": ("v3.js", "v3-monitor.js", "v3-forms.js", "v3-schedules.js"),
+    "/online.css": ("online.css", "v3.css"),
+}
 STATUS = {"session_expired":403, "unavailable":404, "request_conflict":409, "stale_revision":409,
           "stale_job":409, "job_busy":409, "duplicate_job":409, "access_changed":409,
           "preview_used":409, "daily_limit":429, "body_too_large":413, "busy":503}
@@ -61,9 +65,12 @@ def serve(handler, panel, access, audience):
     try:
         headers = handler.headers.get_all("Authorization", [])
         token = headers[0][7:] if len(headers) == 1 and headers[0].startswith("Bearer ") else ""
-        if not handler.allowed(handler.command != "GET") or not access.valid(token, audience):
+        if not handler.allowed(handler.command != "GET") or not access.valid(token, audience, touch=False):
             raise Rejected("session_expired")
         method, path, args = _arguments(handler)
+        passive = method == "GET" and path.startswith("/v3/live/")
+        if not passive and not access.valid(token, audience):
+            raise Rejected("session_expired")
         result = panel.request(method, path, args, token=token, audience=audience)
     except Rejected as exc:
         code = str(exc)

@@ -82,6 +82,13 @@ class Panel:
             return _reply(management.members(db, row, args), management.revision(db, row))
         if args:
             raise Rejected("invalid_arguments")
+        if match := re.fullmatch("/v3/live/([0-9a-f]{64})", path):
+            row = management.get_scope(db, operator, match[1])
+            now = self.app.clock()
+            data = {"now": now, "enabled": bool(row["enabled"])}
+            if operator.permits(row["s"], "observe"):
+                data["monitor"] = records.overview(db, row["s"], now)
+            return _reply(data, management.revision(db, row))
         if match := re.fullmatch("/v3/traces/([0-9a-f]{64})/([0-9a-f]{32})", path):
             operator.require(match[1], "observe")
             management.get_scope(db, operator, match[1])
@@ -102,6 +109,7 @@ class Panel:
         if match := re.fullmatch("/v3/scopes/([0-9a-f]{64})", path):
             row = management.get_scope(db, operator, match[1])
             data = _scope(row)
+            data["now"] = self.app.clock()
             data["settings"] = management.settings(self.app, db, operator, row)
             if row["enabled"] and (services := management.services(self.app, db, operator, row)):
                 data["services"] = services

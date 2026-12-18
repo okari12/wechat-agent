@@ -104,7 +104,7 @@ class Sessions(Access):
         return Operator(row["id"], row["s"], row["actor"], frozenset(json.loads(row["rights"])))
 
     def valid(self, token, audience, *, touch=True):
-        if not super().valid(token, audience, touch=touch):
+        if touch and not super().valid(token, audience, touch=True):
             return False
         try:
             with self.store.read() as db:
