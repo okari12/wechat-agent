@@ -306,3 +306,22 @@ def test_card_fallback_cannot_bypass_review_of_page_title(web):
     web.reader.response = Page("partial", URL, title="中国政治议题")
     request(web, quote="entry", more=())
     assert "群规则" in deliver(web).text and len(web.model.calls) == 1
+
+
+@pytest.mark.parametrize(("stage", "code", "partial"), [
+    ("review_source", "unknown", ("review_reason", "review_category", "review_source")),
+    ("review", "review_denied", ("review_reason", "review_category", "review_source")),
+    ("share", "browser", ("share",)),
+])
+def test_one_read_or_review_never_leaves_half_a_trace(web, stage, code, partial):
+    from dataclasses import replace
+    web.reader.response = replace(web.reader.response, channel="browser")
+    with web.app.store.write() as db:
+        db.execute(f"""CREATE TEMP TRIGGER interrupt_trace BEFORE INSERT ON trace
+            WHEN NEW.stage='{stage}' AND NEW.code='{code}'
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    run = request(web, question=URL, more=(DENY,) if code == "review_denied" else (ALLOW, OK))
+    state = web.app.status(ROOM, ALICE, run)
+    assert state["reason"] == "storage_error"
+    assert not [entry for entry in state["trace"] if entry["stage"] in partial]
+    assert not web.app.delivery.claim(ROOM, "desk")

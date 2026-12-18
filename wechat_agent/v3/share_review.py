@@ -13,25 +13,29 @@ DENIED = "这条分享触发了本群规则，不能转述。"
 UNKNOWN = "内容审核暂时没有明确结果，这次无法转述。"
 
 
-def mark(app, run, stage, code):
+def mark_all(app, run, entries):
+    """One observation has one lease check, timestamp and commit."""
     with app.store.write() as db:
         now = app.clock()
         check_lease(db, run, now)
-        trace(db, run["s"], run["id"], stage, code, now)
+        for stage, code in entries:
+            trace(db, run["s"], run["id"], stage, code, now)
+
+
+def mark(app, run, stage, code):
+    mark_all(app, run, [(stage, code)])
 
 
 def verdict(app, run, decision):
+    entries = []
     if decision is not None:
-        mark(app, run, "review_reason", decision.reason)
-        mark(app, run, "review_category", decision.category)
-        mark(app, run, "review_source", decision.source)
-        if decision.action == "allow":
-            return ""
-        if decision.action == "skip":
-            mark(app, run, "review", "review_denied")
-            return DENIED
-    mark(app, run, "review", "review_unknown")
-    return UNKNOWN
+        entries = [("review_reason", decision.reason), ("review_category", decision.category),
+                   ("review_source", decision.source)]
+    action = decision.action if decision is not None else "unknown"
+    if action != "allow":
+        entries.append(("review", "review_denied" if action == "skip" else "review_unknown"))
+    mark_all(app, run, entries)
+    return {"allow": "", "skip": DENIED}.get(action, UNKNOWN)
 
 
 def screen(app, run, *, title="", text="", url=""):

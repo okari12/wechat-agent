@@ -13,7 +13,7 @@ from .contracts import Rejected, digest, encode
 from .public_reader import Page, Unsafe, redact, target
 from .reports import clean, plain
 from .runtime import check_lease, inputs
-from .share_review import mark, review, screen
+from .share_review import mark, mark_all, review, screen
 
 WHY = {
     "invalid_target": "这里只能读取公开的网页链接。",
@@ -46,9 +46,10 @@ def _source(app, run, row, cfg, mode):
     page = app.web.read(url, browser=bool(cfg["browser"]), media=bool(mode), timeout_s=16)
     if page.status not in ("ok", "partial", "restricted", "login_required", "unreadable"):
         raise Rejected("invalid_page")
-    mark(app, run, "share", page.status)
+    entries = [("share", page.status)]
     if page.channel == "browser":
-        mark(app, run, "share", "browser")
+        entries.append(("share", "browser"))
+    mark_all(app, run, entries)
     return replace(page, url=getattr(app.web, "redact", redact)(page.url), title=page.title[:180], text=page.text[:6000]), key, None
 
 
