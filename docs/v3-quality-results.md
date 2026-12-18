@@ -61,10 +61,11 @@
 
 ## 本机复核
 
-首轮样本在本机忽略目录内，未随仓库分发。用浏览器打开下方目录内的 `index.html` 可筛选问题、展开对照和查看图片原件。`decision.json` 保存联合判断。后续评测默认自动绑定固定动作。这批首轮报告分别生成，使用 `--fixed` 联合复核，保留首次结果。命令不调用模型。预期退出码为 1，输出 `groups_clear=5` 和 `test_group_quality=blocked`。
+首轮样本在本机忽略目录内，未随仓库分发。用浏览器打开下方目录内的 `index.html` 可筛选问题、展开对照和查看图片原件。`decision.json` 保存联合判断。后续评测默认自动绑定固定动作。这批首轮报告分别生成，使用 `--fixed` 联合复核，保留首次结果。以下命令用本机已有的 uv 缓存隔离运行，不更改在线服务依赖，不调用模型。已安装项目与 Pillow 的环境也可从 `python -B` 起直接执行。预期退出码为 1，输出 `groups_clear=5` 和 `test_group_quality=blocked`。
 
 ```sh
 d=data/v3-quality/20261218-4b8f592
-python -m evals.v3.golden --verify --output "$d/full-live" \
+uv run --no-project --offline --with 'Pillow>=10' --with 'httpx>=0.27' \
+  python -B -m evals.v3.golden --verify --output "$d/full-live" \
   --fixed "$d/full-offline" --parity "$d/parity-24.json"
 ```
