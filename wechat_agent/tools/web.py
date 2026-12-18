@@ -2091,6 +2091,131 @@ def _parse_twitter_user_media_via_api(
     return body, tuple(outbound_list), rec
 
 
+_X_SITE_SEARCH_RE = re.compile(r"\bsite:(?:x\.com|twitter\.com)\b", re.IGNORECASE)
+_X_SEARCH_META_FILLER_RE = re.compile(r"(?:^|\s)(?:推文|帖子|推特|近期)(?=\s|$)")
+
+
+def _extract_x_site_search_query(query: str) -> str:
+    if not _X_SITE_SEARCH_RE.search(query):
+        return ""
+    cleaned = _X_SITE_SEARCH_RE.sub(" ", query)
+    cleaned = _X_SEARCH_META_FILLER_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def _twitterapi_search_tweets(
+    query_text: str,
+    *,
+    api_key: str,
+    query_type: str = "Latest",
+    max_tweets: int = 10,
+) -> list[dict[str, Any]]:
+    q = " ".join(query_text.split()).strip()
+    if not q or not api_key:
+        return []
+    data = _fetch_twitterapi_io_json(
+        "/twitter/tweet/advanced_search",
+        {"query": q, "queryType": query_type},
+        api_key,
+    )
+    if not data:
+        return []
+    tweets = data.get("tweets") if isinstance(data.get("tweets"), list) else (
+        (data.get("data") or {}).get("tweets") if isinstance(data.get("data"), dict) else None
+    )
+    if not isinstance(tweets, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for tw in tweets:
+        if not isinstance(tw, dict):
+            continue
+        tid = str(tw.get("id") or "").strip()
+        if tid:
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+        author_obj = tw.get("author") if isinstance(tw.get("author"), dict) else {}
+        uname = str(author_obj.get("userName") or author_obj.get("username") or "").strip()
+        dname = str(author_obj.get("name") or uname or "X用户").strip()
+        tw_text = " ".join(str(tw.get("text") or "").split()).strip()
+        if not tw_text:
+            continue
+        try:
+            is_bad = _is_nsfw_social_content(
+                handle=uname, author=dname, text=tw_text, possibly_sensitive=False, cacheable=False,
+            )
+        except share_policy.Filtered:
+            is_bad = True
+        if is_bad:
+            continue
+        tw_url = str(tw.get("url") or "").strip()
+        if not tw_url and uname and tid:
+            tw_url = f"https://x.com/{uname}/status/{tid}"
+        out.append({
+            "id": tid,
+            "handle": uname,
+            "author": dname,
+            "text": tw_text,
+            "url": tw_url,
+            "likes": int(tw.get("likeCount") or 0),
+            "retweets": int(tw.get("retweetCount") or 0),
+            "created_at": str(tw.get("createdAt") or "").strip(),
+        })
+        if len(out) >= max_tweets:
+            break
+    return out
+
+
+def _parse_twitter_search_via_api(
+    query_text: str,
+    url: str,
+    *,
+    api_key: str,
+    query_type: str = "Latest",
+    max_tweets: int = 10,
+) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
+    items = _twitterapi_search_tweets(query_text, api_key=api_key, query_type=query_type, max_tweets=max_tweets)
+    if not items:
+        return None
+    lines = [f"🐦 X 站内搜索结果 | 「{query_text}」（共 {len(items)} 条）"]
+    for it in items:
+        who = f"{it['author']}（＠{it['handle']}）" if it["handle"] else it["author"]
+        stat = f" [❤️{it['likes']} 🔁{it['retweets']}]" if (it["likes"] or it["retweets"]) else ""
+        link = f" {it['url']}" if it["url"] else ""
+        lines.append(f"• {who}{stat}: {it['text'][:220]}{link}")
+    body = _neutralize_external_mentions("\n".join(lines))
+    rec: dict[str, Any] = {
+        "platform": "x_search",
+        "url": url,
+        "title": f"X搜索 - {query_text}",
+        "author": "X Search",
+        "text": body,
+        "image_paths": [],
+    }
+    return body, (), rec
+
+
+def _twitterapi_search_once(
+    query: str, *, max_results: int, api_key: str
+) -> tuple[list[dict[str, str]], str]:
+    clean_q = _extract_x_site_search_query(query)
+    if not clean_q:
+        return [], "twitterapi_no_query"
+    items = _twitterapi_search_tweets(clean_q, api_key=api_key, query_type="Latest", max_tweets=max(max_results, 8))
+    if not items:
+        return [], "twitterapi_empty"
+    snippets = [
+        {
+            "title": f"{it['author']} (@{it['handle']})" if it["handle"] else it["author"],
+            "url": it["url"] or f"https://x.com/search?q={urllib.parse.quote(clean_q)}",
+            "snippet": it["text"][:280],
+        }
+        for it in items[:max(max_results, 8)]
+    ]
+    return snippets, ""
+
+
 @timed("fetch", name="x")
 def parse_twitter_rich(
     url: str,
@@ -2113,6 +2238,14 @@ def parse_twitter_rich(
         ma = re.search(r"/i/article/(\d+)", parsed.path or "")
         if ma:
             user_handle, status_id, article_id = "i", ma.group(1), ma.group(1)
+        elif (parsed.path or "").rstrip("/") == "/search" and api_key:
+            qs = urllib.parse.parse_qs(parsed.query)
+            q_val = (qs.get("q") or [""])[0].strip()
+            f_val = (qs.get("f") or [""])[0].strip().lower()
+            if q_val:
+                qtype = "Latest" if f_val == "live" else "Top"
+                return _parse_twitter_search_via_api(q_val, url, api_key=api_key, query_type=qtype)
+            return None
         else:
             mu = _X_USER_PROFILE_PATH_RE.match(parsed.path or "")
             if mu and mu.group(1).lower() not in _X_RESERVED_HANDLES and api_key:
@@ -2610,12 +2743,15 @@ def _bing_search_once(client: httpx.Client, *, query: str, max_results: int) -> 
 
 def _search_web_with_fallback(
     query: str, *, max_results: int = 5, deadline_monotonic: float | None = None,
-    tavily_key: str | None = None,
+    tavily_key: str | None = None, twitterapi_io_key: str | None = None,
 ) -> dict[str, Any]:
     """Keep the keyless path to two requests, using independent sources."""
     if tavily_key is None:
         tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+    x_api_key = _resolve_twitterapi_io_key(twitterapi_io_key)
     providers = ["tavily", "duckduckgo"] if tavily_key else ["duckduckgo", "bing"]
+    if x_api_key and _extract_x_site_search_query(query):
+        providers = ["twitterapi_io", *providers]
     per_source = WEB_SEARCH_MAX_ATTEMPTS if tavily_key else 1
     deadline = (
         deadline_monotonic
@@ -2630,27 +2766,33 @@ def _search_web_with_fallback(
         if deadline - _now() <= 0.05:
             break
         tried.append(name)
-        for idx in range(per_source):
+        source_attempts = 1 if name == "twitterapi_io" else per_source
+        for idx in range(source_attempts):
             remaining = deadline - _now()
             if remaining <= 0.05:
                 errors.append(f"{name}_deadline_exceeded")
                 break
             attempts += 1
             try:
-                with _make_http_client(
-                    timeout=min(_WEB_SEARCH_TIMEOUT_S, remaining),
-                    follow_redirects=(name == "duckduckgo"),
-                ) as client:
-                    if name == "tavily":
-                        snippets, err = _tavily_search_once(
-                            client, query=query, max_results=max_results, api_key=tavily_key
-                        )
-                    elif name == "bing":
-                        snippets, err = _bing_search_once(client, query=query, max_results=max_results)
-                    else:
-                        snippets, err = _duckduckgo_search_once(
-                            client, query=query, max_results=max_results
-                        )
+                if name == "twitterapi_io":
+                    snippets, err = _twitterapi_search_once(
+                        query, max_results=max_results, api_key=x_api_key
+                    )
+                else:
+                    with _make_http_client(
+                        timeout=min(_WEB_SEARCH_TIMEOUT_S, remaining),
+                        follow_redirects=(name == "duckduckgo"),
+                    ) as client:
+                        if name == "tavily":
+                            snippets, err = _tavily_search_once(
+                                client, query=query, max_results=max_results, api_key=tavily_key
+                            )
+                        elif name == "bing":
+                            snippets, err = _bing_search_once(client, query=query, max_results=max_results)
+                        else:
+                            snippets, err = _duckduckgo_search_once(
+                                client, query=query, max_results=max_results
+                            )
             except Exception as exc:
                 snippets, err = [], _search_error_code(exc, name)
             if snippets:
@@ -2658,7 +2800,7 @@ def _search_web_with_fallback(
                         "providers_tried": tried, "degraded": degraded, "error": ""}
             degraded = True
             errors.append(err or f"{name}_failed")
-            if idx + 1 < per_source and WEB_SEARCH_BACKOFF_S > 0:
+            if idx + 1 < source_attempts and WEB_SEARCH_BACKOFF_S > 0:
                 sleep_s = min(WEB_SEARCH_BACKOFF_S, max(0.0, deadline - _now()))
                 if sleep_s > 0:
                     _sleep(sleep_s)
@@ -2718,10 +2860,11 @@ def _read_result(ctx, record, focus, *, media=(), cached=False):
     meta = str(record.get("text") or "")
     if not read.excerpt:
         budget.checkpoint(str(record.get("url") or ""), meta)
-    if record.get("platform") == "x_user":
+    if record.get("platform") in ("x_user", "x_search"):
+        plat = str(record.get("platform"))
         data = {
-            "source": "x_user_media",
-            "platform": "x_user",
+            "source": "x_user_media" if plat == "x_user" else "x_search",
+            "platform": plat,
             "cache_hit": cached,
             "media_count": len(media),
             "available": ["text", "images"] if media else ["text"],
@@ -2927,9 +3070,15 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     budget = WEB_SEARCH_TOTAL_BUDGET_S
     if turn_deadline > 0:
         budget = min(budget, max(0.0, turn_deadline - now_m - WEB_SEARCH_LOOP_HEADROOM_S))
-    result = _search_web_with_fallback(
-        query, max_results=5, deadline_monotonic=now_m + budget, tavily_key=getattr(ctx.config, "tavily_api_key", None),
-    )
+    fb_kwargs: dict[str, Any] = {
+        "max_results": 5,
+        "deadline_monotonic": now_m + budget,
+        "tavily_key": getattr(ctx.config, "tavily_api_key", None),
+    }
+    x_key = getattr(ctx.config, "twitterapi_io_key", None)
+    if x_key:
+        fb_kwargs["twitterapi_io_key"] = x_key
+    result = _search_web_with_fallback(query, **fb_kwargs)
     attempts = int(result["attempts"])
     tried = list(result["providers_tried"])
     snippets = list(result["snippets"])

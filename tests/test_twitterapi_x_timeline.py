@@ -346,3 +346,66 @@ def test_read_url_x_user_media_delivers_video_inside_budget(tmp_path: Path, monk
     assert "1 张原图" in res.display_text
     assert "1 段视频" in res.display_text
     db.close()
+
+
+def test_x_search_url_and_site_x_web_search_use_twitterapi_io(tmp_path: Path, monkeypatch: Any) -> None:
+    share_cache.clear()
+    seen_calls: list[tuple[str, dict[str, str], str]] = []
+
+    def fake_api(path: str, params: dict[str, str], api_key: str) -> dict[str, Any] | None:
+        seen_calls.append((path, dict(params), api_key))
+        return {
+            "tweets": [
+                {
+                    "id": "9001",
+                    "text": "关于测试话题的最新讨论内容",
+                    "url": "https://x.com/demo_reporter/status/9001",
+                    "likeCount": 42,
+                    "retweetCount": 7,
+                    "author": {"name": "Demo Reporter", "userName": "demo_reporter"},
+                }
+            ]
+        }
+
+    monkeypatch.setattr(web_mod, "_fetch_twitterapi_io_json", fake_api)
+
+    # 1. Target.parse recognizes x.com/search?q=... as volatile x_search identity
+    t = Target.parse("https://x.com/search?q=%E6%B5%8B%E8%AF%95%E8%AF%9D%E9%A2%98&f=live")
+    assert t is not None
+    assert t.identity.startswith("x_search:")
+    assert t.volatile is True
+    assert t.ttl(3600) == 300.0
+
+    # 2. read_url("https://x.com/search?q=...") uses /twitter/tweet/advanced_search
+    res = web_mod.parse_twitter_rich(
+        "https://x.com/search?q=%E6%B5%8B%E8%AF%95%E8%AF%9D%E9%A2%98&f=live",
+        tmp_path,
+        twitterapi_io_key="key-search",
+    )
+    assert res is not None
+    text, media, rec = res
+    assert media == ()
+    assert rec["platform"] == "x_search"
+    assert "关于测试话题的最新讨论内容" in text
+    assert seen_calls[-1] == (
+        "/twitter/tweet/advanced_search",
+        {"query": "测试话题", "queryType": "Latest"},
+        "key-search",
+    )
+
+    # 3. _search_web_with_fallback prioritizes twitterapi_io for site:x.com queries
+    fb = web_mod._search_web_with_fallback(
+        'site:x.com "测试话题" 近期 推文',
+        max_results=5,
+        tavily_key="tvly-unused",
+        twitterapi_io_key="key-search",
+    )
+    assert fb["ok"] is True
+    assert fb["provider"] == "twitterapi_io"
+    assert fb["providers_tried"] == ["twitterapi_io"]
+    assert fb["snippets"][0]["url"] == "https://x.com/demo_reporter/status/9001"
+    assert seen_calls[-1] == (
+        "/twitter/tweet/advanced_search",
+        {"query": '"测试话题"', "queryType": "Latest"},
+        "key-search",
+    )

@@ -1,6 +1,7 @@
 """Resolve identity before reading, caching or selecting the parser for a shared URL."""
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
@@ -75,6 +76,12 @@ class Target:
                 ma = re.search(r"/i/article/(\d+)(?:/|$)", parts.path)
                 if ma:
                     identity = f"x_article:{ma[1]}"
+                elif parts.path.rstrip("/") == "/search":
+                    q_val = next((v.strip() for k, v in query if k == "q" and v.strip()), "")
+                    f_val = next((v.strip().lower() for k, v in query if k == "f" and v.strip()), "")
+                    if q_val:
+                        digest = hashlib.sha256(f"{q_val}\0{f_val}".encode("utf-8")).hexdigest()[:12]
+                        identity = f"x_search:{digest}"
                 else:
                     mu = re.fullmatch(r"/([A-Za-z0-9_]{1,30})(?:/(?:media|with_replies|highlights))?/?", parts.path or "")
                     if mu and mu[1].lower() not in _X_RESERVED_PATHS:
@@ -97,9 +104,12 @@ class Target:
         shared = public or (not parts.fragment and all(
             k.lower().startswith("utm_") or k.lower() in ("spm", "vd_source")
             or (platform == "x" and k.lower() in ("s", "t", "a", "ref_src", "ref_url", "mx"))
+            or (identity.startswith("x_search:") and k.lower() in ("q", "f", "src"))
             or (platform == "bilibili" and k == "p" and v.isdigit()) for k, v in query
         ))
-        volatile = bool(public or host_matches(host, "t.cn", "xhslink.com") or identity.startswith("x_user:"))
+        volatile = bool(
+            public or host_matches(host, "t.cn", "xhslink.com") or identity.startswith(("x_user:", "x_search:"))
+        )
         return cls(url, identity, platform, public, identity if shared else "", volatile, episode)
 
 
