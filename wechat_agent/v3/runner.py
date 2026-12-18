@@ -27,6 +27,8 @@ MESSAGES = {
     "media_unavailable": "没能读到对应的原图，请稍后引用再问，或重新发图。",
     "media_limit": "这一组图片太多或太大，请分开问，每次最多 9 张、合计 24 MiB。",
     "vision_unavailable": "当前模型没有启用看图，暂时读不了图片。",
+    "daily_limit": "本会话今天的模型额度已用完。",
+    "model_limit": "这次请求已到模型调用次数上限，请把任务拆小一点。",
     "turn_budget": "这次请求已到用量预算，请把任务拆小一点。",
     "skill_disabled": "这项能力在这里已关闭。",
     "input_budget": "这条消息过长，请单独说一下需要我做的事。",

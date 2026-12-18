@@ -1,0 +1,57 @@
+"""Per-scope ceilings. The application owns the hard ceiling and all budget reservations."""
+from .calendar import window
+from .contracts import Rejected
+from .runtime import MODEL_LIMIT
+from .storage import policy
+
+MAX_FACTS = 16
+
+
+def limits(db, s, budget):
+    row = db.execute("SELECT personal_facts,shared_facts,max_calls,daily_calls,per_turn "
+                     "FROM usage_policy WHERE s=?", (s,)).fetchone()
+    if not row:
+        return dict(personal_facts=MAX_FACTS, shared_facts=MAX_FACTS, max_calls=MODEL_LIMIT,
+                    daily_calls=0, per_turn=budget.per_turn)
+    return dict(row, per_turn=min(row["per_turn"], budget.per_turn))
+
+
+def facts(db, s, shared):
+    row = db.execute("SELECT personal_facts,shared_facts FROM usage_policy WHERE s=?", (s,)).fetchone()
+    return row[int(shared)] if row else MAX_FACTS
+
+
+def configure(db, s, budget, *, personal_facts, shared_facts, max_calls, daily_calls, per_turn):
+    policy(db, s)
+    fields = (personal_facts, shared_facts, max_calls, daily_calls, per_turn)
+    if (any(type(n) is not int for n in fields) or not 0 <= personal_facts <= MAX_FACTS
+            or not 0 <= shared_facts <= MAX_FACTS or not 1 <= max_calls <= MODEL_LIMIT
+            or not 0 <= daily_calls <= 100_000 or not budget.reserve < per_turn <= budget.per_turn):
+        raise Rejected("invalid_limits")
+    db.execute("INSERT OR REPLACE INTO usage_policy VALUES(?,?,?,?,?,?)", (s, *fields))
+
+
+def calls(db, s, now):
+    day = window("today", now)[0]
+    row = db.execute("SELECT calls FROM daily_usage WHERE s=? AND day=?", (s, day)).fetchone()
+    return row[0] if row else 0
+
+
+def remaining(db, s, now, budget, used):
+    cfg = limits(db, s, budget)
+    left = cfg["max_calls"] - used
+    if cfg["daily_calls"]:
+        left = min(left, cfg["daily_calls"] - calls(db, s, now))
+    return left
+
+
+def reserve(db, run, now, budget, units):
+    s = run["s"]
+    cfg = limits(db, s, budget)
+    if run["model_calls"] >= cfg["max_calls"]:
+        raise Rejected("model_limit")
+    if cfg["daily_calls"] and calls(db, s, now) >= cfg["daily_calls"]:
+        raise Rejected("daily_limit")
+    budget.charge(db, s, run["id"], units, limit=cfg["per_turn"])
+    day = window("today", now)[0]
+    db.execute("INSERT INTO daily_usage VALUES(?,?,1) ON CONFLICT(s,day) DO UPDATE SET calls=calls+1", (s, day))

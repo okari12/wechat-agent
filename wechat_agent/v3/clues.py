@@ -7,7 +7,8 @@ from .agent import parse
 from .calendar import DAY
 from .contracts import Rejected, encode
 from .reports import clean
-from .runtime import MODEL_LIMIT, check_lease
+from . import quota
+from .runtime import check_lease
 from .storage import capabilities, invalidate, policy, trace
 
 DEFAULT = ("on_demand", 100, 5000)
@@ -43,7 +44,7 @@ def obtain(app, run, question, *, empty=False):
         if prior:
             return json.loads(prior["terms"]) if prior["revision"] == run["revision"] else []
         day = (now + 8 * 3_600_000) // DAY
-        if (current["model_calls"] >= MODEL_LIMIT - 2 or current["until_ms"] - now < wait + 1000
+        if (quota.remaining(db, s, now, app.budget, current["model_calls"]) <= 2 or current["until_ms"] - now < wait + 1000
                 or db.execute("SELECT count(*) FROM clues WHERE s=? AND day=?", (s, day)).fetchone()[0] >= cap):
             trace(db, s, rid, "recall", "skipped_budget", now)
             return []

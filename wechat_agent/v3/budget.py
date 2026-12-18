@@ -52,11 +52,12 @@ class Budget:
                     continue
             raise Rejected("input_budget")
 
-    def charge(self, db, s, run, units):
+    def charge(self, db, s, run, units, *, limit):
+        limit = min(self.per_turn, limit)
         amount = units + self.reserve
-        if amount > self.per_turn or not db.execute(
+        if amount > limit or not db.execute(
             "INSERT INTO run_budget VALUES(?,?,?) ON CONFLICT(s,run) DO UPDATE "
             "SET reserved=reserved+excluded.reserved WHERE reserved+excluded.reserved<=?",
-            (s, run, amount, self.per_turn),
+            (s, run, amount, limit),
         ).rowcount:
             raise Rejected("turn_budget")

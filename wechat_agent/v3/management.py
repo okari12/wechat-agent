@@ -3,16 +3,16 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from . import (access, clues, conversation, features, media, jobs, participation, schedule_policy,
+from . import (access, clues, conversation, features, jobs, media, participation, quota, schedule_policy,
                share_sources, sharing, triggers, video, voice, watches)
 from .contracts import Rejected, Scope, digest, identifier
-from .storage import capabilities
+from .storage import capabilities, grant_version
 
 _RIGHTS = {
     "scope": "scope", "persona": "persona", "voice": "voice", "grants": "grants",
     "participation": "settings", "web": "settings", "media": "settings", "skills": "settings",
     "schedule_policy": "settings", "watch_policy": "settings", "video": "settings",
-    "recall": "settings", "profile": "settings",
+    "limits": "settings", "recall": "settings", "profile": "settings",
 }
 
 
@@ -38,8 +38,9 @@ def require_section(operator, s, section):
 def track_changes(db):
     """Track settings that do not advance scope.policy, including direct service commands."""
     db.execute("CREATE TABLE IF NOT EXISTS console_revisions(s TEXT PRIMARY KEY,version INTEGER NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS console_grants(member TEXT PRIMARY KEY, revision INTEGER NOT NULL)")
     for table in ("participation", "watch_policy", "schedule_settings", "profile_policy", "members",
-                  "media_policy", "share_settings", "recall_policy", "stickers"):
+                  "media_policy", "share_settings", "recall_policy", "stickers", "usage_policy"):
         for op in ("INSERT", "UPDATE", "DELETE"):
             side = "OLD" if op == "DELETE" else "NEW"
             db.execute(
@@ -75,6 +76,7 @@ def settings(app, db, operator, row):
     if operator.permits(s, "settings"):
         flags = features.flags(db, s)
         data.update(
+            limits=quota.limits(db, s, app.budget),
             skills={k: flags.get(k, k not in features.OPTIONAL) for k in app.runner.kernel.skills},
             web=_values(db, s, "share_settings", dict(enabled=False, auto=False, browser=False, search=False)),
             media=_values(db, s, "media_policy", dict(enabled=False, indexing="off")),
@@ -103,7 +105,14 @@ def members(db, row, args):
         "AND NOT excluded ORDER BY seq DESC LIMIT 1) AS name FROM ("
         "SELECT actor FROM members WHERE s=? UNION SELECT actor FROM events WHERE s=? AND NOT excluded"
         ") AS x WHERE actor>? AND actor!=? ORDER BY actor LIMIT ?", (s, s, s, after, row["account"], limit+1)).fetchall()
-    items = [dict(r, capabilities=sorted(capabilities(db, s, r["actor"]))) for r in rows[:limit]]
+    items = []
+    for member in rows[:limit]:
+        actor = member["actor"]
+        caps = sorted(capabilities(db, s, actor))
+        changed = db.execute("SELECT 1 FROM console_grants WHERE member=? AND revision=?",
+                             (digest(s, actor), grant_version(db, s, actor))).fetchone()
+        source = ("console" if changed else "service") if caps else ""
+        items.append(dict(member, capabilities=caps, source=source))
     return {"members": items, "after": items[-1]["actor"] if len(rows) > limit else None}
 
 
@@ -124,7 +133,10 @@ def _grant(db, row, values):
     if (not isinstance(rights, list) or any(not isinstance(k, str) for k in rights)
             or len(set(rights)) != len(rights)):
         raise Rejected("invalid_grants")
-    access.grant(db, target(row), actor, set(rights))
+    s = row["s"]
+    if capabilities(db, s, actor) != set(rights):
+        access.grant(db, target(row), actor, set(rights))
+        db.execute("INSERT OR REPLACE INTO console_grants VALUES(?,?)", (digest(s, actor), grant_version(db, s, actor)))
 
 
 def change(app, db, operator, row, section, values):
@@ -146,6 +158,8 @@ def change(app, db, operator, row, section, values):
     elif section == "skills":
         for key, enabled in values.items():
             features.configure(db, s, app.runner.kernel.skills, key, enabled)
+    elif section == "limits":
+        quota.configure(db, s, app.budget, **merged)
     elif section == "participation":
         participation.configure(db, s, app.clock(), **merged)
     else:
@@ -192,3 +206,26 @@ def schedule(db, operator, row, args, now):
         raise Rejected("invalid_request")
     key = "console:" + digest(operator.device, args["request_id"])
     jobs.command(db, s, actor, key, change, now)
+
+
+def services(app, db, operator, row):
+    s, now = row["s"], app.clock()
+    result = {}
+    if operator.permits(s, "voice"):
+        usage = voice.usage(db, s, now)
+        result["voice"] = dict(input=voice.available(app.speech, "input"), output=voice.available(app.speech, "output"),
+                               used_asr=usage["used_asr"], used_tts=usage["used_tts"])
+    if operator.permits(s, "settings"):
+        result["model"] = dict(vision=bool(getattr(app.provider, "supports_vision", False)),
+                               per_turn=app.budget.per_turn, reserve=app.budget.reserve)
+        result["web"] = dict(available=app.web is not None, media=bool(getattr(app.web, "allow_media", False)),
+                             browser=bool(getattr(app.web, "allow_browser", False)),
+                             search=bool(getattr(app.web, "allow_search", False)))
+        used = dict(schedules=schedule_policy.status(db, s)["used"], calls=quota.calls(db, s, now))
+        if row["kind"] == "group":
+            watch = watches.status(db, s, now)
+            joined = participation.usage(db, s, now)
+            used.update(checks=watch["checks"], notices=watch["notices"], participation=joined["used"],
+                        last_joined=joined["latest"])
+        result["used"] = used
+    return result

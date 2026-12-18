@@ -1,7 +1,7 @@
 """Versioned member preferences and shared group notes with revocable source evidence."""
 from __future__ import annotations
 
-from . import sharing
+from . import quota, sharing
 from .archive import latest_member
 from .contracts import Rejected, identity, identifier
 from .reports import clean
@@ -10,7 +10,6 @@ from .burst import evidence
 from .runtime import inputs
 from .storage import capabilities, invalidate, policy
 
-MAX_FACTS = 16
 ACTIONS = ("remember", "forget", "memories")
 SHARED_ACTIONS = ("pin", "unpin")
 
@@ -118,7 +117,7 @@ def change(db, run, args, now):
             fact, revision = previous["id"], previous["revision"] + 1
             _retire(db, s, fact, forget=False)
         else:
-            if len(visible(db, s, actor, shared=shared)) >= MAX_FACTS:
+            if len(visible(db, s, actor, shared=shared)) >= quota.facts(db, s, shared):
                 raise Rejected("memory_full")
             fact, revision = identity(), 1
         db.execute("INSERT INTO facts(s,id,revision,ref,shared,subject,member,text,created,active) "

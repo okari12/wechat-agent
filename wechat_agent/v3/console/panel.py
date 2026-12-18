@@ -93,6 +93,8 @@ class Panel:
             row = management.get_scope(db, operator, match[1])
             data = _scope(row)
             data["settings"] = management.settings(self.app, db, operator, row)
+            if row["enabled"] and (services := management.services(self.app, db, operator, row)):
+                data["services"] = services
             if operator.permits(row["s"], "observe"):
                 data["monitor"] = records.overview(db, row["s"], self.app.clock())
             if row["enabled"] and operator.permits(row["s"], "stickers"):

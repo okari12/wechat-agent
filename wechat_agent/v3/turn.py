@@ -7,7 +7,8 @@ from typing import Callable
 from .budget import Budget
 from .contracts import Rejected
 from .providers import failure_code
-from .runtime import MODEL_LIMIT, check_lease
+from . import quota
+from .runtime import check_lease
 from .storage import Store, trace
 
 
@@ -29,9 +30,7 @@ class Turn:
         with self.store.write() as db:
             now = self.clock()
             current = check_lease(db, run, now)
-            if current["model_calls"] >= MODEL_LIMIT:
-                raise Rejected("model_limit")
-            self.budget.charge(db, s, rid, units)
+            quota.reserve(db, current, now, self.budget, units)
             db.execute("UPDATE runs SET model_calls=model_calls+1 WHERE s=? AND id=?", (s, rid))
             trace(db, s, rid, stage, "model_started", now)
         try:

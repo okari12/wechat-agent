@@ -252,6 +252,13 @@ CREATE TABLE IF NOT EXISTS media_wait(
  FOREIGN KEY(s,event,ordinal) REFERENCES media(s,event,ordinal)
 );
 CREATE INDEX IF NOT EXISTS pending_media ON media_wait(s,event,ordinal);
+CREATE TABLE IF NOT EXISTS usage_policy(
+ s TEXT PRIMARY KEY REFERENCES scopes, personal_facts INTEGER NOT NULL, shared_facts INTEGER NOT NULL,
+ max_calls INTEGER NOT NULL, daily_calls INTEGER NOT NULL, per_turn INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS daily_usage(
+ s TEXT NOT NULL REFERENCES scopes, day INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY(s,day)
+);
 CREATE TABLE IF NOT EXISTS run_budget(
  s TEXT NOT NULL, run TEXT NOT NULL, reserved INTEGER NOT NULL,
  PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)
@@ -346,6 +353,7 @@ CREATE TABLE IF NOT EXISTS trace(
  code TEXT NOT NULL, at INTEGER NOT NULL, tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL,
  FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
+CREATE INDEX IF NOT EXISTS scope_trace ON trace(s,at);
 CREATE INDEX IF NOT EXISTS run_trace ON trace(s,run,seq);
 -- A single scheduled occurrence has no following time (0). Keep it cancellable
 -- until generation and all pending submissions finish. Non-clock plans use -1.
