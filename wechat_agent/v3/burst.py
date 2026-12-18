@@ -56,6 +56,7 @@ def merge(db, scope, message, seq, now, quiet):
     row = db.execute(
         "SELECT r.* FROM runs r WHERE r.s=? AND r.actor=? AND r.reason='collecting' "
         "AND r.state='queued' AND r.attempts=0 AND r.ready>? AND r.revision=1 "
+        "AND NOT EXISTS (SELECT 1 FROM run_links l WHERE l.s=r.s AND l.child=r.id AND l.kind='candidate') "
         "AND (r.event=? OR r.id IN (SELECT run FROM fragments WHERE s=? AND event=?))",
         (s, actor, now, prev["key"], s, prev["key"]),
     ).fetchone()

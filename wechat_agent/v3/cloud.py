@@ -5,10 +5,14 @@ from collections import Counter
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
+import json
 import re
 from tempfile import TemporaryDirectory
 
-from .archive import Archive, RANGE_KEYS, dates
+from .archive import Archive, RANGE_KEYS, authorize, dates
+from .history import LIVE_MS
+from .reporting import require_source
+from .storage import policy
 from .contracts import Rejected
 from .render import FONTS
 from .reports import clean
@@ -45,10 +49,30 @@ def words(text):
             yield from (term[i:i+2] for i in range(len(term)-1))
 
 
-def frequency(db, run, args):
-    if set(args) - RANGE_KEYS - {"action"}:
-        raise Rejected("invalid_arguments")
-    view = Archive.open(db, run, args, default="today")
+def frozen(db, run, source):
+    s = run["s"]
+    authorize(db, s, run["actor"])
+    data = json.loads(source["data"])
+    start, end, through = data["start"], data["end"], source["through_seq"]
+    where = "s=? AND at>=? AND at<? AND seq<=? AND NOT request AND NOT excluded AND actor!=?"
+    params = (s, start, end, through, policy(db, s)["account"])
+    if data["period"] == "recent":
+        where += (" AND seq IN (SELECT seq FROM events WHERE s=? AND seq<=? AND at<? "
+                  "AND NOT request AND NOT excluded AND category!='' ORDER BY at DESC,seq DESC LIMIT ?)")
+        params += (s, through, end, data["requested_count"])
+    if source["request_key"].startswith("condition:"):
+        where += " AND origin='live' AND at<=received AND received-at<?"
+        params += (LIVE_MS,)
+    return Archive(start, end, where, params, "")
+
+
+def frequency(db, run, args, source=None):
+    if source is None:
+        if set(args) - RANGE_KEYS - {"action"}:
+            raise Rejected("invalid_arguments")
+        view = Archive.open(db, run, args, default="today")
+    else:
+        view = frozen(db, run, source)
     counts, forms, total = Counter(), {}, 0
     for row in db.execute("SELECT body FROM events WHERE " + view.where +
                           " AND category='text' AND kind='text' ORDER BY at,seq", view.params):
@@ -141,9 +165,10 @@ def draw_cloud(label, total, data):
 
 
 def build(app, run, args):
+    source = require_source(app, run) if args == {"action": "wordcloud", "source": "report"} else None
     with app.store.read() as db:
         check_lease(db, run, app.clock())
-        label, total, data = frequency(db, run, args)
+        label, total, data = frequency(db, run, args, source)
     if not data:
         return "这段时间没有足够文字可以生成词云。", b""
     lines = [f"{label} · {total} 条发言的词频"]

@@ -72,6 +72,16 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
         (s, run, prefix + message.key, message.actor, message.key, now, cursor.lastrowid - 1,
          scope["policy"], scope["memory"], grant_version(db, s, message.actor), now + wait, now + TURN_MS),
     )
+    if accepted:
+        # Only a new direct request from the same author can be a live correction.
+        db.execute(
+            "INSERT INTO run_links(s,child,parent,kind) "
+            "SELECT s,?,id,'candidate' FROM runs WHERE s=? AND actor=? AND state='running' "
+            "AND request_key LIKE 'event:%' AND job IS NULL AND (?='' OR event=?) "
+            "AND deadline>? AND policy=? AND memory=? AND access=? ORDER BY rowid DESC LIMIT 1",
+            (run, s, message.actor, message.reply_to, message.reply_to, now, scope["policy"],
+             scope["memory"], grant_version(db, s, message.actor)),
+        )
     if mode:
         db.execute("INSERT INTO participation_runs VALUES(?,?,?,?)", (s, run, mode, now))
         trace(db, s, run, "admission", mode, now)
@@ -123,12 +133,7 @@ class Intake:
             if db.execute("SELECT 1 FROM events WHERE s=? AND key=?", (s, message.key)).fetchone():
                 raise Rejected("source_conflict")
             _accept(db, s, message, now, False, amendment=True)
-            db.execute("INSERT INTO amendments VALUES(?,?,?,?)", (s, run_id, revision + 1, message.key))
-            db.execute("UPDATE runs SET state='queued',revision=revision+1,decision=NULL,lease=NULL,"
-                       "until_ms=NULL,ready=?,reason='' WHERE s=? AND id=?", (now, s, run_id))
-            db.execute("DELETE FROM media_wait WHERE s=? AND run=?", (s, run_id))
-            db.execute("DELETE FROM reports WHERE s=? AND id=?", (s, run_id))
-            trace(db, s, run_id, "input", "amended", now)
+            revise(db, run, message.key, now)
             return revision + 1
 
     def status(self, scope, actor, run_id):
@@ -147,7 +152,8 @@ class Intake:
             delivery = [e[0] for e in db.execute(
                 "SELECT state FROM outbox WHERE s=? AND run=? ORDER BY part", (s, run_id),
             )]
-            return dict(row, trace=timeline, delivery=delivery)
+            link = db.execute("SELECT parent FROM run_links WHERE s=? AND child=?", (s, run_id)).fetchone()
+            return dict(row, trace=timeline, delivery=delivery, parent=link[0] if link else None)
 
     def cancel(self, scope, actor, run_id):
         """Cancel one uncommitted request. Changing a schedule is a separate command."""
@@ -175,6 +181,17 @@ class Intake:
                 now = self.clock()
                 for msg in batch:
                     _accept(db, scope.key, msg, now, True)
+
+
+def revise(db, run, event, now):
+    s, run_id, revision = run["s"], run["id"], run["revision"]
+    db.execute("INSERT INTO amendments VALUES(?,?,?,?)", (s, run_id, revision + 1, event))
+    db.execute("UPDATE runs SET state='queued',revision=revision+1,decision=NULL,lease=NULL,"
+               "until_ms=NULL,ready=?,reason='' WHERE s=? AND id=?", (now, s, run_id))
+    db.execute("DELETE FROM media_wait WHERE s=? AND run=?", (s, run_id))
+    db.execute("DELETE FROM run_links WHERE s=? AND child=?", (s, run_id))
+    db.execute("DELETE FROM reports WHERE s=? AND id=?", (s, run_id))
+    trace(db, s, run_id, "input", "amended", now)
 
 
 def inputs(db, run):
@@ -211,11 +228,11 @@ def claim_run(db, now):
             finish_run(db, row, "queued", "recovered", now)
     while True:
         row = db.execute(
-            "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND (attempts<? OR reason='waiting_media') "
+            "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND (attempts<? OR reason IN ('waiting_media','waiting_report')) "
             "AND NOT EXISTS(SELECT 1 FROM runs other WHERE other.s=r.s AND other.job=r.job AND other.state='running') "
             "AND NOT EXISTS(SELECT 1 FROM runs prev WHERE prev.s=r.s AND prev.actor=r.actor "
             "AND prev.state IN ('queued','running') AND prev.rowid<r.rowid "
-            "AND (prev.state!='queued' OR prev.reason!='waiting_media') "
+            "AND (prev.state!='queued' OR prev.reason NOT IN ('waiting_media','waiting_report')) "
             "AND prev.job IS NULL AND r.job IS NULL) ORDER BY ready,rowid LIMIT 1", (now, RUN_LIMIT),
         ).fetchone()
         if not row:
@@ -224,9 +241,9 @@ def claim_run(db, now):
             finish_run(db, row, "cancelled", "access_changed", now)
             continue
         token = identity()
-        resume = row["reason"] == "waiting_media"
+        resume = row["reason"] in ("waiting_media", "waiting_report")
         db.execute("UPDATE runs SET state='running',attempts=attempts+?,lease=?,until_ms=?,reason='' "
-                   "WHERE s=? AND id=? AND state='queued' AND (attempts<? OR reason='waiting_media')",
+                   "WHERE s=? AND id=? AND state='queued' AND (attempts<? OR reason IN ('waiting_media','waiting_report'))",
                    (int(not resume), token, min(now + LEASE_MS, row["deadline"]), row["s"], row["id"], RUN_LIMIT))
         trace(db, row["s"], row["id"], "run", "resumed" if resume else "claimed", now)
         return dict(db.execute("SELECT * FROM runs WHERE s=? AND id=?", (row["s"], row["id"])).fetchone())

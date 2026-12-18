@@ -10,7 +10,7 @@ from . import access, burst, clues, conversation, devices, evidence, features, i
 from .actions import Registry
 from .agent import Kernel
 from .budget import Budget
-from . import follow_up, schedule_policy, scheduled, signals, triggers, watches
+from . import follow_up, interrupts, schedule_policy, scheduled, signals, triggers, watches
 from .contracts import Message as Message
 from .contracts import Rejected, Scope, encode, identifier
 from .delivery import Delivery, enqueue
@@ -319,6 +319,8 @@ class Application(Intake):
         else:
             args = self._decision(run)
             action = args["action"]
+            if run["request_key"].startswith("event:"):
+                interrupts.check(self, run)
             if run["job"] and action == "watch_event":
                 return signals.execute(self, run, args)
             if run["job"] and action == "follow_up":
@@ -329,9 +331,7 @@ class Application(Intake):
                     features.require(db, s, self.kernel.actions[action])
             prepared = self.actions.prepare(self, run, args)
         try:
-            with self.store.write() as db:
-                now = self.clock()
-                check_lease(db, run, now)
+            with interrupts.submission(self, run) as (db, now):
                 if candidate:
                     if not prepared:
                         finish_run(db, run, "silent", "skipped", now)

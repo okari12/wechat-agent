@@ -9,7 +9,7 @@ from .agent import Skill
 from .assets import render_image
 from .calendar import local
 from .contracts import Rejected, digest
-from .reporting import build_report
+from .reporting import build_report, require_source
 from .reports import as_text
 from .skills import (ARCHIVE, DIALOGUE, FORTUNE, IMAGE_HISTORY, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS,
                      SCHEDULES, SEARCH, SHARED_MEMORY, SHARES, STICKERS, VISION)
@@ -58,6 +58,8 @@ def _inspect(app, run, args):
 
 
 def _report(app, run, args):
+    if args["action"] == "render":
+        require_source(app, run)
     report, rid = build_report(app.store, app.clock, app._infer, run, args)
     text = as_text(report)
     if report["total"] and (args["action"] == "render" or args.get("format") == "image"):

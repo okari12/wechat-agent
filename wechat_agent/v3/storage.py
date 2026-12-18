@@ -269,6 +269,18 @@ CREATE TABLE IF NOT EXISTS outbox(
  FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
 CREATE INDEX IF NOT EXISTS send_queue ON outbox(s,state,ready);
+CREATE TABLE IF NOT EXISTS run_links(
+ s TEXT NOT NULL, child TEXT NOT NULL, parent TEXT NOT NULL, kind TEXT NOT NULL,
+ until_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(s,child), CHECK(child!=parent),
+ FOREIGN KEY(s,child) REFERENCES runs(s,id), FOREIGN KEY(s,parent) REFERENCES runs(s,id)
+);
+CREATE INDEX IF NOT EXISTS by_parent ON run_links(s,parent);
+CREATE TRIGGER IF NOT EXISTS wake_dependent AFTER UPDATE OF state ON outbox
+ WHEN NEW.part=0 AND NEW.state IN ('confirmed','failed','uncertain','cancelled','expired')
+ BEGIN
+    UPDATE runs SET ready=0 WHERE s=NEW.s AND state='queued' AND reason='waiting_report'
+    AND id IN (SELECT child FROM run_links WHERE s=NEW.s AND parent=NEW.run AND kind='report');
+ END;
 CREATE TABLE IF NOT EXISTS attempts(
  s TEXT NOT NULL, id TEXT NOT NULL, item TEXT NOT NULL, number INTEGER NOT NULL,
  device TEXT NOT NULL, claimed INTEGER NOT NULL, begun INTEGER, result TEXT,

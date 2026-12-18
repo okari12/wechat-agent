@@ -19,7 +19,8 @@ ARCHIVE = Skill(
     "archive",
     '查本群具体原话、谁提过某词用 {"action":"history","keyword":"原文词语"}，'
     '问旧事的原因、结论与变化用 {"action":"recall","keyword":"原文词语","related":["相关说法"]}。'
-    '词云用 {"action":"wordcloud","period":"today"}。群活跃榜用 {"action":"stats"}，发言画像用 {"action":"profile","member":"昵称"}。'
+    '指定日期的词云用 {"action":"wordcloud","period":"today"}。按刚才群报再做词云用 {"action":"wordcloud","source":"report"}。'
+    '群活跃榜用 {"action":"stats"}，发言画像用 {"action":"profile","member":"昵称"}。'
     '时间同群报，还可指定 previous_month、all 或 date 为 YYYY-MM-DD。',
     ("history", "recall", "stats", "profile", "wordcloud"),
     'history 与 recall 可以加 member 限定成员。keyword 只填问题中出现的短词。'

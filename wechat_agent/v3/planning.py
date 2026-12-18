@@ -62,10 +62,11 @@ def prepare(db, run):
         if "quotes.manage" in grants:
             available.add("quote_management")
         ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
-        last = previous(db, run, ref) if switches.get("group_insights", True) else None
+        last = previous(db, run, ref, pending=True) if switches.get("group_insights", True) else None
         if last:
             report = json.loads(last["data"])
-            hints.append(Hint("last_report", f"{display(report['start'])} 至 {display(report['end'])} 前"))
+            status = "等待送达" if last["state"] != "confirmed" else "已送达"
+            hints.append(Hint("last_report", f"{display(report['start'])} 至 {display(report['end'])} 前，{status}"))
     context = {
         "request": clean(requests[-1], 2000), "now": display(run["anchor"]),
         "earlier": [clean(text, 2000) for text in requests[:-1]],

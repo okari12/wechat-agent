@@ -3,31 +3,63 @@ from __future__ import annotations
 
 import json
 
+from . import features
 from .agent import parse
 from .calendar import PERIODS, window
 from .contracts import Rejected, encode
 from .history import activity, recent, selected, timeline
 from .reports import Evidence, interpret, material, select_index
-from .runtime import check_lease, inputs
+from .runtime import Deferred, check_lease, finish_run, inputs
 from .skills import ANALYZE
 from .storage import capabilities, policy, trace
 
 
-def previous(db, run, ref):
+def previous(db, run, ref, *, pending=False):
     s = run["s"]
+    bound = db.execute(
+        "SELECT parent FROM run_links WHERE s=? AND child=? AND kind IN ('report','after')", (s, run["id"]),
+    ).fetchone()
+    parent = bound[0] if bound else ""
     prev = db.execute(
-        "SELECT p.id,p.data,o.state FROM reports p JOIN runs r ON r.s=p.s AND r.report_id=p.id "
+        "SELECT p.id,p.data,o.state,r.id AS parent,base.through_seq,base.request_key FROM reports p "
+        "JOIN runs base ON base.s=p.s AND base.id=p.id "
+        "JOIN runs r ON r.s=p.s AND r.report_id=p.id "
         "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 "
         "WHERE p.s=? AND r.actor=? AND p.memory=? AND r.policy=? AND r.access=? AND r.state='committed' "
-        "AND ((?='' AND r.anchor>=? AND r.through_seq>=coalesce((SELECT through_seq FROM conversation_resets "
-        "WHERE s=r.s AND actor=r.actor),0)) OR r.event=? OR o.id=?) "
+        "AND (?='' OR r.id=?) AND ((?='' AND r.anchor>=? AND r.through_seq>=coalesce("
+        "(SELECT through_seq FROM conversation_resets WHERE s=r.s AND actor=r.actor),0)) "
+        "OR r.event=? OR o.id=? OR (?!='' AND r.id=?)) "
         "AND r.rowid<(SELECT rowid FROM runs WHERE s=? AND id=?) ORDER BY r.rowid DESC LIMIT 1",
-        (s, run["actor"], run["memory"], run["policy"], run["access"], ref,
-         run["anchor"] - 30 * 60_000, ref, ref, s, run["id"]),
+        (s, run["actor"], run["memory"], run["policy"], run["access"], parent, parent, ref,
+         run["anchor"] - 30 * 60_000, ref, ref, parent, parent, s, run["id"]),
     ).fetchone()
-    if not prev or prev["state"] != "confirmed":
+    if not prev or (prev["state"] != "confirmed" and not (pending and prev["state"] in (
+            "pending", "leased", "submitting"))):
         return None
     return prev
+
+
+def require_source(app, run):
+    """Bind the exact preceding delivery once, even if it has not been confirmed yet."""
+    s, rid = run["s"], run["id"]
+    with app.store.write() as db:
+        now = app.clock()
+        check_lease(db, run, now)
+        features.require(db, s, "group_insights")
+        ref = next((e["reply_to"] for e in reversed(inputs(db, run)) if e["reply_to"]), "")
+        source = previous(db, run, ref, pending=True)
+        if not source:
+            raise Rejected("no_report")
+        link = db.execute("SELECT until_ms FROM run_links WHERE s=? AND child=?", (s, rid)).fetchone()
+        until = link[0] if link and link[0] else min(now + 60_000, run["deadline"] - 1000)
+        db.execute("INSERT OR REPLACE INTO run_links VALUES(?,?,?,'report',?)", (s, rid, source["parent"], until))
+        if source["state"] == "confirmed":
+            return source
+        if now >= until:
+            raise Rejected("no_report")
+        db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?", (until, s, rid))
+        finish_run(db, run, "queued", "waiting_report", now)
+    raise Deferred()
 
 
 def build_report(store, clock, infer, run, args):
