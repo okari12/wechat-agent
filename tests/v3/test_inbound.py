@@ -129,3 +129,20 @@ def test_invalid_order_and_unknown_type_do_not_poison_intake(tmp_path):
                      row("有效", local_id=102, server_id=892, sort_seq=1235)]
         assert receive.scan() == 1 and pending(dev)[0]["text"] == "有效"
         assert receive.rejected >= 1
+
+
+@pytest.mark.parametrize("server", [890, 0])
+def test_quote_of_a_bootstrap_row_keeps_the_native_key_for_preloaded_history(tmp_path, server):
+    from adapters.windows_wechat.v3.messages import source_key
+
+    chat = Chat()
+    chat.rows.append(row("切换前的消息", server_id=server))
+    with Device(tmp_path, None, ROOM, "desk") as dev:
+        inbox = Inbox(dev, chat)
+        assert inbox.scan() == 0
+        chat.rows[0]["server_id"] = 890
+        assert inbox.scan() == 0
+        xml = "<appmsg><type>57</type><title>刚才那条呢</title><refermsg><svrid>890</svrid></refermsg></appmsg>"
+        chat.rows.append(row(xml, type="引用", local_id=101, server_id=891, sort_seq=1235))
+        assert inbox.scan() == 1
+        assert pending(dev)[0]["reply_to"] == source_key("890")

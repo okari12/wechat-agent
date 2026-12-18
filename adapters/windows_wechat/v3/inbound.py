@@ -125,7 +125,8 @@ class Inbox:
                 if message.reply_to.startswith("wx:"):
                     mapping = self.db.execute("SELECT source FROM wx_seen WHERE b=? AND alias=?",
                                               (self.binding, message.reply_to)).fetchone()
-                    if mapping:
+                    # A bootstrap slot is only a dedupe alias. It never identified an uploaded event.
+                    if mapping and mapping[0].startswith(("local:", "wx:")):
                         message = replace(message, reply_to=mapping[0])
                 self.device.stage(message, history=initial)
         self.db.executemany("INSERT OR IGNORE INTO wx_seen VALUES(?,?,?)",
