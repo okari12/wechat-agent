@@ -185,21 +185,7 @@ class Intake:
     def cancel(self, scope, actor, run_id):
         """Cancel one uncommitted request. Changing a schedule is a separate command."""
         with self.store.write() as db:
-            row = db.execute("SELECT * FROM runs WHERE s=? AND id=? AND actor=? AND event IS NOT NULL "
-                             "AND state IN ('queued','running')", (scope.key, run_id, actor)).fetchone()
-            if not row:
-                # An unsent report can be withdrawn. A committed schedule needs an explicit change.
-                changed = db.execute(
-                    "UPDATE outbox SET state='cancelled' WHERE s=? AND run=? AND state IN ('pending','leased') "
-                    "AND EXISTS (SELECT 1 FROM runs r WHERE r.s=outbox.s AND r.id=outbox.run AND r.actor=? "
-                    "AND r.event IS NOT NULL AND r.report_id IS NOT NULL AND r.state='committed')",
-                    (scope.key, run_id, actor),
-                ).rowcount
-                if changed:
-                    trace(db, scope.key, run_id, "delivery", "cancelled", self.clock())
-                return bool(changed)
-            finish_run(db, row, "cancelled", "user_cancelled", self.clock())
-            return True
+            return cancel(db, scope, actor, run_id, self.clock())
 
     def backfill(self, scope, messages):
         data = iter(messages)
@@ -301,3 +287,21 @@ def check_lease(db, run, now):
     if not valid(db, row):
         raise Rejected("access_changed")
     return row
+
+
+def cancel(db, scope, actor, run_id, now):
+    row = db.execute("SELECT * FROM runs WHERE s=? AND id=? AND actor=? AND event IS NOT NULL "
+                     "AND state IN ('queued','running')", (scope.key, run_id, actor)).fetchone()
+    if not row:
+        # An unsent report can be withdrawn. A committed schedule needs an explicit change.
+        changed = db.execute(
+            "UPDATE outbox SET state='cancelled' WHERE s=? AND run=? AND state IN ('pending','leased') "
+            "AND EXISTS (SELECT 1 FROM runs r WHERE r.s=outbox.s AND r.id=outbox.run AND r.actor=? "
+            "AND r.event IS NOT NULL AND r.report_id IS NOT NULL AND r.state='committed')",
+            (scope.key, run_id, actor),
+        ).rowcount
+        if changed:
+            trace(db, scope.key, run_id, "delivery", "cancelled", now)
+        return bool(changed)
+    finish_run(db, row, "cancelled", "user_cancelled", now)
+    return True

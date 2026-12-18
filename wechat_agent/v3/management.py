@@ -130,3 +130,11 @@ def change(app, db, operator, row, section, values):
         services = {"web": share_sources, "video": video, "media": media, "schedule_policy": schedule_policy,
                     "watch_policy": watches, "voice": voice, "persona": conversation, "recall": clues}
         services[section].configure(db, s, **merged)
+
+
+def stop(db, row, run, now):
+    from .runtime import cancel
+
+    current = db.execute("SELECT actor FROM runs WHERE s=? AND id=?", (row["s"], run)).fetchone()
+    if not current or not cancel(db, target(row), current["actor"], run, now):
+        raise Rejected("no_pending_work")

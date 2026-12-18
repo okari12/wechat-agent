@@ -5,6 +5,7 @@ import re
 
 from .. import access, management
 from ..contracts import Rejected, digest, identity
+from . import records
 
 
 def _scope(row):
@@ -44,21 +45,28 @@ class Panel:
                 with self.app.store.read() as db:
                     operator = self.sessions.authority(db, token, audience)
                     return self._view(db, operator, path, args)
-            if method == "PATCH" and (match := re.fullmatch("/v3/scopes/([0-9a-f]{64})", path)):
-                if set(args) != {"request_id", "revision", "section", "values"}:
-                    raise Rejected("invalid_request")
-                with self.app.store.write() as db:
-                    operator = self.sessions.authority(db, token, audience)
-                    return self._patch(db, operator, match[1], args)
-            raise Rejected("unavailable")
+            if method not in ("PATCH", "POST"):
+                raise Rejected("unavailable")
+            with self.app.store.write() as db:
+                operator = self.sessions.authority(db, token, audience)
+                return self._mutate(db, operator, method, path, args)
         except Rejected:
             raise
         except (TypeError, ValueError, KeyError, OverflowError, RecursionError):
             raise Rejected("invalid_arguments") from None
 
     def _view(self, db, operator, path, args):
+        if match := re.fullmatch("/v3/runs/([0-9a-f]{64})", path):
+            s = match[1]
+            operator.require(s, "observe")
+            management.get_scope(db, operator, s)
+            return _reply(records.runs(db, s, args))
         if args:
             raise Rejected("invalid_arguments")
+        if match := re.fullmatch("/v3/traces/([0-9a-f]{64})/([0-9a-f]{32})", path):
+            operator.require(match[1], "observe")
+            management.get_scope(db, operator, match[1])
+            return _reply(records.trace(db, *match.groups()))
         if path == "/v3/devices":
             items = self.sessions.devices(db, operator)
             return _reply(items, digest(sorted(item["id"] for item in items)))
@@ -71,28 +79,71 @@ class Panel:
             row = management.get_scope(db, operator, match[1])
             data = _scope(row)
             data["settings"] = management.settings(self.app, db, operator, row)
+            if operator.permits(row["s"], "observe"):
+                data["monitor"] = records.overview(db, row["s"], self.app.clock())
             if operator.owner:
                 data.update(account=row["account"], members=management.members(db, row),
                             capabilities=sorted(access.CAPABILITIES))
             return _reply(data, management.revision(db, row))
         raise Rejected("unavailable")
 
-    def _patch(self, db, operator, s, args):
+    def _device_revision(self, db, operator):
+        return digest(sorted(r["id"] for r in self.sessions.devices(db, operator)))
+
+    def _mutate(self, db, operator, method, path, args):
         key = _request_key(args)
-        section = args["section"]
-        row = management.get_scope(db, operator, s)
-        management.require_section(operator, s, section)
-        fingerprint = digest(s, args)
+        s, row = "", None
+        if method == "PATCH" and (match := re.fullmatch("/v3/scopes/([0-9a-f]{64})", path)):
+            if set(args) != {"request_id", "revision", "section", "values"}:
+                raise Rejected("invalid_request")
+            s, operation = match[1], args["section"]
+            management.require_section(operator, s, operation)
+        elif method != "POST":
+            raise Rejected("unavailable")
+        elif match := re.fullmatch("/v3/devices/([0-9a-f]{32})/revoke", path):
+            operation = "revoke"
+            operator.require("", "devices")
+        elif match := re.fullmatch("/v3/history/([0-9a-f]{64})", path):
+            s, operation = match[1], "history"
+            operator.require(s, operation)
+        elif match := re.fullmatch("/v3/runs/([0-9a-f]{64})/([0-9a-f]{32})/cancel", path):
+            s, operation = match[1], "cancel"
+            operator.require(s, "cancel")
+        else:
+            raise Rejected("unavailable")
+        if s:
+            row = management.get_scope(db, operator, s)
+        if operation in ("revoke", "cancel") and set(args) != {"request_id", "revision"}:
+            raise Rejected("invalid_request")
+        fingerprint = digest(method, path, args)
         old = db.execute("SELECT * FROM console_operations WHERE device=? AND request=?",
-                         (operator.device, key)).fetchone()
+                         (operator.device, digest(key))).fetchone()
         if old:
             if old["digest"] != fingerprint:
                 raise Rejected("request_conflict")
-            return _reply({"saved": True}, old["revision"], key)
-        if args["revision"] != management.revision(db, row):
+            if operation != "history":
+                return _reply({"saved": True}, old["revision"], key)
+
+        def version():
+            if s:
+                return management.revision(db, management.get_scope(db, operator, s))
+            return self._device_revision(db, operator)
+
+        data = {"saved": True}
+        if operation == "history":
+            if not row["enabled"]:
+                raise Rejected("unavailable")
+            data = records.history(db, s, {k: v for k, v in args.items() if k != "request_id"})
+        elif args.get("revision") != version():
             raise Rejected("stale_revision")
-        management.change(self.app, db, operator, row, section, args["values"])
-        revision = management.revision(db, management.get_scope(db, operator, s))
-        db.execute("INSERT INTO console_operations VALUES(?,?,?,?,?,?,?)",
-                   (operator.device, key, s, section, fingerprint, revision, self.app.clock()))
-        return _reply({"saved": True}, revision, key)
+        elif operation == "revoke":
+            self.sessions.revoke_device(db, operator, match[1])
+        elif operation == "cancel":
+            management.stop(db, row, match[2], self.app.clock())
+        else:
+            management.change(self.app, db, operator, row, operation, args["values"])
+        revision = version()
+        if not old:
+            db.execute("INSERT INTO console_operations VALUES(?,?,?,?,?,?,?)",
+                       (operator.device, digest(key), s, operation, fingerprint, revision, self.app.clock()))
+        return _reply(data, revision, key)
