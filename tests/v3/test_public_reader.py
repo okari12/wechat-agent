@@ -203,3 +203,10 @@ def test_rate_limited_search_uses_second_channel_without_repeating_the_first():
     hits = reader(respond).search("更新")
     assert [h.text for h in hits] == ["支持补录"]
     assert len(set(hosts)) == len(hosts) == 2
+
+
+def test_article_with_only_a_public_picture_is_partial_material():
+    raw = '<article><img src="/fig.png"><img src="file:///private/image"></article>'
+    page = reader(lambda req: httpx.Response(200, text=raw, headers={"content-type": "text/html"})).read(HOST)
+    assert page.status == "partial" and not page.title and not page.text
+    assert page.images == ("https://reading.example/fig.png",)

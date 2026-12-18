@@ -20,6 +20,7 @@ WHY = {
     "login_required": "原网页需要登录，没能读到正文。可以把截图或文字发来。",
     "restricted": "网页限制访问，没能读到正文。",
     "unreadable": "没有读到网页正文。可以提供公开原文或截图。",
+    "title_only": "只读到了网页标题，没能核实正文。可以把截图或文字发来。",
     "read_timeout": "读取网页超时了，请稍后再试。",
     "no_reader": "当前服务没有接入公开网页读取。",
     "no_results": "没找到能核实的公开搜索结果。",
@@ -49,6 +50,11 @@ def _source(app, run, row, cfg, mode):
     if page.channel == "browser":
         mark(app, run, "share", "browser")
     return replace(page, url=getattr(app.web, "redact", redact)(page.url), title=page.title[:180], text=page.text[:6000]), key, None
+
+
+def _has_body(title, text):
+    body = " ".join(text.split())
+    return bool(body and body != " ".join(title.split()))
 
 
 def _query(value, request):
@@ -126,15 +132,23 @@ def read(app, run, args):
             if blocked := screen(app, run, title=source["title"], text=source["description"], url=source["url"]):
                 return blocked
             page, cache, cached = _source(app, run, source, cfg, mode)
+            missing = ""
             if page.status not in ("ok", "partial"):
-                if not (source["title"] or source["description"]):
-                    return WHY[page.status]
-                label = "仅根据分享卡片。"+ WHY[page.status]
+                missing = page.status
+            elif not _has_body(page.title, page.text) and not (
+                mode and (page.video or page.images or cached and cached.visuals)
+            ):
+                if blocked := screen(app, run, title=page.title, text=page.text, url=page.url):
+                    return blocked
+                missing = "title_only" if page.title else "unreadable"
+                mark(app, run, "share", missing)
+            if missing:
+                if not _has_body(source["title"], source["description"]):
+                    return WHY[missing]
+                label = "仅根据分享卡片。" + WHY[missing]
                 page = Page("partial", page.url, source["title"], source["description"], "card")
             elif page.status == "partial" and page.channel != "video":
                 label = "只读到页面片段，以下根据片段整理。"
-            if not (page.text or page.title or mode and (page.video or cached and cached.visuals)):
-                return _error(app, run, "unreadable")
             if share_sources.automatic(run):
                 request = "请简要概括这条公开分享。"
             pages = [page]
@@ -161,7 +175,9 @@ def read(app, run, args):
                 return blocked
             if "video_frame" in sources:
                 label = "仅根据视频抽帧和可见文字整理，未分析音轨。"
-        elif not any(p.text or p.title for p in pages):
+            elif not _has_body(pages[0].title, pages[0].text):
+                label = "仅根据公开配图整理，未读取网页正文。"
+        elif not search and not _has_body(pages[0].title, pages[0].text):
             return material.note or _error(app, run, "unreadable")
         reply, allowed = _summarize(app, run, clean(request, 2000), style, pages, label, items, visuals)
         if not allowed:

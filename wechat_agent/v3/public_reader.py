@@ -141,7 +141,7 @@ def _resolve(url, status, kind, raw):
     if _BLOCKED.search(title) or (len(text) < 400 and _BLOCKED.search(text)):
         return Page("restricted", url)
     if len(text) < 32:
-        if not (description or title or text or assets.get("video")):
+        if not (description or title or text or assets.get("video") or assets.get("images")):
             return Page("unreadable", url)
         return Page("partial", url, title, description or text, **assets)
     return Page("ok", url, title, text, **assets)

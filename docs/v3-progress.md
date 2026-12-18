@@ -8,8 +8,8 @@
 
 | 标记 | 数量 | 含义 |
 |---|---:|---|
-| 有隔离验证 | 67 | 有针对性的本地用例。使用合成群聊、可控时钟、模拟故障和设备，个别场景另有真实模型结果 |
-| 待实机 | 14 | 已有回放，还需要真实站点、系统、微信或授权设备验证 |
+| 有隔离验证 | 69 | 有针对性的本地用例。使用合成群聊、可控时钟、模拟故障和设备，个别场景另有真实模型结果 |
+| 待实机 | 12 | 已有回放，还需要真实站点、系统、微信或授权设备验证 |
 | 部分 | 0 | 已实现部分行为，缺少对应功能或完整对比 |
 | 停用 | 4 | 按计划移出默认能力或继续暂停，只验证隔离与留档 |
 
@@ -37,8 +37,8 @@
 | U16 | 有隔离验证 | 词云排除已失效材料，缺字体返回词频 | [cloud](../tests/v3/test_cloud.py) |
 | U17 | 有隔离验证 | 群内画像引证发言，样本不足时不写长期记录 | [archive](../tests/v3/test_archive.py) |
 | U18 | 有隔离验证 | 摘要优先使用明确引用，多条来源要求澄清 | [shares](../tests/v3/test_shares.py) |
-| U19 | 待实机 | 读取授权分享和区分审核结果已有回放，真实站点可用性与媒体待验 | [shares](../tests/v3/test_shares.py)、[social_sources](../tests/v3/test_social_sources.py)、[share_media](../tests/v3/test_share_media.py) |
-| U20 | 待实机 | 模拟搜索与来源核对已测，真实可用渠道和限流待验 | [shares](../tests/v3/test_shares.py)、[public_reader](../tests/v3/test_public_reader.py) |
+| U19 | 有隔离验证 | 实测公开页复用与登录限制，标题不充当正文。微信分享实机见W03 | [shares](../tests/v3/test_shares.py)、[social_sources](../tests/v3/test_social_sources.py)、[share_media](../tests/v3/test_share_media.py) |
+| U20 | 有隔离验证 | 公开查询与引用地址已核对，模拟限流和超时切换 | [shares](../tests/v3/test_shares.py)、[public_reader](../tests/v3/test_public_reader.py) |
 | U21 | 有隔离验证 | 只展示当前角色和本群可用的表情标签 | [stickers](../tests/v3/test_stickers.py) |
 | U22 | 待实机 | 已检验角色、来源和失效保护，微信表情到达待验 | [stickers](../tests/v3/test_stickers.py)、[device](../tests/v3/test_device.py) |
 | U23 | 有隔离验证 | 每月四号按北京时间九点提醒，重复事件只建一次 | [flows](../tests/v3/test_flows.py)、[semantic_eval](../tests/v3/test_semantic_eval.py) |

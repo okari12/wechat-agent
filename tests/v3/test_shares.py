@@ -272,3 +272,37 @@ def test_reopening_without_host_web_permission_does_not_auto_respond(web):
     rig.app = rig.reopen()
     assert not card(rig, "inactive")
     assert rig.app.work_one() is None
+
+
+@pytest.mark.parametrize("status,body", [("partial", " \t"), ("ok", ""), ("partial", " 网站首页 ")])
+def test_title_is_not_a_body_and_cannot_be_summarized(web, status, body):
+    web.reader.response = Page(status, URL, title="网站首页", text=body)
+    run = request(web, question="帮我总结 " + URL)
+    text = deliver(web).text
+    assert "标题" in text and "等待时间" not in text and len(web.model.calls) == 1
+    assert "title_only" in [t["code"] for t in web.app.status(ROOM, ALICE, run)["trace"]]
+
+
+def test_card_without_description_cannot_stand_in_for_login_only_site(web):
+    card(web, "entry", title="商品", text="")
+    web.reader.response = Page("login_required", URL)
+    request(web, quote="entry")
+    assert "登录" in deliver(web).text and len(web.model.calls) == 1
+
+
+def test_title_only_site_can_fall_back_to_card_description_without_caching_it_as_body(web):
+    card(web, "entry", title="发布消息", text="周五将更新")
+    web.reader.response = Page("partial", URL, title="网站首页")
+    request(web, quote="entry", more=(ALLOW, {"text": "周五更新。", "refs": [1]}))
+    text = deliver(web).text
+    assert "卡片" in text and "周五" in text
+    assert "周五将更新" in str(web.model.calls[-1]["messages"])
+    request(web, "direct", question="读一下 " + URL, more=())
+    assert "标题" in deliver(web).text and len(web.reader.calls) == 2
+
+
+def test_card_fallback_cannot_bypass_review_of_page_title(web):
+    card(web, "entry", text="周五更新")
+    web.reader.response = Page("partial", URL, title="中国政治议题")
+    request(web, quote="entry", more=())
+    assert "群规则" in deliver(web).text and len(web.model.calls) == 1

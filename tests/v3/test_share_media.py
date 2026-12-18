@@ -279,3 +279,39 @@ def test_new_install_explicit_defaults_and_disabled_runtime_never_fetches_media(
             assert not db.execute("SELECT 1 FROM grants WHERE capability='links.media'").fetchone()
     finally:
         app.close()
+
+
+def test_picture_only_page_needs_visual_review_and_keeps_its_label_on_reuse(visual):
+    r = visual
+    r.reader.response = Page("partial", URL, images=PICTURES)
+    for key in ("first", "second"):
+        forward(r, key, more=(ALLOW, {"text": "一张红色一张蓝色。", "refs": [1]}))
+        reply = deliver(r).text
+        assert "配图" in reply and "红色" in reply and "正文" in reply
+        assert [deliver(r).kind for _ in range(2)] == ["image", "image"]
+    assert len(r.transfers) == 2 and len(r.reader.calls) == 1 and len(r.model.calls) == 6
+
+
+def test_denied_picture_only_page_does_not_publish_or_cache(visual):
+    r = visual
+    r.reader.response = Page("partial", URL, images=PICTURES)
+    for key in ("first", "second"):
+        forward(r, key, more=(dict(DENY, source="image"),))
+        assert "群规则" in deliver(r).text
+        assert not r.app.delivery.claim(ROOM, "desk")
+    assert len(r.transfers) == 4 and len(r.reader.calls) == 2
+
+
+def test_unavailable_pictures_do_not_allow_title_to_be_summarized(visual):
+    r = visual
+    r.reader.response = Page("partial", URL, title="首页", images=PICTURES)
+    r.files[PICTURES[0]] = b"not a picture"
+    forward(r, more=(ALLOW, OK))
+    text = deliver(r).text
+    assert "附件" in text and "等待时间" not in text and len(r.model.calls) == 2
+
+
+def test_simple_read_does_not_fetch_picture_only_material(visual):
+    visual.reader.response = Page("partial", URL, images=PICTURES)
+    request(visual, question="读 " + URL, more=())
+    assert "正文" in deliver(visual).text and not visual.transfers

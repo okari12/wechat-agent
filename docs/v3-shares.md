@@ -31,8 +31,9 @@
 
 | 轨迹代码 | 用户看到的结果 |
 |---|---|
-| `partial` | 标明只看到了片段或卡片，避免补写正文 |
-| `login_required`、`restricted` | 分开提示登录要求或访问限制。有卡片时说明依据 |
+| `partial` | 标明只看到了片段或卡片。仅有公开配图且获准读取时，先审核图片再按画面作答 |
+| `title_only` | 标题和重复标题不充当正文。卡片有独立描述时标明依据，否则提示补充截图或文字，停止总结 |
+| `login_required`、`restricted` | 分开提示登录要求或访问限制。有卡片描述时说明依据 |
 | `invalid_target`、`unreadable`、`read_timeout` | 地址、正文缺失或超时，提供明确的重试方向 |
 | `review_denied` | 命中本群规则，停止转述。分类、理由和来源分别记录为有限代码 |
 | `review_unknown` | 审核未完成或结构不合规，本次不转述。不会记为已确认违规 |
@@ -45,6 +46,11 @@
 
 `python -m pytest -q tests/v3/test_web_boundaries.py tests/v3/test_public_reader.py tests/v3/test_social_sources.py tests/v3/test_shares.py tests/v3/test_share_eval.py` 在本地模拟网页和模型。另设置 `CONSOLE_BROWSER=chrome` 后可运行 `tests/v3/test_public_browser.py`，使用真实浏览器读取本地模拟页面。`python -m evals.v3.shares --live --model "$MODEL" --base-url "$MODEL_BASE_URL"` 用虚构网页和真实模型检查来源、审核与页面指令隔离，会消耗模型额度。
 
+2026-12-18 在临时会话中使用真实公开网络、固定的模型输出和模拟设备回执。未登录、未处理群内链接。下列耗时均为单次观察值。
+
+- SQLite 的 About 页面和 IANA 的 Example Domains 页面能读到正文。两次分享同一 SQLite 页面只取材一次，第二次仍做审核和来源核对。
+- 同一公开查询 `SQLite about embedded database` 首个渠道超时，备用渠道返回 5 条，回复引用的两条地址均匹配来源。为备用渠道预留时间前后，分别用时 6.69 秒和 3.57 秒。另用模拟响应验证 429 限流后的切换。
+- 启用相应站点扩展，微博登录页返回 `login_required`，小红书公开发现页仅返回标题。两次都只经过意图识别，无正文总结。实际商品、登录后内容、微信内预览与转发仍待实机验证。
 
 ## 公开附件与视频
 
