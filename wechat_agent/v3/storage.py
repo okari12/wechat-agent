@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS media_gaps(
  s TEXT NOT NULL, sha TEXT NOT NULL, version TEXT NOT NULL,
  PRIMARY KEY(s,sha,version), FOREIGN KEY(s,sha) REFERENCES media_files(s,sha)
 );
+CREATE TABLE IF NOT EXISTS stickers(
+ s TEXT NOT NULL, role_name TEXT NOT NULL, label TEXT NOT NULL, event TEXT NOT NULL, ordinal INTEGER NOT NULL,
+ PRIMARY KEY(s,role_name,label), FOREIGN KEY(s,event,ordinal) REFERENCES media(s,event,ordinal)
+);
 CREATE TABLE IF NOT EXISTS quotes(
  s TEXT NOT NULL, number INTEGER NOT NULL, source TEXT NOT NULL, custom TEXT NOT NULL,
  active INTEGER NOT NULL, PRIMARY KEY(s,number), FOREIGN KEY(s,source) REFERENCES events(s,key)
@@ -113,7 +117,7 @@ CREATE TABLE IF NOT EXISTS runs(
  s TEXT NOT NULL REFERENCES scopes, id TEXT NOT NULL, request_key TEXT NOT NULL,
  actor TEXT NOT NULL, event TEXT, job TEXT, job_rev INTEGER, occurrence INTEGER,
  anchor INTEGER NOT NULL, through_seq INTEGER NOT NULL, policy INTEGER NOT NULL, memory INTEGER NOT NULL, access INTEGER NOT NULL,
- state TEXT NOT NULL CHECK(state IN ('queued','running','committed','failed','cancelled','expired')),
+ state TEXT NOT NULL CHECK(state IN ('queued','running','committed','failed','cancelled','expired','silent')),
  reason TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
  lease TEXT, until_ms INTEGER, ready INTEGER NOT NULL, deadline INTEGER NOT NULL,
  decision TEXT, report_id TEXT, model_calls INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
@@ -128,6 +132,20 @@ CREATE INDEX IF NOT EXISTS expiring ON runs(until_ms) WHERE state='running';
 CREATE INDEX IF NOT EXISTS by_actor ON runs(s,actor,state);
 CREATE INDEX IF NOT EXISTS by_dialogue ON runs(s,actor,policy,access,memory,anchor)
  WHERE state='committed' AND reason='answer';
+CREATE INDEX IF NOT EXISTS scope_running ON runs(s,state);
+CREATE TABLE IF NOT EXISTS features(
+ s TEXT NOT NULL REFERENCES scopes, name TEXT NOT NULL, enabled INTEGER NOT NULL,
+ PRIMARY KEY(s,name)
+);
+CREATE TABLE IF NOT EXISTS participation(
+ s TEXT PRIMARY KEY REFERENCES scopes, free INTEGER NOT NULL, echo INTEGER NOT NULL, bubble INTEGER NOT NULL,
+ cooldown_s INTEGER NOT NULL, max_daily INTEGER NOT NULL, quiet_s INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS participation_runs(
+ s TEXT NOT NULL, run TEXT NOT NULL, mode TEXT NOT NULL, at INTEGER NOT NULL,
+ PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)
+);
+CREATE INDEX IF NOT EXISTS group_admission ON participation_runs(s,at);
 CREATE TABLE IF NOT EXISTS fragments(
  s TEXT NOT NULL, run TEXT NOT NULL, event TEXT NOT NULL, position INTEGER NOT NULL,
  PRIMARY KEY(s,event), UNIQUE(s,run,position),
@@ -326,7 +344,18 @@ def invalidate(db, s):
 
 def valid(db, run):
     row = db.execute("SELECT enabled,policy,memory FROM scopes WHERE s=?", (run["s"],)).fetchone()
-    if not row or not row["enabled"] or row["policy"] != run["policy"]:
+    if not row or not row["enabled"]:
+        return False
+    if run["job"]:
+        job = db.execute("SELECT period,owner FROM jobs WHERE s=? AND id=? AND state='active' AND revision=?",
+                         (run["s"], run["job"], run["job_rev"])).fetchone()
+        if not job or job["owner"] != run["actor"]:
+            return False
+        # Fixed notifications depend only on the live plan. Disabling scheduling,
+        # removing its grant or changing the plan revokes the job revision atomically.
+        if run["state"] == "committed" and not job["period"]:
+            return True
+    if row["policy"] != run["policy"]:
         return False
     if grant_version(db, run["s"], run["actor"]) != run["access"]:
         return False
@@ -342,7 +371,4 @@ def valid(db, run):
         "SELECT 1 FROM derived_outputs WHERE s=? AND run=?", (run["s"], run["id"])
     ).fetchone()):
         return False
-    if run["job"]:
-        return db.execute("SELECT 1 FROM jobs WHERE s=? AND id=? AND state='active' AND revision=?",
-                          (run["s"], run["job"], run["job_rev"])).fetchone() is not None
     return True

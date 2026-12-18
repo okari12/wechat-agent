@@ -4,14 +4,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import cloud, conversation, evidence, jobs, memory, quotes, shares, vision
+from . import cloud, conversation, evidence, jobs, memory, quotes, shares, stickers, vision
 from .agent import Skill
 from .assets import render_image
-from .contracts import Rejected
+from .calendar import local
+from .contracts import Rejected, digest
 from .reporting import build_report
 from .reports import as_text
-from .skills import (ARCHIVE, DIALOGUE, IMAGE_HISTORY, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS,
-                     SCHEDULES, SEARCH, SHARED_MEMORY, SHARES, VISION)
+from .skills import (ARCHIVE, DIALOGUE, FORTUNE, IMAGE_HISTORY, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS,
+                     SCHEDULES, SEARCH, SHARED_MEMORY, SHARES, STICKERS, VISION)
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,11 @@ def _history(app, run, args):
             path = ""
         return Reply(text, asset=path, derived=True)
     return Reply(evidence.read(app, run, args), derived=True)
+
+
+def _sticker(app, run, args):
+    text, asset = stickers.read(app, run, args)
+    return Reply(text=text, asset=asset, derived=True)
 
 
 def _share(app, run, args):
@@ -75,6 +81,16 @@ def _memory(db, run, args, now):
     return Reply(memory.change(db, run, args, now), derived=args["action"] == "memories")
 
 
+def _fortune(db, run, args, now):
+    if set(args) != {"action"}:
+        raise Rejected("invalid_arguments")
+    day = local(run["anchor"]).date().isoformat()
+    value = int(digest(day, run["s"], run["actor"])[:12], 16)
+    suggestions = ("散步时留意一棵没见过的树", "和老朋友聊两句", "给自己留十分钟听歌",
+                   "给喜欢的书折一张书签", "把想做的小事提前一点", "换条路看看今天的街景")
+    return Reply(f"{day} 今日好运值 {value % 100 + 1} / 100。{suggestions[(value//100) % len(suggestions)]}。仅供娱乐。")
+
+
 def _dialogue(app, run, args):
     if set(args) != {"action"}:
         raise Rejected("invalid_arguments")
@@ -92,7 +108,9 @@ def _control(db, run, args, now):
 
 
 HANDLERS = (
+    Handler(FORTUNE, change=_fortune),
     Handler(DIALOGUE, prepare=_dialogue, change=_control),
+    Handler(STICKERS, prepare=_sticker),
     Handler(SHARES, prepare=_share),
     Handler(SEARCH, prepare=_share),
     Handler(VISION, prepare=_inspect),

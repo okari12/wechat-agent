@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import burst, memory, sharing
+from . import burst, features, memory, sharing
 from .agent import parse
 from .contracts import Rejected, encode, identifier
 from .reports import clean
@@ -46,23 +46,28 @@ def reset(db, run):
 def help_text(db, run):
     scope = policy(db, run["s"])
     caps = capabilities(db, run["s"], run["actor"])
-    lines = ["可以直接和我聊，也可以这样说", "· 记住我喜欢短回复", "· 我们重新聊吧"]
-    if "media.read" in caps:
+    switches = features.flags(db, run["s"])
+    lines = ["可以直接和我聊，也可以这样说", "· 我们重新聊吧"]
+    if switches.get("memory", True):
+        lines.append("· 记住我喜欢短回复")
+    if switches.get("fortune"):
+        lines.append("· 今天运气怎么样")
+    if "media.read" in caps and switches.get("vision", True):
         from .media import enabled
         if enabled(db, run["s"]):
             lines.append("· 看看我刚才发的图，或者转发记录第十张")
     if caps & {"links.read", "web.search"}:
         from .share_sources import settings
         web = settings(db, run["s"])
-        if web and "links.read" in caps:
+        if web and "links.read" in caps and switches.get("shares", True):
             lines.append("· 帮我读一下刚才的分享卡片")
-        if web and web["search"] and "web.search" in caps:
+        if web and web["search"] and "web.search" in caps and switches.get("search", True):
             lines.append("· 公开搜索这个项目的最新发布")
-    if "schedule.repeat" in caps:
+    if "schedule.repeat" in caps and switches.get("schedules", True):
         lines.extend(["· 每个月4号提醒发月报", "· 看看我的日程"])
-    if scope["kind"] == "group" and "history.read" in caps:
+    if scope["kind"] == "group" and "history.read" in caps and switches.get("group_insights", True):
         lines.append("· 总结上周，最后列待办，再做成长图")
-        if {"schedule.repeat", "schedule.report"} <= caps:
+        if {"schedule.repeat", "schedule.report"} <= caps and switches.get("schedules", True):
             lines.append("· 每周五晚上九点发本群周报")
     return "\n".join(lines)
 
@@ -110,7 +115,8 @@ def _turns(db, run):
 def context(db, run):
     events = inputs(db, run)
     data = {"request": clean(events[-1]["body"], 2000), "turns": [], "preferences": [], "group_notes": []}
-    profile = sharing.profile(db, run["s"], run["actor"])
+    switches = features.flags(db, run["s"])
+    profile = sharing.profile(db, run["s"], run["actor"]) if switches.get("memory", True) else None
     if profile:
         data["profile"] = profile
     ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
@@ -120,6 +126,8 @@ def context(db, run):
     if len(events) > 1:
         data["earlier"] = [clean(r["body"], 2000) for r in events[:-1]]
     for shared, key in ((False, "preferences"), (True, "group_notes")):
+        if not switches.get("group_notes" if shared else "memory", True):
+            continue
         for item in memory.candidates(db, run, shared=shared)[:6]:
             data[key].append((item["member"] + " · " if item["member"] else "") + item["text"])
     for row in _turns(db, run):

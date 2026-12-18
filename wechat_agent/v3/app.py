@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 import time
 
-from . import access, burst, clues, conversation, devices, evidence, image_index, jobs, media, memory, share_sources, sharing
+from . import access, burst, clues, conversation, devices, evidence, features, image_index, jobs, media, memory, participation, proactive, share_sources, sharing, stickers
 from .actions import Registry
 from .agent import Kernel
 from .budget import Budget
@@ -24,11 +24,13 @@ from .storage import Store, policy, trace
 MESSAGES = {
     "share_ambiguous": "请直接发链接或引用想让我读的那条分享。",
     "invalid_query": "请写出要公开搜索的关键词，不要包含私人信息。",
+    "sticker_unavailable": "没有对应的表情，可以先问我有哪些表情。",
     "image_not_found": "没有找到能确定的图片，请引用原图或转发记录再问。",
     "media_unavailable": "没能读到对应的原图，请稍后引用再问，或重新发图。",
     "media_limit": "这一组图片太多或太大，请分开问，每次最多 9 张、合计 24 MiB。",
     "vision_unavailable": "当前模型没有启用看图，暂时读不了图片。",
     "turn_budget": "这次请求已到用量预算，请把任务拆小一点。",
+    "skill_disabled": "这项能力在这里已关闭。",
     "input_budget": "这条消息过长，请单独说一下需要我做的事。",
     "stale_fact": "请先确认要修改的记录编号，我没有改动。",
     "unknown_member": "没有找到唯一对应的群成员，可能有同名用户，请先确认身份。",
@@ -91,12 +93,40 @@ class Application(Intake):
             image_index.exclude(db, s, event)
             db.execute("DELETE FROM share_cache WHERE s=? AND event=?", (s, event))
 
+    def set_skill(self, scope, name, *, enabled):
+        with self.store.write() as db:
+            features.configure(db, scope.key, self.kernel.skills, name, enabled)
+
+    def skill_settings(self, scope):
+        with self.store.read() as db:
+            config = features.flags(db, scope.key)
+            return {name: config.get(name, name not in features.OPTIONAL) for name in self.kernel.skills}
+
+    def set_participation(self, scope, **options):
+        with self.store.write() as db:
+            participation.configure(db, scope.key, self.clock(), **options)
+
+    def participation(self, scope):
+        with self.store.read() as db:
+            return participation.status(db, scope.key, self.clock())
+
     def set_web(self, scope, *, enabled, browser=False, search=False, auto=False):
         with self.store.write() as db:
             share_sources.configure(db, scope.key, enabled=enabled, browser=browser, search=search, auto=auto)
 
     def set_media(self, scope, *, enabled, indexing="off"):
         self.media.configure(scope, enabled=enabled, indexing=indexing)
+
+    def save_sticker(self, scope, label, event, *, ordinal=1):
+        stickers.save(self, scope, label, event, ordinal)
+
+    def stickers(self, scope):
+        with self.store.read() as db:
+            return list(stickers.collection(db, scope.key))
+
+    def remove_sticker(self, scope, label):
+        with self.store.write() as db:
+            return stickers.remove(db, scope.key, label)
 
     def set_persona(self, scope, *, name, style, voice=""):
         with self.store.write() as db:
@@ -253,15 +283,31 @@ class Application(Intake):
         return decision.value
 
     def _execute(self, run):
-        args = self._decision(run)
-        action = args["action"]
         s, rid = run["s"], run["id"]
-        prepared = self.actions.prepare(self, run, args)
+        candidate = participation.candidate(run)
+        if candidate:
+            action = "interject"
+            prepared = proactive.prepare(self, run)
+        else:
+            args = self._decision(run)
+            action = args["action"]
+            if action != "clarify":
+                with self.store.read() as db:
+                    check_lease(db, run, self.clock())
+                    features.require(db, s, self.kernel.actions[action])
+            prepared = self.actions.prepare(self, run, args)
         try:
             with self.store.write() as db:
                 now = self.clock()
                 check_lease(db, run, now)
-                reply = self.actions.apply(db, run, args, now, prepared)
+                if candidate:
+                    if not prepared:
+                        finish_run(db, run, "silent", "skipped", now)
+                        return
+                    db.execute("INSERT INTO derived_outputs VALUES(?,?,?)", (s, rid, action))
+                    reply = prepared
+                else:
+                    reply = self.actions.apply(db, run, args, now, prepared)
                 enqueue(db, s, rid, now, reply.text, reply.asset,
                         deadline=run["deadline"] if run["job"] else None)
                 finish_run(db, run, "committed", action, now)
@@ -283,7 +329,7 @@ class Application(Intake):
                 finish_run(db, run, "queued", code, now)
                 db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?",
                            (now + 1000 * run["attempts"], run["s"], run["id"]))
-            elif run["job"]:
+            elif run["job"] or participation.candidate(run):
                 finish_run(db, run, "failed", code, now)
             else:
                 message = MESSAGES.get(code, "这次没有完成，请确认需求后再试。")

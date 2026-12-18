@@ -10,7 +10,7 @@ from .calendar import display
 from .agent import parse
 from .contracts import Rejected, encode
 from .reports import clean
-from .runtime import Deferred, RUN_LIMIT, check_lease, finish_run, inputs
+from .runtime import Deferred, check_lease, finish_run, inputs
 from .storage import capabilities
 
 WAIT_MS = 35_000
@@ -55,7 +55,7 @@ def _pin(app, run, args):
         rows, card = _selection(db, run, args, events)
         pending = [m["expires"] for m in rows if m["state"] == "pending" and m["expires"] > now]
         until = min(run["anchor"] + WAIT_MS, *pending) if pending else now
-        if until > now and run["attempts"] < RUN_LIMIT:
+        if until > now and not db.execute("SELECT 1 FROM media_wait WHERE s=? AND run=?", (s, rid)).fetchone():
             db.executemany("INSERT OR IGNORE INTO media_wait VALUES(?,?,?,?)",
                            ((s, rid, m["event"], m["ordinal"]) for m in rows))
             db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?", (until, s, rid))

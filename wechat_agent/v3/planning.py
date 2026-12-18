@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from . import jobs, media, share_sources
+from . import features, jobs, media, share_sources, stickers
 from .calendar import display
 from .contracts import Rejected
 from .hooks import Hint, Hook
@@ -44,7 +44,8 @@ def prepare(db, run):
     requests = tuple(e["body"] for e in events)
     if sum(map(len, requests)) > 2000:
         raise Rejected("input_budget")
-    candidates = jobs.owned(db, s, actor)
+    switches = features.flags(db, s)
+    candidates = jobs.owned(db, s, actor) if switches.get("schedules", True) else []
     available = {"memory", "dialogue"}
     hints = []
     grants = capabilities(db, s, actor)
@@ -58,7 +59,7 @@ def prepare(db, run):
         if "quotes.manage" in grants:
             available.add("quote_management")
         ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
-        last = previous(db, run, ref)
+        last = previous(db, run, ref) if switches.get("group_insights", True) else None
         if last:
             report = json.loads(last["data"])
             hints.append(Hint("last_report", f"{display(report['start'])} 至 {display(report['end'])} 前"))
@@ -69,16 +70,21 @@ def prepare(db, run):
         "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period, "rule": j.rule,
                   "next": display(j.next_at), "state": j.state} for j in candidates],
     }
-    if "media.read" in grants and media.enabled(db, s):
+    if "media.read" in grants and media.enabled(db, s) and switches.get("vision", True):
         available.add("vision")
         if "archive" in available:
             available.add("image_history")
         context["image_hints"] = media.hints(db, run, events, grants)
+    if media.enabled(db, s) and switches.get("stickers", True):
+        available.add("stickers")
+        context["sticker_labels"] = list(stickers.collection(db, s))
     web = share_sources.settings(db, s)
-    if web and "links.read" in grants:
+    if web and "links.read" in grants and switches.get("shares", True):
         available.add("shares")
         origin, choices = share_sources.candidates(db, run, events, grants)
         context["share"] = {"origin": origin, "count": len(choices)}
     if web and web["search"] and "web.search" in grants:
         available.add("search")
+    available.update(features.OPTIONAL)
+    available = {name for name in available if switches.get(name, name not in features.OPTIONAL)}
     return Prepared(context, available, tuple(hints), requests)

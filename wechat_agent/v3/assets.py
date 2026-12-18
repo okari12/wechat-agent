@@ -1,4 +1,4 @@
-"""Private report cache. Never walk the WeChat archive or follow a link."""
+"""Private generated image cache. Never walk the WeChat archive or follow a link."""
 from __future__ import annotations
 
 from hashlib import sha256
@@ -11,10 +11,10 @@ import stat
 from .contracts import identity
 
 MAX_IMAGE = 4 * 1024 * 1024
-_NAME = re.compile(r"v3-report-[0-9a-f]{32}-([0-9a-f]{64})\.png")
+_NAME = re.compile(r"v3-(?:report|sticker)-[0-9a-f]{32}-([0-9a-f]{64})\.png")
 
 
-def render_image(root: Path, payload: bytes) -> str:
+def render_image(root: Path, payload: bytes, *, sticker=False) -> str:
     """Validate before publication, including PNG structure, size and layout bounds."""
     from PIL import Image
 
@@ -22,12 +22,14 @@ def render_image(root: Path, payload: bytes) -> str:
         raise ValueError("invalid_image")
     try:
         with Image.open(BytesIO(payload), formats=["PNG"]) as image:
-            if image.width != 1080 or not 1 <= image.height <= 7200:
+            valid = max(image.size) <= 512 if sticker else image.width == 1080 and 1 <= image.height <= 7200
+            if not valid:
                 raise ValueError("invalid_image")
             image.verify()
     except (SyntaxError, OSError, Image.DecompressionBombError):
         raise ValueError("invalid_image") from None
-    name = f"v3-report-{identity()}-{sha256(payload).hexdigest()}.png"
+    kind = "sticker" if sticker else "report"
+    name = f"v3-{kind}-{identity()}-{sha256(payload).hexdigest()}.png"
     temp = root / (name + ".part")
     try:
         with temp.open("xb") as stream:
@@ -59,7 +61,7 @@ def sweep(store, *, before_ms: int) -> int:
         keep = {row[0] for row in db.execute(
             "SELECT asset FROM outbox WHERE asset!='' AND state IN ('pending','leased','submitting','uncertain')"
         )}
-    for file in store.root.glob("v3-report-*"):
+    for file in store.root.glob("v3-*.png*"):
         if not _NAME.fullmatch(file.name.removesuffix(".part")) or file.name in keep:
             continue
         try:

@@ -92,7 +92,8 @@ def test_delayed_original_fixed_before_later_messages_and_survives_restart(photo
     put(rig, original, picture())
     rig.model.replies = [{"text": "是红色。"}]
     assert rig.app.work_one() == run
-    assert rig.app.status(ROOM, ALICE, run)["model_calls"] == 2
+    state = rig.app.status(ROOM, ALICE, run)
+    assert state["model_calls"] == 2 and state["attempts"] == 1
     assert images(rig.model.calls[-1]) == [(255, 0, 0)] and deliver(rig).text == "是红色。"
 
 

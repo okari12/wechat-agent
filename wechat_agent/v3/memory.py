@@ -5,6 +5,7 @@ from . import sharing
 from .archive import latest_member
 from .contracts import Rejected, identity, identifier
 from .reports import clean
+from . import features
 from .burst import evidence
 from .runtime import inputs
 from .storage import capabilities, invalidate, policy
@@ -73,6 +74,7 @@ def change(db, run, args, now):
         if set(args) - {"action", "shared"} or type(args.get("shared", False)) is not bool:
             raise Rejected("invalid_arguments")
         public = args.get("shared", False)
+        features.require(db, s, "group_notes" if public else "memory")
         facts = visible(db, s, actor, shared=public)
         return (("本群的共同记录" if public else "我在这里记下的偏好") + "\n" + labels(facts)
                 if facts else "这里还没有相应的记录。")

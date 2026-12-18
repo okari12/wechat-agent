@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from itertools import islice
 
-from . import burst, media, share_sources
+from . import burst, media, participation, share_sources
 from .contracts import Message, Rejected, Scope, digest, encode, identity
 from .history import classify
 from .storage import grant_version, policy, trace, valid
@@ -56,16 +56,23 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
         media.register(db, s, message, now)
     if amendment and not accepted:
         raise Rejected("invalid_amendment")
-    if amendment or not (accepted or auto):
+    mode = ""
+    if fresh and scope["kind"] == "group" and not (accepted or auto or amendment):
+        mode = participation.choose(db, s, message, cursor.lastrowid, now)
+    if amendment or not (accepted or auto or mode):
         return None
     run = identity()
+    prefix = "join:" if mode else "auto-share:" if auto else "event:"
     wait = quiet if accepted and burst.short(message) else 0
     db.execute(
         "INSERT INTO runs(s,id,request_key,actor,event,anchor,through_seq,policy,memory,access,state,ready,deadline)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?)",
-        (s, run, ("auto-share:" if auto else "event:") + message.key, message.actor, message.key, now, cursor.lastrowid - 1,
+        (s, run, prefix + message.key, message.actor, message.key, now, cursor.lastrowid - 1,
          scope["policy"], scope["memory"], grant_version(db, s, message.actor), now + wait, now + TURN_MS),
     )
+    if mode:
+        db.execute("INSERT INTO participation_runs VALUES(?,?,?,?)", (s, run, mode, now))
+        trace(db, s, run, "admission", mode, now)
     if wait:
         db.execute("UPDATE runs SET reason='collecting' WHERE s=? AND id=?", (s, run))
     if auto:
@@ -108,7 +115,8 @@ class Intake:
                 "AND state IN ('queued','running') AND attempts<? AND deadline>?",
                 (s, run_id, message.actor, revision, RUN_LIMIT, now),
             ).fetchone()
-            if not run or revision >= RUN_LIMIT or share_sources.automatic(run) or not valid(db, run):
+            if (not run or revision >= RUN_LIMIT or share_sources.automatic(run) or participation.candidate(run)
+                    or not valid(db, run)):
                 raise Rejected("stale_run")
             if db.execute("SELECT 1 FROM events WHERE s=? AND key=?", (s, message.key)).fetchone():
                 raise Rejected("source_conflict")
@@ -201,7 +209,7 @@ def claim_run(db, now):
             finish_run(db, row, "queued", "recovered", now)
     while True:
         row = db.execute(
-            "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND attempts<? "
+            "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND (attempts<? OR reason='waiting_media') "
             "AND NOT EXISTS(SELECT 1 FROM runs prev WHERE prev.s=r.s AND prev.actor=r.actor "
             "AND prev.state IN ('queued','running') AND prev.rowid<r.rowid "
             "AND (prev.state!='queued' OR prev.reason!='waiting_media') "
@@ -213,10 +221,11 @@ def claim_run(db, now):
             finish_run(db, row, "cancelled", "access_changed", now)
             continue
         token = identity()
-        db.execute("UPDATE runs SET state='running',attempts=attempts+1,lease=?,until_ms=? "
-                   "WHERE s=? AND id=? AND state='queued' AND attempts<?",
-                   (token, min(now + LEASE_MS, row["deadline"]), row["s"], row["id"], RUN_LIMIT))
-        trace(db, row["s"], row["id"], "run", "claimed", now)
+        resume = row["reason"] == "waiting_media"
+        db.execute("UPDATE runs SET state='running',attempts=attempts+?,lease=?,until_ms=?,reason='' "
+                   "WHERE s=? AND id=? AND state='queued' AND (attempts<? OR reason='waiting_media')",
+                   (int(not resume), token, min(now + LEASE_MS, row["deadline"]), row["s"], row["id"], RUN_LIMIT))
+        trace(db, row["s"], row["id"], "run", "resumed" if resume else "claimed", now)
         return dict(db.execute("SELECT * FROM runs WHERE s=? AND id=?", (row["s"], row["id"])).fetchone())
 
 

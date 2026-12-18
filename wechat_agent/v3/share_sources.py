@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from wechat_agent.core.links import ShareCard, extract_urls
+from . import features
 from .contracts import Rejected, digest
 from .storage import capabilities, invalidate, policy
 
@@ -33,7 +34,7 @@ def register(db, s, msg):
     if not msg.link and (msg.kind != "text" or "://" not in msg.text):
         return False
     cfg = settings(db, s)
-    if not cfg:
+    if not cfg or not features.allowed(db, s, "shares"):
         return False
     card = ShareCard.from_fields(msg.link, msg.text[:256], msg.description) if msg.link else None
     urls = ([card.url] if card else []) if msg.kind == "card" else extract_urls(msg.text)[:2]

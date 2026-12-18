@@ -125,3 +125,12 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 ## 连续请求
 
 前台服务等 800 毫秒收齐同一位发言人的连续短句，首条发出后最多等 3 秒。一次合并最多六条，每条 256 字以内。新 @、换人、换引用、出现链接会分开处理。单独 @ 后可以在 30 秒内由同一位成员在本群继续发问。原文逐条存档，记忆和金句精确关联到包含原话的那一条。重启保持原有收束时间。独立能力的定时模拟用 `merge_ms=0` 跳过收束，合并行为由[多条消息用例](../tests/v3/test_burst.py)和默认配置的进程测试覆盖。
+
+
+## 分群能力与参与方式
+
+可信管理入口 `Application.skill_settings(scope)` 返回群内各项能力的实际开关。使用 `set_skill(scope, "fortune", enabled=True)` 开启默认关闭的娱乐运势。同一个人在同一个群按北京时间每天只得到一个结果。海龟汤没有进入默认能力集。停用能力会同时限制决策、帮助和执行。停用个人记忆会停止模型读取，保留已保存的记录。停用日程会暂停全部计划，停用群报只暂停依赖群报的计划。重新开启后由创建人决定是否恢复。已到期的固定提醒仍检查会话状态、计划版本与创建人，切换无关能力或角色不会丢失提醒。
+
+默认需要明确提问。群管理员可以通过 `set_participation(scope, free=True, echo=False, bubble=False, cooldown_s=180, max_daily=8, quiet_s=3600)` 分别开启免提及、三人复读或安静后的接话。每次传入整套配置。进行中的正式请求优先。候选间最少隔五秒，预留发言名额、冷却与北京时间每日上限跨重启保留。模型可以保持安静，判断失败时静默。参与判断只读当前一句和必要标签，不能调用日程或记忆。使用 `participation(scope)` 查看预留与已用名额。
+
+`save_sticker(scope, label, event, ordinal=1)` 将群内获准且已收到的图片登记到当前角色下，最多 32 个标签。用 `stickers(scope)` 查看，`remove_sticker(scope, label)` 移除。以静态 PNG 发送，复读和安静后接话允许仅发表情。删除来源、切换群或角色后不能沿用旧选择。[参与行为](../tests/v3/test_participation.py)、[表情](../tests/v3/test_stickers.py)和[功能开关](../tests/v3/test_skill_policy.py)有独立回归测试。

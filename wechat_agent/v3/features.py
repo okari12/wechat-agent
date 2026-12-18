@@ -1,0 +1,37 @@
+"""Per-scope skill switches. Re-enabling never reactivates a paused commitment."""
+from __future__ import annotations
+
+from .contracts import Rejected
+from .storage import policy
+
+OPTIONAL = frozenset({"fortune"})
+
+
+def flags(db, s):
+    policy(db, s)
+    return {r[0]: bool(r[1]) for r in db.execute("SELECT name,enabled FROM features WHERE s=?", (s,))}
+
+
+def allowed(db, s, name):
+    row = db.execute("SELECT enabled FROM features WHERE s=? AND name=?", (s, name)).fetchone()
+    return bool(row[0]) if row else name not in OPTIONAL
+
+
+def require(db, s, name):
+    if not allowed(db, s, name):
+        raise Rejected("skill_disabled")
+
+
+def configure(db, s, catalog, name, enabled):
+    policy(db, s)
+    if not isinstance(name, str) or name not in catalog or type(enabled) is not bool:
+        raise Rejected("invalid_skill")
+    if allowed(db, s, name) == enabled:
+        return
+    db.execute("INSERT OR REPLACE INTO features VALUES(?,?,?)", (s, name, enabled))
+    db.execute("UPDATE scopes SET policy=policy+1 WHERE s=?", (s,))
+    if not enabled and name in ("schedules", "group_insights"):
+        db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active' "
+                   "AND (? OR period!='')", (s, int(name == "schedules")))
+    if not enabled and name == "shares":
+        db.execute("DELETE FROM share_cache WHERE s=?", (s,))

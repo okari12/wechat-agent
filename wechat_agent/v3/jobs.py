@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 
+from . import features
 from .calendar import DAY, PERIODS, Rule, display, window
 from .contracts import Job, Rejected, digest, encode, identifier, identity
 from .delivery import enqueue
@@ -24,8 +25,10 @@ def owned(db, s, actor):
 
 
 def _permission(db, s, actor, period, kind):
+    features.require(db, s, "schedules")
     caps = capabilities(db, s, actor)
     if period:
+        features.require(db, s, "group_insights")
         if kind != "group" or not {"history.read", "schedule.report"} <= caps:
             raise Rejected("report_forbidden")
     elif "schedule.repeat" not in caps:
@@ -103,6 +106,7 @@ def propose(db, s, actor, args, now):
     action = args.get("action")
     place = "本群" if scope["kind"] == "group" else "本对话"
     if action == "list":
+        features.require(db, s, "schedules")
         _keys(args, ("action",))
         jobs = owned(db, s, actor)
         result = "\n".join(f"{i}. {_describe(j)}" for i, j in enumerate(jobs, 1)) or "你在这里没有进行中的日程。"
