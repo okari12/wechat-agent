@@ -1725,6 +1725,286 @@ def _extract_fxtwitter_article_text(container: dict[str, Any] | None) -> str:
     return "\n".join(pieces).strip()
 
 
+_TWITTERAPI_IO_BASE = "https://api.twitterapi.io"
+_X_USER_PROFILE_PATH_RE = re.compile(r"^/([A-Za-z0-9_]{1,30})(?:/(?:media|with_replies|highlights))?/?$")
+_X_RESERVED_HANDLES = frozenset({
+    "home", "explore", "notifications", "messages", "i", "search", "settings",
+    "compose", "login", "signup", "tos", "privacy", "intent", "hashtag", "share",
+})
+
+
+def _resolve_twitterapi_io_key(explicit: str | None = None) -> str:
+    if explicit is not None:
+        return str(explicit).strip()
+    return os.environ.get("TWITTERAPI_IO_KEY", "").strip()
+
+
+def _fetch_twitterapi_io_json(path: str, params: dict[str, str], api_key: str) -> dict[str, Any] | None:
+    if not api_key:
+        return None
+    try:
+        with _make_http_client(timeout=budget.timeout(15.0), follow_redirects=False) as client:
+            resp = client.get(
+                f"{_TWITTERAPI_IO_BASE}{path}",
+                params=params,
+                headers={"X-API-Key": api_key, "Accept": "application/json", "User-Agent": _UA},
+            )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _extract_twitterapi_media(tweet: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+    """Extract photo URLs and video objects from a TwitterAPI.io tweet dict."""
+    photos: list[str] = []
+    videos: list[dict[str, Any]] = []
+    seen_photo: set[str] = set()
+    seen_video: set[str] = set()
+
+    media_lists: list[Any] = [tweet.get("media")]
+    for key in ("extendedEntities", "entities"):
+        ent = tweet.get(key)
+        if isinstance(ent, dict):
+            media_lists.append(ent.get("media"))
+
+    for ml in media_lists:
+        if not isinstance(ml, list):
+            continue
+        for item in ml:
+            if not isinstance(item, dict):
+                continue
+            mtype = str(item.get("type") or "").lower()
+            thumb = str(item.get("media_url_https") or item.get("media_url") or item.get("url") or "").strip()
+            if mtype == "photo":
+                if thumb and thumb.startswith("http") and thumb not in seen_photo:
+                    seen_photo.add(thumb)
+                    photos.append(thumb)
+            elif mtype in ("video", "animated_gif"):
+                vinfo = item.get("video_info") if isinstance(item.get("video_info"), dict) else {}
+                variants = item.get("variants") or vinfo.get("variants") or []
+                mp4s: list[tuple[int, str]] = []
+                if isinstance(variants, list):
+                    for v in variants:
+                        if not isinstance(v, dict):
+                            continue
+                        ctype = str(v.get("content_type") or "").lower()
+                        vurl = str(v.get("url") or "").strip()
+                        if vurl and ("mp4" in ctype or ".mp4" in vurl):
+                            try:
+                                br = int(v.get("bitrate") or 0)
+                            except (TypeError, ValueError):
+                                br = 0
+                            mp4s.append((br, vurl))
+                mp4s.sort(key=lambda x: x[0], reverse=True)
+                best_url = mp4s[0][1] if mp4s else ""
+                dedup_key = best_url or thumb
+                if dedup_key and dedup_key not in seen_video:
+                    seen_video.add(dedup_key)
+                    dur_ms = vinfo.get("duration_millis") or item.get("duration_millis") or 0
+                    try:
+                        dur_s = float(dur_ms) / 1000.0 if float(dur_ms) > 1000 else float(dur_ms)
+                    except (TypeError, ValueError):
+                        dur_s = 0.0
+                    videos.append({
+                        "url": best_url,
+                        "variants": [{"bitrate": br, "content_type": "video/mp4", "url": u} for br, u in mp4s],
+                        "thumbnail_url": thumb,
+                        "duration": dur_s,
+                    })
+    return photos, videos
+
+
+def _parse_twitter_article_via_api(
+    article_id: str, url: str, *, api_key: str
+) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
+    data = _fetch_twitterapi_io_json("/twitter/article", {"tweet_id": article_id}, api_key)
+    if not data:
+        return None
+    art = data.get("article") if isinstance(data.get("article"), dict) else (
+        data.get("data") if isinstance(data.get("data"), dict) else data
+    )
+    if not isinstance(art, dict):
+        return None
+    title = str(art.get("title") or "").strip()
+    author_obj = art.get("author") if isinstance(art.get("author"), dict) else {}
+    author = str(author_obj.get("name") or author_obj.get("userName") or art.get("author_name") or "X作者").strip()
+    parts: list[str] = []
+    contents = art.get("contents")
+    if isinstance(contents, list):
+        for blk in contents:
+            if isinstance(blk, dict) and blk.get("text"):
+                parts.append(str(blk["text"]).strip())
+            elif isinstance(blk, str) and blk.strip():
+                parts.append(blk.strip())
+    body = "\n".join(parts).strip() or str(art.get("text") or art.get("body") or art.get("preview_text") or "").strip()
+    if not (title or body):
+        return None
+    full_text = f"📰 X 长文 | {author}\n《{title}》\n\n{body[:4500]}" if title else f"📰 X 长文 | {author}\n\n{body[:4500]}"
+    if _is_nsfw_social_content(author=author, title=title, text=full_text, url=url):
+        return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x", url)
+    clean_text = _neutralize_external_mentions(full_text)
+    rec = {
+        "platform": "x",
+        "url": url,
+        "title": title or f"X长文 - {author}",
+        "author": author,
+        "text": clean_text,
+        "image_paths": [],
+    }
+    return clean_text, (), rec
+
+
+def _parse_twitter_user_media_via_api(
+    handle: str,
+    url: str,
+    media_dir: Path,
+    *,
+    api_key: str,
+    max_images: int = 9,
+    max_videos: int = 2,
+    max_video_bytes: int = 100 * 1024 * 1024,
+    video_target_bytes: int = 14 * 1024 * 1024,
+    video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
+    max_video_duration_s: int = 480,
+) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
+    if _is_nsfw_social_content(handle=handle):
+        return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x_user", url)
+    data = _fetch_twitterapi_io_json(
+        "/twitter/user/last_tweets",
+        {"userName": handle, "includeReplies": "false"},
+        api_key,
+    )
+    if not data:
+        return None
+    tweets = (data.get("data") or {}).get("tweets") if isinstance(data.get("data"), dict) else data.get("tweets")
+    if not isinstance(tweets, list) or not tweets:
+        return None
+
+    display_author = handle
+    photo_urls: list[str] = []
+    video_objs: list[dict[str, Any]] = []
+    tweet_summaries: list[str] = []
+    skipped_nsfw = 0
+
+    for tw in tweets[:20]:
+        if not isinstance(tw, dict):
+            continue
+        author_obj = tw.get("author") if isinstance(tw.get("author"), dict) else {}
+        if author_obj.get("name"):
+            display_author = str(author_obj["name"])
+        tw_text = str(tw.get("text") or "").strip()
+        is_sens = bool(tw.get("possiblySensitive") or tw.get("possibly_sensitive"))
+        if _is_nsfw_social_content(handle=handle, author=display_author, text=tw_text, possibly_sensitive=is_sens):
+            skipped_nsfw += 1
+            continue
+        photos, videos = _extract_twitterapi_media(tw)
+        for pu in photos:
+            if pu not in photo_urls and len(photo_urls) < max_images:
+                photo_urls.append(pu)
+        for vd in videos:
+            if len(video_objs) < max_videos:
+                video_objs.append(vd)
+        if photos or videos or len(tweet_summaries) < 6:
+            tid = str(tw.get("id") or "").strip()
+            snippet = " ".join(tw_text.split())[:80] or "（纯图/视频）"
+            tag = []
+            if photos:
+                tag.append(f"{len(photos)}图")
+            if videos:
+                tag.append(f"{len(videos)}视频")
+            tag_s = f"[{'+'.join(tag)}] " if tag else ""
+            link_s = f" https://x.com/{handle}/status/{tid}" if tid else ""
+            tweet_summaries.append(f"• {tag_s}{snippet}{link_s}")
+
+    if not tweet_summaries and skipped_nsfw:
+        return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x_user", url)
+
+    video_paths: list[Path] = []
+    keyframe_sheets: list[Path] = []
+    for vd in video_objs[:max_videos]:
+        cands = _extract_twitter_video_candidates(vd)
+        try:
+            vd_dur = float(vd.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            vd_dur = 0.0
+        downloaded: Path | None = None
+        if cands and max_video_bytes > 0 and (max_video_duration_s <= 0 or vd_dur <= max_video_duration_s):
+            for vu in cands[:3]:
+                vp, verr = _share_video(
+                    vu, media_dir, prefix="xuservid", referer="https://x.com/", max_bytes=max_video_bytes,
+                )
+                if vp is not None:
+                    final_vp, _, _, kf_path, _, _ = _prepare_video_for_delivery(
+                        vp, media_dir,
+                        target_bytes=video_target_bytes,
+                        hard_max_bytes=video_send_max_bytes,
+                        max_duration_s=max_video_duration_s,
+                    )
+                    if kf_path is not None and kf_path.is_file():
+                        keyframe_sheets.append(kf_path)
+                    if final_vp is not None:
+                        downloaded = final_vp
+                    break
+                if verr not in ("too_large", "download_failed") and not verr.startswith("http_"):
+                    break
+        if downloaded is not None:
+            video_paths.append(downloaded)
+        else:
+            thumb = str(vd.get("thumbnail_url") or "").strip()
+            if thumb and thumb not in photo_urls and len(photo_urls) < max_images:
+                photo_urls.append(thumb)
+
+    def _fetch_photo(photo_url: str) -> bytes | None:
+        return _share_image(photo_url, referer="https://x.com/", timeout=12.0)
+
+    raw_imgs: list[bytes] = []
+    if photo_urls:
+        if budget.active():
+            raw_imgs = [b for u in photo_urls[:max_images] if (b := _fetch_photo(u))]
+        else:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                raw_imgs = [b for b in pool.map(_fetch_photo, photo_urls[:max_images]) if b]
+
+    img_paths = _save_original_images(raw_imgs, media_dir, prefix="xuser") if raw_imgs else []
+    outbound_list: list[OutboundItem] = [
+        OutboundItem(kind="image", media_url=f"/wechat/agent/media/{p.name}", media_file=p.name)
+        for p in img_paths
+    ]
+    for vp in video_paths:
+        outbound_list.append(
+            OutboundItem(kind="video", media_url=f"/wechat/agent/media/{vp.name}", media_file=vp.name)
+        )
+
+    header = f"🐦 X 博主近期动态 | {display_author}（＠{handle}）"
+    counts: list[str] = []
+    if img_paths:
+        counts.append(f"{len(img_paths)} 张原图")
+    if video_paths:
+        counts.append(f"{len(video_paths)} 段视频")
+    if counts:
+        header += f"\n🖼️ 已获取 {'、'.join(counts)}（群聊多图/视频将自动合并转发）"
+    if skipped_nsfw:
+        header += f"\n⚠️ 已自动跳过 {skipped_nsfw} 条敏感推文"
+    body = _neutralize_external_mentions(header + "\n" + "\n".join(tweet_summaries[:10]))
+    vision_paths = [str(p) for p in img_paths]
+    for kf in keyframe_sheets:
+        if str(kf) not in vision_paths:
+            vision_paths.insert(0, str(kf))
+    rec: dict[str, Any] = {
+        "platform": "x_user",
+        "url": url,
+        "title": f"X博主近期媒体 - {display_author}",
+        "author": display_author,
+        "text": body,
+        "image_paths": vision_paths,
+        "keyframe_sheet": str(keyframe_sheets[0]) if keyframe_sheets else "",
+    }
+    return body, tuple(outbound_list), rec
+
+
 @timed("fetch", name="x")
 def parse_twitter_rich(
     url: str,
@@ -1734,22 +2014,39 @@ def parse_twitter_rich(
     video_target_bytes: int = 14 * 1024 * 1024,
     video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
     max_video_duration_s: int = 480,
+    twitterapi_io_key: str | None = None,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
-    """Parse X/Twitter status via public FxTwitter JSON API -> full text + original images & MP4 videos."""
+    """Parse X/Twitter status via FxTwitter, and X user media / articles via TwitterAPI.io when configured."""
     parsed = urllib.parse.urlparse(url)
+    api_key = _resolve_twitterapi_io_key(twitterapi_io_key)
     m = re.search(r"/([^/]+)/status/(\d+)", parsed.path or "")
+    article_id = ""
     if m:
         user_handle, status_id = m.group(1), m.group(2)
     else:
         ma = re.search(r"/i/article/(\d+)", parsed.path or "")
-        if not ma:
+        if ma:
+            user_handle, status_id, article_id = "i", ma.group(1), ma.group(1)
+        else:
+            mu = _X_USER_PROFILE_PATH_RE.match(parsed.path or "")
+            if mu and mu.group(1).lower() not in _X_RESERVED_HANDLES and api_key:
+                return _parse_twitter_user_media_via_api(
+                    mu.group(1),
+                    url,
+                    media_dir,
+                    api_key=api_key,
+                    max_video_bytes=max_video_bytes,
+                    video_target_bytes=video_target_bytes,
+                    video_send_max_bytes=video_send_max_bytes,
+                    max_video_duration_s=max_video_duration_s,
+                )
             return None
-        user_handle, status_id = "i", ma.group(1)
     # Fast handle-level NSFW gate before even hitting FxTwitter
     if _is_nsfw_social_content(handle=user_handle):
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x", url)
 
     api_url = f"https://api.fxtwitter.com/{user_handle}/status/{status_id}"
+    data = None
     try:
         _, _, raw = _fetch_with_per_hop_ssrf_guard(
             api_url,
@@ -1759,9 +2056,11 @@ def parse_twitter_rich(
         )
         data = json.loads(raw.decode("utf-8", errors="replace"))
     except Exception:
-        return None
+        data = None
     tweet = data.get("tweet") if isinstance(data, dict) else None
     if not isinstance(tweet, dict):
+        if article_id and api_key:
+            return _parse_twitter_article_via_api(article_id, url, api_key=api_key)
         return None
 
     author_obj = tweet.get("author") or {}
@@ -1990,12 +2289,15 @@ def _parse_rich(address: Target, media_dir: Path, **kwargs):
 
 
 def _fetch_rich(address: Target, media_dir: Path, *, max_video_bytes: int, max_video_duration_s: int,
-                bilibili_max_duration_s: int, **transfer_options):
+                bilibili_max_duration_s: int, twitterapi_io_key: str | None = None, **transfer_options):
     kwargs = dict(transfer_options, max_video_bytes=max_video_bytes)
     if address.platform == "bilibili":
         return parse_bilibili_rich(address.url, media_dir, max_duration_s=bilibili_max_duration_s, **kwargs)
     if address.platform == "x":
-        return parse_twitter_rich(address.url, media_dir, max_video_duration_s=max_video_duration_s, **kwargs)
+        return parse_twitter_rich(
+            address.url, media_dir, max_video_duration_s=max_video_duration_s,
+            twitterapi_io_key=twitterapi_io_key, **kwargs,
+        )
     if address.platform == "xiaohongshu":
         return parse_xiaohongshu_rich(address.url, media_dir, max_video_duration_s=max_video_duration_s, **kwargs)
     return None
@@ -2043,6 +2345,7 @@ def _build_auto_url_reply(
     cache_ttl_s: float = 3600.0,
     db: Database | None = None,
     scope_id: str = "",
+    twitterapi_io_key: str | None = None,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any] | None]:
     """Mode A for rich social links (Xiaohongshu/Bilibili/X: original text + HD images + compressed MP4 videos);
     multimodal `summarize_url` for general web pages & GitHub repos; silent skip on anti-crawl walls.
@@ -2083,8 +2386,9 @@ def _build_auto_url_reply(
         else:
             res = _parse_rich(address, media_dir, max_video_bytes=max_video_bytes,
                               video_target_bytes=video_target_bytes, video_send_max_bytes=video_send_max_bytes,
-                              max_video_duration_s=max_video_duration_s, bilibili_max_duration_s=bilibili_max_duration_s)
-            if res is not None and address.platform == "x":
+                              max_video_duration_s=max_video_duration_s, bilibili_max_duration_s=bilibili_max_duration_s,
+                              twitterapi_io_key=twitterapi_io_key)
+            if res is not None and address.platform == "x" and not address.identity.startswith("x_user:"):
                 post, media, record = res
                 res = (_prepend_post_summary(provider, post, record), media, record)
 
@@ -2328,6 +2632,17 @@ def _read_result(ctx, record, focus, *, media=(), cached=False):
     meta = str(record.get("text") or "")
     if not read.excerpt:
         budget.checkpoint(str(record.get("url") or ""), meta)
+    if record.get("platform") == "x_user":
+        data = {
+            "source": "x_user_media",
+            "platform": "x_user",
+            "cache_hit": cached,
+            "media_count": len(media),
+            "available": ["text", "images"] if media else ["text"],
+            "partial": False,
+            "missing": [],
+        }
+        return ToolResult(ok=True, data=data, display_text=meta, llm_summary=meta, outbound_media=tuple(media))
     summary, attached = budget.bounded(_vision_summarize_share, ctx.provider, record, focus=focus)
     if attached:
         label = "关键帧/配图" if record.get("keyframe_sheet") else "配图"
@@ -2382,14 +2697,16 @@ def _read_source(ctx, address, ttl_s):
     """Cache the verified source before answering the caller's particular question."""
     url, target = address.url, address.public_page
     shared = bool(target) or address.platform == "web"
+    is_x_user = address.identity.startswith("x_user:")
     media_dir = ctx.config.media_dir if ctx.config is not None else None
     with share_cache.acquire(address, ttl_s, policy=() if shared else None,
+                             media_dir=media_dir if is_x_user else None,
                              max_wait=budget.timeout(120)) as lease:
         budget.timeout(120)
         if lease.hit:
             share_policy.approved_cache_hit()
             point("cache", name="interpret", reason="hit")
-            return _Reading(lease.hit.text, lease.hit.copy_record(), cached=True)
+            return _Reading(lease.hit.text, lease.hit.copy_record(), lease.files if is_x_user else (), cached=True)
 
         account = account_for(ctx)
         if not shared and address.cache_key and account is not None:
@@ -2413,7 +2730,8 @@ def _read_source(ctx, address, ttl_s):
         if media_dir is not None and not shared:
             limits = budget.active().limits
             result = budget.bounded(_parse_rich, address, media_dir, max_video_bytes=limits.download_mb * 1024 * 1024,
-                                    max_video_duration_s=limits.duration_s, bilibili_max_duration_s=limits.duration_s)
+                                    max_video_duration_s=limits.duration_s, bilibili_max_duration_s=limits.duration_s,
+                                    twitterapi_io_key=getattr(ctx.config, "twitterapi_io_key", None))
         if result is None:
             text = budget.bounded(summarize_url, ctx.provider, url, media_dir=media_dir, deadline=ctx.deadline_monotonic)
             if text == _NSFW_BLOCK_MESSAGE:
@@ -2427,7 +2745,7 @@ def _read_source(ctx, address, ttl_s):
         if record.get("missing_video"):
             budget.active().missing_video = True
         if not budget.active().missing_video:
-            lease.save(text, record, media_dir=media_dir)
+            lease.save(text, record, media=media if is_x_user else (), media_dir=media_dir)
         if (account is not None and (record.get("nsfw_blocked")
                 or (lease.owner and not budget.active().missing_video))):
             save_last_share(ctx.db, ctx.scope.scope_id, record, account_id=account)
@@ -2648,7 +2966,7 @@ def register_web_tools(registry: ToolRegistry) -> None:
             expose_to_llm=True,
             expensive=True,
             description=(
-                "读取公网网页、GitHub、微博、小红书笔记或商品、B站链接的可见内容。"
+                "读取公网网页、GitHub、X推文/博主近期媒体页(x.com/<handle>/media)/X长文、微博、小红书笔记或商品、B站链接的可见内容。"
                 "不传 url 时优先读取当前消息引用的分享卡片，其次读取当前会话中明确的最近分享。"
             ),
             parameters_schema={

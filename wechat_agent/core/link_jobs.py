@@ -242,6 +242,7 @@ class LinkJobs:
             cfg.media_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=cfg.media_dir, prefix=".link-") as folder:
                 work = Path(folder)
+                extra_kw = {"twitterapi_io_key": cfg.twitterapi_io_key} if cfg.twitterapi_io_key else {}
                 reply = parser(
                     provider=rt.provider, url=job.url, fallback_text=job.text,
                     card=job.card, review_topics=cfg.link_review_topics,
@@ -252,6 +253,7 @@ class LinkJobs:
                     max_video_duration_s=limits.video_max_duration_s,
                     bilibili_max_duration_s=limits.bilibili_video_max_duration_s,
                     cache_ttl_s=max(0.0, float(cfg.url_cache_ttl_s)), db=rt.db, scope_id=job.scope.scope_id,
+                    **extra_kw,
                 )
                 text, media, share = reply
                 if (share or {}).get("filtered") and not job.explicit:

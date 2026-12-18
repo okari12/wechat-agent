@@ -10,6 +10,12 @@ from wechat_agent.core.preprocess import preprocess_inbound
 from wechat_agent.tools.public_share import public_target
 
 
+_X_RESERVED_PATHS = frozenset({
+    "home", "explore", "notifications", "messages", "i", "search", "settings",
+    "compose", "login", "signup", "tos", "privacy", "intent", "hashtag", "share",
+})
+
+
 def host_matches(host: str, *roots: str) -> bool:
     host = host.lower().rstrip(".")
     return any(host == root or host.endswith("." + root) for root in roots)
@@ -69,6 +75,10 @@ class Target:
                 ma = re.search(r"/i/article/(\d+)(?:/|$)", parts.path)
                 if ma:
                     identity = f"x_article:{ma[1]}"
+                else:
+                    mu = re.fullmatch(r"/([A-Za-z0-9_]{1,30})(?:/(?:media|with_replies|highlights))?/?", parts.path or "")
+                    if mu and mu[1].lower() not in _X_RESERVED_PATHS:
+                        identity = f"x_user:{mu[1].lower()}"
         elif platform == "bilibili" and host_matches(host, "bilibili.com"):
             m = re.fullmatch(r"/(?:video/)?(BV[0-9A-Za-z]{10})/?", parts.path)
             if m:
@@ -89,7 +99,7 @@ class Target:
             or (platform == "x" and k.lower() in ("s", "t", "a", "ref_src", "ref_url", "mx"))
             or (platform == "bilibili" and k == "p" and v.isdigit()) for k, v in query
         ))
-        volatile = bool(public or host_matches(host, "t.cn", "xhslink.com"))
+        volatile = bool(public or host_matches(host, "t.cn", "xhslink.com") or identity.startswith("x_user:"))
         return cls(url, identity, platform, public, identity if shared else "", volatile, episode)
 
 
