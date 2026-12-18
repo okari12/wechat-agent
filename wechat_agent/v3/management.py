@@ -35,15 +35,25 @@ def require_section(operator, s, section):
     operator.require(s, _RIGHTS[section])
 
 
+def track_changes(db):
+    """Track settings that do not advance scope.policy, including direct service commands."""
+    db.execute("CREATE TABLE IF NOT EXISTS console_revisions(s TEXT PRIMARY KEY,version INTEGER NOT NULL)")
+    for table in ("participation", "watch_policy", "schedule_settings", "profile_policy", "members",
+                  "media_policy", "share_settings", "recall_policy", "stickers"):
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            side = "OLD" if op == "DELETE" else "NEW"
+            db.execute(
+                f"CREATE TRIGGER IF NOT EXISTS console_{table}_{op} AFTER {op} ON {table} BEGIN "
+                f"INSERT INTO console_revisions SELECT {side}.s,0 "
+                f"WHERE NOT EXISTS (SELECT 1 FROM console_revisions WHERE s={side}.s); "
+                f"UPDATE console_revisions SET version=version+1 WHERE s={side}.s; END"
+            )
+
+
 def revision(db, row):
-    """Ignore new messages and usage counters. Include changes from other trusted entry points."""
-    s = row["s"]
-    controls = [tuple(r) for r in db.execute(
-        "SELECT free,echo,bubble,cooldown_s,max_daily,quiet_s FROM participation WHERE s=?", (s,))]
-    limits = db.execute("SELECT daily_checks,max_daily,cooldown_s FROM watch_policy WHERE s=?", (s,)).fetchone()
-    members = db.execute("SELECT COALESCE(SUM(revision),0) FROM members WHERE s=?", (s,)).fetchone()[0]
-    return digest(s, row["enabled"], row["policy"], row["memory"], controls, tuple(limits or ()),
-                  schedule_policy.limits(db, s), members, sharing._enabled(db, s))
+    """Ignore new messages, evidence and usage counters."""
+    state = db.execute("SELECT version FROM console_revisions WHERE s=?", (row["s"],)).fetchone()
+    return digest(row["s"], row["enabled"], row["policy"], state[0] if state else 0)
 
 
 def _values(db, s, table, defaults):
@@ -82,14 +92,19 @@ def settings(app, db, operator, row):
     return data
 
 
-def members(db, row, *, after="", limit=100):
+def members(db, row, args):
+    if set(args) - {"after"}:
+        raise Rejected("invalid_arguments")
+    after = identifier(args["after"]) if "after" in args else ""
+    limit = 100
     s = row["s"]
     rows = db.execute(
         "SELECT actor,(SELECT author FROM events e WHERE e.s=? AND e.actor=x.actor AND author!='' "
         "AND NOT excluded ORDER BY seq DESC LIMIT 1) AS name FROM ("
         "SELECT actor FROM members WHERE s=? UNION SELECT actor FROM events WHERE s=? AND NOT excluded"
-        ") AS x WHERE actor>? AND actor!=? ORDER BY actor LIMIT ?", (s, s, s, after, row["account"], limit))
-    return [dict(r, capabilities=sorted(capabilities(db, s, r["actor"]))) for r in rows]
+        ") AS x WHERE actor>? AND actor!=? ORDER BY actor LIMIT ?", (s, s, s, after, row["account"], limit+1)).fetchall()
+    items = [dict(r, capabilities=sorted(capabilities(db, s, r["actor"]))) for r in rows[:limit]]
+    return {"members": items, "after": items[-1]["actor"] if len(rows) > limit else None}
 
 
 def _grant(db, row, values):

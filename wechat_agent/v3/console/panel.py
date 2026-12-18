@@ -30,6 +30,7 @@ class Panel:
     def __init__(self, app, sessions):
         self.app, self.sessions = app, sessions
         with app.store.write() as db:
+            management.track_changes(db)
             db.execute(
                 "CREATE TABLE IF NOT EXISTS console_operations("
                 "device TEXT NOT NULL, request TEXT NOT NULL, s TEXT NOT NULL, operation TEXT NOT NULL,"
@@ -61,6 +62,10 @@ class Panel:
             operator.require(s, "observe")
             management.get_scope(db, operator, s)
             return _reply(records.runs(db, s, args))
+        if match := re.fullmatch("/v3/members/([0-9a-f]{64})", path):
+            operator.require(match[1], "grants")
+            row = management.get_scope(db, operator, match[1])
+            return _reply(management.members(db, row, args), management.revision(db, row))
         if args:
             raise Rejected("invalid_arguments")
         if match := re.fullmatch("/v3/traces/([0-9a-f]{64})/([0-9a-f]{32})", path):
@@ -82,7 +87,7 @@ class Panel:
             if operator.permits(row["s"], "observe"):
                 data["monitor"] = records.overview(db, row["s"], self.app.clock())
             if operator.owner:
-                data.update(account=row["account"], members=management.members(db, row),
+                data.update(account=row["account"], **management.members(db, row, {}),
                             capabilities=sorted(access.CAPABILITIES))
             return _reply(data, management.revision(db, row))
         raise Rejected("unavailable")

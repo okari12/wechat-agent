@@ -147,3 +147,33 @@ def test_permission_change_cancels_queued_plan_and_disabled_scope_keeps_its_iden
     mac.patch("open", off["revision"], "scope", {"enabled":True})
     assert mac.show()["data"]["enabled"]
     assert panel.app.jobs(ROOM, ALICE)[0].state == "paused"
+
+
+def test_restoring_a_setting_does_not_make_an_old_edit_current(panel):
+    mac = panel.mac
+    baseline = {"per_member": 4, "per_scope": 25}
+    rev = mac.patch("setup", mac.show()["revision"], "schedule_policy", baseline)["revision"]
+    panel.app.receive(ROOM, Message("new", ALICE, "日常对话", panel.now[0]))
+    assert mac.show()["revision"] == rev
+    updated = panel.phone.patch("change", rev, "schedule_policy", {"per_member": 3})
+    panel.phone.patch("restore", updated["revision"], "schedule_policy", baseline)
+    with pytest.raises(Rejected, match="stale_revision"):
+        mac.patch("too_late", rev, "schedule_policy", {"per_member": 2})
+
+
+def test_every_member_is_reachable_by_identity_without_enumerating_another_room(panel):
+    for i in range(104):
+        panel.app.receive(ROOM, Message(f"k{i}", f"member-{i:03}", "普通发言", panel.now[0], author="同名"))
+    panel.app.receive(OTHER, Message("other", "other-member", "另一条发言", panel.now[0]))
+    path = "/v3/members/"+ROOM.key
+    initial = panel.mac.show()["data"]
+    assert len(initial["members"]) == 100 and initial["after"] == initial["members"][-1]["actor"]
+    rest = panel.phone.request("GET", path, {"after": initial["after"]})["data"]
+    assert not rest["after"] and rest["members"][-1]["actor"] == "member-103"
+    actors = [r["actor"] for r in initial["members"] + rest["members"]]
+    assert "other-member" not in actors and len(actors) == len(set(actors)) == 105
+    restricted = Client(panel.panel, panel.auth.redeem(panel.auth.group_ticket(ROOM, ALICE, {"observe"}), "mac"))
+    with pytest.raises(Rejected, match="unavailable"):
+        restricted.request("GET", path)
+    with pytest.raises(Rejected):
+        panel.mac.request("GET", path, {"after": 1})
