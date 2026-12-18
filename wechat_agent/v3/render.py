@@ -6,7 +6,7 @@ from io import BytesIO
 from pathlib import Path
 import re
 
-from .reports import coverage_text, heading, topic_time, topic_title
+from .reports import coverage_text, heading, no_topics, topic_members, topic_time, topic_title
 
 FONTS = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -65,9 +65,10 @@ def image_bytes(report, theme="paper", font_path=None):
         text = re.sub(r"[\U00010000-\U0010ffff\ufe0f]+", "·", text)
         return wrap_lines(text, width, font(size).getlength)
 
-    sections = [(wrap(topic_title(t), 38, 570), wrap(t["body"], 32), topic_time(t)) for t in report["topics"]]
+    sections = [(wrap(topic_title(t), 38, 570), wrap(t["body"], 32), topic_time(t),
+                 wrap(topic_members(t), 26, 875)) for t in report["topics"]]
     quotes = [(wrap(q["text"], 33, 820), q) for q in report["quotes"]]
-    height = 1016 + sum(91 + len(h) * 54 + len(b) * 47 for h, b, _ in sections)
+    height = 1016 + sum(91 + len(h) * 54 + len(b) * 47 + len(m) * 40 for h, b, _, m in sections)
     height += sum(138 + len(lines) * 50 for lines, _ in quotes)
     if not sections:
         height += 116
@@ -123,8 +124,9 @@ def image_bytes(report, theme="paper", font_path=None):
             text(x + (220 - font(26).getlength(value)) / 2, 761, value, 26, muted)
         y = 863
         if not sections:
-            text(66, y, "本次仅展示统计，未取得可核实的话题。", 32, muted)
-        for i, (title_lines, body, dates) in enumerate(sections, 1):
+            text(66, y, no_topics(report), 32, muted)
+            y += 116
+        for i, (title_lines, body, dates, members) in enumerate(sections, 1):
             draw.line((66, y, 1013, y), fill=muted, width=2)
             y += 32
             text(67, y, f"{i:02d}", 36, brand, True)
@@ -132,6 +134,9 @@ def image_bytes(report, theme="paper", font_path=None):
             for line in title_lines:
                 text(157, y, line, 38, bold=True)
                 y += 54
+            for line in members:
+                text(100, y, line, 26, muted)
+                y += 40
             y += 11
             for line in body:
                 text(100, y, line)

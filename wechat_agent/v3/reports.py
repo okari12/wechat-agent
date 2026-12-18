@@ -13,6 +13,8 @@ from .calendar import DAY, local, display
 from .history import classify
 from .contracts import encode
 
+MAX_SAMPLE = 240
+
 
 @dataclass(frozen=True)
 class Evidence:
@@ -69,7 +71,7 @@ def select(rows: Iterable[Evidence], limit: int = 100) -> Sample:
 
 def select_index(index, fetch, limit: int = 100) -> Sample:
     """Count on a covering index. Keep integer positions and read at most limit bodies."""
-    if not 8 <= limit <= 240:
+    if not 8 <= limit <= MAX_SAMPLE:
         raise ValueError("invalid_sample_limit")
     hours = [0] * 24
     people = set()
@@ -149,14 +151,20 @@ def interpret(sample: Sample, start: int, end: int, raw: dict) -> dict:
         if kind not in ("discussion", "decision", "proposal", "todo"):
             continue
         title, body, refs = plain(topic["title"], 24), plain(topic["body"], 160), topic["refs"]
-        if not title or not body or not isinstance(refs, list) or not 1 <= len(refs) <= 12:
+        if not title or not body or not isinstance(refs, list) or not 1 <= len(refs) <= MAX_SAMPLE:
             continue
         if any(type(i) is not int or i not in sources for i in refs):
             continue
+        # The model may cite the entire chronology. Resolve names and dates only
+        # against this sample, never against an alias supplied in generated text.
+        used = [sources[i] for i in sorted(set(refs))]
+        names = {}
+        for row in used:
+            names[row.actor] = clean(row.author, 16) or names.get(row.actor, "群友")
         topics.append({"title": title, "body": body, "kind": kind,
-                       "first_at": min(sources[i].at for i in refs),
-                       "last_at": max(sources[i].at for i in refs),
-                       "sources": list(dict.fromkeys(sources[i].key for i in refs))})
+                       "first_at": min(row.at for row in used),
+                       "last_at": max(row.at for row in used),
+                       "members": list(names.values()), "sources": [row.key for row in used]})
         if len(topics) >= 6:
             break
     for i in raw.get("quotes", [])[:8] if isinstance(raw.get("quotes"), list) else ():
@@ -206,7 +214,27 @@ def topic_time(topic):
     first, last = local(topic["first_at"]), local(topic["last_at"])
     if first.date() != last.date():
         return f"{first:%m/%d}–{last:%m/%d}"
+    if (first.hour, first.minute) != (last.hour, last.minute):
+        return f"{first:%m/%d %H:%M}–{last:%H:%M}"
     return f"{first:%m/%d %H:%M}"
+
+
+def topic_members(topic):
+    members = topic.get("members", [])
+    names = list(dict.fromkeys(n for n in members if n and n != "群友" and "[已隐藏]" not in n))
+    if not names:
+        return ""
+    shown = [n if len(n) <= 8 else n[:7] + "…" for n in names[:3]]
+    suffix = f" 等 {len(members)} 人" if len(shown) < len(members) else ""
+    return "参与发言  " + "、".join(shown) + suffix
+
+
+def no_topics(report):
+    if not report["total"]:
+        return "这段时间没有可用的群聊记录。"
+    if report["quotes"]:
+        return "未取得可核实的话题，以下是群友原话。"
+    return "本次仅展示统计，未取得可核实的话题。"
 
 
 def coverage_text(report):
@@ -223,9 +251,10 @@ def as_text(report: dict) -> str:
         return "\n".join(lines + ["这段时间没有可用的群聊记录。"])
     lines.append(coverage_text(report))
     if not report["topics"]:
-        lines.append("本次仅展示统计，未取得可核实的话题。")
+        lines.append(no_topics(report))
     for topic in report["topics"]:
-        lines.append(f"{topic_title(topic)}  ·  {topic_time(topic)}\n{topic['body']}")
+        head = f"{topic_title(topic)}  ·  {topic_time(topic)}"
+        lines.append("\n".join(filter(None, (head, topic_members(topic), topic["body"]))))
     for quote in report["quotes"]:
         lines.append(f"“{quote['text']}”  {quote['author']} · {quote['at']}")
     return "\n\n".join(lines)

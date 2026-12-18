@@ -69,3 +69,23 @@ def test_ascii_word_longer_than_the_line_can_still_be_split():
     from wechat_agent.v3.render import wrap_lines
     lines = wrap_lines("a" * 80, 7, len)
     assert "".join(lines) == "a" * 80 and max(map(len, lines)) <= 7
+
+
+@pytest.mark.parametrize("theme", ["paper", "ink"])
+def test_empty_topic_note_never_overlaps_the_quote_heading(monkeypatch, theme):
+    drawing = pytest.importorskip("PIL.ImageDraw")
+    if not any(Path(p).is_file() for p in FONTS):
+        pytest.skip("CJK font required")
+    boxes = {}
+    original = drawing.ImageDraw.text
+
+    def record(draw, xy, text, *args, **kw):
+        for part in ("话题", "原话回放"):
+            if part in text and xy[1] > 600:
+                boxes[part] = draw.textbbox(xy, text, font=kw["font"], anchor=kw["anchor"])
+        return original(draw, xy, text, *args, **kw)
+
+    monkeypatch.setattr(drawing.ImageDraw, "text", record)
+    report = dict(sample(), topics=[])
+    image_bytes(report, theme=theme)
+    assert boxes["话题"][3] + 16 <= boxes["原话回放"][1]
