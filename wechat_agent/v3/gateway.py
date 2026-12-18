@@ -7,10 +7,12 @@ from hashlib import sha256
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+from socketserver import ThreadingMixIn
 import sqlite3
+from threading import BoundedSemaphore
 import time
 
-from . import devices
+from . import devices, media
 from .agent import parse
 from .assets import load_image
 from .contracts import Message, Rejected, digest, encode, identifier
@@ -32,12 +34,30 @@ def _fallback(data):
     return "长图暂时无法读取，先发文字版。\n" + as_text(json.loads(data))
 
 
-class LocalGateway(HTTPServer):
+class LocalGateway(ThreadingMixIn, HTTPServer):
+    """Slow attachment readers must not hold up the foreground heartbeat or acknowledgments."""
+
+    def process_request(self, request, client_address):
+        self.slots.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
     def __init__(self, app, scope, device, token: str, *, port: int):
         if not token.isascii() or not token.isprintable() or not 32 <= len(token.strip()) <= 256:
             raise ValueError("invalid_adapter_token")
         self.auth = ("Bearer " + token).encode("ascii")
         self.app = app
+        self.slots = BoundedSemaphore(8)
+        self.decoders = BoundedSemaphore(2)
         self.scope = scope
         self.device = identifier(device)
         self.binding = digest(scope.key, self.device)
@@ -61,6 +81,14 @@ class LocalGateway(HTTPServer):
         del result["asset"]
         return {"packet": {**result, **media}}
 
+    def guard(self, lease):
+        return lambda db, now: devices.require(db, self.scope.key, self.device, lease, now)
+
+    def upload(self, body, lease, ticket, checksum):
+        with self.decoders:
+            state = self.app.media.upload(self.scope, ticket, body, checksum, guard=self.guard(lease))
+        return {"state": state}
+
     def dispatch(self, path, data, lease):
         app, scope, device = self.app, self.scope, self.device
         if path == "/v3/heartbeat":
@@ -69,7 +97,17 @@ class LocalGateway(HTTPServer):
             with app.store.read() as db:
                 devices.require(db, scope.key, device, lease, app.clock())
         if path == "/v3/events":
-            return {"run": app.receive(scope, _message(data))}
+            message = _message(data)
+            result = {"run": app.receive(scope, message)}
+            if message.kind == "image" or message.images:
+                result["media"] = app.media.tickets(scope, message.key)
+            return result
+        if path == "/v3/media/pending" and set(data) == {"source"}:
+            return {"media": app.media.tickets(scope, data["source"])}
+        if path == "/v3/media/unavailable":
+            if set(data) != {"ticket"}:
+                raise Rejected("invalid_ticket")
+            return {"state": app.media.unavailable(scope, data["ticket"], guard=self.guard(lease))}
         if path == "/v3/history":
             rows = data.get("events")
             if set(data) != {"events"} or not isinstance(rows, list) or not 1 <= len(rows) <= 128:
@@ -134,7 +172,7 @@ class _Handler(BaseHTTPRequestHandler):
         value = lengths[0]
         if not value.isascii() or not value.isdecimal() or len(value) > 9:
             return
-        remaining = min(4 * MAX_BODY, int(value))
+        remaining = min(media.MAX_BYTES + 65536, int(value))
         deadline = time.monotonic() + 0.25
         try:
             while remaining and (left := deadline - time.monotonic()) > 0:
@@ -153,25 +191,41 @@ class _Handler(BaseHTTPRequestHandler):
         binding = self.headers.get_all("X-V3-Binding", [])
         if binding != [self.server.binding]:
             return self.reject_unread(409, "wrong_binding")
-        if self.headers.get_content_type() != "application/json":
-            return self.reject_unread(415, "json_required")
+        raw = self.path == "/v3/media"
+        expected = "application/octet-stream" if raw else "application/json"
+        if self.headers.get_content_type() != expected or len(self.headers.get_all("Content-Type", [])) != 1:
+            return self.reject_unread(415, "binary_required" if raw else "json_required")
         lengths = self.headers.get_all("Content-Length", [])
         if (self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1
                 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0]) > 9):
             return self.respond(400, {"error": "invalid_length"})
         length = int(lengths[0])
-        if length > MAX_BODY:
+        if length > (media.MAX_BYTES if raw else MAX_BODY):
             return self.reject_unread(413, "too_large")
+        leases = self.headers.get_all("X-V3-Lease", [])
+        lease = leases[0] if len(leases) == 1 else ""
+        if raw:
+            tickets = self.headers.get_all("X-V3-Ticket", [])
+            checksums = self.headers.get_all("X-V3-SHA256", [])
+            if len(tickets) != 1 or len(checksums) != 1:
+                return self.reject_unread(400, "invalid_ticket")
+            try:
+                with self.server.app.store.read() as db:
+                    self.server.guard(lease)(db, self.server.app.clock())
+            except Rejected as exc:
+                return self.reject_unread(409, str(exc))
         try:
             body = self.rfile.read(length)
             if len(body) != length:
                 raise Rejected("incomplete")
-            data = parse(body.decode("utf-8"), max_chars=MAX_BODY)
-            leases = self.headers.get_all("X-V3-Lease", [])
-            result = self.server.dispatch(self.path, data, leases[0] if len(leases) == 1 else "")
+            if raw:
+                result = self.server.upload(body, lease, tickets[0], checksums[0])
+            else:
+                data = parse(body.decode("utf-8"), max_chars=MAX_BODY)
+                result = self.server.dispatch(self.path, data, lease)
         except Rejected as exc:
             status = {"device_busy": 409, "stale_device": 409, "intake_paused": 409,
-                      "source_conflict": 409, "scope_disabled": 403, "run_not_found": 404,
+                      "media_conflict": 409, "source_conflict": 409, "scope_disabled": 403, "run_not_found": 404,
                       "attempt_not_found": 404, "not_found": 404}.get(str(exc), 400)
             return self.respond(status, {"error": str(exc)})
         except (ValueError, TimeoutError):

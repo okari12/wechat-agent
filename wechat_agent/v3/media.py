@@ -175,21 +175,26 @@ class Library:
             )
             return [dict(row) for row in rows]
 
-    def unavailable(self, scope, ticket):
+    def unavailable(self, scope, ticket, *, guard=None):
         with self.store.write() as db:
             now = self.clock()
+            if guard:
+                guard(db, now)
             row = _ticket(db, scope.key, ticket, now)
             if row["state"] == "pending":
                 _finish(db, row, "unavailable", "", now)
                 return "unavailable"
             return row["state"]
 
-    def upload(self, scope, ticket, data, sha):
+    def upload(self, scope, ticket, data, sha, *, guard=None):
         s = scope.key
         if not isinstance(data, bytes) or len(data) > MAX_BYTES or sha256(data).hexdigest() != sha:
             raise Rejected("invalid_media")
         with self.store.read() as db:
-            current = _ticket(db, s, ticket, self.clock())
+            now = self.clock()
+            if guard:
+                guard(db, now)
+            current = _ticket(db, s, ticket, now)
             if current["state"] != "pending":
                 if current["state"] == "ready" and current["sha"] == sha:
                     return "ready"
@@ -205,11 +210,19 @@ class Library:
                 os.fsync(stream.fileno())
             with self.store.write() as db:
                 now = self.clock()
+                if guard:
+                    guard(db, now)
                 current = _ticket(db, s, ticket, now)
                 if current["state"] != "pending":
                     if current["state"] == "ready" and current["sha"] == sha:
                         return "ready"
                     raise Rejected("media_conflict")
+                size = db.execute(
+                    "SELECT COALESCE(SUM(f.size),0) FROM media m JOIN media_files f ON m.s=f.s AND m.sha=f.sha "
+                    "WHERE m.s=? AND m.event=? AND m.state='ready'", (s, current["event"]),
+                ).fetchone()[0]
+                if size + len(data) > MAX_BATCH:
+                    raise Rejected("media_limit")
                 temp.replace(_path(self.store.root, s, sha))
                 db.execute("INSERT OR IGNORE INTO media_files VALUES(?,?,?,?,?)", (s, sha, len(data), mime, now))
                 db.execute("DELETE FROM media_gaps WHERE s=? AND sha=?", (s, sha))

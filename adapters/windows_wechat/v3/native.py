@@ -6,6 +6,7 @@ import ctypes
 import sys
 
 from wechat_agent.v3.contracts import Rejected
+from .capture import BoundPreview, Capture
 from .desktop import Desktop
 from .inbound import check_account
 
@@ -35,27 +36,71 @@ def exclusive(name=MUTEX):
         kernel.CloseHandle(handle)
 
 
+def _desktop(chat, scope, title):
+    import win32gui
+    from wechatauto import rhythm
+    from wechatauto.guia import WeChatGUI
+
+    def active(hwnd):
+        return bool(hwnd and win32gui.GetForegroundWindow() == hwnd
+                    and win32gui.IsWindowEnabled(hwnd) and not win32gui.IsIconic(hwnd))
+
+    return Desktop(chat, WeChatGUI(), scope, title, active=active, gate=lambda: rhythm.gate("send"))
+
+
+@contextmanager
+def _reader(scope):
+    from wechatauto import WeChatDB
+
+    chat = WeChatDB()
+    try:
+        check_account(chat, scope)
+        yield chat
+    finally:
+        close = getattr(chat, "close", None)
+        if callable(close):
+            close()
+
+
 @contextmanager
 def connect(scope, title, *, want_ui):
-    with exclusive():
-        from wechatauto import WeChatDB
+    with exclusive(), _reader(scope) as chat:
+        yield chat, _desktop(chat, scope, title) if want_ui else None
 
-        chat = WeChatDB()
-        try:
-            check_account(chat, scope)
-            desktop = None
-            if want_ui:
-                import win32gui
-                from wechatauto import rhythm
-                from wechatauto.guia import WeChatGUI
 
-                def active(hwnd):
-                    return bool(hwnd and win32gui.GetForegroundWindow() == hwnd
-                                and win32gui.IsWindowEnabled(hwnd) and not win32gui.IsIconic(hwnd))
+def export_factory(mode, title):
+    if mode == "off":
+        return None
+    if mode not in ("files", "preview"):
+        raise Rejected("invalid_media_mode")
 
-                desktop = Desktop(chat, WeChatGUI(), scope, title, active=active, gate=lambda: rhythm.gate("send"))
-            yield chat, desktop
-        finally:
-            close = getattr(chat, "close", None)
-            if callable(close):
-                close()
+    @contextmanager
+    def factory(device, stop):
+        def alias(key):
+            match = device.db.execute("SELECT source FROM wx_seen WHERE b=? AND alias=?",
+                                      (device.binding, key)).fetchone()
+            return match[0] if match else key
+
+        scope, root = device.scope, device.path.parent / "preview"
+        with _reader(scope) as chat:
+            if mode == "files":
+                yield Capture(chat, scope, root, alias=alias)
+                return
+            import uiautomation as auto
+            from wechatauto import MediaDownloader
+            from ..managed import RecordViewer
+
+            with auto.UIAutomationInitializerInThread():
+                desktop = _desktop(chat, scope, title)
+
+                def viewer(anchors):
+                    if stop.is_set() or not desktop.ready():
+                        return None
+                    # Only the SDK's static window, button and save-dialog helpers are used.
+                    return RecordViewer(BoundPreview(desktop.gui, title), MediaDownloader, title, True, stop,
+                                        anchors=anchors, timeout=12)
+
+                yield Capture(chat, scope, root, viewer=viewer, alias=alias)
+
+    factory.needs_ui = mode == "preview"
+    return factory

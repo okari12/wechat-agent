@@ -37,6 +37,11 @@ def main():
     if not 0 <= args.port <= 65535:
         parser.error("invalid port")
     try:
+        if args.vision:
+            try:
+                from PIL import Image  # noqa: F401
+            except ImportError:
+                parser.error("vision requires Pillow")
         scope = Scope(args.account, args.kind, args.peer)
         identifier(args.member)
         identifier(args.device)

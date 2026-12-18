@@ -1,10 +1,12 @@
 """Durable, conversation-scoped desktop intake. No window or clipboard dependency."""
 from __future__ import annotations
 
+from dataclasses import replace
 import time
 
 from wechat_agent.v3.contracts import Rejected, digest
 from .messages import Directory, decode, numeric, source_key
+from .records import expand
 
 
 def check_account(chat, scope):
@@ -114,6 +116,11 @@ class Inbox:
                 self.rejected += 1
             if message is not None:
                 source = message.key
+                if message.reply_to.startswith("wx:"):
+                    mapping = self.db.execute("SELECT source FROM wx_seen WHERE b=? AND alias=?",
+                                              (self.binding, message.reply_to)).fetchone()
+                    if mapping:
+                        message = replace(message, reply_to=mapping[0])
                 self.device.stage(message)
         self.db.executemany("INSERT OR IGNORE INTO wx_seen VALUES(?,?,?)",
                             ((self.binding, alias, source) for alias in aliases))
@@ -128,6 +135,8 @@ class Inbox:
         if self._directory is None or time.monotonic() >= self._refresh_at:
             self._directory = directory(self.chat, self.scope, info)
             self._refresh_at = time.monotonic() + 60
+        if mark is not None:
+            batch = [expand(self.chat, self.scope, row) if sequence(row) >= mark else row for row in batch]
         check_account(self.chat, self.scope)
         self.db.execute("BEGIN IMMEDIATE")
         try:

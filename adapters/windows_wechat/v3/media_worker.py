@@ -1,0 +1,64 @@
+"""Single export lane. Native SDK handles and SQLite connections belong to the worker thread."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from threading import Event
+
+from wechat_agent.v3.device import Device
+
+
+class MediaPump:
+    def __init__(self, device, factory):
+        self.device, self.factory = device, factory
+        self.cancel = Event()
+        self.future = None
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wx-media")
+
+    @property
+    def busy(self):
+        return self.future is not None and not self.future.done()
+
+    @property
+    def using_desktop(self):
+        return self.busy and getattr(self.factory, "needs_ui", False)
+
+    def _transfer(self, lease):
+        source = self.device
+        with Device(source.path.parent, source.http, source.scope, source.device) as copy:
+            copy.lease = lease
+
+            def export(key, paths):
+                if self.cancel.is_set():
+                    return None
+                handle = self.factory(copy, self.cancel) if self.factory else nullcontext(None)
+                try:
+                    with handle as capture:
+                        files = capture(key, paths) if capture else {}
+                        return None if self.cancel.is_set() else files
+                except Exception:
+                    return None
+
+            copy.upload_media(export)
+
+    def finish(self, *, timeout=None):
+        if self.future:
+            self.future.result(timeout=timeout)
+            self.future = None
+
+    def advance(self):
+        if self.busy:
+            return
+        try:
+            self.finish()
+        except Exception:
+            # Per-source attempts persist. A failed transfer must not stop ordinary intake.
+            self.future = None
+            return
+        if self.device.media_pending():
+            self.cancel.clear()
+            self.future = self.executor.submit(self._transfer, self.device.lease)
+
+    def close(self):
+        self.cancel.set()
+        self.executor.shutdown(wait=True, cancel_futures=True)

@@ -9,7 +9,7 @@ from .storage import policy
 FRESH_MS = 30_000
 READ_STATES = ("ok", "wrong_account", "group_unavailable", "history_unavailable", "history_gap",
                "history_regressed", "cursor_changed", "storage_failure", "stopped")
-DESKTOP_STATES = ("ready", "receive_only", "unfocused", "wrong_account", "wrong_window",
+DESKTOP_STATES = ("ready", "receive_only", "reading_media", "unfocused", "wrong_account", "wrong_window",
                   "wrong_target", "ambiguous_title", "window_unavailable", "input_unavailable",
                   "draft", "desktop_unavailable", "stopped")
 COUNTERS = ("pending", "blocked", "receipts", "rejected")
@@ -40,7 +40,11 @@ def heartbeat(app, scope, device, data):
         db.execute("INSERT OR REPLACE INTO adapter_sessions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                    (s, device, data["instance"], lease, now, data["read"], data["desktop"],
                     *(data[k] for k in COUNTERS)))
-        return {"lease": lease, "valid_ms": FRESH_MS}
+        pending = data["desktop"] == "reading_media" and db.execute(
+            "SELECT 1 FROM outbox WHERE s=? AND state='pending' AND ready<=? AND expires>? LIMIT 1",
+            (s, now, now),
+        ).fetchone() is not None
+        return {"lease": lease, "valid_ms": FRESH_MS, "yield_preview": pending}
 
 
 def require(db, s, device, lease, now):

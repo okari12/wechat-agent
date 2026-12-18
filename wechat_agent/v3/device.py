@@ -11,6 +11,7 @@ import sqlite3
 
 import httpx
 
+from . import transfer
 from .assets import MAX_IMAGE
 from .contracts import Message, Rejected, Scope, digest, encode, identifier, identity
 
@@ -48,10 +49,12 @@ class Device(AbstractContextManager):
 
     def __init__(self, root: Path, http, scope: Scope, device: str):
         self.scope = scope
-        self.binding = digest(scope.key, identifier(device))
+        self.device = identifier(device)
+        self.binding = digest(scope.key, self.device)
         self.http = http
         self.instance = identity()
         self.lease = ""
+        self.yield_preview = False
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = root / "v3-device.sqlite3"
         if self.path.is_symlink():
@@ -61,6 +64,9 @@ class Device(AbstractContextManager):
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS uploads(
                 b TEXT, source TEXT, payload TEXT NOT NULL, blocked TEXT NOT NULL DEFAULT '', PRIMARY KEY(b,source)
+            );
+            CREATE TABLE IF NOT EXISTS media_uploads(
+                b TEXT, source TEXT, part TEXT, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(b,source,part)
             );
             CREATE TABLE IF NOT EXISTS reply_links(
                 b TEXT, source TEXT, item TEXT NOT NULL, PRIMARY KEY(b,source), UNIQUE(b,item)
@@ -78,11 +84,14 @@ class Device(AbstractContextManager):
     def __exit__(self, *exc):
         self.close()
 
-    def post(self, path, data):
+    def headers(self):
         headers = {"X-V3-Binding": self.binding}
         if self.lease:
             headers["X-V3-Lease"] = self.lease
-        response = self.http.post(path, json=data, headers=headers)
+        return headers
+
+    def post(self, path, data):
+        response = self.http.post(path, json=data, headers=self.headers())
         response.raise_for_status()
         return response.json()
 
@@ -100,6 +109,7 @@ class Device(AbstractContextManager):
         result = self.post("heartbeat", {"protocol": 3, "instance": self.instance, "read": read,
                                          "desktop": desktop, "rejected": rejected, **self.counters()})
         self.lease = identifier(result["lease"])
+        self.yield_preview = result.get("yield_preview") is True
         return result["valid_ms"]
 
     def stage(self, message: Message):
@@ -126,7 +136,8 @@ class Device(AbstractContextManager):
         accepted = 0
         for key, payload in rows:
             try:
-                response = self.post("events", json.loads(payload))
+                message = json.loads(payload)
+                response = self.post("events", message)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code not in (400, 409, 413):
                     raise
@@ -138,9 +149,15 @@ class Device(AbstractContextManager):
                 continue
             if "run" not in response:
                 raise Rejected("missing_ack")
-            self.db.execute("DELETE FROM uploads WHERE b=? AND source=?", (self.binding, key))
+            transfer.accepted(self, message, response)
             accepted += 1
         return accepted
+
+    def media_pending(self):
+        return self.db.execute("SELECT count(*) FROM media_uploads WHERE b=?", (self.binding,)).fetchone()[0]
+
+    def upload_media(self, export):
+        transfer.step(self, export)
 
     def _ack(self, attempt, result):
         state = self.post("outbox/receipt", {"attempt": attempt, "result": result})["state"]

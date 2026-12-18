@@ -7,6 +7,7 @@ import re
 from xml.etree import ElementTree
 
 from wechat_agent.v3.contracts import Message, Rejected, Scope, digest
+from . import records
 
 _TYPES = {"图片": ("image", "[图片]"), "语音": ("voice", "[语音]"), "视频": ("video", "[视频]"),
           "动画表情": ("sticker", "[动画表情]"), "表情包": ("sticker", "[表情包]"),
@@ -117,11 +118,16 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
     kind = row.get("type")
     if not isinstance(kind, str):
         raise Rejected("invalid_kind")
-    reply = ""
+    reply, images, incomplete = "", (), False
     if kind in _TYPES:
         kind, text = _TYPES[kind]
     elif kind in _CARDS:
-        kind, text, reply = _card(text)
+        item = records.record(text)
+        if item and item.entries:
+            kind, text = "card", item.summary()
+            images, incomplete = item.paths, records.incomplete(item)
+        else:
+            kind, text, reply = _card(text)
     elif kind == "文本":
         kind = "text"
     else:
@@ -137,4 +143,5 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
             if verified:
                 addressed, reply = True, verified
     return Message(row_key(row), sender, text, timestamp(row), addressed=addressed, kind=kind,
-                   reply_to=reply, author=directory.display(sender)[:256])
+                   reply_to=reply, author=directory.display(sender)[:256],
+                   images=images, images_incomplete=incomplete)

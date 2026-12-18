@@ -11,6 +11,7 @@ import httpx
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.devices import READ_STATES
 from .inbound import Inbox
+from .media_worker import MediaPump
 
 
 def client_for(endpoint, token, *, ca=None):
@@ -33,9 +34,10 @@ def client_for(endpoint, token, *, ca=None):
 class Bridge:
     """One cursor, one device and one UI thread. No service state lives in the GUI driver."""
 
-    def __init__(self, device, chat, desktop=None):
+    def __init__(self, device, chat, desktop=None, *, export_factory=None):
         self.device, self.desktop = device, desktop
         self.inbox = Inbox(device, chat)
+        self.media = MediaPump(device, export_factory)
         self._last = None
         self._next = 0
 
@@ -43,7 +45,9 @@ class Bridge:
         data = (read, desktop, self.inbox.rejected, self.device.counters())
         if self._last != data or time.monotonic() >= self._next:
             valid = self.device.heartbeat(read=read, desktop=desktop, rejected=self.inbox.rejected)
-            self._next = time.monotonic() + min(10, valid / 3000)
+            if self.device.yield_preview:
+                self.media.cancel.set()
+            self._next = time.monotonic() + min(1 if desktop == "reading_media" else 10, valid / 3000)
             self._last = data
 
     def tick(self):
@@ -59,8 +63,12 @@ class Bridge:
             read = "storage_failure"
         except Exception:
             read = "history_unavailable"
+        if read != "ok":
+            self.media.cancel.set()
         desktop = "receive_only"
-        if self.desktop is not None:
+        if self.desktop is not None and self.media.using_desktop:
+            desktop = "reading_media"
+        elif self.desktop is not None:
             desktop = self.desktop.state() if read == "ok" else "desktop_unavailable"
         self._heartbeat(read, desktop)
         uploaded, delivery = 0, None
@@ -68,11 +76,16 @@ class Bridge:
             uploaded = self.device.upload()
             if desktop == "ready":
                 delivery = self.device.poll(self.desktop.ready, self.desktop.submit)
+            if desktop != "reading_media":
+                self.media.advance()
+            if self.desktop and self.media.using_desktop:
+                desktop = "reading_media"
         self._heartbeat(read, desktop)
         return {"read": read, "desktop": desktop, "uploaded": uploaded, "delivery": delivery,
                 **self.device.counters()}
 
     def close(self):
+        self.media.close()
         if self.device.lease:
             try:
                 self.device.heartbeat(read="stopped", desktop="stopped", rejected=self.inbox.rejected)

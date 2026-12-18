@@ -1,0 +1,156 @@
+"""Retrieve verified public image formats or a fresh export from the bound WeChat preview."""
+from __future__ import annotations
+
+from hashlib import md5
+import os
+from pathlib import Path
+import stat
+from tempfile import TemporaryDirectory
+
+from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.media import MAX_BATCH, MAX_BYTES
+from ..managed import PhotoSource, RecordFiles, _redirect, message_anchors
+from . import records
+from .desktop import _matches
+from .inbound import check_account
+from .messages import numeric, row_key
+
+
+class _InPlace:
+    """Guard the existing viewer even when the foreground changes during a native call."""
+
+    def __init__(self, ui, title):
+        self.ui, self.title = ui, title
+
+    def __getattr__(self, name):
+        return getattr(self.ui, name)
+
+    def ensure_window(self, *, wake):
+        return not wake and self.ui.ensure_window(wake=False)
+
+    def current_chat(self):
+        return self.title if _matches((self.ui.current_chat() or "").strip(), self.title) else ""
+
+    def open_chat(self, *args, **kwargs):
+        return False
+
+
+class BoundPreview:
+    def __init__(self, gui, title):
+        self.gui, self.title = gui, title
+
+    def __getattr__(self, name):
+        return getattr(self.gui, name)
+
+    def _get_uia(self):
+        return _InPlace(self.gui._get_uia(), self.title)
+
+
+def _verified(folder, path, checks):
+    if not path or not checks:
+        return None
+    try:
+        path = Path(path)
+        if path.parent != folder:
+            return None
+        before = path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or _redirect(before) or before.st_nlink != 1
+                or not 0 < before.st_size <= MAX_BYTES):
+            return None
+        with path.open("rb") as f:
+            if not os.path.samestat(before, os.fstat(f.fileno())):
+                return None
+            data = f.read(MAX_BYTES + 1)
+        if (len(data) == before.st_size and before == path.lstat()
+                and (len(data), md5(data, usedforsecurity=False).hexdigest()) in checks):
+            return data
+    except OSError:
+        return None
+
+
+class Capture:
+    def __init__(self, chat, scope, root, *, viewer=None, alias=lambda k: k):
+        self.chat, self.scope = chat, scope
+        self.root, self.viewer, self.alias = root, viewer, alias
+
+    def __call__(self, source, paths):
+        try:
+            check_account(self.chat, self.scope)
+            recent = self.chat.get_messages(self.scope.peer, limit=256)
+            matches = []
+            for i, row in enumerate(recent or ()):
+                try:
+                    if self.alias(row_key(row)) == source:
+                        matches.append(i)
+                except Rejected:
+                    continue
+            if len(matches) != 1:
+                return None
+            index = matches[0]
+            row = recent[index]
+            full = records.native_row(self.chat, self.scope, row)
+            sid = numeric(row.get("server_id"))
+            if not full or not sid:
+                return None
+            check_account(self.chat, self.scope)
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if _redirect(self.root.lstat()):
+                return {}
+            with TemporaryDirectory(prefix="record-", dir=self.root) as name:
+                folder = Path(name).resolve()
+                if row.get("type") == "图片" and paths == ("1",):
+                    result = self._photo(row, sid, folder)
+                elif row.get("type") in ("聊天记录", "文件/链接/卡片", "卡片"):
+                    result = self._record(full, sid, paths, folder, message_anchors(recent, index))
+                else:
+                    return {}
+                check_account(self.chat, self.scope)
+                return result
+        except Rejected:
+            return {}
+
+    def _photo(self, row, sid, folder):
+        if not self.viewer:
+            return {}
+        body = {"conversationId": self.scope.peer, "serverMsgId": sid}
+        src = PhotoSource.resolve(self.chat, body, row, records.content)
+        if not src:
+            return None
+        preview = self.viewer({})
+        if not preview:
+            return None
+        path = preview.photo(src, folder)
+        raw = _verified(folder, path, src.checks)
+        return {"1": raw} if raw else None
+
+    def _record(self, full, sid, paths, folder, anchors):
+        record = records.record(records.content(full.get("content")))
+        if not record or not set(paths) <= record.images.keys():
+            return {}
+        result, used = {}, 0
+        files = RecordFiles.from_row(self.chat, self.scope.peer, full, sid)
+        if files:
+            skip = record.images.keys() - set(paths)
+            for key, path in files.read(record, folder, None, {}, skip=skip):
+                data = _verified(folder, path, record.images[key])
+                if data and used + len(data) <= MAX_BATCH:
+                    result[key] = data
+                    used += len(data)
+                path.unlink(missing_ok=True)
+        if self.viewer and len(result) != len(paths):
+            check_account(self.chat, self.scope)
+            preview = self.viewer(anchors)
+            if not preview:
+                return result or None
+            preview.accepted.update((record.images.keys() - set(paths)) | result.keys())
+            for possible, path in preview.export(record, folder):
+                for key in possible:
+                    if key in paths and key not in result:
+                        data = _verified(folder, path, record.images[key])
+                        if data and used + len(data) <= MAX_BATCH:
+                            result[key] = data
+                            preview.accepted.add(key)
+                            used += len(data)
+                if len(result) == len(paths):
+                    break
+        return result or None
