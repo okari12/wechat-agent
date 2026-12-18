@@ -150,3 +150,45 @@ def test_queued_batches_do_not_bypass_notice_cooldown(rig):
     other = work(rig)
     assert rig.app.status(ROOM, ALICE, other)["state"] == "silent"
     assert len(rig.model.calls) == 1 and not rig.app.delivery.claim(ROOM, "desk")
+
+
+def test_watch_basis_includes_conditions_at_the_end_of_long_sources(rig):
+    start(rig)
+    detail = "项目说明和时间安排。" * 85
+    expired = "还有两个名额，欢迎报名。" + detail + "更正：名额已经用完，不再接受报名。"
+    current = "本周活动安排。" + detail + " 现在还缺一名测试，欢迎联系我。"
+    for key, body in (("expired", expired), ("current", current)):
+        rig.app.receive(ROOM, Message(key, "bob", body, rig.now[0]))
+    work(rig, {"matches": [2]})
+    data = json.loads(rig.model.calls[-1]["messages"][0]["content"])
+    assert data["sources"] == [[1, expired], [2, current]]
+    notice = deliver(rig).text
+    assert "更正" not in notice and "本周活动安排" in notice
+    assert "省略" in notice and notice.endswith("欢迎联系我。") and len(notice) < 320
+
+
+def test_watch_masks_identifiers_before_taking_an_excerpt(rig):
+    start(rig)
+    # The old SQL prefix cut across the identifier. Redact before shortening either view.
+    body = "甲" * 276 + " 13900001111 " + "乙" * 31 + " 还在报名。"
+    rig.app.receive(ROOM, Message("long-source", "bob", body, rig.now[0]))
+    work(rig, MATCH)
+    for text in (rig.model.calls[-1]["messages"][0]["content"], deliver(rig).text):
+        assert "139" not in text and "[已隐藏]" in text and "还在报名。" in text
+
+
+@pytest.mark.parametrize("long_first", [True, False])
+def test_oversize_source_has_explicit_failure_without_swallowing_the_next_message(rig, long_first):
+    start(rig)
+    bodies = ["长" * 25000 + "截止", "仍有位置，欢迎报名"]
+    for i, text in enumerate(bodies if long_first else reversed(bodies)):
+        rig.app.receive(ROOM, Message(f"m{i}", "bob", text, rig.now[0]))
+    # Don't send a notice here, so a second job can run without the usual group cooldown.
+    other = work(rig, {"matches": []})
+    following = rig.app.work_one()
+    assert other and following and not rig.app.work_one()
+    states = [rig.app.status(ROOM, ALICE, rid) for rid in (other, following)]
+    assert {(row["state"], row["reason"]) for row in states} == {("failed", "input_budget"), ("silent", "no_match")}
+    assert len(rig.model.calls) == 1
+    assert json.loads(rig.model.calls[0]["messages"][0]["content"])["sources"] == [[1, bodies[1]]]
+    assert not rig.app.delivery.claim(ROOM, "desk")

@@ -85,6 +85,11 @@ def available(cfg, now):
             and (cfg["latest"] is None or cfg["latest"] + cfg["cooldown_s"]*1000 <= now))
 
 
+# Leave room for the envelope even for 4-byte code points. Larger individual
+# sources get their own run and must still pass the configured model budget.
+BATCH_CHARS = 14_000
+
+
 def _admit(db, scope, owner, job, message, seq, now, day):
     s = scope["s"]
     cfg = status(db, s, now)
@@ -97,8 +102,10 @@ def _admit(db, scope, owner, job, message, seq, now, day):
             "SELECT b.run FROM watch_batches b JOIN runs r ON b.s=r.s AND b.run=r.id "
             "WHERE b.s=? AND b.job=? AND b.day=? AND NOT b.image AND r.state='queued' AND r.ready>? "
             "AND r.attempts=0 AND r.policy=? AND r.memory=? AND r.job_rev=? "
-            "AND (SELECT count(*) FROM watch_sources w WHERE w.s=b.s AND w.run=b.run)<16 "
-            "ORDER BY r.rowid DESC LIMIT 1", (s, job.id, day, now, scope["policy"], scope["memory"], job.revision),
+            "AND (SELECT count(*)<16 AND sum(length(json_quote(e.body)))+length(json_quote(?))<=? "
+            "FROM watch_sources w JOIN events e ON e.s=w.s AND e.key=w.event WHERE w.s=b.s AND w.run=b.run) "
+            "ORDER BY r.rowid DESC LIMIT 1",
+            (s, job.id, day, now, scope["policy"], scope["memory"], job.revision, message.text, BATCH_CHARS),
         ).fetchone()
     if batch:
         rid = batch[0]
