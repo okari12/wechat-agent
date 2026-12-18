@@ -152,6 +152,8 @@ def inputs(db, run):
 def finish_run(db, row, state, reason, now):
     db.execute("UPDATE runs SET state=?,reason=?,lease=NULL,until_ms=NULL WHERE s=? AND id=?",
                (state, reason, row["s"], row["id"]))
+    if state != "queued":
+        db.execute("UPDATE clues SET terms='[]' WHERE s=? AND run=?", (row["s"], row["id"]))
     trace(db, row["s"], row["id"], "run", reason, now)
 
 

@@ -31,6 +31,20 @@ CREATE TABLE IF NOT EXISTS events(
  category TEXT NOT NULL, characters INTEGER NOT NULL,
  UNIQUE(s,key)
 );
+CREATE INDEX IF NOT EXISTS event_names ON events(s,author,seq);
+CREATE INDEX IF NOT EXISTS event_member ON events(s,actor,at,seq);
+CREATE INDEX IF NOT EXISTS replies ON events(s,reply_to,seq) WHERE reply_to!='';
+CREATE TABLE IF NOT EXISTS quotes(
+ s TEXT NOT NULL, number INTEGER NOT NULL, source TEXT NOT NULL, custom TEXT NOT NULL,
+ active INTEGER NOT NULL, PRIMARY KEY(s,number), FOREIGN KEY(s,source) REFERENCES events(s,key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_quote ON quotes(s,source) WHERE active;
+CREATE TABLE IF NOT EXISTS evidence_edges(
+ s TEXT NOT NULL, parent TEXT NOT NULL, child TEXT NOT NULL, relation TEXT NOT NULL,
+ PRIMARY KEY(s,parent,child), FOREIGN KEY(s,parent) REFERENCES events(s,key),
+ FOREIGN KEY(s,child) REFERENCES events(s,key)
+);
+CREATE INDEX IF NOT EXISTS incoming_edges ON evidence_edges(s,child);
 CREATE INDEX IF NOT EXISTS timeline ON events(s,at,seq,actor,category,characters)
  WHERE NOT request AND NOT excluded AND category!='';
 CREATE TABLE IF NOT EXISTS jobs(
@@ -70,6 +84,14 @@ CREATE INDEX IF NOT EXISTS expiring ON runs(until_ms) WHERE state='running';
 CREATE INDEX IF NOT EXISTS by_actor ON runs(s,actor,state);
 CREATE INDEX IF NOT EXISTS by_dialogue ON runs(s,actor,policy,access,memory,anchor)
  WHERE state='committed' AND reason='answer';
+CREATE TABLE IF NOT EXISTS recall_policy(
+ s TEXT PRIMARY KEY REFERENCES scopes, mode TEXT NOT NULL, max_daily INTEGER NOT NULL, timeout_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clues(
+ s TEXT NOT NULL, run TEXT NOT NULL, revision INTEGER NOT NULL, day INTEGER NOT NULL, terms TEXT NOT NULL,
+ PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)
+);
+CREATE INDEX IF NOT EXISTS clues_per_day ON clues(s,day);
 CREATE TABLE IF NOT EXISTS run_budget(
  s TEXT NOT NULL, run TEXT NOT NULL, reserved INTEGER NOT NULL,
  PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)

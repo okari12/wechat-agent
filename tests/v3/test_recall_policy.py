@@ -1,0 +1,95 @@
+"""Retrieval clues are disposable. They never grant new tools, authority or destinations."""
+import json
+
+import pytest
+
+from evals.v3.scenarios import MONTHLY
+from wechat_agent.v3.contracts import Message, Rejected
+
+from .support import ALICE, MONTH, ROOM, deliver
+
+
+def question(rig, key, text, *responses):
+    rig.model.replies.extend(responses)
+    run = rig.app.receive(ROOM, Message(key, ALICE, text, rig.now[0], True))
+    assert rig.app.work_one() == run
+    return rig.app.status(ROOM, ALICE, run)
+
+
+def test_empty_search_can_expand_terms_once_within_the_group(rig):
+    rig.app.backfill(ROOM, [Message("r", "member", "我们最终选了每月按用量付费。", rig.now[0]-500)])
+    result = question(rig, "q", "上次接口成本怎么定的",
+                      {"action": "recall", "keyword": "成本"}, {"terms": ["付费", "用量"]},
+                      {"text": "选了按用量付费。", "refs": [1]})
+    message = deliver(rig).text
+    assert "按用量付费" in message
+    assert result["model_calls"] == 3 and "成本" not in str(result)
+    assert result["reason"] == "recall"
+    assert not rig.app.memories(ROOM, ALICE)
+
+
+def test_existing_hits_and_off_mode_do_not_burn_an_extra_call(rig):
+    rig.app.backfill(ROOM, [Message("r", "member", "最后选按量计费", rig.now[0]-50)])
+    result = question(rig, "q", "计费怎么说", {"action": "recall", "keyword": "计费"},
+                      {"text": "按量计费", "refs": [1]})
+    assert result["model_calls"] == 2
+    deliver(rig)
+    rig.app.set_recall(ROOM, mode="off")
+    missing = question(rig, "q2", "成本怎么定", {"action": "recall", "keyword": "成本"})
+    assert missing["model_calls"] == 1 and "没有找到" in deliver(rig).text
+
+
+def test_always_mode_is_per_turn_not_per_tool_retry_or_ordinary_event(rig):
+    rig.app.set_recall(ROOM, mode="always", max_daily=1, timeout_ms=1000)
+    rig.app.backfill(ROOM, [Message("r", "member", "确认按量计费", rig.now[0]-50)])
+    assert rig.app.work_one() is None and not rig.model.calls
+    result = question(rig, "q", "之前怎么决定成本",
+                      {"terms": ["计费"]}, {"action": "open_skill", "name": "archive"},
+                      {"action": "recall", "keyword": "成本"}, {"text": "按量计费", "refs": [1]})
+    assert "按量计费" in deliver(rig).text
+    assert result["model_calls"] == 4
+    assert rig.model.calls[0]["timeout_s"] <= 1
+    assert json.loads(rig.model.calls[1]["messages"][0]["content"])["recall_terms"] == ["计费"]
+    assert not rig.app.memories(ROOM, ALICE)
+    result = question(rig, "q2", "你能做什么", {"action": "help"})
+    assert result["model_calls"] == 1
+
+
+def test_bad_or_expensive_clue_cannot_propose_writes_and_no_expansion_on_job_trigger(rig):
+    rig.app.set_recall(ROOM, mode="always")
+    result = question(rig, "q", "你好", {"terms": ["别群"], "action": "create"},
+                      {"action": "answer"}, {"text": "你好。"})
+    assert len(rig.model.calls) == 3 and not rig.app.jobs(ROOM, ALICE)
+    assert "别群" not in str(rig.model.calls[1]) and "别群" not in str(result)
+    deliver(rig)
+    question(rig, "job", MONTHLY, {"terms": []}, MONTH)
+    deliver(rig)
+    job, = rig.app.jobs(ROOM, ALICE)
+    rig.now[0] = job.next_at
+    assert rig.app.register_due() == 1
+    assert rig.app.work_one() is None
+    assert "发月报" in deliver(rig).text and len(rig.model.calls) == 5
+
+
+@pytest.mark.parametrize("change", [{"mode":"other"}, {"mode":"always","timeout_ms":50000},
+                                    {"mode":"always","max_daily":True}])
+def test_policy_is_program_controlled(rig, change):
+    with pytest.raises(Rejected):
+        rig.app.set_recall(ROOM, **change)
+
+
+def test_after_restart_same_reserved_attempt_never_generates_another_clue(rig):
+    class Crash(BaseException):
+        pass
+    rig.app.set_recall(ROOM, mode="always")
+    def interrupted():
+        raise Crash()
+    rig.model.replies = [{"terms": ["旧话题"]}, interrupted]
+    run = rig.app.receive(ROOM, Message("k", ALICE, "你好", rig.now[0], True))
+    with pytest.raises(Crash):
+        rig.app.work_one()
+    rig.now[0] += 121_000
+    rig.model.replies = [{"action": "help"}]
+    rig.app = rig.reopen()
+    assert rig.app.work_one() == run and len(rig.model.calls) == 3
+    assert json.loads(rig.model.calls[-1]["messages"][0]["content"])["recall_terms"] == ["旧话题"]

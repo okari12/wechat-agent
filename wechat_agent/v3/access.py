@@ -26,7 +26,7 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 def grant(db, scope, actor, caps):
     identifier(actor)
-    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read", "memory.manage"}:
+    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read", "memory.manage", "quotes.manage"}:
         raise Rejected("invalid_grants")
     s = scope.key
     policy(db, s)

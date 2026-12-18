@@ -51,10 +51,10 @@ def ask(rig, key, text, decision, actor=ALICE):
     return request
 
 
-def deliver(rig, status="confirmed", device="desk"):
+def deliver(rig, status="confirmed", device="desk", *, scope=ROOM):
     delivery = rig.app.delivery
-    row = delivery.claim(ROOM, device)
+    row = delivery.claim(scope, device)
     assert row is not None
-    assert delivery.begin(ROOM, device, row.attempt)
-    delivery.receipt(ROOM, device, row.attempt, status)
+    assert delivery.begin(scope, device, row.attempt)
+    delivery.receipt(scope, device, row.attempt, status)
     return row

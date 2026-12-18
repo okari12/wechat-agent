@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from . import sharing
+from .archive import latest_member
 from .contracts import Rejected, identity, identifier
 from .reports import clean
 from .runtime import inputs
@@ -31,22 +32,6 @@ def visible(db, s, actor, *, shared=False):
 def candidates(db, run, *, shared):
     return [{k: f[k] for k in ("ref", "text", "member")} for f in
             visible(db, run["s"], run["actor"], shared=shared)]
-
-
-def _member(db, run, name):
-    if (not isinstance(name, str) or not name or name != clean(name, 32)
-            or "history.read" not in capabilities(db, run["s"], run["actor"])):
-        raise Rejected("unknown_member")
-    members = db.execute(
-        "SELECT DISTINCT e.actor FROM events e WHERE e.s=? AND e.author=? AND e.seq<=? "
-        "AND NOT e.excluded AND e.kind NOT IN ('system','bot') AND NOT EXISTS "
-        "(SELECT 1 FROM events n WHERE n.s=e.s AND n.actor=e.actor AND NOT n.excluded "
-        "AND n.author!='' AND n.seq>e.seq AND n.seq<=?) LIMIT 2",
-        (run["s"], name, run["through_seq"], run["through_seq"]),
-    ).fetchall()
-    if len(members) != 1:
-        raise Rejected("unknown_member")
-    return members[0][0]
 
 
 def _retire(db, s, fact, *, forget):
@@ -109,7 +94,9 @@ def change(db, run, args, now):
     member = args.get("member", "")
     subject = "" if shared else actor
     if "member" in args:
-        subject = _member(db, run, member)
+        if "history.read" not in capabilities(db, s, actor):
+            raise Rejected("unknown_member")
+        subject = latest_member(db, run, member)
         if member not in event["body"]:
             raise Rejected("unknown_member")
     previous = _select(db, s, actor, shared, args["ref"]) if "ref" in args else None

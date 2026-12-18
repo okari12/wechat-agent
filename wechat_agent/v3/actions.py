@@ -4,13 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import conversation, jobs, memory
+from . import cloud, conversation, evidence, jobs, memory, quotes
 from .agent import Skill
 from .assets import render_image
 from .contracts import Rejected
 from .reporting import build_report
 from .reports import as_text
-from .skills import DIALOGUE, MEMORY, REPORTS, SCHEDULES, SHARED_MEMORY
+from .skills import ARCHIVE, DIALOGUE, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS, SCHEDULES, SHARED_MEMORY
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,17 @@ class Handler:
     expand: Callable | None = None
 
 
+def _history(app, run, args):
+    if args["action"] == "wordcloud":
+        text, image = cloud.build(app, run, args)
+        try:
+            path = render_image(app.store.root, image) if image else ""
+        except (ImportError, OSError, ValueError):
+            path = ""
+        return Reply(text, asset=path, derived=True)
+    return Reply(evidence.read(app, run, args), derived=True)
+
+
 def _report(app, run, args):
     report, rid = build_report(app.store, app.clock, app._infer, run, args)
     text = as_text(report)
@@ -43,6 +54,10 @@ def _report(app, run, args):
 
 def _schedule(db, run, args, now):
     return Reply(jobs.change(db, run["s"], run["actor"], args, now))
+
+
+def _quotes(db, run, args, now):
+    return Reply(quotes.handle(db, run, args, now), derived=args["action"] != "remove_quote")
 
 
 def _memory(db, run, args, now):
@@ -68,6 +83,9 @@ def _control(db, run, args, now):
 HANDLERS = (
     Handler(DIALOGUE, prepare=_dialogue, change=_control),
     Handler(REPORTS, prepare=_report),
+    Handler(ARCHIVE, prepare=_history),
+    Handler(QUOTES, change=_quotes),
+    Handler(QUOTE_MANAGEMENT, change=_quotes),
     Handler(SCHEDULES, change=_schedule),
     Handler(MEMORY, change=_memory, expand=lambda db, run: memory.candidates(db, run, shared=False)),
     Handler(SHARED_MEMORY, change=_memory, expand=lambda db, run: memory.candidates(db, run, shared=True)),

@@ -54,7 +54,9 @@ def prepare(db, run):
     if group and "memory.manage" in grants:
         available.add("group_notes")
     if group and "history.read" in grants:
-        available.add("group_insights")
+        available.update(("group_insights", "archive", "quotes"))
+        if "quotes.manage" in grants:
+            available.add("quote_management")
         ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
         last = previous(db, run, ref)
         if last:

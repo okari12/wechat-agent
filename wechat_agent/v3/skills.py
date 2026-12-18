@@ -2,6 +2,30 @@
 from .agent import Skill
 from .jobs import JOB_ACTIONS
 
+QUOTES = Skill(
+    "quotes",
+    '收藏引用或上一条原话用 {"action":"collect"}，自定义文案才额外给 text。'
+    '找金句用 {"action":"quotes","keyword":"关键词"}，关键词可省略。贡献榜用 {"action":"quote_rank"}。',
+    ("collect", "quotes", "quote_rank"),
+    "引用对象由系统定位，不猜作者或来源。自定义文案必须逐字摘自本次委托。",
+)
+
+QUOTE_MANAGEMENT = Skill(
+    "quote_management", '按明确编号删除本群金句用 {"action":"remove_quote","number":12}。',
+    ("remove_quote",), "没有明确数字编号时先澄清。",
+)
+
+ARCHIVE = Skill(
+    "archive",
+    '查本群具体原话、谁提过某词用 {"action":"history","keyword":"原文词语"}，'
+    '问旧事的原因、结论与变化用 {"action":"recall","keyword":"原文词语","related":["相关说法"]}。'
+    '词云用 {"action":"wordcloud","period":"today"}。群活跃榜用 {"action":"stats"}，发言画像用 {"action":"profile","member":"昵称"}。'
+    '时间同群报，还可指定 previous_month、all 或 date 为 YYYY-MM-DD。',
+    ("history", "recall", "stats", "profile", "wordcloud"),
+    'history 与 recall 可以加 member 限定成员。keyword 只填问题中出现的短词。'
+    'related 是最多三个同义线索。date 和 period 二选一。画像只分析群内表现，不记成偏好。',
+)
+
 REPORTS = Skill(
     "group_insights",
     '总结本群时用 {"action":"report","period":"previous_week","format":"text"}。'

@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 import time
 
-from . import access, conversation, devices, jobs, memory, sharing
+from . import access, clues, conversation, devices, evidence, jobs, memory, sharing
 from .actions import Registry
 from .agent import Kernel
 from .budget import Budget
@@ -26,6 +26,9 @@ MESSAGES = {
     "input_budget": "这条消息过长，请单独说一下需要我做的事。",
     "stale_fact": "请先确认要修改的记录编号，我没有改动。",
     "unknown_member": "没有找到唯一对应的群成员，可能有同名用户，请先确认身份。",
+    "missing_quote": "没有找到对应的金句或原话，请确认编号或引用。",
+    "invalid_quote": "请引用一句不含联系方式的短消息，或提供要收藏的文案。",
+    "invalid_keyword": "请给一个要查的关键词或明确的发言人。",
     "invalid_fact": "请直接告诉我要长期记住的偏好，最多 120 字。",
     "memory_full": "这里的记录已满，请先整理已有记录。",
     "invalid_reminder": "请直接写出要提醒的原话，最多 200 字。",
@@ -134,6 +137,14 @@ class Application(Intake):
         with self.store.write() as db:
             return jobs.command(db, scope.key, actor, key, args, self.clock())
 
+    def set_recall(self, scope, *, mode, max_daily=100, timeout_ms=5000):
+        with self.store.write() as db:
+            clues.configure(db, scope.key, mode, max_daily, timeout_ms)
+
+    def link_evidence(self, scope, actor, parent, child, relation):
+        with self.store.write() as db:
+            evidence.link(db, scope, actor, parent, child, relation)
+
     def report(self, scope, run_id):
         with self.store.read() as db:
             row = db.execute(
@@ -148,7 +159,7 @@ class Application(Intake):
         with self.store.write() as db:
             return jobs.register_due(db, self.clock())
 
-    def _infer(self, run, stage, instructions, context):
+    def _infer(self, run, stage, instructions, context, *, timeout_s=30.0):
         payload, units = self.budget.fit(stage, instructions, context)
         s, rid = run["s"], run["id"]
         with self.store.write() as db:
@@ -163,7 +174,7 @@ class Application(Intake):
             # Providers handle safe connection retries. A read timeout may already be billable.
             response = self.provider.chat(
                 instructions=instructions, messages=[{"role": "user", "content": payload}],
-                tools=(), timeout_s=min(30, (current["until_ms"] - now) / 1000),
+                tools=(), timeout_s=min(30, timeout_s, (current["until_ms"] - now) / 1000),
             )
         except Exception as exc:
             with self.store.write() as db:
@@ -191,6 +202,10 @@ class Application(Intake):
                 return {"action": "report", **dict(job)}
             prepared = prepare(db, run)
         context = prepared.context
+        if "archive" in prepared.available:
+            terms = clues.obtain(self, run, context["request"])
+            if terms:
+                context["recall_terms"] = terms
         result = self.hooks.enrich(context["request"], prepared.sources,
                                    timeout=(run["until_ms"] - self.clock()) / 1000)
         if result.selected:

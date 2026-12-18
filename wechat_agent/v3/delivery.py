@@ -114,10 +114,10 @@ class Delivery:
                 "SELECT p.data FROM reports p JOIN runs r ON p.s=r.s AND p.id=r.report_id "
                 "WHERE r.s=? AND r.id=?", (s, row["run"]),
             ).fetchone()
-            if not source:
+            if not source and not row["text"]:
                 _transition(db, row, "failed", now)
                 return None
-            text = render_text(source["data"])
+            text = render_text(source["data"]) if source else row["text"]
             db.execute("UPDATE outbox SET kind='text',asset='',text=? WHERE s=? AND id=?",
                        (text, s, row["id"]))
             trace(db, s, row["run"], "delivery", "image_fallback", now)
