@@ -51,6 +51,14 @@ def _payload(scope, packet):
     raise Rejected("invalid_packet")
 
 
+def acknowledge(db, binding, attempt, result, state):
+    if state not in ("confirmed", "uncertain") or (result == "confirmed" and state != result):
+        raise Rejected("conflicting_ack")
+    db.execute("UPDATE submissions SET acknowledged=1 WHERE b=? AND attempt=? AND result=?",
+               (binding, attempt, result))
+    return state
+
+
 class Device(AbstractContextManager):
     """Use a dedicated journal and authenticated local HTTP client for this adapter."""
 
@@ -60,6 +68,7 @@ class Device(AbstractContextManager):
         self.binding = digest(scope.key, self.device)
         self.http = http
         self.instance = identity()
+        self.generation = ""
         self.lease = ""
         self.yield_preview = False
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -70,7 +79,8 @@ class Device(AbstractContextManager):
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS uploads(
-                b TEXT, source TEXT, payload TEXT NOT NULL, blocked TEXT NOT NULL DEFAULT '', PRIMARY KEY(b,source)
+                b TEXT, source TEXT, payload TEXT NOT NULL, blocked TEXT NOT NULL DEFAULT '',
+                history INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(b,source)
             );
             CREATE TABLE IF NOT EXISTS media_uploads(
                 b TEXT, source TEXT, part TEXT, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(b,source,part)
@@ -87,6 +97,8 @@ class Device(AbstractContextManager):
                 PRIMARY KEY(b,item), UNIQUE(b,attempt)
             );
         """)
+        if not any(col[1] == "history" for col in self.db.execute("PRAGMA table_info(uploads)")):
+            self.db.execute("ALTER TABLE uploads ADD COLUMN history INTEGER NOT NULL DEFAULT 0")
 
     def close(self):
         self.db.close()
@@ -96,6 +108,8 @@ class Device(AbstractContextManager):
 
     def headers(self):
         headers = {"X-V3-Binding": self.binding}
+        if self.generation:
+            headers["X-V3-Generation"] = self.generation
         if self.lease:
             headers["X-V3-Lease"] = self.lease
         return headers
@@ -122,7 +136,7 @@ class Device(AbstractContextManager):
         self.yield_preview = result.get("yield_preview") is True
         return result["valid_ms"]
 
-    def stage(self, message: Message):
+    def stage(self, message: Message, *, history=False):
         """Call before advancing the native input cursor. Retain raw data only until acceptance."""
         body = encode(asdict(message))
         old = self.db.execute("SELECT payload FROM uploads WHERE b=? AND source=?",
@@ -131,7 +145,8 @@ class Device(AbstractContextManager):
             if old[0] != body:
                 raise Rejected("source_conflict")
             return
-        self.db.execute("INSERT INTO uploads(b,source,payload) VALUES(?,?,?)", (self.binding, message.key, body))
+        self.db.execute("INSERT INTO uploads(b,source,payload,history) VALUES(?,?,?,?)",
+                        (self.binding, message.key, body, int(history)))
 
     def blocked(self):
         return dict(self.db.execute(
@@ -141,13 +156,18 @@ class Device(AbstractContextManager):
     def upload(self, limit=32):
         if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError("invalid_batch_size")
-        rows = self.db.execute("SELECT source,payload FROM uploads WHERE b=? AND blocked='' ORDER BY rowid LIMIT ?",
+        rows = self.db.execute("SELECT source,payload,history FROM uploads WHERE b=? AND blocked='' ORDER BY rowid LIMIT ?",
                                (self.binding, limit)).fetchall()
         accepted = 0
-        for key, payload in rows:
+        for key, payload, history in rows:
             try:
                 message = json.loads(payload)
-                response = self.post("events", message)
+                if history:
+                    if self.post("history", {"events": [message]}).get("accepted") != 1:
+                        raise Rejected("missing_ack")
+                    response = {"run": None}
+                else:
+                    response = self.post("events", message)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code not in (400, 409, 413):
                     raise
@@ -174,11 +194,7 @@ class Device(AbstractContextManager):
 
     def _ack(self, attempt, result):
         state = self.post("outbox/receipt", {"attempt": attempt, "result": result})["state"]
-        if state not in ("confirmed", "uncertain") or (result == "confirmed" and state != result):
-            raise Rejected("conflicting_ack")
-        self.db.execute("UPDATE submissions SET acknowledged=1 WHERE b=? AND attempt=? AND result=?",
-                        (self.binding, attempt, result))
-        return state
+        return acknowledge(self.db, self.binding, attempt, result, state)
 
     def resolve(self, source):
         """Never treat unconfirmed or cross-conversation quotes as a reply to this bot."""

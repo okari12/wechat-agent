@@ -8,9 +8,9 @@
 
 | 标记 | 数量 | 含义 |
 |---|---:|---|
-| 有隔离验证 | 63 | 有针对性的本地用例。使用合成群聊、可控时钟、模拟故障和设备，个别场景另有真实模型结果 |
+| 有隔离验证 | 65 | 有针对性的本地用例。使用合成群聊、可控时钟、模拟故障和设备，个别场景另有真实模型结果 |
 | 待实机 | 14 | 已有回放，还需要真实站点、系统、微信或授权设备验证 |
-| 部分 | 4 | 已实现部分行为，缺少对应功能或完整对比 |
+| 部分 | 2 | 已实现部分行为，缺少对应功能或完整对比 |
 | 停用 | 4 | 按计划移出默认能力或继续暂停，只验证隔离与留档 |
 
 模型样本、性能和复跑步骤见[开发说明](v3-development.md)。双端浏览器通过不等于真实手机完成私网配对。发布仍须逐项满足[放行条件](v3-acceptance.md#上线前的判断)。
@@ -52,8 +52,8 @@
 | 编号 | 状态 | 核查内容与缺口 | 本地用例 |
 |---|---|---|---|
 | C01 | 有隔离验证 | 会话独立绑定人设与音色，修改后旧回复失效 | [operator_commands](../tests/v3/test_operator_commands.py)、[conversation](../tests/v3/test_conversation.py)、[speech](../tests/v3/test_speech.py) |
-| C02 | 部分 | 超级管理员可看已登记范围，缺微信已发现群同步 | [operator_access](../tests/v3/test_operator_access.py)、[operator_commands](../tests/v3/test_operator_commands.py) |
-| C03 | 部分 | 已登记群可核对身份与启用，仍缺未登记群和桌面交接 | [operator_commands](../tests/v3/test_operator_commands.py)、[inbound](../tests/v3/test_inbound.py) |
+| C02 | 有隔离验证 | 只同步群名和稳定标识，跨群目录仅超级管理员可见 | [directory](../tests/v3/test_directory.py)、[group_bridge](../tests/v3/test_group_bridge.py)、[operator_access](../tests/v3/test_operator_access.py) |
+| C03 | 有隔离验证 | 双端核对账号和群标识，重名拒发，开群首批与旧队列仅补录 | [directory](../tests/v3/test_directory.py)、[group_bridge](../tests/v3/test_group_bridge.py)、[operator_browser](../tests/v3/test_operator_browser.py)、[inbound](../tests/v3/test_inbound.py) |
 | C04 | 有隔离验证 | 停用群阻断排队任务，已提交项保留证据 | [operator_commands](../tests/v3/test_operator_commands.py)、[recovery](../tests/v3/test_recovery.py) |
 | C05 | 有隔离验证 | 区分设备心跳、桌面就绪、合并和投递状态 | [operator_records](../tests/v3/test_operator_records.py)、[heartbeat](../tests/v3/test_heartbeat.py) |
 | C06 | 有隔离验证 | 语音接收、回复和群全量转写使用独立开关 | [operator_commands](../tests/v3/test_operator_commands.py)、[speech](../tests/v3/test_speech.py) |

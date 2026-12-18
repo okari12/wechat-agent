@@ -11,7 +11,8 @@ from .records import expand
 
 def check_account(chat, scope):
     info = chat.get_self_info()
-    if not info or info.get("username") != scope.account:
+    expected = scope if isinstance(scope, str) else scope.account
+    if not info or info.get("username") != expected:
         raise Rejected("wrong_account")
     return info
 
@@ -64,11 +65,16 @@ class Inbox:
         self._refresh_at = 0
         self._directory = None
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS wx_generation(b TEXT PRIMARY KEY, owner TEXT NOT NULL, generation TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS wx_cursor(b TEXT PRIMARY KEY, seq INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS wx_seen(
                 b TEXT, alias TEXT, source TEXT NOT NULL, PRIMARY KEY(b,alias)
             );
         """)
+
+    def _generation(self):
+        value = self.db.execute("SELECT generation FROM wx_generation WHERE b=?", (self.binding,)).fetchone()
+        return value[0] if value else ""
 
     def _read(self, mark):
         limit = self.page
@@ -109,7 +115,7 @@ class Inbox:
             return False
         source = next(iter(keys), aliases[0])
         message = None
-        if not initial and not keys:
+        if not keys and (not initial or self.device.generation):
             try:
                 message = decode(self.scope, row, self._directory, resolve=self.device.resolve)
             except Rejected:
@@ -121,7 +127,7 @@ class Inbox:
                                               (self.binding, message.reply_to)).fetchone()
                     if mapping:
                         message = replace(message, reply_to=mapping[0])
-                self.device.stage(message)
+                self.device.stage(message, history=initial)
         self.db.executemany("INSERT OR IGNORE INTO wx_seen VALUES(?,?,?)",
                             ((self.binding, alias, source) for alias in aliases))
         return message is not None
@@ -130,7 +136,9 @@ class Inbox:
         """Bootstrap without replay. Subsequent scans include ties at the high-water mark."""
         info = check_account(self.chat, self.scope)
         current = self.db.execute("SELECT seq FROM wx_cursor WHERE b=?", (self.binding,)).fetchone()
-        mark = current[0] if current else None
+        generation = self._generation()
+        restart = generation != self.device.generation
+        mark = current[0] if current and not restart else None
         batch = self._read(mark)
         if self._directory is None or time.monotonic() >= self._refresh_at:
             self._directory = directory(self.chat, self.scope, info)
@@ -141,8 +149,16 @@ class Inbox:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             # A second reader might have advanced while the native call was in flight.
-            if self.db.execute("SELECT seq FROM wx_cursor WHERE b=?", (self.binding,)).fetchone() != current:
+            if (self.db.execute("SELECT seq FROM wx_cursor WHERE b=?", (self.binding,)).fetchone() != current
+                    or generation != self._generation()):
                 raise Rejected("cursor_changed")
+            if restart:
+                # A previous enrollment may have lost the final upload response before disable.
+                self.db.execute("UPDATE uploads SET history=1 WHERE b=?", (self.binding,))
+                self.db.execute("DELETE FROM media_uploads WHERE b=?", (self.binding,))
+                self.db.execute("INSERT OR REPLACE INTO wx_generation VALUES(?,?,?)",
+                                (self.binding, digest("directory", self.scope.account, self.device.device),
+                                 self.device.generation))
             count = 0
             high = mark or 0
             for row in batch:

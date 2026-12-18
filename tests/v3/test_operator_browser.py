@@ -15,6 +15,7 @@ from wechat_agent.v3.public_reader import PublicReader
 from wechat_agent.v3.sites import Adapter, Registry
 from .support import ALICE, MONTH, ROOM, ask, deliver
 from .test_operator_commands import panel, PRIVATE
+from .test_directory import catalog, SECOND, GROUPS, ROOM as FIRST
 
 
 @contextmanager
@@ -213,3 +214,34 @@ def test_selected_sticker_and_edited_schedule_match_the_real_services(panel):
         p.locator('dialog button[value="ok"]').click()
         p.get_by_text("当前没有日程",exact=True).wait_for()
         assert not r.app.jobs(ROOM, ALICE)
+
+
+@pytest.mark.parametrize("width",[1366,390,320])
+def test_same_named_groups_owner_confirms_account_and_selected_id(catalog,width):
+    r = catalog
+    if width<760:
+        key=r.auth.home/"mobile.key"
+        key.write_bytes(b"test-only-mobile-seed-for-console")
+        key.chmod(0o600)
+    name="<img src=x onerror=alert(1)> 同名"
+    r.sync([dict(g,name=name) for g in GROUPS])
+    # Phone sign-in moves this synthetic clock by one code step.
+    if width<760:
+        r.now[0]-=30000
+    with website(r,width) as p:
+        options=p.locator("#v3Scope option").all_text_contents()
+        assert len(options)==2 and all(name in s and "@chatroom" in s for s in options)
+        p.locator("#v3Scope").select_option(SECOND.key)
+        go(p,1,'[data-act="scopeEnabled"]')
+        assert not p.locator("main img").count()
+        action(p,"scopeEnabled")
+        text=p.locator("dialog[open]").inner_text()
+        assert all(s in text for s in (name,SECOND.peer,SECOND.account,SECOND.key[:8]))
+        p.locator('dialog button[value="ok"]').click()
+        p.locator("#plans").wait_for()
+        assert [g["peer"] for g in r.sync()["enabled"]]==[SECOND.peer]
+        r.sync([GROUPS[1]])
+        p.locator("#v3Scope").select_option(FIRST.key)
+        p.get_by_text("群目录暂不可用，刷新后再试",exact=True).wait_for()
+        assert not p.locator('[data-act="scopeEnabled"]').count()
+        fit(p)

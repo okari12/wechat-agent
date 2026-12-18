@@ -36,7 +36,7 @@ def exclusive(name=MUTEX):
         kernel.CloseHandle(handle)
 
 
-def _desktop(chat, scope, title):
+def create_desktop(chat, scope, title):
     import win32gui
     from wechatauto import rhythm
     from wechatauto.guia import WeChatGUI
@@ -65,7 +65,7 @@ def _reader(scope):
 @contextmanager
 def connect(scope, title, *, want_ui):
     with exclusive(), _reader(scope) as chat:
-        yield chat, _desktop(chat, scope, title) if want_ui else None
+        yield chat, create_desktop(chat, scope, title) if want_ui else None
 
 
 def export_factory(mode, title):
@@ -91,7 +91,7 @@ def export_factory(mode, title):
             from ..managed import RecordViewer
 
             with auto.UIAutomationInitializerInThread():
-                desktop = _desktop(chat, scope, title)
+                desktop = create_desktop(chat, scope, title)
 
                 def viewer(anchors):
                     if stop.is_set() or not desktop.ready():

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .. import access, management
+from .. import access, directory, management
 from ..contracts import Rejected, digest, identity
 from . import library, records
 
@@ -102,10 +102,14 @@ class Panel:
             items = self.sessions.devices(db, operator)
             return _reply(items, digest(sorted(item["id"] for item in items)))
         if path == "/v3/scopes":
-            rows = db.execute("SELECT * FROM scopes WHERE (? OR s=?) ORDER BY enabled DESC,kind,peer,s",
-                              (operator.owner, operator.scope))
+            rows = db.execute(
+                "SELECT c.*,d.name,d.present,h.seen FROM scopes c "
+                "LEFT JOIN directory_rooms d ON d.s=c.s LEFT JOIN directory_host h ON h.account=c.account "
+                "WHERE (? OR c.s=?) ORDER BY c.enabled DESC,c.kind,c.peer,c.s", (operator.owner, operator.scope))
+            now = self.app.clock()
             return _reply({"owner": operator.owner, "rights": sorted(operator.rights),
-                           "scopes": [_scope(row) for row in rows]})
+                           "scopes": [{**_scope(r), **(directory.fields(r, now) if operator.owner else {})}
+                                      for r in rows]})
         if match := re.fullmatch("/v3/scopes/([0-9a-f]{64})", path):
             row = management.get_scope(db, operator, match[1])
             data = _scope(row)
@@ -118,7 +122,8 @@ class Panel:
             if row["enabled"] and operator.permits(row["s"], "stickers"):
                 data["stickers"] = library.listing(db, operator, row["s"])
             if operator.owner:
-                data.update(account=row["account"], **management.members(db, row, {}),
+                data.update(account=row["account"], **directory.describe(db, row["s"], data["now"]),
+                            **management.members(db, row, {}),
                             capabilities=sorted(access.CAPABILITIES))
             return _reply(data, management.revision(db, row))
         raise Rejected("unavailable")

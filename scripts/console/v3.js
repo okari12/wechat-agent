@@ -4,6 +4,7 @@ const v3 = (() => {
  const phone = onlineMode === 'phone', loginKey = 'onlineLogin';
  const state = {views:[],actions:{},changes:{},edits:new Set(),caps:[],scope:null,revision:'',busy:false};
  const errors = {
+  group_unavailable:'群目录暂不可用，刷新后再试',
   unavailable:'权限不足或内容已不可用',invalid_request:'请检查输入内容',invalid_arguments:'请检查输入内容',
   request_conflict:'这个请求已用于另一项操作',duplicate_job:'已有同样的日程',schedule_limit:'当前日程数量已达上限',
   stale_job:'这条日程已经变化，请重新加载',job_busy:'日程正在执行',job_due:'已经到点，请检查本次运行记录',
@@ -85,7 +86,10 @@ const v3 = (() => {
   state.owner=list.owner;
   state.caps=list.rights;
   const choices=list.scopes, item=choices.find(x=>x.id===id)||choices.find(x=>x.enabled&&x.kind==='group')||choices[0];
-  if(!item) {page.innerHTML=empty('尚未发现会话');return}
+  if(!item) {
+   document.body.classList.remove('sign-in');state.scope=null;
+   page.innerHTML=card(title('尚未发现会话')+'<p>请检查适配器的群目录同步状态。</p>'+btn('reload','刷新'));return
+  }
   const result=await get('/v3/scopes/'+item.id);
   const snap=result.data, enabledTabs=tabRights.map(rights=>rights.some(allowed));
   target=enabledTabs[target]?target:enabledTabs.indexOf(true);
@@ -102,8 +106,11 @@ const v3 = (() => {
   document.querySelectorAll('nav button').forEach((b,i)=>b.hidden=!enabledTabs[i]);
   $('#crumb').textContent='微信 Agent V3  /  '+(phone?'手机私网':'Mac 私有连接');
   headerStatus(snap);
-  const select=choices.map(x=>option(x.id,(x.kind==='group'?'群聊':'私聊')+' · '+x.peer+(x.enabled?'':' · 已停用')+
-   (choices.some(y=>x.id!==y.id&&x.kind===y.kind&&x.peer===y.peer)?' · '+x.id.slice(0,8):''),snap.id)).join('');
+  const counts=new Map();
+  for(const x of choices)counts.set(x.kind+x.peer,(counts.get(x.kind+x.peer)||0)+1);
+  const select=choices.map(x=>option(x.id,(x.kind==='group'?'群聊':'私聊')+' · '+(x.name?x.name+' · ':'')+x.peer+
+   (x.available===false?' · 目录未确认':x.enabled?'':' · 已停用')+
+   (counts.get(x.kind+x.peer)>1?' · '+x.id.slice(0,8):''),snap.id)).join('');
   page.innerHTML='<div class="v3-bar"><select aria-label="当前会话" id="v3Scope">'+select+'</select>'+
    btn('reload','刷新')+'<small id="v3Time">北京时间 · '+stamp(snap.now).slice(-8)+'</small></div>'+body;
   if(top)window.scrollTo(0,0);

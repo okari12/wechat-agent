@@ -1,4 +1,4 @@
-"""Single-scope development transport. Bind only to IPv4 loopback."""
+"""Bound development transport. A peer or an explicitly enrolled account on IPv4 loopback."""
 from __future__ import annotations
 
 from base64 import b64encode
@@ -12,7 +12,7 @@ import sqlite3
 from threading import BoundedSemaphore
 import time
 
-from . import audio, devices, media
+from . import audio, devices, directory, media
 from .agent import parse
 from .assets import load_image, load_voice, video_info, read_chunk
 from .contracts import Message, Rejected, digest, encode, identifier
@@ -51,7 +51,7 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
         finally:
             self.slots.release()
 
-    def __init__(self, app, scope, device, token: str, *, port: int):
+    def __init__(self, app, scope, device, token: str, *, port: int, account=None):
         if not token.isascii() or not token.isprintable() or not 32 <= len(token.strip()) <= 256:
             raise ValueError("invalid_adapter_token")
         self.auth = ("Bearer " + token).encode("ascii")
@@ -60,8 +60,36 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
         self.decoders = BoundedSemaphore(2)
         self.scope = scope
         self.device = identifier(device)
-        self.binding = digest(scope.key, self.device)
+        if (scope is None) != (account is not None):
+            raise ValueError("ambiguous_binding")
+        self.account = identifier(account) if account is not None else None
+        self.binding = digest("directory", account, self.device) if self.account else digest(scope.key, self.device)
+        if self.account:
+            directory.bind(app.store, self.account, self.device)
         super().__init__(("127.0.0.1", port), _Handler)
+
+    def handle_error(self, request, client_address):
+        # Suppress default tracebacks containing client-controlled data.
+        return
+
+
+class _Channel:
+    """Per-request binding. Threaded requests never change the server's scope."""
+
+    def __init__(self, server, binding, generation, path):
+        self.app, self.device, self.decoders = server.app, server.device, server.decoders
+        self.account, self.binding, self.generation = server.account, binding, generation
+        self.catalog = bool(self.account and path == "/v3/groups")
+        if not self.account or self.catalog:
+            if binding != server.binding:
+                raise Rejected("wrong_binding")
+            self.scope = server.scope
+        else:
+            with self.app.store.read() as db:
+                self.scope = self.resolve(db, self.app.clock(), receipt=path == "/v3/outbox/receipt")
+
+    def resolve(self, db, now, **kw):
+        return directory.resolve(db, self.account, self.device, self.binding, self.generation, now, **kw)
 
     def _claim(self, ready, lease, formats):
         if type(ready) is not bool:
@@ -93,7 +121,11 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
         return {"packet": {**result, **media}}
 
     def guard(self, lease):
-        return lambda db, now: devices.require(db, self.scope.key, self.device, lease, now)
+        def check(db, now):
+            if self.account:
+                self.resolve(db, now)
+            return devices.require(db, self.scope.key, self.device, lease, now)
+        return check
 
     def upload(self, body, lease, ticket, checksum, *, voice=False):
         channel = self.app.voice if voice else self.app.media
@@ -103,14 +135,18 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
 
     def dispatch(self, path, data, lease):
         app, scope, device = self.app, self.scope, self.device
+        if self.catalog:
+            return directory.sync(app, self.account, device, data)
         if path == "/v3/heartbeat":
-            return devices.heartbeat(app, scope, device, data)
+            def check(db, now):
+                self.resolve(db, now, instance=data["instance"])
+            return devices.heartbeat(app, scope, device, data, guard=check if self.account else None)
         if path != "/v3/outbox/receipt":
             with app.store.read() as db:
                 devices.require(db, scope.key, device, lease, app.clock())
         if path == "/v3/events":
             message = _message(data)
-            result = {"run": app.receive(scope, message)}
+            result = {"run": app.receive(scope, message, guard=self.guard(lease))}
             if message.kind == "image" or message.images:
                 result["media"] = app.media.tickets(scope, message.key)
             return result
@@ -127,7 +163,7 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
             rows = data.get("events")
             if set(data) != {"events"} or not isinstance(rows, list) or not 1 <= len(rows) <= 128:
                 raise Rejected("invalid_history")
-            app.backfill(scope, [_message(row) for row in rows])
+            app.backfill(scope, [_message(row) for row in rows], guard=self.guard(lease))
             return {"accepted": len(rows)}
         if path == "/v3/outbox/claim":
             formats = data.get("formats", [])
@@ -161,10 +197,6 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
                 return app.status(scope, actor, run)
             return {"cancelled": app.cancel(scope, actor, run)}
         raise Rejected("not_found")
-
-    def handle_error(self, request, client_address):
-        # Suppress default tracebacks containing client-controlled data.
-        return
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -213,8 +245,15 @@ class _Handler(BaseHTTPRequestHandler):
         if len(auth) != 1 or not compare_digest(auth[0].encode("latin1"), self.server.auth):
             return self.reject_unread(401, "unauthorized")
         binding = self.headers.get_all("X-V3-Binding", [])
-        if binding != [self.server.binding]:
+        versions = self.headers.get_all("X-V3-Generation", [])
+        if len(binding) != 1 or len(versions) > 1:
             return self.reject_unread(409, "wrong_binding")
+        try:
+            channel = _Channel(self.server, binding[0], versions[0] if versions else "", self.path)
+        except Rejected as exc:
+            return self.reject_unread(403 if str(exc) == "scope_disabled" else 409, str(exc))
+        except sqlite3.Error:
+            return self.reject_unread(503, "storage_unavailable")
         raw = self.path in ("/v3/media", "/v3/voice")
         expected = "application/octet-stream" if raw else "application/json"
         if self.headers.get_content_type() != expected or len(self.headers.get_all("Content-Type", [])) != 1:
@@ -236,7 +275,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reject_unread(400, "invalid_ticket")
             try:
                 with self.server.app.store.read() as db:
-                    self.server.guard(lease)(db, self.server.app.clock())
+                    channel.guard(lease)(db, self.server.app.clock())
             except Rejected as exc:
                 return self.reject_unread(409, str(exc))
         try:
@@ -244,12 +283,12 @@ class _Handler(BaseHTTPRequestHandler):
             if len(body) != length:
                 raise Rejected("incomplete")
             if raw:
-                result = self.server.upload(body, lease, tickets[0], checksums[0], voice=self.path == "/v3/voice")
+                result = channel.upload(body, lease, tickets[0], checksums[0], voice=self.path == "/v3/voice")
             else:
                 data = parse(body.decode("utf-8"), max_chars=MAX_BODY)
-                result = self.server.dispatch(self.path, data, lease)
+                result = channel.dispatch(self.path, data, lease)
         except Rejected as exc:
-            status = {"device_busy": 409, "stale_device": 409, "intake_paused": 409,
+            status = {"wrong_binding": 409, "directory_stale": 409, "device_busy": 409, "stale_device": 409, "intake_paused": 409,
                       "media_conflict": 409, "source_conflict": 409, "scope_disabled": 403, "run_not_found": 404,
                       "attempt_not_found": 404, "not_found": 404}.get(str(exc), 400)
             return self.respond(status, {"error": str(exc)})

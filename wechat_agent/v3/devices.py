@@ -23,7 +23,7 @@ def _fresh(row, now):
     return row is not None and row["read"] != "stopped" and 0 <= now - row["seen"] < FRESH_MS
 
 
-def heartbeat(app, scope, device, data):
+def heartbeat(app, scope, device, data, *, guard=None):
     if (set(data) != {"protocol", "instance", "read", "desktop", *COUNTERS}
             or type(data["protocol"]) is not int or data["protocol"] != 3
             or not isinstance(data["instance"], str) or not re.fullmatch("[a-f0-9]{32}", data["instance"])
@@ -33,6 +33,8 @@ def heartbeat(app, scope, device, data):
     with app.store.write() as db:
         s, now = scope.key, app.clock()
         policy(db, s)
+        if guard:
+            guard(db, now)
         previous = _row(db, s, device)
         if _fresh(previous, now) and previous["instance"] != data["instance"]:
             raise Rejected("device_busy")

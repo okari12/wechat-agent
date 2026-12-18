@@ -9,7 +9,7 @@ from threading import Event, Thread
 from . import voice
 from .assets import sweep
 from .calendar import DAY
-from .contracts import Rejected
+from .contracts import Rejected, Scope
 
 _LOG = logging.getLogger(__name__)
 
@@ -33,8 +33,13 @@ def workers(app, scope, *, interval=0.5):
                 app.register_due()
                 with app.store.write() as db:
                     now = app.clock()
-                    app.delivery.recover(db, scope.key, now)
-                    voice.expire(db, scope.key, now)
+                    # A disabled group may still have a submission awaiting its final receipt.
+                    keys = [scope.key] if scope else [r[0] for r in db.execute(
+                        "SELECT s FROM scopes c WHERE enabled OR EXISTS (SELECT 1 FROM outbox o "
+                        "WHERE o.s=c.s AND o.state='submitting')")]
+                    for s in keys:
+                        app.delivery.recover(db, s, now)
+                        voice.expire(db, s, now)
             except sqlite3.Error:
                 _LOG.warning("v3_timer_storage_busy")
             stop.wait(interval)
@@ -43,7 +48,26 @@ def workers(app, scope, *, interval=0.5):
         warned = False
         while not stop.is_set():
             try:
-                state = app.media.reindex(scope, batch=2)["state"]
+                if scope:
+                    targets = [scope]
+                else:
+                    with app.store.read() as db:
+                        targets = [Scope(*r) for r in db.execute(
+                            "SELECT account,kind,peer FROM scopes c JOIN media_policy m ON c.s=m.s "
+                            "WHERE c.enabled AND m.enabled AND m.indexing='all'")]
+                state = "idle"
+                for target in targets:
+                    if stop.is_set():
+                        return
+                    try:
+                        step = app.media.reindex(target, batch=2)["state"]
+                    except Rejected:
+                        continue  # Operator disabled this group during the sweep.
+                    if step in ("busy", "low_space"):
+                        state = step
+                        break
+                    if step == "batch":
+                        state = step
                 if state == "low_space" and not warned:
                     _LOG.warning("v3_image_index_low_space")
                 warned = state == "low_space"

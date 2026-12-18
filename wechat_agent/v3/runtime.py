@@ -124,9 +124,12 @@ class Intake:
         self.store = store
         self.clock = clock
 
-    def receive(self, scope: Scope, message: Message):
+    def receive(self, scope: Scope, message: Message, *, guard=None):
         with self.store.write() as db:
-            return _accept(db, scope.key, message, self.clock(), False,
+            now = self.clock()
+            if guard:
+                guard(db, now)
+            return _accept(db, scope.key, message, now, False,
                            allow_auto=getattr(self, "web", None) is not None, quiet=self.merge_ms)
 
     def amend(self, scope, run_id, revision, message: Message):
@@ -187,11 +190,13 @@ class Intake:
         with self.store.write() as db:
             return cancel(db, scope, actor, run_id, self.clock())
 
-    def backfill(self, scope, messages):
+    def backfill(self, scope, messages, *, guard=None):
         data = iter(messages)
         while batch := list(islice(data, 128)):
             with self.store.write() as db:
                 now = self.clock()
+                if guard:
+                    guard(db, now)
                 for msg in batch:
                     _accept(db, scope.key, msg, now, True)
 

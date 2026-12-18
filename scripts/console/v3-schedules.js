@@ -37,8 +37,10 @@
    '<small>定时群报和提醒在本会话发送。列表仅展示任务类型、成员与触发条件。</small></section>';
  }
  views[1]=async s=>{
-  const accounts=v3.owner?card(between('<div><h2>'+esc(s.peer)+'</h2><p>'+esc(s.kind==='group'?'群聊':'私聊')+
-   ' · 账号 '+esc(s.account)+' · 会话 '+s.id.slice(0,8)+'</p></div>',btn('scopeEnabled',s.enabled?'停用会话':'启用会话',s.enabled?'danger':'primary'))):'';
+  const toggle=s.available===false&&!s.enabled?'<small>群目录暂不可用，刷新后再试</small>':
+   btn('scopeEnabled',s.enabled?'停用会话':'启用会话',s.enabled?'danger':'primary');
+  const accounts=v3.owner?card(between('<div><h2>'+esc(s.name||s.peer)+'</h2><p>'+esc(s.kind==='group'?'群聊':'私聊')+
+   (s.name?' · '+esc(s.peer):'')+' · 账号 '+esc(s.account)+' · 会话 '+s.id.slice(0,8)+'</p></div>',toggle)):'';
   if(!s.enabled)return accounts;
   const used=s.services?.used;
   return accounts+await plans(s)+
@@ -53,7 +55,7 @@
  actions.scopeEnabled=async()=>{
   const s=v3.scope;
   const warning=s.enabled?'将暂停日程，取消尚未提交的处理和投递，关闭语音和媒体等设置。已开始投递的条目仍需核实。':'历史消息仅补录，已暂停的日程不会自动恢复。';
-  if(!await v3.leave()||!await ask((s.enabled?'停用':'启用')+'该会话？',s.account+' · '+s.peer+' · '+s.id.slice(0,8)+'\n'+warning))return;
+  if(!await v3.leave()||!await ask((s.enabled?'停用':'启用')+'该会话？',(s.name?s.name+'\n':'')+s.account+' · '+s.peer+' · '+s.id.slice(0,8)+'\n'+warning))return;
   v3.pending();await v3.patch('scope',{enabled:!s.enabled});
  };
  function timeFields(kind,r={}){

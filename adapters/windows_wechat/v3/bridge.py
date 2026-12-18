@@ -32,7 +32,42 @@ def client_for(endpoint, token, *, ca=None):
                         verify=tls, follow_redirects=False)
 
 
-class Bridge:
+class Loop:
+    def run(self, stop, *, notify, interval=1.0):
+        delay, prior = interval, None
+        try:
+            while not stop.is_set():
+                try:
+                    result = self.tick()
+                    state = {k: result[k] for k in ("read", "desktop", "blocked", "receipts")}
+                    if "active" in result:
+                        state.update(active=result["active"], errors=result["errors"])
+                    if "cache" in result:
+                        state["cache"] = result["cache"]
+                    delay = interval if result["read"] == "ok" else min(10, 2 * delay)
+                except httpx.HTTPStatusError as exc:
+                    self.refresh()
+                    status = exc.response.status_code
+                    state = {"gateway": {401: "unauthorized", 403: "disabled", 409: "conflict"}.get(
+                        status, "unavailable")}
+                    delay = min(30, 2 * delay)
+                except Rejected as exc:
+                    self.refresh()
+                    state = {"read": str(exc) if str(exc) in READ_STATES else "history_unavailable"}
+                    delay = min(30, 2 * delay)
+                except (httpx.HTTPError, ValueError, KeyError, sqlite3.Error, OSError):
+                    self.refresh()
+                    state = {"gateway": "unavailable"}
+                    delay = min(30, 2 * delay)
+                if state != prior:
+                    notify(state)
+                    prior = state
+                stop.wait(delay)
+        finally:
+            self.close()
+
+
+class Bridge(Loop):
     """One cursor, one device and one UI thread. No service state lives in the GUI driver."""
 
     def __init__(self, device, chat, desktop=None, *, export_factory=None, voice_factory=None):
@@ -44,6 +79,9 @@ class Bridge:
         self._last = None
         self._next = 0
 
+    def refresh(self):
+        self._next = 0
+
     def _heartbeat(self, read, desktop):
         data = (read, desktop, self.inbox.rejected, self.device.counters())
         if self._last != data or time.monotonic() >= self._next:
@@ -52,6 +90,15 @@ class Bridge:
                 self.media.cancel.set()
             self._next = time.monotonic() + min(1 if desktop == "reading_media" else 10, valid / 3000)
             self._last = data
+
+    def pause(self, reason):
+        self.media.cancel.set()
+        self.voice.cancel.set()
+        if reason and self.device.lease:
+            try:
+                self._heartbeat(reason, "desktop_unavailable")
+            except (httpx.HTTPError, ValueError, sqlite3.Error, KeyError):
+                self.refresh()
 
     def _idle_cache(self):
         if not self.retention or self.device.yield_preview or self.media.busy or self.voice.busy:
@@ -67,7 +114,7 @@ class Bridge:
             # Cleanup is optional. Never log a file name or stop message intake on failure.
             return {"errors": 1}
 
-    def tick(self):
+    def tick(self, *, desktop_busy=False, cache_allowed=True):
         read = "ok"
         if self.device.counters()["receipts"]:
             # A native quote may refer to a confirmation whose HTTP response was lost.
@@ -84,7 +131,7 @@ class Bridge:
             self.media.cancel.set()
             self.voice.cancel.set()
         desktop = "receive_only"
-        if self.desktop is not None and self.media.using_desktop:
+        if self.desktop is not None and (desktop_busy or self.media.using_desktop):
             desktop = "reading_media"
         elif self.desktop is not None:
             desktop = self.desktop.state() if read == "ok" else "desktop_unavailable"
@@ -96,10 +143,10 @@ class Bridge:
                 formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"))
                                 if getattr(self.desktop, flag, False))
                 delivery = self.device.poll(self.desktop.ready, self.desktop.submit, formats=formats)
-                if not uploaded and delivery is None:
+                if cache_allowed and not uploaded and delivery is None:
                     cache = self._idle_cache()
             self.voice.advance()
-            if desktop != "reading_media" and not getattr(self.desktop, "recording_unresolved", False):
+            if not desktop_busy and desktop != "reading_media" and not getattr(self.desktop, "recording_unresolved", False):
                 self.media.advance()
             if self.desktop and self.media.using_desktop:
                 desktop = "reading_media"
@@ -115,30 +162,3 @@ class Bridge:
                 self.device.heartbeat(read="stopped", desktop="stopped", rejected=self.inbox.rejected)
             except (httpx.HTTPError, sqlite3.Error, ValueError, KeyError):
                 pass
-
-    def run(self, stop, *, notify, interval=1.0):
-        delay, prior = interval, None
-        try:
-            while not stop.is_set():
-                try:
-                    result = self.tick()
-                    state = {k: result[k] for k in ("read", "desktop", "blocked", "receipts")}
-                    if "cache" in result:
-                        state["cache"] = result["cache"]
-                    delay = interval if result["read"] == "ok" else min(10, 2 * delay)
-                except httpx.HTTPStatusError as exc:
-                    self._next = 0
-                    status = exc.response.status_code
-                    state = {"gateway": {401: "unauthorized", 403: "disabled", 409: "conflict"}.get(
-                        status, "unavailable")}
-                    delay = min(30, 2 * delay)
-                except (httpx.HTTPError, ValueError, KeyError, sqlite3.Error, OSError):
-                    self._next = 0
-                    state = {"gateway": "unavailable"}
-                    delay = min(30, 2 * delay)
-                if state != prior:
-                    notify(state)
-                    prior = state
-                stop.wait(delay)
-        finally:
-            self.close()

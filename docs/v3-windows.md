@@ -1,6 +1,6 @@
 # V3 Windows 微信适配器
 
-本版面向一个明确命名的测试群。服务端运行 [V3 应用](v3-development.md)，Windows 端运行 [前台进程](../adapters/windows_wechat/v3/__main__.py)，用两个独立目录分别保留服务数据与设备日志。演练时原 V2 服务与已登录的微信都无需变动。
+默认绑定一个明确命名的测试群。要在控制台选群，可启用[群目录](#群目录)。服务端运行 [V3 应用](v3-development.md)，Windows 端运行 [前台进程](../adapters/windows_wechat/v3/__main__.py)，用两个独立目录分别保留服务数据与设备日志。演练时原 V2 服务与已登录的微信都无需变动。
 
 ## 在没有微信的机器上验证
 
@@ -30,6 +30,26 @@ python -m adapters.windows_wechat.v3 @group @bridge --mode receive
 ```
 
 `receive` 从微信读取新消息并上传至测试服务。普通群消息只归档，明确请求可能触发模型和日程写入。它不会领取发送任务。`duplex` 还会把可投递的回复发到绑定群，对应窗口必须在前台。切换到双向前需核查测试发件箱中是否仍有有效的待发项。退出前台进程用 Ctrl+C。
+
+## 群目录
+
+在已授权的隔离账号上使用。服务端和 Windows 端各用一个新的数据目录，用独立令牌连接。启动前按[控制台说明](v3-console.md)为服务端目录启用管理入口。双方必须显式指定 `--group-directory`，省略 `--peer`、`--member` 和 `--title`。单群模式不能读取目录，也不能与该模式共用服务库。
+
+```bash
+python -m wechat_agent.v3 --data ./data/v3-groups --account "$V3_ACCOUNT" \
+  --group-directory --device desk --port 18787 --model "$MODEL" --base-url "$MODEL_BASE_URL"
+```
+
+```powershell
+python -m adapters.windows_wechat.v3 --account $env:V3_ACCOUNT --device desk --group-directory `
+  --mode receive --data .\data\v3-group-device --endpoint http://127.0.0.1:18787
+```
+
+- 适配器在读取前后核对登录账号。约每 10 秒提交一次完整目录，只包含群 ID 和显示名，最多 1,024 个群，整包不超过 256 KiB。超出限制会拒收整批。无可靠显示名时按 ID 登记，只收不发。目录过期 30 秒后停止接收该凭据下的业务请求，待同步恢复。账号或设备不匹配时拒绝接管。
+- 每个新群默认关闭。只有超级管理员能查看完整目录。进入「会话」核对群名、微信账号和稳定群 ID。开启后仍需单独配置成员权限和功能。目录缺失时可以关群，无法启用。群只要仍在目录中，改名不会改变其身份。群暂时消失时保留设置、拒绝收发，再出现时按原开关和新版本恢复。长期停用请显式关群。
+- 每个群独立保存游标、权限和回执。首次启用或重新启用时从最近一页建立起点，默认读取 32 条，必要时扩展以覆盖同序号消息。旧的待上传项与首批历史只补录，不触发聊天、任务或图片处理。正常重启按原游标继续。已发送但缺少确认的条目即使关群也能补回执。
+- `duplex` 沿用单一前台窗口限制。标题重复、已有草稿或窗口不匹配时暂停发送，适配器不会主动切群。多个群同时启用时跳过空闲缓存清理，避免与其他群的媒体传输争用。
+- 用 `python -m pytest -q tests/v3/test_directory.py tests/v3/test_group_bridge.py tests/v3/test_operator_browser.py` 验证同名群、关群再开、崩溃重启、登录切换、前台判定和授权范围。浏览器测试需要 Playwright 和本机浏览器。
 
 ## 状态与故障
 

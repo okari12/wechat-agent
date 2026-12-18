@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from . import (access, clues, conversation, features, jobs, media, participation, quota, schedule_policy,
+from . import (access, clues, conversation, directory, features, jobs, media, participation, quota, schedule_policy,
                share_sources, sharing, triggers, video, voice, watches)
 from .contracts import Rejected, Scope, digest, identifier
 from .storage import capabilities, grant_version
@@ -40,7 +40,7 @@ def track_changes(db):
     db.execute("CREATE TABLE IF NOT EXISTS console_revisions(s TEXT PRIMARY KEY,version INTEGER NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS console_grants(member TEXT PRIMARY KEY, revision INTEGER NOT NULL)")
     for table in ("participation", "watch_policy", "schedule_settings", "profile_policy", "members",
-                  "media_policy", "share_settings", "recall_policy", "stickers", "usage_policy"):
+                  "media_policy", "share_settings", "recall_policy", "stickers", "usage_policy", "directory_rooms"):
         for op in ("INSERT", "UPDATE", "DELETE"):
             side = "OLD" if op == "DELETE" else "NEW"
             db.execute(
@@ -159,6 +159,8 @@ def change(app, db, operator, row, section, values):
         other = {k: v for k, v in current["site_duration_s"].items() if k not in active}
         merged["site_duration_s"] = {**other, **profiles}
     if section == "scope":
+        if merged["enabled"] and not directory.describe(db, s, app.clock()).get("available", True):
+            raise Rejected("group_unavailable")
         access.configure(db, target(row), **merged)
     elif section == "profile":
         sharing.allow(db, target(row), **merged)

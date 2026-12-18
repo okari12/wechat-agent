@@ -28,6 +28,7 @@ class MediaPump:
         source = self.device
         with Device(source.path.parent, source.http, source.scope, source.device) as copy:
             copy.lease = lease
+            copy.generation = source.generation
 
             def export(key, paths):
                 if self.cancel.is_set():

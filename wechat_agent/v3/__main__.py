@@ -1,4 +1,4 @@
-"""Opt-in single-scope local service for integration with a test adapter."""
+"""Opt-in local service for a bound test adapter."""
 from __future__ import annotations
 
 import argparse
@@ -24,9 +24,11 @@ def main():
     parser.add_argument("--data", type=Path, required=True, help="dedicated development directory")
     parser.add_argument("--account", required=True)
     parser.add_argument("--kind", choices=("group", "dm"), default="group")
-    parser.add_argument("--peer", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--peer")
+    target.add_argument("--group-directory", action="store_true", help="discover groups for owner activation")
     parser.add_argument("--device", required=True)
-    parser.add_argument("--member", required=True, help="initial test member with schedule and report rights")
+    parser.add_argument("--member", help="initial test member with schedule and report rights")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--model", required=True)
     parser.add_argument("--charts", action="store_true", help="allow the initial member to plot their own figures")
@@ -44,6 +46,11 @@ def main():
     group.add_argument("--base-url", help="Chat Completions API base URL")
     group.add_argument("--codex-auth", type=Path, help="explicit provider auth path")
     args = parser.parse_args()
+    if args.group_directory:
+        if args.kind != "group" or args.member is not None or args.auto_share or args.charts:
+            parser.error("--group-directory cannot bootstrap a member, charts, auto-share or direct messages")
+    elif not args.member:
+        parser.error("--peer requires --member")
     if not args.web and (args.site or args.public_browser or args.search or args.auto_share):
         parser.error("--site, --public-browser, --search and --auto-share require --web")
     try:
@@ -67,8 +74,10 @@ def main():
                 from PIL import Image  # noqa: F401
             except ImportError:
                 parser.error("vision requires Pillow")
-        scope = Scope(args.account, args.kind, args.peer)
-        identifier(args.member)
+        scope = None if args.group_directory else Scope(args.account, args.kind, args.peer)
+        if scope:
+            identifier(args.member)
+        identifier(args.account)
         identifier(args.device)
         with (closing(provider_for(args)) as provider,
               speech_for(args.voice_input, args.voice_output) as speech,
@@ -77,11 +86,13 @@ def main():
             if args.web:
                 app.web = PublicReader(allow_browser=args.public_browser, allow_search=args.search,
                                        allow_media=args.share_media, sites=sites)
-            with LocalGateway(app, scope, args.device, token, port=args.port) as server:
-                bind_local(app.store, scope, args.member, vision=args.vision, web=args.web,
-                           auto=args.auto_share, browser=args.public_browser, search=args.search,
-                           voice_input=args.voice_input, voice_output=args.voice_output, charts=args.charts,
-                           share_media=args.share_media)
+            account = args.account if args.group_directory else None
+            with LocalGateway(app, scope, args.device, token, port=args.port, account=account) as server:
+                if scope:
+                    bind_local(app.store, scope, args.member, vision=args.vision, web=args.web,
+                               auto=args.auto_share, browser=args.public_browser, search=args.search,
+                               voice_input=args.voice_input, voice_output=args.voice_output, charts=args.charts,
+                               share_media=args.share_media)
                 with workers(app, scope), closing(console(app)):
                     print(encode({"endpoint": f"http://127.0.0.1:{server.server_port}"}), flush=True)
                     server.serve_forever(poll_interval=0.2)

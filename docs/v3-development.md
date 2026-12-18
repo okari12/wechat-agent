@@ -94,6 +94,8 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 
 命令使用专用目录，只在 `127.0.0.1` 监听。启动时以 JSON 打印本机地址，默认由系统分配端口。输入由调用方提供。第一次启动给示例成员授予循环提醒、本群历史读取和定时群报权限。重启沿用现有授权，停用的会话不会自动开启。不要让演练服务指向实际微信或复用生产数据目录。
 
+如果要从控制台发现并单独启用多个群，按[群目录模式](v3-windows.md#群目录)另建测试库。服务端和设备端都启用 `--group-directory` 后，`POST /v3/groups` 才可同步目录。每个群的请求还要携带当前 `X-V3-Generation`，关群前的发送回执可单独补齐。
+
 [设备端口](../wechat_agent/v3/device.py)接受绑定到上述端点的 `httpx.Client`，`base_url` 为启动地址加 `/v3/`，使用 `Authorization: Bearer` 加同一适配器令牌，关闭环境代理。`Device` 自动附带 `X-V3-Binding`，校验账号、会话类型、目标和设备的一致性。服务端从启动参数绑定目标。首次使用需登记设备实例并定期续约。调用 `Device.heartbeat` 后客户端会携带 `X-V3-Lease`。Windows 端只连本机回环或经证书验证的 HTTPS。参见 [Windows 接入与设备状态](v3-windows.md)。
 
 | POST 路径 | 请求内容 | 结果 |

@@ -62,6 +62,8 @@ def bind_local(store, scope, member, *, vision=False, web=False, auto=False, sea
     """Only a new single-scope rehearsal store receives the initial grant."""
     identifier(member)
     with store.write() as db:
+        if db.execute("SELECT 1 FROM directory_host").fetchone():
+            raise Rejected("scope_or_owner_mismatch")
         existing = db.execute("SELECT s,enabled FROM scopes").fetchall()
         if existing:
             if (len(existing) != 1 or existing[0]["s"] != scope.key or not existing[0]["enabled"]

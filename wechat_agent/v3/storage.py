@@ -15,6 +15,18 @@ CREATE TABLE IF NOT EXISTS scopes(
  enabled INTEGER NOT NULL, policy INTEGER NOT NULL DEFAULT 1, memory INTEGER NOT NULL DEFAULT 1,
  UNIQUE(account,kind,peer)
 );
+CREATE TABLE IF NOT EXISTS directory_host(
+ id INTEGER PRIMARY KEY CHECK(id=1), account TEXT NOT NULL, device TEXT NOT NULL,
+ instance TEXT, seen INTEGER, checksum TEXT
+);
+CREATE TABLE IF NOT EXISTS directory_rooms(
+ s TEXT PRIMARY KEY REFERENCES scopes, binding TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+ present INTEGER NOT NULL, generation TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS directory_activation AFTER UPDATE OF enabled ON scopes
+ WHEN OLD.enabled!=NEW.enabled BEGIN
+ UPDATE directory_rooms SET generation=lower(hex(randomblob(16))) WHERE s=NEW.s;
+END;
 CREATE TABLE IF NOT EXISTS members(
  s TEXT NOT NULL REFERENCES scopes, actor TEXT NOT NULL, revision INTEGER NOT NULL,
  PRIMARY KEY(s,actor)

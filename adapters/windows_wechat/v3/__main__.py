@@ -11,28 +11,46 @@ from threading import Event
 from wechat_agent.v3.contracts import Rejected, Scope, encode, identifier
 from wechat_agent.v3.device import Device
 from .bridge import Bridge, client_for
-from .native import connect, enable_voice, export_factory, voice_factory
+from .groups import Groups
+from .native import connect, create_desktop, enable_voice, export_factory, voice_factory
 
 
 def notify(state):
     print(encode(state), flush=True)
 
 
+def _prepare(desktop, args):
+    desktop.video_enabled = args.video and callable(getattr(desktop.gui, "send_file", None))
+    enable_voice(desktop, args.data, enabled=args.voice_output)
+    if desktop.recording_unresolved:
+        notify({"voice": "recording_unresolved"})
+    elif args.voice_output and not desktop.play_voice:
+        notify({"voice": "driver_unavailable"})
+    return desktop
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V3 desktop adapter for one named test group")
+    parser = argparse.ArgumentParser(description="V3 desktop adapter for explicitly enabled groups")
     parser.add_argument("--mode", choices=["check", "receive", "duplex"], default="check")
     parser.add_argument("--video", action="store_true", help="allow verified MP4 delivery in duplex mode")
     parser.add_argument("--voice-input", action="store_true", help="export requested local voice clips")
     parser.add_argument("--voice-output", action="store_true", help="allow native recording via VB-CABLE")
     parser.add_argument("--media", choices=("off", "files", "preview"), default="off")
     parser.add_argument("--account", required=True)
-    parser.add_argument("--peer", required=True)
-    parser.add_argument("--title", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--peer")
+    target.add_argument("--group-directory", action="store_true")
+    parser.add_argument("--title")
     parser.add_argument("--device")
     parser.add_argument("--endpoint")
     parser.add_argument("--ca", type=Path)
     parser.add_argument("--data", type=Path)
     args = parser.parse_args(argv)
+    if args.group_directory:
+        if args.mode == "check" or args.title is not None:
+            parser.error("group directory requires receive or duplex without --title")
+    elif not args.title:
+        parser.error("--peer requires --title")
     if args.mode == "check" and args.voice_input:
         parser.error("check does not transfer voice clips")
     if args.video and args.mode != "duplex":
@@ -44,8 +62,10 @@ def main(argv=None):
     if args.mode == "check" and args.media != "off":
         parser.error("check does not transfer attachments")
     try:
-        scope = Scope(args.account, "group", args.peer)
-        identifier(args.title)
+        scope = None if args.group_directory else Scope(args.account, "group", args.peer)
+        if scope:
+            identifier(args.title)
+        identifier(args.account)
         with ExitStack() as stack:
             if args.mode != "check":
                 if not args.device or not args.endpoint or not args.data:
@@ -53,18 +73,28 @@ def main(argv=None):
                 identifier(args.device)
                 token = os.environ.get("WECHAT_V3_ADAPTER_TOKEN", "")
                 http = stack.enter_context(client_for(args.endpoint, token, ca=args.ca))
+            if args.group_directory:
+                chat, _ = stack.enter_context(connect(args.account, None, want_ui=False))
+
+                def desktop_for(room, title):
+                    return _prepare(create_desktop(chat, room, title), args)
+
+                def export_for(title):
+                    mode = "files" if not title and args.media == "preview" else args.media
+                    return export_factory(mode, title)
+
+                bridge = Groups(args.data, http, args.account, args.device, chat,
+                                desktop=desktop_for if args.mode == "duplex" else None,
+                                export=export_for, voice=voice_factory if args.voice_input else None)
+                bridge.run(Event(), notify=notify)
+                return
             chat, desktop = stack.enter_context(connect(scope, args.title, want_ui=args.mode != "receive"))
             if args.mode == "check":
                 notify({"desktop": desktop.state()})
                 return
             device = stack.enter_context(Device(args.data, http, scope, args.device))
             if desktop is not None:
-                desktop.video_enabled = args.video and callable(getattr(desktop.gui, "send_file", None))
-                enable_voice(desktop, args.data, enabled=args.voice_output)
-                if desktop.recording_unresolved:
-                    notify({"voice": "recording_unresolved"})
-                elif args.voice_output and not desktop.play_voice:
-                    notify({"voice": "driver_unavailable"})
+                _prepare(desktop, args)
             bridge = Bridge(device, chat, desktop, export_factory=export_factory(args.media, args.title),
                             voice_factory=voice_factory if args.voice_input else None)
             bridge.run(Event(), notify=notify)
