@@ -7,10 +7,50 @@ import shutil
 from .contracts import Rejected, identifier
 from .storage import capabilities, policy
 
-VECTOR = "rgb-8x8-v1"
+VECTOR = "rgb8-edge16-v2"
+COLOR_BYTES = 8 * 8 * 3
+EDGE_BYTES = 16 * 16 * 4 // 8
 MIN_FREE = 512 << 20
 # Conservative colour-layout filter. An exact digest always ranks ahead of a visual hit.
 MAX_SQUARED = 22**2 * 8 * 8 * 3
+
+def describe(image):
+    """First visible frame, oriented and composited like the vision input."""
+    from PIL import Image, ImageOps
+
+    image.thumbnail((512, 512))
+    frame = ImageOps.exif_transpose(image).convert("RGBA")
+    visible = Image.new("RGB", frame.size, "white")
+    visible.paste(frame, mask=frame.getchannel("A"))
+    color = visible.resize((8, 8)).tobytes()
+    gray = visible.convert("L").resize((17, 17)).tobytes()
+    edges = 0
+    for y in range(16):
+        for x in range(16):
+            pos = 17 * y + x
+            for step in (1, 17):
+                difference = gray[pos] - gray[pos + step]
+                # Ignore tiny JPEG variations. Keep direction and contrast sign for stronger edges.
+                edges = (edges << 2) | (2 if difference > 5 else int(difference < -5))
+    return color + edges.to_bytes(EDGE_BYTES, "big")
+
+
+def distance(left, right):
+    if not isinstance(left, bytes) or not isinstance(right, bytes) or len(left) != len(right):
+        return None
+    if len(left) != COLOR_BYTES + EDGE_BYTES:
+        return None
+    a, b = (int.from_bytes(v[COLOR_BYTES:], "big") for v in (left, right))
+    total = a.bit_count() + b.bit_count()
+    changed = (a ^ b).bit_count()
+    # Require at least 75% Dice similarity where there is enough edge structure to compare.
+    if total >= 12 and changed * 4 > total:
+        return None
+    color = sum((u - v) ** 2 for u, v in zip(left[:COLOR_BYTES], right[:COLOR_BYTES]))
+    if color > MAX_SQUARED:
+        return None
+    return color + MAX_SQUARED * changed // max(12, total)
+
 
 _OCCURRENCES = (
     " FROM media m JOIN events e ON e.s=m.s AND e.key=m.event "
@@ -115,9 +155,9 @@ def candidates(db, s, actor, event, ordinal, *, limit=5, through=None):
     def ranked():
         for row in rows:
             exact = ref["sha"] == row["sha"]
-            distance = 0 if exact else sum((a-b)**2 for a, b in zip(ref["descriptor"], row["descriptor"], strict=True))
-            if distance <= MAX_SQUARED:
-                yield ((not exact, distance, -row["at"], -row["seq"], row["ordinal"]),
+            score = 0 if exact else distance(ref["descriptor"], row["descriptor"])
+            if score is not None:
+                yield ((not exact, score, -row["at"], -row["seq"], row["ordinal"]),
                        {"sha": row["sha"], "size": row["size"], "event": row["event"],
                         "ordinal": row["ordinal"], "at": row["at"],
                         "match": "exact" if exact else "visual"})

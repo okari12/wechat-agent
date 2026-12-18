@@ -83,7 +83,7 @@ def inspect_bytes(data, *, vector=False):
             image.verify()
         with Image.open(BytesIO(data), formats=tuple(FORMAT)) as image:
             image.load()
-            descriptor = image.convert("RGB").resize((8, 8)).tobytes() if vector else b""
+            descriptor = image_index.describe(image) if vector else b""
         return mime, descriptor
     except (KeyError, Image.DecompressionBombError, OSError, ValueError, SyntaxError, OverflowError):
         raise Rejected("invalid_media") from None

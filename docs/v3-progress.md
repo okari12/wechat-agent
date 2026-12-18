@@ -8,9 +8,9 @@
 
 | 标记 | 数量 | 含义 |
 |---|---:|---|
-| 有隔离验证 | 66 | 有针对性的本地用例。使用合成群聊、可控时钟、模拟故障和设备，个别场景另有真实模型结果 |
+| 有隔离验证 | 67 | 有针对性的本地用例。使用合成群聊、可控时钟、模拟故障和设备，个别场景另有真实模型结果 |
 | 待实机 | 14 | 已有回放，还需要真实站点、系统、微信或授权设备验证 |
-| 部分 | 1 | 已实现部分行为，缺少对应功能或完整对比 |
+| 部分 | 0 | 已实现部分行为，缺少对应功能或完整对比 |
 | 停用 | 4 | 按计划移出默认能力或继续暂停，只验证隔离与留档 |
 
 模型样本、性能和复跑步骤见[开发说明](v3-development.md)。双端浏览器通过不等于真实手机完成私网配对。发布仍须逐项满足[放行条件](v3-acceptance.md#上线前的判断)。
@@ -111,7 +111,7 @@
 | M02 | 有隔离验证 | 角色重置、群内证据、授权画像和撤销均受范围约束 | [sharing](../tests/v3/test_sharing.py)、[conversation](../tests/v3/test_conversation.py)、[memory](../tests/v3/test_memory.py) |
 | M03 | 有隔离验证 | 固定字面查询与真实模型生成线索分别打分 | [retrieval_eval](../tests/v3/test_retrieval_eval.py)、[recall_policy](../tests/v3/test_recall_policy.py) |
 | M04 | 有隔离验证 | 两跳证据链区分建议和更正，排除失效来源 | [archive](../tests/v3/test_archive.py) |
-| M05 | 部分 | 摘要与颜色布局候选已测，语义相似效果及真实过期附件待验 | [media_index](../tests/v3/test_media_index.py)、[archive_images](../tests/v3/test_archive_images.py) |
+| M05 | 有隔离验证 | 同图去重、图文线索、过期原件与192个合成查询已验，真实微信取图另见W01 | [media_index](../tests/v3/test_media_index.py)、[image_availability](../tests/v3/test_image_availability.py)、[image_retrieval](../tests/v3/test_image_retrieval.py)、[archive_images](../tests/v3/test_archive_images.py) |
 | M06 | 有隔离验证 | 关闭、按需、每轮模式的调用上限与失败恢复已测 | [recall_policy](../tests/v3/test_recall_policy.py)、[burst](../tests/v3/test_burst.py) |
 
 ## 群报与画图
