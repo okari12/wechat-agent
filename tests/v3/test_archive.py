@@ -139,3 +139,26 @@ def test_exact_keyword_and_linked_result_survive_noisy_synonym_matches(rig):
     rig.app.work_one()
     data = json.loads(rig.model.calls[-1]["messages"][0]["content"])
     assert "按量结算" in str(data["evidence"])
+
+
+def test_history_follows_only_the_explicit_original_within_time_member_and_scope(rig):
+    seed(rig,[("older","a-1","小夏","周会安排，十点集合",START,""),
+              ("later","a-2","小云","周会改期，明天再说",START+1000,"")])
+    rig.app.configure(OTHER,enabled=True)
+    seed(rig,[("elsewhere","a-2","小云","周会机密",START+2000,"")],OTHER)
+
+    def lookup(key,ref,**opts):
+        rig.model.replies.append({"action":"history",**opts})
+        rid=rig.app.receive(ROOM,Message(key,ALICE,"查一下我引用的这条周会原话，小云说的吗？",
+                                        rig.now[0],True,reply_to=ref))
+        assert rig.app.work_one()==rid
+        return deliver(rig).text
+
+    hit=lookup("q1","older")
+    assert "十点集合" in hit and "小夏" in hit and "12-07" in hit and "改期" not in hit
+    for index,(ref,args) in enumerate([("older",dict(member="小云")),("older",dict(period="today")),
+                                      ("elsewhere",dict(keyword="周会")),("missing",{})]):
+        reply=lookup(f"miss{index}",ref,**args)
+        assert "命中 0 条" in reply and not any(s in reply for s in ("集合","改期","机密"))
+    rig.app.exclude(ROOM,"older")
+    assert "命中 0 条" in lookup("gone","older",keyword="周会")

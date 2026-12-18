@@ -84,13 +84,16 @@ class Archive:
     where: str
     params: tuple
     request: str
+    reference: str = ""
 
     @classmethod
     def open(cls, db, run, args, *, default="all"):
         s = run["s"]
         authorize(db, s, run["actor"])
         start, end = bounds(args, run["anchor"], default)
-        request = "" if run["job"] else inputs(db, run)[-1]["body"]
+        current = None if run["job"] else inputs(db, run)[-1]
+        request = current["body"] if current else ""
+        reference = current["reply_to"] if current and args.get("action") == "history" else ""
         clause = ("s=? AND at>=? AND at<? AND seq<=? AND NOT excluded AND NOT request AND category!='' "
                   "AND actor!=?")
         params = (s, start, end, run["through_seq"], policy(db, s)["account"])
@@ -100,7 +103,10 @@ class Archive:
                 raise Rejected("unknown_member")
             clause += " AND actor=?"
             params += (member,)
-        return cls(start, end, clause, params, request)
+        if reference:
+            clause += " AND key=?"
+            params += (reference,)
+        return cls(start, end, clause, params, request, reference)
 
     def find(self, db, terms, limit=5):
         where = self.where
@@ -136,7 +142,7 @@ class Archive:
         keyword = args.get("keyword", "")
         if ("keyword" in args and (not isinstance(keyword, str) or not keyword.strip() or len(keyword) > 64
                                   or keyword not in self.request or clean(keyword) != keyword)
-                or not keyword and "member" not in args):
+                or not keyword and "member" not in args and not self.reference):
             raise Rejected("invalid_keyword")
         total, items = self.find(db, [keyword] if keyword else [])
         header = f"{dates(self.start, self.end)} · 命中 {total} 条，显示 {len(items)} 条"

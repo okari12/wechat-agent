@@ -41,6 +41,7 @@ ARCHIVE = Skill(
     '时间同群报，还可指定 previous_month、all 或 date 为 YYYY-MM-DD。',
     ("history", "recall", "stats", "profile", "wordcloud"),
     'history 与 recall 可以加 member 限定成员。keyword 只填问题中出现的短词。'
+    '引用消息查原话时用 history，可不填 keyword，系统只查被引用的消息。'
     'related 是最多三个同义线索。date 和 period 二选一。画像只分析群内表现，不记成偏好。',
 )
 
