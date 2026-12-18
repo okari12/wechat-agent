@@ -151,6 +151,7 @@ class PublicReader:
     def __init__(self, *, transport=None, resolve=None, render=None, sites=Registry(),
                  allow_browser=True, allow_search=True, allow_media=False):
         self.sites = sites
+        self.durations = sites.durations
         self.target, self.redact, self.duration = sites.target, sites.redact, sites.duration
         self.cache_identity = (sites.version, allow_browser, allow_media)
         self.allow_media = allow_media

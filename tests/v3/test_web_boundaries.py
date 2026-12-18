@@ -199,3 +199,14 @@ def test_service_accepts_only_installed_sites_and_starts_with_the_exact_selectio
         service.main()
     assert opened[0] is None and not opened[1].sites.rules
     assert opened[2].sites == configured(["weibo", "xiaohongshu"]) and opened[2].allow_browser
+
+
+def test_extension_duration_metadata_is_bounded_and_unambiguous():
+    from wechat_agent.v3.sites import Adapter, Registry
+    for profile in (("bad/name", 30), ("label", True), ("a", 0), ("a",1801), ("missing",), "bad"):
+        with pytest.raises(ValueError):
+            Adapter(("sample.example",), duration=profile)
+    one = Adapter(("a.example",), duration=("demo",90))
+    assert Registry((one, Adapter(("cdn.example",), duration=("demo",90)))).durations == {"demo":90}
+    with pytest.raises(ValueError):
+        Registry((one, Adapter(("other.example",), duration=("demo",120))))

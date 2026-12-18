@@ -151,6 +151,13 @@ def change(app, db, operator, row, section, values):
     if current is None or not values.keys() <= current.keys():
         raise Rejected("invalid_arguments")
     merged = {**current, **values}
+    if section == "video" and "site_duration_s" in values:
+        profiles = values["site_duration_s"]
+        active = getattr(app.web, "durations", {})
+        if not isinstance(profiles, dict) or not profiles.keys() <= active.keys():
+            raise Rejected("invalid_video_settings")
+        other = {k: v for k, v in current["site_duration_s"].items() if k not in active}
+        merged["site_duration_s"] = {**other, **profiles}
     if section == "scope":
         access.configure(db, target(row), **merged)
     elif section == "profile":
@@ -218,7 +225,8 @@ def services(app, db, operator, row):
     if operator.permits(s, "settings"):
         result["model"] = dict(vision=bool(getattr(app.provider, "supports_vision", False)),
                                per_turn=app.budget.per_turn, reserve=app.budget.reserve)
-        result["web"] = dict(available=app.web is not None, media=bool(getattr(app.web, "allow_media", False)),
+        result["web"] = dict(available=app.web is not None, durations=getattr(app.web, "durations", {}),
+                             media=bool(getattr(app.web, "allow_media", False)),
                              browser=bool(getattr(app.web, "allow_browser", False)),
                              search=bool(getattr(app.web, "allow_search", False)))
         used = dict(schedules=schedule_policy.status(db, s)["used"], calls=quota.calls(db, s, now))

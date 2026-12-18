@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
+import re
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -26,6 +27,12 @@ class Adapter:
         if (not isinstance(self.hosts, tuple) or not self.hosts or type(self.revision) is not int
                 or self.revision < 1 or bool(self.render) != bool(self.browser_target)):
             raise ValueError("invalid_adapter")
+        if self.duration is not None and (
+            not isinstance(self.duration, tuple) or len(self.duration) != 2
+            or not isinstance(self.duration[0], str) or not re.fullmatch("[a-z][a-z0-9_]{0,31}", self.duration[0])
+            or type(self.duration[1]) is not int or not 1 <= self.duration[1] <= 1800
+        ):
+            raise ValueError("invalid_duration")
         for host in self.hosts:
             name = host.removeprefix("*.")
             if public_url(f"https://{name}/") != f"https://{name}/" or urlsplit(f"https://{name}").hostname != name:
@@ -45,6 +52,13 @@ class Registry:
         hosts = [host for rule in self.rules for host in rule.hosts]
         if len(hosts) != len(set(hosts)):
             raise ValueError("duplicate_site")
+        profiles = self.durations
+        if len(profiles) > 32 or any(r.duration and profiles[r.duration[0]] != r.duration[1] for r in self.rules):
+            raise ValueError("conflicting_duration")
+
+    @property
+    def durations(self):
+        return dict(rule.duration for rule in self.rules if rule.duration)
 
     @property
     def supports_browser(self):

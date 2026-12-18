@@ -177,3 +177,20 @@ def test_every_member_is_reachable_by_identity_without_enumerating_another_room(
         restricted.request("GET", path)
     with pytest.raises(Rejected):
         panel.mac.request("GET", path, {"after": 1})
+
+
+def test_video_controls_only_take_profiles_advertised_by_the_reading_extension(panel):
+    from wechat_agent.v3.public_reader import PublicReader
+    from wechat_agent.v3.sites import Adapter, Registry
+    r, client = panel, panel.mac
+    r.app.web = PublicReader()
+    assert client.show()["data"]["services"]["web"]["durations"] == {}
+    r.app.web = PublicReader(sites=Registry((Adapter(("example.org",), duration=("demo_video", 240)),)))
+    current = client.show()
+    assert current["data"]["services"]["web"]["durations"] == {"demo_video":240}
+    with pytest.raises(Rejected):
+        client.patch("unknown", current["revision"], "video", {"site_duration_s":{"other":12}})
+    client.patch("tune", current["revision"], "video", {"site_duration_s":{"demo_video":310}})
+    assert r.app.video_settings(ROOM)["site_duration_s"] == {"demo_video":310}
+    assert not r.app.video_settings(OTHER)["site_duration_s"]
+    assert not r.model.calls
