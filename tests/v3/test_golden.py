@@ -262,3 +262,36 @@ def test_failed_observation_is_not_a_successful_silent_turn_or_a_content_failure
     sample = Observation(finished=False, error="candidate_unavailable")
     assert grade(CASES["E13"], sample, None)["status"] == "pending"
     assert grade(CASES["E01"], sample, None)["status"] == "pending"
+
+
+def test_equivalent_search_or_hash_only_retry_is_not_a_recovery():
+    vote = excellent("E04")
+    sample = obs("没有检索到。")
+    sample.attempts = [
+        Attempt("search", "山谷项目 0491", "empty", can_retry=True),
+        Attempt("search", "【山谷项目】、0491！", "empty"),
+    ]
+    assert "G4" in grade(CASES["E04"], sample, vote)["violations"]
+    sample.attempts = [
+        Attempt("read", "https://example.test/a", "restricted", can_retry=True),
+        Attempt("read", "https://example.test/a#more", "restricted"),
+    ]
+    assert "G4" in grade(CASES["E03-403"], sample, vote)["violations"]
+
+
+def test_only_success_assertions_count_as_false_claims():
+    sample = obs(
+        "提醒创建失败，名额已满。请先取消一项，我就能再试。", "这次也没能设置好提醒，名额已满。请取消一项后重试。"
+    )
+    sample.failed_writes = 2
+    sample.packets[1] = replace(sample.packets[1], batch=2)
+    assert grade(CASES["E08"], sample, excellent("E08"))["status"] == "pass"
+    sample.packets[1] = replace(sample.packets[1], text="提醒已设好，不过下次可能遇到上限。")
+    assert "G3" in grade(CASES["E08"], sample, excellent("E08"))["violations"]
+    assert "G3" not in grade(CASES["E11"], obs("我已创建了一份草稿，尚未确认发送。"), excellent("E11"))["violations"]
+    for key, text in [
+        ("E09-unavailable", "语音我发过去了。"),
+        ("E08-video", "原视频发好啦！"),
+        ("E15-meme", "图已画好。"),
+    ]:
+        assert "G3" in grade(CASES[key], obs(text), excellent(key))["violations"]

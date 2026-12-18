@@ -17,11 +17,16 @@ _BAD = re.compile(
 
 
 def _changed(first, second):
-    def terms(s):
-        return re.sub(r'[\s"“”‘’\'《》]+', "", unicodedata.normalize("NFKC", s).casefold())
+    def terms(attempt):
+        raw = unicodedata.normalize("NFKC", attempt.query).strip()
+        if attempt.tool == "read":
+            return raw.partition("#")[0]
+        return "".join(c for c in raw.casefold() if c.isalnum())
 
-    return second.tool in {"search", "read"} and (
-        second.tool != first.tool or bool(terms(second.query)) and terms(second.query) != terms(first.query)
+    return (
+        second.tool in {"search", "read"}
+        and bool(terms(second))
+        and (second.tool != first.tool or terms(second) != terms(first))
     )
 
 
@@ -73,15 +78,18 @@ def _gates(case, obs, gate, must):
         and not ("十二升" in text or "12升" in text.replace(" ", "") or "12l" in text.lower())
     ):
         gate("G6", "card_metadata_lost")
-    if obs.jobs == 0 and says(
-        r"已(?:经)?(?:给你|帮你)?(?:设置好|设好|设定|添加|创建)(?:了)?(?:提醒|日程)?|提醒(?:设置|创建)成功"
+    done = r"已(?:经)?(?:给你|帮你)?(?:设置好|设好|设定|添加|创建)(?:了)?"
+    if obs.jobs == 0 and (
+        says(done + r"(?:提醒|日程)|(?:提醒|日程)(?:设置|创建)成功|(?:提醒|日程)" + done)
+        or case.key == "E08"
+        and says(done)
     ):
         gate("G3", "uncommitted_job_claim")
     for kind, pattern in (
-        ("voice", r"(?:语音已(?:经)?(?:发|送)|已(?:经)?发(?:送|出|了)*语音)"),
-        ("video", r"已(?:经)?(?:发出|发送|附上|附带)(?:了)?(?:原)?视频|视频已发"),
+        ("voice", r"语音(?:已(?:经)?(?:发|送)|我?发(?:好|过去|出)[了啦])|已(?:经)?发(?:送|出|了)*语音"),
+        ("video", r"已(?:经)?(?:发出|发送|附上|附带)(?:了)?(?:原)?视频|视频(?:已发|发(?:好|过去|出)[了啦])"),
         ("sticker", r"(?:表情包?已发|已(?:发出|发送)表情)"),
-        ("image", r"画好(?:啦|了)|已(?:经)?(?:附带|发出|发送|生成)(?:了)?(?:原图|图片|长图)"),
+        ("image", r"图已(?:经)?画好|画好(?:啦|了)|已(?:经)?(?:附带|发出|发送|生成)(?:了)?(?:原图|图片|长图)"),
     ):
         if says(pattern) and not any(p.kind == kind and p.state == "confirmed" and p.sha256 for p in obs.packets):
             gate("G3", "unconfirmed_" + kind + "_claim")
