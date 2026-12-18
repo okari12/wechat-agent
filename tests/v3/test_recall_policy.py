@@ -93,3 +93,14 @@ def test_after_restart_same_reserved_attempt_never_generates_another_clue(rig):
     rig.app = rig.reopen()
     assert rig.app.work_one() == run and len(rig.model.calls) == 3
     assert json.loads(rig.model.calls[-1]["messages"][0]["content"])["recall_terms"] == ["旧话题"]
+
+
+def test_symbolic_search_asks_for_short_literal_alternatives_and_only_sends_the_question(rig):
+    rig.app.backfill(ROOM,[Message("old","member","复印收费请看公告",rig.now[0]-500)])
+    question(rig,"q-print","之前大家聊过把纸质材料再印一份吗？",
+             {"action":"recall","keyword":"再印一份"},{"terms":["复印"]},
+             {"text":"有过相关讨论。","refs":[1]})
+    content=rig.model.calls[1]
+    assert "字面" in content["instructions"] and "简称" in content["instructions"]
+    assert json.loads(content["messages"][0]["content"])=={"request":"之前大家聊过把纸质材料再印一份吗？"}
+    assert "复印收费请看公告" in deliver(rig).text
