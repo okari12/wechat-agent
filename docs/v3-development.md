@@ -18,7 +18,7 @@
 
 ## 在仓库根目录重跑
 
-使用 Python 3.10 及以上和项目开发依赖。生成图片需要 Pillow 和一款 [渲染器识别的中文字体](../wechat_agent/v3/render.py)。Linux 可使用 Noto Sans CJK、文泉驿微米黑或文泉驿正黑。群报、图表和词云共用字体探测，自动选择时会跳过损坏的字体文件。已在 Linux 临时目录用系统现有的文泉驿正黑生成 1080 × 1796 的中文日报，无需改动服务。仅运行文字版可省略图片依赖。
+使用 Python 3.10 及以上和项目开发依赖。生成图片需要 Pillow 和一款 [渲染器识别的中文字体](../wechat_agent/v3/render.py)。Linux 可使用 Noto Sans CJK、文泉驿微米黑或文泉驿正黑。群报、图表和词云共用字体探测，自动选择时会跳过损坏的字体文件。已在 Linux 临时目录用系统现有的文泉驿正黑生成 1080 × 1796 的中文日报，无需改动服务。仅运行文字版可省略图片依赖。图片无法生成时，执行轨迹区分缺少字体、缺少绘图组件、排版超限和其他失败，保留文字版的真实投递状态。
 
 ```bash
 python -m pip install -e '.[dev]' 'Pillow>=10'
@@ -66,7 +66,7 @@ V3 只执行明确完成的模型响应。Chat Completions 需要 `finish_reason
 
 ## 普通对话和记忆
 
-[动作注册表](../wechat_agent/v3/actions.py)把耗时准备和事务提交分开。模型只能看见本次可用的 Skill。一般对话先选 `answer`，再合成微信纯文本。角色配置由受信任宿主按会话调用 `set_persona`。群名、音色标识与其他群的人设不会随个人偏好进入回答。切换角色会拦住旧角色尚未提交的回复。当前只保存音色配置，语音合成与原生发送仍需接入。
+[动作注册表](../wechat_agent/v3/actions.py)把耗时准备和事务提交分开。模型只能看见本次可用的 Skill。一般对话先选 `answer`，再合成微信纯文本。角色配置由受信任宿主按会话调用 `set_persona`。群名、音色标识与其他群的人设不会随个人偏好进入回答。切换角色会拦住旧角色尚未提交的回复。[语音合成与原生发送](v3-windows.md#语音问答和引用转写)已接入隔离流程，实际账号的合成和原生投递仍待确认。
 
 | 用户输入 | 程序约束与证据 |
 |---|---|
@@ -140,7 +140,7 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 | `/v3/outbox/begin` | `attempt` | 重新核对租约、版本和权限，签发一次性提交许可 |
 | `/v3/outbox/receipt` | `attempt` 与 `result` | 记录 `confirmed`、`before_submit`、`failed` 或 `uncertain`。已开始后无确认证据时禁止自动重发 |
 
-真实 HTTP 示例见[设备集成测试](../tests/v3/test_device.py)和[服务进程测试](../tests/v3/test_cli.py)。`Device.stage` 在推进微信读取位置前保存事件。`upload` 只清除已确认入库的临时副本，冲突项单独保留。`poll` 先补回执再领取，Windows 平台回调拿到平台证据后返回 `Confirmation`，确认提交到服务端后才能关联后续引用。Windows 宿主机的 97 条聚焦测试已通过，包含真实 Win32 互斥检查。窗口、微信数据和发送回执均使用替身。
+真实 HTTP 示例见[设备集成测试](../tests/v3/test_device.py)和[服务进程测试](../tests/v3/test_cli.py)。`Device.stage` 在推进微信读取位置前保存事件。`upload` 只清除已确认入库的临时副本，冲突项单独保留。`poll` 先补回执再领取，Windows 平台回调拿到平台证据后返回 `Confirmation`，确认提交到服务端后才能关联后续引用。Windows 宿主机通过实际 Win32 互斥检查。窗口、微信数据和发送回执均使用替身。最新各端验证范围见[验收进度](v3-progress.md)。
 
 ## 代码入口与边界
 

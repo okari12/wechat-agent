@@ -2,7 +2,7 @@
 
 2026-12-18 · 旧版对照 `c0af6fb` · 本地开发分支 `feat/v3-agent-foundation` · 尚未上线
 
-按[原设计](v3-design.md)的阶段 0 至 5 记录。设计、旧版样本和三个主流程已有验证结果。阶段 3 在补齐日常能力和控制台，阶段 4 的扩展已开始测效果。阶段 5 已有[迁移与回退的隔离演练](v3-handoff.md)。[同输入对照](v3-comparison.md)已覆盖五类请求和主动任务。首轮匿名打分已发现并复测两处回退。仍需扩大独立评审样本，复测效率、真实设备和独占切换。
+按[原设计](v3-design.md)的阶段 0 至 5 记录。设计、旧版样本和三个主流程已有验证结果。阶段 3 的日常能力和共用控制台已接入隔离环境，阶段 4 的扩展已有分项评测。阶段 5 已有[迁移与回退的隔离演练](v3-handoff.md)。[同输入对照](v3-comparison.md)已覆盖五类请求和主动任务。首轮匿名打分已发现并复测两处回退。仍需扩大独立评审样本，改进图片追问、链接和提醒的开销，验证真实设备和独占切换。
 
 [原验收表](v3-acceptance.md)共 85 项。各项只记一次，优先列阻碍放行的因素。下列数字用于追踪证据，不能当作发布通过率。
 
@@ -14,6 +14,18 @@
 | 停用 | 4 | 按计划移出默认能力或继续暂停，只验证隔离与留档 |
 
 模型样本、性能和复跑步骤见[开发说明](v3-development.md)。双端浏览器通过不等于真实手机完成私网配对。发布仍须逐项满足[放行条件](v3-acceptance.md#上线前的判断)。
+
+## 最近一次跨平台核查
+
+| 环境 | 范围 | 结果 | 不包含的验证 |
+|---|---|---|---|
+| Mac | 全仓库 2,420 项，其中 V3 974 项 | 2,417 通过、3 跳过，72.14 秒 | Windows TLS、控制管道与内核互斥 |
+| Windows 宿主机 | V3 隔离包 971 项，包含 Win32 互斥 | 957 通过、14 跳过，281.25 秒 | 缺少浏览器依赖 11 项，旧提交归档 2 项，Linux 生命周期 1 项。未接管登录微信的虚拟机 |
+| Linux | 群报、媒体、日程、模型契约等专项 | 229 通过，9.06 秒。系统现有字体生成中文日报 | 未连接线上数据或切换服务 |
+
+各平台存在重复项。Windows 这一轮在新增 3 项字体用例之前执行。Mac 全量包含最新字体兼容与出图失败跟踪。随后 `0428142` 修正近期对话的索引，新增一项历史扫描检查。Mac 的对话、语音和备份专项通过 61 项。Linux 与 Windows 分别通过 90 项对话与出图相关检查，均覆盖新索引和字体。真实微信、百炼语音、真实手机和切换均待单独核实。日常开发可用[分模块命令](v3-testing.md#执行分层与反馈时间)，完整跑法和测试合并记录见[测试审查](v3-test-audit.md)。
+
+固定回复回放中的图片追问，V3 先按位置提示选图，再请求视觉模型，旧版和 V3 各用 1 次和 2 次调用。真实模型在首组样本里分别用了 3 次和 2 次。需扩大样本才能判断实际耗时差异，见[分项结果](v3-comparison.md#五类回答的匿名对照)。
 
 ## 日常请求
 
@@ -34,7 +46,7 @@
 | U13 | 有隔离验证 | 管理权限和同号不同群隔离 | [quotes](../tests/v3/test_quotes.py) |
 | U14 | 有隔离验证 | 区分自然周、滚动七天、最近条数并覆盖稀疏日期 | [reports](../tests/v3/test_reports.py)、[snapshot](../tests/v3/test_snapshot.py)、[flows](../tests/v3/test_flows.py) |
 | U15 | 有隔离验证 | 复用同一结构化报告生成或重画，渲染失败退回文字 | [actions](../tests/v3/test_actions.py)、[followup](../tests/v3/test_followup.py)、[layout](../tests/v3/test_layout.py) |
-| U16 | 有隔离验证 | 词云排除已失效材料，缺字体返回词频 | [cloud](../tests/v3/test_cloud.py) |
+| U16 | 有隔离验证 | 词云排除已失效材料，缺字体时返回词频并记录原因 | [cloud](../tests/v3/test_cloud.py) |
 | U17 | 有隔离验证 | 群内画像引证发言，样本不足时不写长期记录 | [archive](../tests/v3/test_archive.py) |
 | U18 | 有隔离验证 | 摘要优先使用明确引用，多条来源要求澄清 | [shares](../tests/v3/test_shares.py) |
 | U19 | 有隔离验证 | 实测公开页复用与登录限制，标题不充当正文。微信分享实机见W03 | [shares](../tests/v3/test_shares.py)、[social_sources](../tests/v3/test_social_sources.py)、[share_media](../tests/v3/test_share_media.py) |
@@ -101,7 +113,7 @@
 | T07 | 有隔离验证 | 第501条触发，同日一次，跨日再计数 | [conditions](../tests/v3/test_conditions.py) |
 | T08 | 有隔离验证 | 手动与定时使用独立请求，停用后核对进行中项 | [triggers](../tests/v3/test_triggers.py)、[control](../tests/v3/test_control.py) |
 | T09 | 有隔离验证 | 反复离线轮询不消耗发送次数，已领取项最多三次 | [flows](../tests/v3/test_flows.py)、[recovery](../tests/v3/test_recovery.py)、[device](../tests/v3/test_device.py) |
-| T10 | 有隔离验证 | 跟进进度和是否已通知分开，失效后阻止旧内容送出 | [scheduled_tasks](../tests/v3/test_scheduled_tasks.py) |
+| T10 | 有隔离验证 | 已扫描与已通知分开，补取截止前迟到的实时更正，失效后阻止旧内容送出 | [scheduled_tasks](../tests/v3/test_scheduled_tasks.py) |
 
 ## 记忆与上下文
 
@@ -118,9 +130,9 @@
 
 | 编号 | 状态 | 核查内容与缺口 | 本地用例 |
 |---|---|---|---|
-| R01 | 有隔离验证 | 两批4200条样本覆盖7个和6个活跃日期，18条同主题引用分条核实 | [reports](../tests/v3/test_reports.py)、[replay](../tests/v3/test_replay.py)、[blind_parity](../tests/v3/test_blind_parity.py) |
+| R01 | 有隔离验证 | 两批各 4200 条样本覆盖 7 个和 6 个活跃日期，保留更正和不同发言人，18 条同主题引用分条核实 | [reports](../tests/v3/test_reports.py)、[replay](../tests/v3/test_replay.py)、[blind_parity](../tests/v3/test_blind_parity.py)、[report_sampling](../tests/v3/test_report_sampling.py) |
 | R02 | 有隔离验证 | 文字和换主题复用报告，下一次定时另取截止时间 | [flows](../tests/v3/test_flows.py)、[report_dependencies](../tests/v3/test_report_dependencies.py) |
-| R03 | 有隔离验证 | 群报模板与用户数据图表分开渲染，检查中文与来源、柱图数字与时间、空话题排版 | [charts](../tests/v3/test_charts.py)、[layout](../tests/v3/test_layout.py)、[creation_eval](../tests/v3/test_creation_eval.py)、[turn_parity](../tests/v3/test_turn_parity.py) |
+| R03 | 有隔离验证 | 群报模板与用户数据图表分开渲染，检查中文与来源、柱图数字与时间、空话题排版和出图失败轨迹 | [charts](../tests/v3/test_charts.py)、[layout](../tests/v3/test_layout.py)、[creation_eval](../tests/v3/test_creation_eval.py)、[turn_parity](../tests/v3/test_turn_parity.py)、[actions](../tests/v3/test_actions.py) |
 | R04 | 有隔离验证 | 周五晚恢复后仍按原计划时间截取，不吸收后续发言 | [flows](../tests/v3/test_flows.py)、[snapshot](../tests/v3/test_snapshot.py) |
 
 ## 微信收发
