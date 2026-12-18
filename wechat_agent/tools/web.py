@@ -2092,15 +2092,32 @@ def _parse_twitter_user_media_via_api(
 
 
 _X_SITE_SEARCH_RE = re.compile(r"\bsite:(?:x\.com|twitter\.com)\b", re.IGNORECASE)
-_X_SEARCH_META_FILLER_RE = re.compile(r"(?:^|\s)(?:推文|帖子|推特|近期)(?=\s|$)")
+_X_ZH_SEARCH_INTENT_RE = re.compile(
+    r"(?:在\s*(?:X|Twitter|推特)\s*上?\s*搜(?:索|一下)?|(?:X|Twitter|推特)\s*(?:站内)?\s*搜索)",
+    re.IGNORECASE,
+)
+_X_SEARCH_META_FILLER_RE = re.compile(
+    r"(?:^|\s)(?:(?:近期|最近|最新|热门|公开|相关)+)?(?:推文|帖子|动态|推特)(?=\s|$)"
+    r"|(?:^|\s)(?:近期|最近|最新|热门)(?=\s|$)"
+)
+_X_EXPLICIT_OP_RE = re.compile(r'(?:\bOR\b|[()"]|\bfrom:|\bto:|#)')
 
 
 def _extract_x_site_search_query(query: str) -> str:
-    if not _X_SITE_SEARCH_RE.search(query):
+    if not (_X_SITE_SEARCH_RE.search(query) or _X_ZH_SEARCH_INTENT_RE.search(query)):
         return ""
     cleaned = _X_SITE_SEARCH_RE.sub(" ", query)
+    cleaned = _X_ZH_SEARCH_INTENT_RE.sub(" ", cleaned)
     cleaned = _X_SEARCH_META_FILLER_RE.sub(" ", cleaned)
-    return " ".join(cleaned.split()).strip()
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return ""
+    if not _X_EXPLICIT_OP_RE.search(cleaned):
+        tokens = cleaned.split()
+        if len(tokens) >= 3:
+            # X search strictly ANDs all space-separated terms; require primary token + any context token.
+            cleaned = f"{tokens[0]} ({' OR '.join(tokens[1:4])})"
+    return cleaned
 
 
 def _twitterapi_search_tweets(

@@ -409,3 +409,8 @@ def test_x_search_url_and_site_x_web_search_use_twitterapi_io(tmp_path: Path, mo
         {"query": '"测试话题"', "queryType": "Latest"},
         "key-search",
     )
+
+    # 4. Compound Chinese filler phrases ("近期热门推文") & 3+ tokens relax to primary + OR group,
+    #    and Chinese X-search intent ("在X上搜索 ... 最新推文") also routes to twitterapi_io.
+    assert web_mod._extract_x_site_search_query("site:x.com 测试人物 近期热门推文 某大学 某热梗") == "测试人物 (某大学 OR 某热梗)"
+    assert web_mod._extract_x_site_search_query("在X上搜索 测试人物 最新推文") == "测试人物"
