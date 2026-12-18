@@ -16,15 +16,15 @@ def directed_elsewhere(message):
 
 def take_address(db, scope, message, now):
     """An empty mention is scoped to its member and cannot cross a policy or grant change."""
-    if scope["kind"] != "group" or message.kind != "text":
+    if scope["kind"] != "group" or message.kind not in ("text", "voice"):
         return False
     s, actor = scope["s"], message.actor
-    if message.addressed and not message.text.strip() and not message.reply_to:
+    if message.kind == "text" and message.addressed and not message.text.strip() and not message.reply_to:
         db.execute("DELETE FROM open_mentions WHERE s=? AND expires<=?", (s, now))
         db.execute("INSERT OR REPLACE INTO open_mentions VALUES(?,?,?,?,?,?,?)",
                    (s, actor, message.key, message.at, now+ADDRESS_MS, scope["policy"], grant_version(db, s, actor)))
         return False
-    if not message.text.strip():
+    if message.kind == "text" and not message.text.strip():
         return False
     pending = db.execute(
         "SELECT p.* FROM open_mentions p JOIN events e ON p.s=e.s AND p.event=e.key "

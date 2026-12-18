@@ -9,7 +9,8 @@ from wechat_agent.v3.device import Device
 
 
 class MediaPump:
-    def __init__(self, device, factory):
+    def __init__(self, device, factory, *, voice=False):
+        self.voice = voice
         self.device, self.factory = device, factory
         self.cancel = Event()
         self.future = None
@@ -39,7 +40,10 @@ class MediaPump:
                 except Exception:
                     return None
 
-            copy.upload_media(export)
+            if self.voice:
+                copy.upload_voice(export)
+            else:
+                copy.upload_media(export)
 
     def finish(self, *, timeout=None):
         if self.future:
@@ -55,7 +59,8 @@ class MediaPump:
             # Per-source attempts persist. A failed transfer must not stop ordinary intake.
             self.future = None
             return
-        if self.device.media_pending():
+        pending = bool(self.factory) if self.voice else self.device.media_pending()
+        if pending:
             self.cancel.clear()
             self.future = self.executor.submit(self._transfer, self.device.lease)
 

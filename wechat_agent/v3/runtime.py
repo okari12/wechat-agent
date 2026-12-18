@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from itertools import islice
 
-from . import burst, media, participation, share_sources, watches
+from . import burst, media, participation, share_sources, voice, watches
 from .contracts import Message, Rejected, Scope, digest, encode, identity
 from .history import LIVE_MS, classify
 from .storage import grant_version, policy, trace, valid
@@ -32,12 +32,13 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
         return row["id"] if row else None
     scope = policy(db, s)
     fresh = not backfill and now - TURN_MS < message.at <= now + 60_000 and message.actor != scope["account"]
-    request = (message.kind == "text" and bool(message.text.strip())
+    spoken = message.kind == "voice" and fresh and not amendment and voice.enabled(db, s, "input")
+    request = ((spoken or message.kind == "text" and bool(message.text.strip()))
                and (message.addressed or scope["kind"] == "dm"))
     accepted = request and fresh
     # Unreviewed native captions must not enter the ordinary quote, report or memory path.
-    body = "[分享卡片]" if message.link else message.text
-    category, characters = classify(message.kind, body)
+    body = "[语音]" if message.kind == "voice" else "[分享卡片]" if message.link else message.text
+    category, characters = classify(message.kind, "" if message.kind == "voice" and not message.text.strip() else body)
     cursor = db.execute(
         "INSERT INTO events(s,key,digest,actor,author,body,at,received,kind,origin,reply_to,request,"
         "category,characters) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -45,7 +46,7 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
          "history" if backfill else "live", message.reply_to, int(request), category, characters),
     )
     if fresh and not amendment:
-        if burst.take_address(db, scope, message, now):
+        if burst.take_address(db, scope, message, now) and (message.kind == "text" or spoken):
             request = accepted = True
             db.execute("UPDATE events SET request=1 WHERE s=? AND key=?", (s, message.key))
         if merged := burst.merge(db, scope, message, cursor.lastrowid, now, quiet):
@@ -61,10 +62,13 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
         watched = watches.observe(db, scope, message, category, cursor.lastrowid, now)
         if not auto and not watched:
             mode = participation.choose(db, s, message, cursor.lastrowid, now)
-    if amendment or not (accepted or auto or mode):
+    ambient = bool(spoken and not accepted and voice.settings(db, s)["transcribe_all"])
+    if amendment or not (accepted or auto or mode or ambient):
         return None
     run = identity()
     prefix = "join:" if mode else "auto-share:" if auto else "event:"
+    if spoken:
+        prefix = "ambient:" if ambient else "voice:"
     wait = quiet if accepted and burst.short(message) else 0
     db.execute(
         "INSERT INTO runs(s,id,request_key,actor,event,anchor,through_seq,policy,memory,access,state,ready,deadline)"
@@ -72,7 +76,9 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
         (s, run, prefix + message.key, message.actor, message.key, now, cursor.lastrowid - 1,
          scope["policy"], scope["memory"], grant_version(db, s, message.actor), now + wait, now + TURN_MS),
     )
-    if accepted:
+    if spoken:
+        voice.request(db, s, run, message.key, "ambient" if ambient else "direct", now)
+    elif accepted:
         # Only a new direct request from the same author can be a live correction.
         db.execute(
             "INSERT INTO run_links(s,child,parent,kind) "
@@ -128,7 +134,7 @@ class Intake:
                 (s, run_id, message.actor, revision, RUN_LIMIT, now),
             ).fetchone()
             if (not run or revision >= RUN_LIMIT or share_sources.automatic(run) or participation.candidate(run)
-                    or not valid(db, run)):
+                    or run["request_key"].startswith("ambient:") or not valid(db, run)):
                 raise Rejected("stale_run")
             if db.execute("SELECT 1 FROM events WHERE s=? AND key=?", (s, message.key)).fetchone():
                 raise Rejected("source_conflict")
@@ -189,6 +195,7 @@ def revise(db, run, event, now):
     db.execute("UPDATE runs SET state='queued',revision=revision+1,decision=NULL,lease=NULL,"
                "until_ms=NULL,ready=?,reason='' WHERE s=? AND id=?", (now, s, run_id))
     db.execute("DELETE FROM media_wait WHERE s=? AND run=?", (s, run_id))
+    db.execute("DELETE FROM voice_requests WHERE s=? AND run=? AND mode='quote'", (s, run_id))
     db.execute("DELETE FROM run_links WHERE s=? AND child=?", (s, run_id))
     db.execute("DELETE FROM reports WHERE s=? AND id=?", (s, run_id))
     trace(db, s, run_id, "input", "amended", now)
@@ -203,7 +210,14 @@ def inputs(db, run):
     ).fetchall()
     if len(rows) != run["revision"] or any(r["excluded"] for r in rows):
         raise Rejected("access_changed")
-    return [burst.attach(db, run["s"], run["id"], rows[0]), *(dict(row) for row in rows[1:])]
+    first = burst.attach(db, run["s"], run["id"], rows[0])
+    if run["request_key"].startswith("voice:"):
+        source = db.execute("SELECT transcript FROM voice_sources WHERE s=? AND event=? AND state='done'",
+                            (run["s"], run["event"])).fetchone()
+        if not source:
+            raise Rejected("voice_unavailable")
+        first["body"] = source[0]
+    return [first, *(dict(row) for row in rows[1:])]
 
 
 def finish_run(db, row, state, reason, now):
@@ -228,11 +242,11 @@ def claim_run(db, now):
             finish_run(db, row, "queued", "recovered", now)
     while True:
         row = db.execute(
-            "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND (attempts<? OR reason IN ('waiting_media','waiting_report')) "
+            "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND (attempts<? OR reason IN ('waiting_media','waiting_report','waiting_voice')) "
             "AND NOT EXISTS(SELECT 1 FROM runs other WHERE other.s=r.s AND other.job=r.job AND other.state='running') "
             "AND NOT EXISTS(SELECT 1 FROM runs prev WHERE prev.s=r.s AND prev.actor=r.actor "
             "AND prev.state IN ('queued','running') AND prev.rowid<r.rowid "
-            "AND (prev.state!='queued' OR prev.reason NOT IN ('waiting_media','waiting_report')) "
+            "AND (prev.state!='queued' OR prev.reason NOT IN ('waiting_media','waiting_report','waiting_voice')) "
             "AND prev.job IS NULL AND r.job IS NULL) ORDER BY ready,rowid LIMIT 1", (now, RUN_LIMIT),
         ).fetchone()
         if not row:
@@ -241,9 +255,9 @@ def claim_run(db, now):
             finish_run(db, row, "cancelled", "access_changed", now)
             continue
         token = identity()
-        resume = row["reason"] in ("waiting_media", "waiting_report")
+        resume = row["reason"] in ("waiting_media", "waiting_report", "waiting_voice")
         db.execute("UPDATE runs SET state='running',attempts=attempts+?,lease=?,until_ms=?,reason='' "
-                   "WHERE s=? AND id=? AND state='queued' AND (attempts<? OR reason IN ('waiting_media','waiting_report'))",
+                   "WHERE s=? AND id=? AND state='queued' AND (attempts<? OR reason IN ('waiting_media','waiting_report','waiting_voice'))",
                    (int(not resume), token, min(now + LEASE_MS, row["deadline"]), row["s"], row["id"], RUN_LIMIT))
         trace(db, row["s"], row["id"], "run", "resumed" if resume else "claimed", now)
         return dict(db.execute("SELECT * FROM runs WHERE s=? AND id=?", (row["s"], row["id"])).fetchone())

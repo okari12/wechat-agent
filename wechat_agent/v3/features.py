@@ -33,6 +33,9 @@ def configure(db, s, catalog, name, enabled):
     if not enabled and name in ("schedules", "group_insights"):
         db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active' "
                    "AND (? OR period!='')", (s, int(name == "schedules")))
+    if not enabled and name == "voice_input":
+        db.execute("DELETE FROM voice_sources WHERE s=?", (s,))
+        db.execute("UPDATE voice_settings SET transcribe_all=0 WHERE s=?", (s,))
     if not enabled and name == "vision":
         pause_image_watches(db, s)
     if not enabled and name == "shares":

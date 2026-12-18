@@ -12,7 +12,7 @@ from .access import bind_local
 from .app import Application
 from .contracts import Scope, encode, identifier
 from .gateway import LocalGateway
-from .providers import provider_for
+from .providers import provider_for, speech_for
 from .public_reader import PublicReader
 from .service import workers
 
@@ -27,6 +27,8 @@ def main():
     parser.add_argument("--member", required=True, help="initial test member with schedule and report rights")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--voice-input", action="store_true", help="allow transcription of requested clips")
+    parser.add_argument("--voice-output", action="store_true", help="allow speech synthesis")
     parser.add_argument("--vision", action="store_true", help="opt in to multimodal inputs on a vision-capable model")
     parser.add_argument("--web", action="store_true", help="explicitly enable public URL reads")
     parser.add_argument("--public-browser", action="store_true", help="allow isolated public rendering for supported sites")
@@ -54,13 +56,16 @@ def main():
         scope = Scope(args.account, args.kind, args.peer)
         identifier(args.member)
         identifier(args.device)
-        with closing(provider_for(args)) as provider, closing(Application(args.data, provider=provider)) as app:
+        with (closing(provider_for(args)) as provider,
+              speech_for(args.voice_input, args.voice_output) as speech,
+              closing(Application(args.data, provider=provider, speech_service=speech)) as app):
             provider.supports_vision = args.vision
             if args.web:
                 app.web = PublicReader(allow_browser=args.public_browser, allow_search=args.search)
             with LocalGateway(app, scope, args.device, token, port=args.port) as server:
                 bind_local(app.store, scope, args.member, vision=args.vision, web=args.web,
-                           auto=args.auto_share, browser=args.public_browser, search=args.search)
+                           auto=args.auto_share, browser=args.public_browser, search=args.search,
+                           voice_input=args.voice_input, voice_output=args.voice_output)
                 with workers(app, scope):
                     print(encode({"endpoint": f"http://127.0.0.1:{server.server_port}"}), flush=True)
                     server.serve_forever(poll_interval=0.2)

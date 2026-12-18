@@ -104,3 +104,83 @@ def export_factory(mode, title):
 
     factory.needs_ui = mode == "preview"
     return factory
+
+
+@contextmanager
+def voice_factory(device, stop):
+    from wechatauto import MediaDownloader
+    from .speech import VoiceExport
+
+    def alias(key):
+        row = device.db.execute("SELECT source FROM wx_seen WHERE b=? AND alias=?", (device.binding, key)).fetchone()
+        return row[0] if row else key
+
+    with _reader(device.scope) as chat:
+        def download(*args, **kwargs):
+            if not stop.is_set():
+                return MediaDownloader(chat, save_dir=kwargs["save_dir"]).download_voice(*args, **kwargs)
+        yield VoiceExport(chat, device.scope, download, alias=alias)
+
+
+def _cable_ready():
+    """Read endpoint capabilities only. Opening a microphone requires an actual approved submit."""
+    try:
+        import numpy  # noqa: F401
+        import pythoncom
+        import sounddevice as sd
+        from pycaw.pycaw import AudioUtilities
+        pythoncom.CoInitialize()
+        try:
+            inputs = AudioUtilities.GetAllDevices(data_flow=1, device_state=1)
+            return (sum(d.FriendlyName == "CABLE Output (VB-Audio Virtual Cable)" for d in inputs) == 1
+                    and sum(d["name"] == "CABLE Input (VB-Audio Virtual Cable)"
+                            and sd.query_hostapis(d["hostapi"])["name"] == "Windows WASAPI"
+                            for d in sd.query_devices()) == 1)
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception:
+        return False
+
+
+def _send_voice(ui, title, clip):
+    from ..voice import VoiceChat, send_clips
+    recording = VoiceChat(ui, title)
+    send_clips(recording, [clip])
+    return recording.submitted
+
+
+def enable_voice(desktop, root, *, enabled=True, send=_send_voice, probe=_cable_ready):
+    """A crash while recording must not be forgotten when a fresh desktop is opened."""
+    import os
+    from ..voice import RecordingUnresolved
+
+    marker = root / "v3-recording-open"
+    desktop.play_voice = None
+    if marker.exists() or marker.is_symlink():
+        desktop.recording_unresolved = True
+        return
+    if not enabled or not probe():
+        return
+
+    def play(ui, title, clip):
+        try:
+            with marker.open("xb") as f:
+                f.write(b"pending\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            raise RecordingUnresolved() from None
+        try:
+            result = send(ui, title, clip)
+        except RecordingUnresolved:
+            raise
+        except Exception:
+            # The native primitive completed its recorder cleanup. Submission is still unknown.
+            result = None
+        try:
+            marker.unlink()
+        except OSError:
+            raise RecordingUnresolved() from None
+        return result
+
+    desktop.play_voice = play

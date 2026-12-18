@@ -1,4 +1,4 @@
-"""Private generated image cache. Never walk the WeChat archive or follow a link."""
+"""Private output cache. Never walk the WeChat archive or follow a link."""
 from __future__ import annotations
 
 from hashlib import sha256
@@ -8,10 +8,12 @@ from pathlib import Path
 import re
 import stat
 
+from . import audio
 from .contracts import identity
 
 MAX_IMAGE = 4 * 1024 * 1024
 _NAME = re.compile(r"v3-(?:report|sticker)-[0-9a-f]{32}-([0-9a-f]{64})\.png")
+_VOICE = re.compile(r"v3-voice-[0-9a-f]{32}-([0-9a-f]{64})\.wav")
 
 
 def render_image(root: Path, payload: bytes, *, sticker=False) -> str:
@@ -29,7 +31,15 @@ def render_image(root: Path, payload: bytes, *, sticker=False) -> str:
     except (SyntaxError, OSError, Image.DecompressionBombError):
         raise ValueError("invalid_image") from None
     kind = "sticker" if sticker else "report"
-    name = f"v3-{kind}-{identity()}-{sha256(payload).hexdigest()}.png"
+    return _publish(root, kind, "png", payload)
+
+
+def render_voice(root: Path, payload, max_duration):
+    return _publish(root, "voice", "wav", audio.normalize(payload, max_duration))
+
+
+def _publish(root, kind, suffix, payload):
+    name = f"v3-{kind}-{identity()}-{sha256(payload).hexdigest()}.{suffix}"
     temp = root / (name + ".part")
     try:
         with temp.open("xb") as stream:
@@ -43,14 +53,22 @@ def render_image(root: Path, payload: bytes, *, sticker=False) -> str:
 
 
 def load_image(root: Path, name: str) -> bytes:
-    expected = _NAME.fullmatch(name)
+    return _load(root, name, _NAME, MAX_IMAGE, "invalid_image")
+
+
+def load_voice(root: Path, name: str) -> bytes:
+    return audio.normalize(_load(root, name, _VOICE, audio.MAX_WAV, "invalid_audio"))
+
+
+def _load(root, name, pattern, limit, error):
+    expected = pattern.fullmatch(name)
     path = root / name
     if not expected or not stat.S_ISREG(path.lstat().st_mode):
-        raise ValueError("invalid_image")
+        raise ValueError(error)
     with open(path, "rb", opener=lambda p, f: os.open(p, f | getattr(os, "O_NOFOLLOW", 0))) as stream:
-        payload = stream.read(MAX_IMAGE + 1)
-    if len(payload) > MAX_IMAGE or sha256(payload).hexdigest() != expected[1]:
-        raise ValueError("invalid_image")
+        payload = stream.read(limit + 1)
+    if len(payload) > limit or sha256(payload).hexdigest() != expected[1]:
+        raise ValueError(error)
     return payload
 
 
@@ -61,8 +79,9 @@ def sweep(store, *, before_ms: int) -> int:
         keep = {row[0] for row in db.execute(
             "SELECT asset FROM outbox WHERE asset!='' AND state IN ('pending','leased','submitting','uncertain')"
         )}
-    for file in store.root.glob("v3-*.png*"):
-        if not _NAME.fullmatch(file.name.removesuffix(".part")) or file.name in keep:
+    for file in store.root.glob("v3-*"):
+        name = file.name.removesuffix(".part")
+        if not (_NAME.fullmatch(name) or _VOICE.fullmatch(name)) or file.name in keep:
             continue
         try:
             info = file.lstat()

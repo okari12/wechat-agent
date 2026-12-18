@@ -66,3 +66,16 @@ python -m adapters.windows_wechat.v3 @group @bridge --mode receive
 2. 后续请求携带 `X-V3-Lease`。收到与当前实例不符的租约或设备已过期时，网关拒绝上传、领取、开始和查询。服务端再次核实领取与开始属于同一轮租约。停用会话会使租约失效。
 3. 原设备可凭原尝试标识补交回执，授权提交后缺少完成证据的项不再发。可信宿主通过 `Application.device_status(scope, device)` 查状态，无需读取聊天正文。
 4. 单图与合并记录通过 `POST /v3/events` 登记。按 `POST /v3/media/pending` 返回的位置，用 `POST /v3/media` 发送原始字节。类型为 `application/octet-stream`，头字段 `X-V3-Ticket` 和 `X-V3-SHA256` 对应该位置与文件。取不到原图时使用 `POST /v3/media/unavailable`。网关在解码完成后、提交前再次检查实例租约。
+
+
+## 语音问答和引用转写
+
+服务和 Windows 端各自通过 `--voice-input` 和 `--voice-output` 开启对应方向。默认均关闭。`check` 不传声音，`receive` 只允许输入，原生发送要求 `duplex`。服务端只从自己的环境接收 `DASHSCOPE_API_KEY` 和可选的 `DASHSCOPE_WORKSPACE_ID`。百炼北京使用 `qwen3-asr-flash`、`cosyvoice-v3-flash`，统一单声道 24 kHz PCM16 WAV。不要把凭据复制到 Windows、群聊或代码中。
+
+- 新的演练库按启动参数设置本群开关。输入开启时测试群的初始成员有 `voice.transcribe`。已有群重启不重新授权。可信宿主可用 `app.set_voice(scope, input_enabled=True, output_enabled=True, transcribe_all=False, max_duration=30, daily_asr=100, daily_tts=50)`，通过 `app.voice_settings(scope)` 查看权限开关、运行时可用性和当天调用量。开关或人设修改后旧结果不再出队。
+- 群中先单独 @ 助手，30 秒内同一位成员发语音，或引用原始语音请助手转写。转写他人语音还需本群 `history.read` 和 `voice.transcribe`。默认不导出未被请求的语音。全群转写需另行启用，只记录识别结果，不自动执行内容。关闭语音输入会清除本群的转写缓存，并取消全量转写。
+- 设备查询 `POST /v3/voice/pending`，按原会话、发送者、服务端标识、本地编号和分片确认来源。限最近 2,048 条会话记录和 500 条原生语音索引。SDK 导出到本次临时目录，上传 `POST /v3/voice` 的头部与图片一致。录音最长 30 秒，等候最多 35 秒，每张凭单最多三次导出。音频进入识别前就从待处理行移除，临时文件处理后删除。没有可用原件时返回无法读取。
+- 人设通过 `app.set_persona(scope, name=..., style=..., voice=...)` 绑定有权使用的音色。未指定 ID 时用 `longanyang`。模型只能请求语音，无法指定音色。音色或合成失败时保留文字。发送端需要项目 Windows 语音依赖和 VB-CABLE 虚拟设备。未检测到驱动时只领取文字。每次原生录音占用虚拟输入，结束后恢复原输入设置。
+- 只接受新增、本人、本群、类型一致、有服务端标识的唯一语音作为回执。原生消息含时长时还会与录音核对。进入提交后无法确认则停止自动重发。`v3-recording-open` 表示前次录音未确认关闭，适配器会禁用桌面输入。先停止适配器、在微信确认录音已关闭并检查默认输入设备，再移除设备数据目录里的这个标记。不要删除设备日志。
+
+跨平台测试使用合成音频、模拟百炼响应和模拟窗口。尚需隔离微信账号、真实声卡和已授权云端音色的联合验收。

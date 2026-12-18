@@ -11,7 +11,7 @@ import sqlite3
 
 import httpx
 
-from . import transfer
+from . import audio, transfer
 from .assets import MAX_IMAGE
 from .contracts import Message, Rejected, Scope, digest, encode, identifier, identity
 
@@ -22,6 +22,7 @@ class Payload:
     item: str
     text: str
     png: bytes
+    wav: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,10 @@ def _payload(scope, packet):
         if (len(png) <= MAX_IMAGE and png.startswith(b"\x89PNG\r\n\x1a\n")
                 and sha256(png).hexdigest() == packet["sha256"]):
             return Payload(scope, item, "", png)
+    if packet["kind"] == "voice":
+        wav = b64decode(packet["wav"], validate=True)
+        if sha256(wav).hexdigest() == packet["sha256"] and audio.normalize(wav) == wav:
+            return Payload(scope, item, "", b"", wav)
     raise Rejected("invalid_packet")
 
 
@@ -67,6 +72,9 @@ class Device(AbstractContextManager):
             );
             CREATE TABLE IF NOT EXISTS media_uploads(
                 b TEXT, source TEXT, part TEXT, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(b,source,part)
+            );
+            CREATE TABLE IF NOT EXISTS voice_exports(
+                b TEXT, fingerprint TEXT, attempts INTEGER NOT NULL, PRIMARY KEY(b,fingerprint)
             );
             CREATE TABLE IF NOT EXISTS reply_links(
                 b TEXT, source TEXT, item TEXT NOT NULL, PRIMARY KEY(b,source), UNIQUE(b,item)
@@ -159,6 +167,9 @@ class Device(AbstractContextManager):
     def upload_media(self, export):
         transfer.step(self, export)
 
+    def upload_voice(self, export):
+        return transfer.voice_step(self, export)
+
     def _ack(self, attempt, result):
         state = self.post("outbox/receipt", {"attempt": attempt, "result": result})["state"]
         if state not in ("confirmed", "uncertain") or (result == "confirmed" and state != result):
@@ -203,15 +214,20 @@ class Device(AbstractContextManager):
         for attempt, result in pending:
             self._ack(attempt, result)
 
-    def poll(self, ready, submit):
+    def poll(self, ready, submit, *, formats=()):
         """Submit once. A confirmed native source can also identify a later quoted reply."""
         self.reconcile()
-        packet = self.post("outbox/claim", {"ready": ready() is True})["packet"]
+        request = {"ready": ready() is True}
+        if formats:
+            request["formats"] = list(formats)
+        packet = self.post("outbox/claim", request)["packet"]
         if not packet:
             return None
         attempt = identifier(packet["attempt"])
         try:
             payload = _payload(self.scope, packet)
+            if payload.wav and "voice" not in formats:
+                raise Rejected("unsupported_voice")
         except (ValueError, TypeError, KeyError):
             return self.post("outbox/receipt", {"attempt": attempt, "result": "failed"})["state"]
         if ready() is not True:

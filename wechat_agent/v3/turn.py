@@ -19,6 +19,7 @@ class Turn:
     budget: Budget
     renderer: Callable
     web: object | None
+    speech: object | None
 
     def infer(self, run, stage, instructions, context, *, timeout_s=30.0, images=()):
         payload, units = self.budget.fit(stage, instructions, context, image_count=len(images))

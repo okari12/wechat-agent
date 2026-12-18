@@ -5,7 +5,8 @@ from hashlib import sha256
 
 import httpx
 
-from .contracts import Rejected, identifier
+from . import audio
+from .contracts import Rejected, digest, identifier
 from .media import MAX_BATCH, MAX_BYTES
 
 LIMIT = 3
@@ -32,17 +33,17 @@ def accepted(device, message, result):
         raise
 
 
-def _send(device, ticket, data):
+def _send(device, ticket, data, channel="media"):
     try:
         if data:
             headers = {**device.headers(), "Content-Type": "application/octet-stream",
                        "X-V3-Ticket": ticket, "X-V3-SHA256": sha256(data).hexdigest()}
-            result = device.http.post("media", content=data, headers=headers)
+            result = device.http.post(channel, content=data, headers=headers)
             result.raise_for_status()
             if result.json().get("state") != "ready":
                 raise Rejected("missing_ack")
         else:
-            state = device.post("media/unavailable", {"ticket": ticket}).get("state")
+            state = device.post(channel + "/unavailable", {"ticket": ticket}).get("state")
             if state not in ("ready", "unavailable"):
                 raise Rejected("missing_ack")
     except httpx.HTTPStatusError as exc:
@@ -51,8 +52,8 @@ def _send(device, ticket, data):
         error = exc.response.json().get("error")
         if error in ("invalid_ticket", "media_conflict"):
             return
-        if data and error in ("invalid_media", "media_limit", "too_large"):
-            return _send(device, ticket, None)
+        if data and error in ("invalid_media", "invalid_audio", "media_limit", "too_large"):
+            return _send(device, ticket, None, channel)
         raise
 
 
@@ -96,3 +97,35 @@ def step(device, export):
         _send(device, ticket, data)
         db.execute("DELETE FROM media_uploads WHERE b=? AND source=? AND part=?", (b, key, path))
     db.execute("DELETE FROM media_uploads WHERE b=? AND source=?", (b, key))
+
+
+def voice_step(device, export):
+    """Poll again before exporting. A lost ACK must not cause a second download."""
+    db, b = device.db, device.binding
+    rows = device.post("voice/pending", {}).get("voice")
+    if (not isinstance(rows, list) or len(rows) > 8
+            or any(not isinstance(r, dict) or set(r) != {"event", "actor", "ticket"} for r in rows)):
+        raise Rejected("invalid_ticket")
+    if not rows:
+        db.execute("DELETE FROM voice_exports WHERE b=?", (b,))
+        return False
+    counts = dict(db.execute("SELECT fingerprint,attempts FROM voice_exports WHERE b=?", (b,)))
+    candidates = [(identifier(r["event"]), identifier(r["actor"]), identifier(r["ticket"])) for r in rows]
+    event, actor, ticket = min(candidates, key=lambda r: counts.get(digest(r[2]), 0))
+    key = digest(ticket)
+    attempts = counts.get(key, 0)
+    db.execute("INSERT INTO voice_exports VALUES(?,?,1) ON CONFLICT(b,fingerprint) "
+               "DO UPDATE SET attempts=attempts+1", (b, key))
+    data = None
+    if export and attempts < LIMIT:
+        try:
+            data = export(event, actor)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        if data is None and attempts + 1 < LIMIT:
+            return True
+    if not isinstance(data, bytes) or not 44 <= len(data) <= audio.MAX_WAV:
+        data = None
+    _send(device, ticket, data, "voice")
+    db.execute("DELETE FROM voice_exports WHERE b=? AND fingerprint=?", (b, key))
+    return True

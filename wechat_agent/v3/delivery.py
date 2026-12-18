@@ -10,14 +10,17 @@ TTL = 900_000
 MAX_ATTEMPTS = 3
 
 
-def enqueue(db, s, run_id, now, text, asset="", part=0, *, deadline=None):
+def enqueue(db, s, run_id, now, text, asset="", part=0, *, deadline=None, kind=None):
+    kind = kind or ("image" if asset else "text")
+    if kind not in ("text", "image", "voice") or bool(asset) != (kind != "text"):
+        raise Rejected("invalid_packet")
     if not text and not asset:
         raise Rejected("empty_reply")
     expires = now + TTL if deadline is None else min(now + TTL, deadline)
     db.execute(
         "INSERT INTO outbox(s,id,run,part,kind,text,asset,state,ready,expires) "
         "VALUES(?,?,?,?,?,?,?,'pending',?,?)",
-        (s, identity(), run_id, part, "image" if asset else "text", text, asset, now, expires),
+        (s, identity(), run_id, part, kind, text, asset, now, expires),
     )
 
 
@@ -102,12 +105,12 @@ class Delivery:
             return Packet(attempt, row["id"], row["kind"], row["text"], row["asset"], number)
 
     def downgrade(self, scope, device, attempt, render_text):
-        """Replace a corrupt cached image in the same unsubmitted attempt."""
+        """Replace a missing or unsupported artifact in the same unsubmitted attempt."""
         s = scope.key
         with self.store.write() as db:
             now = self.clock()
             row = _get(db, s, device, attempt)
-            if (row["state"] != "leased" or row["kind"] != "image" or row["current"] != attempt
+            if (row["state"] != "leased" or row["kind"] not in ("image", "voice") or row["current"] != attempt
                     or row["until_ms"] <= now or not _can_send(db, row)):
                 return None
             source = db.execute(
@@ -118,9 +121,11 @@ class Delivery:
                 _transition(db, row, "failed", now)
                 return None
             text = render_text(source["data"]) if source else row["text"]
+            if row["kind"] == "voice":
+                text = "语音通道暂不可用，先发文字。\n" + text
             db.execute("UPDATE outbox SET kind='text',asset='',text=? WHERE s=? AND id=?",
                        (text, s, row["id"]))
-            trace(db, s, row["run"], "delivery", "image_fallback", now)
+            trace(db, s, row["run"], "delivery", row["kind"]+"_fallback", now)
             return Packet(attempt, row["id"], "text", text, "", row["attempts"])
 
     def begin(self, scope, device, attempt, *, lease=None):

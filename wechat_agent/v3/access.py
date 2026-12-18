@@ -1,7 +1,7 @@
 """Scope and member access. Caller owns the transaction, including first-time setup."""
 from __future__ import annotations
 
-from . import schedule_policy, share_sources, sharing
+from . import schedule_policy, share_sources, sharing, voice
 from .contracts import Rejected, Scope, identifier
 from .storage import capabilities, policy
 
@@ -15,6 +15,8 @@ def configure(db, scope: Scope, *, enabled: bool):
                (scope.key, scope.account, scope.kind, scope.peer, int(enabled)))
     if not enabled:
         sharing.disable(db, scope.key)
+        db.execute("DELETE FROM voice_sources WHERE s=?", (scope.key,))
+        db.execute("DELETE FROM voice_settings WHERE s=?", (scope.key,))
         db.execute("DELETE FROM participation WHERE s=?", (scope.key,))
         db.execute("DELETE FROM open_mentions WHERE s=?", (scope.key,))
         db.execute("UPDATE share_settings SET enabled=0,auto=0,browser=0,search=0 WHERE s=?", (scope.key,))
@@ -37,7 +39,7 @@ def grant(db, scope, actor, caps):
     identifier(actor)
     if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch",
                                                 "history.read", "memory.manage",
-                                                "quotes.manage", "media.read", "links.read", "web.search"}:
+                                                "voice.transcribe", "quotes.manage", "media.read", "links.read", "web.search"}:
         raise Rejected("invalid_grants")
     s = scope.key
     policy(db, s)
@@ -50,7 +52,8 @@ def grant(db, scope, actor, caps):
     schedule_policy.reconcile(db, s, actor)
 
 
-def bind_local(store, scope, member, *, vision=False, web=False, auto=False, search=False, browser=False):
+def bind_local(store, scope, member, *, vision=False, web=False, auto=False, search=False, browser=False,
+               voice_input=False, voice_output=False):
     """Only a new single-scope rehearsal store receives the initial grant."""
     identifier(member)
     with store.write() as db:
@@ -65,6 +68,10 @@ def bind_local(store, scope, member, *, vision=False, web=False, auto=False, sea
         grants = {"schedule.repeat"}
         if scope.kind == "group":
             grants.update(("history.read", "schedule.report"))
+        if voice_input or voice_output:
+            voice.configure(db, scope.key, input_enabled=voice_input, output_enabled=voice_output)
+            if voice_input and scope.kind == "group":
+                grants.add("voice.transcribe")
         if vision:
             db.execute("INSERT INTO media_policy VALUES(?,1,'off',1)", (scope.key,))
             grants.add("media.read")

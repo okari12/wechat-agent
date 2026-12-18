@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import cloud, conversation, evidence, features, jobs, media, memory, quotes, share_sources, shares, stickers, vision
+from . import cloud, conversation, evidence, features, jobs, media, memory, quotes, share_sources, shares, speech, stickers, vision, voice
 from .agent import Skill
 from .assets import render_image
 from .calendar import local
@@ -13,7 +13,7 @@ from .reporting import build_report, require_source
 from .storage import capabilities, policy
 from .reports import as_text
 from .skills import (ARCHIVE, DIALOGUE, FORTUNE, IMAGE_HISTORY, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS,
-                     SCHEDULES, SEARCH, SHARED_MEMORY, SHARES, STICKERS, VISION)
+                     SCHEDULES, SEARCH, SHARED_MEMORY, SHARES, SPEAK, STICKERS, TRANSCRIBE, VISION)
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,7 @@ class Reply:
     asset: str = ""
     report_id: str = ""
     derived: bool = False
+    kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,12 @@ def _history(app, run, args):
             path = ""
         return Reply(text, asset=path, derived=True)
     return Reply(evidence.read(app, run, args), derived=True)
+
+
+def _transcribe(app, run, args):
+    if set(args) != {"action"}:
+        raise Rejected("invalid_arguments")
+    return Reply("语音转写\n" + speech.transcript(app, run, quote=True), derived=True)
 
 
 def _sticker(app, run, args):
@@ -102,7 +109,12 @@ def _fortune(db, run, args, now):
 def _dialogue(app, run, args):
     if set(args) != {"action"}:
         raise Rejected("invalid_arguments")
-    if args["action"] == "answer":
+    if args["action"] in ("answer", "speak"):
+        explicit = args["action"] == "speak"
+        direct = run["request_key"].startswith("voice:")
+        if explicit or direct:
+            text, asset = speech.reply(app, run)
+            return Reply(text, asset, derived=True, kind="voice" if asset else None)
         return Reply(conversation.answer(app, run), derived=True)
     return None
 
@@ -125,6 +137,10 @@ def _can_search(db, s):
 HANDLERS = (
     Handler(FORTUNE, change=_fortune, examples=("今天运气怎么样",)),
     Handler(DIALOGUE, prepare=_dialogue, change=_control, examples=("我们重新聊吧",)),
+    Handler(TRANSCRIBE, prepare=_transcribe, when=lambda db, s: voice.enabled(db, s, "input"),
+            examples=("把我引用的这条语音转成文字",)),
+    Handler(SPEAK, prepare=_dialogue, enabled_with=("dialogue",), when=lambda db, s: voice.enabled(db, s, "output"),
+            examples=("用语音和我打个招呼",)),
     Handler(STICKERS, prepare=_sticker, when=media.enabled, examples=("你有哪些表情",)),
     Handler(SHARES, prepare=_share, requires=("links.read",), when=_can_read, examples=("帮我读一下刚才的分享卡片",)),
     Handler(SEARCH, prepare=_share, requires=("web.search",), when=_can_search,
@@ -148,7 +164,8 @@ HANDLERS = (
 
 
 class Registry:
-    def __init__(self, handlers=HANDLERS):
+    def __init__(self, handlers=HANDLERS, *, availability=None):
+        self.availability = availability or {}
         self.skills = tuple(handler.skill for handler in handlers)
         self.handlers = {h.skill.name: h for h in handlers}
         self.actions = {a: h for h in handlers for a in h.skill.actions}
@@ -156,10 +173,10 @@ class Registry:
         if any(not (h.prepare or h.change) for h in handlers):
             raise ValueError("invalid_handler")
 
-    @staticmethod
-    def _allowed(db, s, handler, group, grants, switches):
+    def _allowed(self, db, s, handler, group, grants, switches):
         names = (handler.skill.name, *handler.enabled_with)
         return (all(switches.get(k, k not in features.OPTIONAL) for k in names)
+                and all(self.availability[k]() for k in names if k in self.availability)
                 and (not handler.group_only or group)
                 and all(k in grants for k in handler.requires)
                 and (not handler.when or handler.when(db, s)))

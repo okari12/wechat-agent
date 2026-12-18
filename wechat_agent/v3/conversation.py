@@ -69,12 +69,14 @@ def _quote(db, run, ref):
 
 def _turns(db, run):
     return db.execute(
-        "SELECT e.body,e.key,e.seq,r.id,r.revision,o.text AS answer FROM runs r "
+        "SELECT coalesce(v.transcript,e.body) AS body,e.key,e.seq,r.id,r.revision,o.text AS answer FROM runs r "
         "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 "
         "JOIN events e ON e.s=r.s AND e.key=coalesce((SELECT a.event FROM amendments a "
         "WHERE a.s=r.s AND a.run=r.id AND a.revision=r.revision),r.event) "
+        "LEFT JOIN voice_sources v ON v.s=e.s AND v.event=e.key AND v.state='done' "
+        "AND r.request_key LIKE 'voice:%' AND e.actor=r.actor "
         "WHERE r.s=? AND r.actor=? AND r.access=? AND r.policy=? AND r.memory=? "
-        "AND r.reason='answer' AND r.state='committed' AND r.anchor>=? AND o.state='confirmed' "
+        "AND r.reason IN ('answer','speak') AND r.state='committed' AND r.anchor>=? AND o.state='confirmed' "
         "AND NOT e.excluded AND e.seq<=? AND e.seq>coalesce((SELECT through_seq "
         "FROM conversation_resets WHERE s=r.s AND actor=r.actor),0) "
         "ORDER BY r.rowid DESC LIMIT ?",
@@ -128,7 +130,7 @@ def wechat_text(value):
     return text
 
 
-def answer(app, run):
+def answer(app, run, *, spoken=False):
     with app.store.read() as db:
         check_lease(db, run, app.clock())
         style = persona(db, run["s"])
@@ -140,6 +142,8 @@ def answer(app, run):
         '不要宣称进行过发送、存储、浏览、日程修改等操作。没有资料时不要捏造记忆。'
         '当前会话使用以下角色与表达方式。\n' + encode({"name": style["name"], "style": style["style"]})
     )
+    if spoken:
+        instructions += "\n请直接给出准备朗读的自然口语，不超过 90 字。不要描述发送、合成或播放过程。"
     reply = parse(app.infer(run, "answer", instructions, data))
     if set(reply) != {"text"}:
         raise Rejected("invalid_output")

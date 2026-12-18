@@ -7,7 +7,7 @@ import time
 
 from . import (access, burst, clues, conversation, devices, evidence, features, follow_up,
                image_index, jobs, media, memory, participation, schedule_policy, share_sources,
-               sharing, signals, stickers, triggers, watches)
+               sharing, signals, speech, stickers, triggers, voice, watches)
 from .actions import HANDLERS, Registry
 from .agent import Kernel
 from .budget import Budget
@@ -30,17 +30,23 @@ def clock_ms():
 class Application(Intake):
     def __init__(self, root: Path, *, provider, clock=clock_ms, renderer=image_bytes,
                  context_hooks=DEFAULT_HOOKS, budget=Budget(), web=None, merge_ms=burst.QUIET_MS,
-                 extra_handlers=()):
+                 extra_handlers=(), speech_service=None):
         self.budget = budget
-        handlers = Registry((*HANDLERS, *extra_handlers))
+        self.speech = speech_service
+        handlers = Registry((*HANDLERS, *extra_handlers), availability={
+            "voice_input": lambda: voice.available(self.speech, "input"),
+            "voice_output": lambda: voice.available(self.speech, "output"),
+        })
         self.runner = Runner(handlers, Kernel(handlers.skills), ContextHooks(context_hooks),
-                             {"watch_event": signals.execute, "follow_up": follow_up.execute})
+                             {"watch_event": signals.execute, "follow_up": follow_up.execute},
+                             {"voice": speech.prime, "ambient": speech.prime})
         super().__init__(Store(root), clock, merge_ms=merge_ms)
         self.provider = provider
         self.renderer = renderer
         self.web = web
         self.delivery = Delivery(self.store, clock)
         self.media = media.Library(self.store, clock)
+        self.voice = voice.Inbox(self.store, clock, handlers.availability["voice_input"])
 
     def close(self):
         self.store.close()
@@ -85,6 +91,16 @@ class Application(Intake):
     def set_web(self, scope, *, enabled, browser=False, search=False, auto=False):
         with self.store.write() as db:
             share_sources.configure(db, scope.key, enabled=enabled, browser=browser, search=search, auto=auto)
+
+    def set_voice(self, scope, **settings):
+        with self.store.write() as db:
+            voice.configure(db, scope.key, **settings)
+
+    def voice_settings(self, scope):
+        with self.store.read() as db:
+            return {**voice.usage(db, scope.key, self.clock()),
+                    "input_available": voice.available(self.speech, "input"),
+                    "output_available": voice.available(self.speech, "output")}
 
     def set_media(self, scope, *, enabled, indexing="off"):
         self.media.configure(scope, enabled=enabled, indexing=indexing)
@@ -202,5 +218,5 @@ class Application(Intake):
             return jobs.register_due(db, self.clock())
 
     def work_one(self):
-        turn = Turn(self.store, self.clock, self.provider, self.budget, self.renderer, self.web)
+        turn = Turn(self.store, self.clock, self.provider, self.budget, self.renderer, self.web, self.speech)
         return self.runner.step(turn)

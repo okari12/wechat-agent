@@ -11,7 +11,7 @@ from threading import Event
 from wechat_agent.v3.contracts import Rejected, Scope, encode, identifier
 from wechat_agent.v3.device import Device
 from .bridge import Bridge, client_for
-from .native import connect, export_factory
+from .native import connect, enable_voice, export_factory, voice_factory
 
 
 def notify(state):
@@ -21,6 +21,8 @@ def notify(state):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="V3 desktop adapter for one named test group")
     parser.add_argument("--mode", choices=["check", "receive", "duplex"], default="check")
+    parser.add_argument("--voice-input", action="store_true", help="export requested local voice clips")
+    parser.add_argument("--voice-output", action="store_true", help="allow native recording via VB-CABLE")
     parser.add_argument("--media", choices=("off", "files", "preview"), default="off")
     parser.add_argument("--account", required=True)
     parser.add_argument("--peer", required=True)
@@ -30,6 +32,10 @@ def main(argv=None):
     parser.add_argument("--ca", type=Path)
     parser.add_argument("--data", type=Path)
     args = parser.parse_args(argv)
+    if args.mode == "check" and args.voice_input:
+        parser.error("check does not transfer voice clips")
+    if args.voice_output and args.mode != "duplex":
+        parser.error("voice output requires duplex")
     if args.media == "preview" and args.mode != "duplex":
         parser.error("preview needs the foreground duplex desktop")
     if args.mode == "check" and args.media != "off":
@@ -49,7 +55,14 @@ def main(argv=None):
                 notify({"desktop": desktop.state()})
                 return
             device = stack.enter_context(Device(args.data, http, scope, args.device))
-            bridge = Bridge(device, chat, desktop, export_factory=export_factory(args.media, args.title))
+            if desktop is not None:
+                enable_voice(desktop, args.data, enabled=args.voice_output)
+                if desktop.recording_unresolved:
+                    notify({"voice": "recording_unresolved"})
+                elif args.voice_output and not desktop.play_voice:
+                    notify({"voice": "driver_unavailable"})
+            bridge = Bridge(device, chat, desktop, export_factory=export_factory(args.media, args.title),
+                            voice_factory=voice_factory if args.voice_input else None)
             bridge.run(Event(), notify=notify)
     except Rejected as exc:
         parser.error(str(exc))

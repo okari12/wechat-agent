@@ -6,6 +6,7 @@ import logging
 import sqlite3
 from threading import Event, Thread
 
+from . import voice
 from .assets import sweep
 from .calendar import DAY
 from .contracts import Rejected
@@ -31,7 +32,9 @@ def workers(app, scope, *, interval=0.5):
             try:
                 app.register_due()
                 with app.store.write() as db:
-                    app.delivery.recover(db, scope.key, app.clock())
+                    now = app.clock()
+                    app.delivery.recover(db, scope.key, now)
+                    voice.expire(db, scope.key, now)
             except sqlite3.Error:
                 _LOG.warning("v3_timer_storage_busy")
             stop.wait(interval)

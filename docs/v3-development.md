@@ -175,3 +175,10 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 在[注册表](../wechat_agent/v3/actions.py)声明 `Handler`，`requires` 约束授权项，`group_only` 约束会话类型，`enabled_with` 约束依赖的开关，`when` 检查本地状态。`examples` 同步出现在获准用户的帮助里。服务可通过 `Application(extra_handlers=(... ,))` 注册受信的本地代码。能力名和动作名冲突时在打开数据库前失败。不会根据聊天消息加载程序。
 
 [决策](../wechat_agent/v3/planning.py)准备本次获准材料和最小候选。[Turn](../wechat_agent/v3/turn.py)统一核算模型输入、费用预算与调用次数。耗时准备只收到本轮依赖，没有应用层的授权和微信发送方法。受信业务代码可使用数据库，执行环境没有进程隔离。[Runner](../wechat_agent/v3/runner.py)负责调度准备与提交，写入时再查权限、能力开关和运行版本。模型不拥有数据库连接或直接投递接口。[新增能力测试](../tests/v3/test_registry.py)不修改内核或决策器。
+
+
+## 语音
+
+[Windows 语音接入](v3-windows.md#语音问答和引用转写)覆盖 U27、W04 的输入、分群授权、音色绑定和发送协议。输入与合成由不同的运行时开关和每日额度控制。主动提问走正常决策，引用转写直接返回证据，静默转写不发言。只有确认送达的本人对话进入短期上下文。
+
+运行 `python -m pytest -q tests/v3/test_speech*.py tests/v3/test_audio_transport.py tests/v3/test_wechat_voice.py` 可复测。测试不调用真实微信、声卡或付费服务。

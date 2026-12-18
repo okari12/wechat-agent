@@ -6,9 +6,11 @@ import re
 from tempfile import TemporaryDirectory
 import time
 
+from wechat_agent.v3 import audio
 from wechat_agent.v3.contracts import Rejected, identifier
 from wechat_agent.v3.device import Confirmation, Payload
 from ..delivery import submit_group_text
+from ..voice import RecordingUnresolved
 from .inbound import check_account, sequence
 from .messages import numeric, source_key
 
@@ -29,6 +31,12 @@ def _own(row, account):
 
 
 def _matches_payload(row, payload):
+    if payload.wav:
+        if row.get("type") != "语音":
+            return False
+        duration = re.search(r"""\bvoicelength\s*=\s*["'](\d{1,8})["']""", str(row.get("content") or ""))
+        expected = (len(payload.wav)-44) * 1000 // (audio.RATE*2)
+        return not duration or abs(int(duration[1]) - expected) <= 2000
     if payload.png:
         return row.get("type") == "图片"
     if row.get("type") != "文本" or not isinstance(row.get("content"), str):
@@ -41,13 +49,15 @@ def _matches_payload(row, payload):
 class Desktop:
     """Never select a conversation, wake a window, or clear a draft."""
 
-    def __init__(self, chat, gui, scope, title, *, active, gate, settle=None, timeout=5):
+    def __init__(self, chat, gui, scope, title, *, active, gate, settle=None, timeout=5, play_voice=None):
         if scope.kind != "group" or identifier(title).strip() != title or title.endswith("@chatroom"):
             raise Rejected("named_group_required")
         self.chat, self.gui, self.scope, self.title = chat, gui, scope, title
         self.active, self.gate = active, gate
         self.settle = settle or (lambda: time.sleep(0.25))
         self.timeout = timeout
+        self.play_voice = play_voice
+        self.recording_unresolved = False
 
     def _focused(self):
         return self.active(self.gui.main_hwnd) is True
@@ -65,6 +75,8 @@ class Desktop:
         return "ready"
 
     def state(self, *, check_draft=True):
+        if self.recording_unresolved:
+            return "input_unavailable"
         try:
             check_account(self.chat, self.scope)
             if not self._focused():
@@ -139,10 +151,29 @@ class Desktop:
                 return self._confirm(payload, before)
             return None
 
+    def _voice(self, payload):
+        if not self.play_voice or payload.text or payload.png:
+            return None
+        clip = audio.normalize(payload.wav)
+        self.gate()
+        before = self._before()
+        ui = self.gui._get_uia()
+        title = ui.current_chat()
+        if not self.ready() or not _matches(title, self.title) or ui.current_chat() != title:
+            return None
+        try:
+            if self.play_voice(ui, title, clip) is True:
+                return self._confirm(payload, before)
+        except RecordingUnresolved:
+            self.recording_unresolved = True
+        return None
+
     def submit(self, payload: Payload):
         if payload.scope != self.scope or not self.ready():
             return None
         try:
+            if payload.wav:
+                return self._voice(payload)
             if payload.png:
                 return self._image(payload)
             before = None

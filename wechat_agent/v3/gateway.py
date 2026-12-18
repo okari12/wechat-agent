@@ -12,9 +12,9 @@ import sqlite3
 from threading import BoundedSemaphore
 import time
 
-from . import devices, media
+from . import audio, devices, media
 from .agent import parse
-from .assets import load_image
+from .assets import load_image, load_voice
 from .contracts import Message, Rejected, digest, encode, identifier
 from .reports import as_text
 
@@ -63,16 +63,19 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
         self.binding = digest(scope.key, self.device)
         super().__init__(("127.0.0.1", port), _Handler)
 
-    def _claim(self, ready, lease):
+    def _claim(self, ready, lease, formats):
         if type(ready) is not bool:
             raise Rejected("invalid_ready")
         delivery = self.app.delivery
         packet = delivery.claim(self.scope, self.device, ready=ready, lease=lease)
         media = {}
-        if packet and packet.kind == "image":
+        if packet and packet.kind in ("image", "voice"):
             try:
-                data = load_image(self.app.store.root, packet.asset)
-                media = {"image": b64encode(data).decode("ascii"), "sha256": sha256(data).hexdigest()}
+                if packet.kind == "voice" and "voice" not in formats:
+                    raise ValueError("unsupported_voice")
+                field, fetch = ("wav", load_voice) if packet.kind == "voice" else ("image", load_image)
+                data = fetch(self.app.store.root, packet.asset)
+                media = {field: b64encode(data).decode("ascii"), "sha256": sha256(data).hexdigest()}
             except (OSError, ValueError):
                 packet = delivery.downgrade(self.scope, self.device, packet.attempt, _fallback)
         if not packet:
@@ -84,9 +87,10 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
     def guard(self, lease):
         return lambda db, now: devices.require(db, self.scope.key, self.device, lease, now)
 
-    def upload(self, body, lease, ticket, checksum):
+    def upload(self, body, lease, ticket, checksum, *, voice=False):
+        channel = self.app.voice if voice else self.app.media
         with self.decoders:
-            state = self.app.media.upload(self.scope, ticket, body, checksum, guard=self.guard(lease))
+            state = channel.upload(self.scope, ticket, body, checksum, guard=self.guard(lease))
         return {"state": state}
 
     def dispatch(self, path, data, lease):
@@ -104,10 +108,13 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
             return result
         if path == "/v3/media/pending" and set(data) == {"source"}:
             return {"media": app.media.tickets(scope, data["source"])}
-        if path == "/v3/media/unavailable":
+        if path == "/v3/voice/pending" and not data:
+            return {"voice": app.voice.pending(scope)}
+        if path in ("/v3/media/unavailable", "/v3/voice/unavailable"):
+            channel = app.voice if path == "/v3/voice/unavailable" else app.media
             if set(data) != {"ticket"}:
                 raise Rejected("invalid_ticket")
-            return {"state": app.media.unavailable(scope, data["ticket"], guard=self.guard(lease))}
+            return {"state": channel.unavailable(scope, data["ticket"], guard=self.guard(lease))}
         if path == "/v3/history":
             rows = data.get("events")
             if set(data) != {"events"} or not isinstance(rows, list) or not 1 <= len(rows) <= 128:
@@ -115,9 +122,11 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
             app.backfill(scope, [_message(row) for row in rows])
             return {"accepted": len(rows)}
         if path == "/v3/outbox/claim":
-            if set(data) != {"ready"}:
+            formats = data.get("formats", [])
+            if (set(data) - {"formats"} != {"ready"} or not isinstance(formats, list)
+                    or len(formats) > 1 or any(f != "voice" for f in formats)):
                 raise Rejected("invalid_claim")
-            return self._claim(data["ready"], lease)
+            return self._claim(data["ready"], lease, formats)
         if path == "/v3/outbox/begin":
             if set(data) != {"attempt"}:
                 raise Rejected("invalid_attempt")
@@ -191,7 +200,7 @@ class _Handler(BaseHTTPRequestHandler):
         binding = self.headers.get_all("X-V3-Binding", [])
         if binding != [self.server.binding]:
             return self.reject_unread(409, "wrong_binding")
-        raw = self.path == "/v3/media"
+        raw = self.path in ("/v3/media", "/v3/voice")
         expected = "application/octet-stream" if raw else "application/json"
         if self.headers.get_content_type() != expected or len(self.headers.get_all("Content-Type", [])) != 1:
             return self.reject_unread(415, "binary_required" if raw else "json_required")
@@ -200,7 +209,8 @@ class _Handler(BaseHTTPRequestHandler):
                 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0]) > 9):
             return self.respond(400, {"error": "invalid_length"})
         length = int(lengths[0])
-        if length > (media.MAX_BYTES if raw else MAX_BODY):
+        limit = audio.MAX_WAV if self.path == "/v3/voice" else media.MAX_BYTES
+        if length > (limit if raw else MAX_BODY):
             return self.reject_unread(413, "too_large")
         leases = self.headers.get_all("X-V3-Lease", [])
         lease = leases[0] if len(leases) == 1 else ""
@@ -219,7 +229,7 @@ class _Handler(BaseHTTPRequestHandler):
             if len(body) != length:
                 raise Rejected("incomplete")
             if raw:
-                result = self.server.upload(body, lease, tickets[0], checksums[0])
+                result = self.server.upload(body, lease, tickets[0], checksums[0], voice=self.path == "/v3/voice")
             else:
                 data = parse(body.decode("utf-8"), max_chars=MAX_BODY)
                 result = self.server.dispatch(self.path, data, lease)

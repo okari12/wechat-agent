@@ -15,6 +15,10 @@ from .runtime import Deferred, RUN_LIMIT, check_lease, claim_run, finish_run
 from .turn import Turn
 
 MESSAGES = {
+    "voice_unavailable": "暂时没能读到这条语音，请重发或改用文字。",
+    "voice_reference": "请引用你有权转写的一条原始语音。",
+    "speech_limit": "本会话今天的语音额度已用完。",
+    "speech_uncertain": "上次处理的语音结果尚不明确，请重新发送。",
     "share_ambiguous": "请直接发链接或引用想让我读的那条分享。",
     "invalid_query": "请写出要公开搜索的关键词，不要包含私人信息。",
     "sticker_unavailable": "没有对应的表情，可以先问我有哪些表情。",
@@ -57,9 +61,13 @@ class Runner:
     kernel: Kernel
     hooks: ContextHooks
     delegates: dict[str, Callable]
+    sources: dict[str, Callable]
 
     def _execute(self, turn, run):
         s, rid = run["s"], run["id"]
+        source = self.sources.get(run["request_key"].partition(":")[0])
+        if source and source(turn, run):
+            return
         candidate = participation.candidate(run)
         if candidate:
             action = "interject"
@@ -86,7 +94,7 @@ class Runner:
                 else:
                     reply = self.actions.apply(db, run, args, now, prepared)
                 enqueue(db, s, rid, now, reply.text, reply.asset,
-                        deadline=run["deadline"] if run["job"] else None)
+                        deadline=run["deadline"] if run["job"] else None, kind=reply.kind)
                 finish_run(db, run, "committed", action, now)
         except BaseException:
             if prepared and prepared.asset:
@@ -106,7 +114,7 @@ class Runner:
                 finish_run(db, run, "queued", code, now)
                 db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?",
                            (now + 1000 * run["attempts"], run["s"], run["id"]))
-            elif run["job"] or participation.candidate(run):
+            elif run["job"] or participation.candidate(run) or run["request_key"].startswith("ambient:"):
                 finish_run(db, run, "failed", code, now)
             else:
                 message = MESSAGES.get(code, "这次没有完成，请确认需求后再试。")

@@ -144,6 +144,36 @@ CREATE TABLE IF NOT EXISTS runs(
  CHECK((job IS NULL AND event IS NOT NULL AND occurrence IS NULL AND job_rev IS NULL)
     OR (job IS NOT NULL AND event IS NULL AND occurrence IS NOT NULL AND job_rev IS NOT NULL))
 );
+CREATE TABLE IF NOT EXISTS voice_settings(
+ s TEXT PRIMARY KEY REFERENCES scopes, input_enabled INTEGER NOT NULL, output_enabled INTEGER NOT NULL,
+ transcribe_all INTEGER NOT NULL, max_duration INTEGER NOT NULL, daily_asr INTEGER NOT NULL, daily_tts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS voice_sources(
+ s TEXT NOT NULL, event TEXT NOT NULL, ticket TEXT NOT NULL, expires INTEGER NOT NULL, state TEXT NOT NULL,
+ sha TEXT NOT NULL DEFAULT '', wav BLOB, transcript TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(s,event), UNIQUE(s,ticket), FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
+CREATE INDEX IF NOT EXISTS voice_pending ON voice_sources(s,state,expires);
+CREATE TABLE IF NOT EXISTS voice_requests(
+ s TEXT NOT NULL, run TEXT NOT NULL, event TEXT NOT NULL, mode TEXT NOT NULL, until_ms INTEGER NOT NULL,
+ PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id), FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
+CREATE INDEX IF NOT EXISTS voice_dependents ON voice_requests(s,event);
+CREATE TRIGGER IF NOT EXISTS remove_finished_voice_request AFTER UPDATE OF state ON runs
+ WHEN NEW.state IN ('failed','cancelled','silent','committed') BEGIN
+ DELETE FROM voice_requests WHERE s=NEW.s AND run=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS purge_unclaimed_voice AFTER DELETE ON voice_requests BEGIN
+ DELETE FROM voice_sources WHERE s=OLD.s AND event=OLD.event AND state IN ('pending','ready')
+ AND NOT EXISTS(SELECT 1 FROM voice_requests WHERE s=OLD.s AND event=OLD.event);
+END;
+CREATE TABLE IF NOT EXISTS voice_calls(
+ s TEXT NOT NULL, run TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL, state TEXT NOT NULL,
+ PRIMARY KEY(s,run,kind), FOREIGN KEY(s,run) REFERENCES runs(s,id)
+);
+CREATE INDEX IF NOT EXISTS speech_usage ON voice_calls(s,kind,at);
+CREATE TRIGGER IF NOT EXISTS purge_excluded_voice AFTER UPDATE OF excluded ON events
+ WHEN NEW.excluded=1 BEGIN DELETE FROM voice_sources WHERE s=OLD.s AND event=OLD.key; END;
 CREATE TABLE IF NOT EXISTS watch_policy(
  s TEXT PRIMARY KEY REFERENCES scopes, daily_checks INTEGER NOT NULL,
  max_daily INTEGER NOT NULL, cooldown_s INTEGER NOT NULL

@@ -1,7 +1,9 @@
 """Explicit choices for the V3 service and opt-in model evaluation."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
+from types import SimpleNamespace
 import re
 from urllib.parse import urlsplit
 
@@ -40,3 +42,20 @@ def provider_for(args):
         raise ValueError("invalid_provider_url")
     return OpenAICompatProvider(base_url=args.base_url, api_key=os.environ.get("WECHAT_V3_MODEL_KEY", ""),
                                 model=args.model, require_completion=True)
+
+
+@contextmanager
+def speech_for(input_enabled, output_enabled, *, transport=None):
+    """Expose only the explicitly enabled directions. The adapter never sees a cloud key."""
+    if not input_enabled and not output_enabled:
+        yield None
+        return
+    from wechat_agent.providers.dashscope_voice import DashScopeVoice, VoiceError
+    with httpx.Client(timeout=httpx.Timeout(35, connect=5), trust_env=False, transport=transport) as client:
+        try:
+            service = DashScopeVoice(client, os.environ.get("DASHSCOPE_API_KEY", ""),
+                                     workspace=os.environ.get("DASHSCOPE_WORKSPACE_ID", ""))
+        except VoiceError:
+            raise ValueError("invalid_speech_config") from None
+        yield SimpleNamespace(transcribe=service.transcribe if input_enabled else None,
+                              synthesize=service.synthesize if output_enabled else None)

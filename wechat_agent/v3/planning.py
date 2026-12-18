@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from . import clues, jobs, media, scheduled, share_sources, stickers
+from . import clues, jobs, media, scheduled, share_sources, stickers, voice
 from .calendar import display
 from .contracts import Rejected, encode
 from .hooks import Hint, Hook
@@ -66,6 +66,8 @@ def prepare(db, run, registry):
         "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period or j.rule.get("topic"), "rule": j.rule, "focus": j.focus,
                   "next": display(j.next_at) if j.next_at > 0 else None, "state": j.state} for j in candidates],
     }
+    if "voice_input" in available:
+        context["quoted_voice"] = bool(voice.quoted(db, run, events[-1]["reply_to"]))
     if "vision" in available:
         context["image_hints"] = media.hints(db, run, events, grants)
     if "stickers" in available:
