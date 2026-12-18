@@ -233,3 +233,116 @@ def test_x_user_media_paginates_cursor_and_does_not_block_on_possibly_sensitive_
     assert len(media) == 3
     assert "3 张原图" in text
     assert rec["platform"] == "x_user"
+
+
+def test_fetch_twitterapi_io_json_retries_after_429(monkeypatch: Any) -> None:
+    class _Resp:
+        def __init__(self, status_code: int, payload: dict[str, Any], headers: dict[str, str] | None = None):
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = headers or {}
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    responses = [
+        _Resp(429, {"error": "Too Many Requests"}),
+        _Resp(200, {"status": "success", "data": {"tweets": []}}),
+    ]
+    sleeps: list[float] = []
+
+    class _Client:
+        def __enter__(self) -> "_Client":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def get(self, url: str, **kwargs: Any) -> _Resp:
+            return responses.pop(0)
+
+    monkeypatch.setattr(web_mod, "_make_http_client", lambda **kw: _Client())
+    monkeypatch.setattr(web_mod.time, "sleep", lambda s: sleeps.append(s))
+
+    data = web_mod._fetch_twitterapi_io_json("/twitter/user/last_tweets", {"userName": "demo"}, "key-429")
+    assert data == {"status": "success", "data": {"tweets": []}}
+    assert len(sleeps) == 1 and sleeps[0] >= 5.0
+
+
+def test_read_url_x_user_media_delivers_video_inside_budget(tmp_path: Path, monkeypatch: Any) -> None:
+    share_cache.clear()
+    fake_payload = {
+        "status": "success",
+        "data": {
+            "tweets": [
+                {
+                    "id": "3001",
+                    "text": "最新短视频",
+                    "author": {"name": "ClipCreator", "userName": "clipcreator"},
+                    "extendedEntities": {
+                        "media": [
+                            {
+                                "type": "video",
+                                "media_url_https": "https://pbs.twimg.com/thumb/v1.jpg",
+                                "video_info": {
+                                    "duration_millis": 9500,
+                                    "variants": [
+                                        {
+                                            "bitrate": 832000,
+                                            "content_type": "video/mp4",
+                                            "url": "https://video.twimg.com/clip1.mp4",
+                                        }
+                                    ],
+                                },
+                            }
+                        ]
+                    },
+                },
+                {
+                    "id": "3002",
+                    "text": "配图一条",
+                    "author": {"name": "ClipCreator", "userName": "clipcreator"},
+                    "media": [{"type": "photo", "media_url_https": "https://pbs.twimg.com/media/p1.jpg"}],
+                },
+            ]
+        },
+    }
+
+    def fake_video(url: str, media_dir: Path, **kw: Any) -> tuple[Path, str]:
+        media_dir.mkdir(parents=True, exist_ok=True)
+        p = media_dir / "xuservid_demo.mp4"
+        p.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 1024)
+        return p, ""
+
+    monkeypatch.setattr(web_mod, "_fetch_twitterapi_io_json", lambda *a, **kw: fake_payload)
+    monkeypatch.setattr(web_mod, "_share_image", lambda u, **kw: _png_bytes((9, 9, 9)))
+    monkeypatch.setattr(web_mod, "_share_video", fake_video)
+    monkeypatch.setattr(web_mod, "_probe_video_meta", lambda vp: (9.5, 720, 1280, "h264"))
+
+    cfg = AgentConfig(data_dir=tmp_path / "data", twitterapi_io_key="key-vid")
+    db = Database(cfg.db_path)
+    scope = Scope("group", "group:g2@chatroom", "g2@chatroom", display_name="测试群")
+    actor = Actor("user", "u1", "MemberA")
+
+    class _DummyProvider:
+        def chat(self, **kwargs: Any) -> Any:
+            raise AssertionError("x_user path should not call vision summary LLM")
+
+    ctx = ToolContext(
+        scope=scope,
+        actor=actor,
+        memory=ScopedMemory(db, scope),
+        db=db,
+        registry=ToolRegistry(),
+        source="llm",
+        config=cfg,
+        provider=_DummyProvider(),
+    )
+    res = web_mod._h_url_summary(ctx, {"url": "https://x.com/clipcreator/media"})
+    assert res.ok
+    kinds = [m.kind for m in res.outbound_media]
+    assert "image" in kinds
+    assert "video" in kinds
+    assert "1 张原图" in res.display_text
+    assert "1 段视频" in res.display_text
+    db.close()

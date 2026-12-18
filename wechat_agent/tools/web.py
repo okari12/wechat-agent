@@ -936,6 +936,7 @@ def _prepare_clip(
     target_bytes: int = 14 * 1024 * 1024,
     max_duration_s: int = 480,
     hard_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
+    deliver_in_budget: bool = False,
 ) -> tuple[Path | None, int, int, Path | None, str, float]:
     """Extract keyframes for Vision, enforce duration/size limits, and compress for fast WeChat CDN upload.
 
@@ -945,7 +946,7 @@ def _prepare_clip(
         return None, 0, 0, None, "missing", 0.0
     orig_size = vp.stat().st_size
     read = budget.active()
-    if read:
+    if read and not deliver_in_budget:
         try:
             budget.timeout(12, minimum=0.6)
             duration, _, _, _ = _probe_video_meta(vp)
@@ -956,6 +957,21 @@ def _prepare_clip(
             return None, orig_size, 0, grid, "preview" if grid else "frame_missing", duration
         finally:
             vp.unlink(missing_ok=True)
+    if read and deliver_in_budget:
+        duration, _, _, _ = _probe_video_meta(vp)
+        if max_duration_s > 0 and duration > max_duration_s:
+            vp.unlink(missing_ok=True)
+            return None, orig_size, 0, None, "too_long", duration
+        if hard_max_bytes <= 0 or orig_size <= hard_max_bytes:
+            return vp, orig_size, orig_size, None, "", duration
+        if budget.timeout(15.0, minimum=0.0) < 12.0:
+            vp.unlink(missing_ok=True)
+            return None, orig_size, 0, None, "too_large_after_compress", duration
+        final_path, orig_b, final_b = _compress_video_for_wechat(vp, target_bytes=min(target_bytes, hard_max_bytes))
+        if final_b > hard_max_bytes:
+            final_path.unlink(missing_ok=True)
+            return None, orig_b, final_b, None, "too_large_after_compress", duration
+        return final_path, orig_b, final_b, None, "", duration
     duration, _, _, _ = _probe_video_meta(vp)
     keyframe_sheet = _extract_video_keyframes_grid(vp, media_dir, duration=duration)
 
@@ -1742,19 +1758,33 @@ def _resolve_twitterapi_io_key(explicit: str | None = None) -> str:
 def _fetch_twitterapi_io_json(path: str, params: dict[str, str], api_key: str) -> dict[str, Any] | None:
     if not api_key:
         return None
-    try:
-        with _make_http_client(timeout=budget.timeout(15.0), follow_redirects=False) as client:
-            resp = client.get(
-                f"{_TWITTERAPI_IO_BASE}{path}",
-                params=params,
-                headers={"X-API-Key": api_key, "Accept": "application/json", "User-Agent": _UA},
-            )
-        if resp.status_code != 200:
+    for attempt in range(2):
+        try:
+            with _make_http_client(timeout=budget.timeout(15.0), follow_redirects=False) as client:
+                resp = client.get(
+                    f"{_TWITTERAPI_IO_BASE}{path}",
+                    params=params,
+                    headers={"X-API-Key": api_key, "Accept": "application/json", "User-Agent": _UA},
+                )
+            if resp.status_code == 429 and attempt == 0:
+                retry_after = 5.2
+                raw_ra = resp.headers.get("Retry-After") if hasattr(resp, "headers") else None
+                if raw_ra:
+                    try:
+                        retry_after = min(max(float(raw_ra), 1.0), 6.0)
+                    except ValueError:
+                        pass
+                if budget.active() and budget.timeout(15.0, minimum=0.0) < retry_after + 6.0:
+                    return None
+                time.sleep(retry_after)
+                continue
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except Exception:
             return None
-        data = resp.json()
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    return None
 
 
 def _extract_twitterapi_media(tweet: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
@@ -1864,7 +1894,7 @@ def _parse_twitter_user_media_via_api(
     *,
     api_key: str,
     max_images: int = 9,
-    max_videos: int = 2,
+    max_videos: int = 3,
     max_pages: int = 3,
     max_video_bytes: int = 100 * 1024 * 1024,
     video_target_bytes: int = 14 * 1024 * 1024,
@@ -1956,9 +1986,32 @@ def _parse_twitter_user_media_via_api(
     if not tweet_summaries and skipped_nsfw:
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x_user", url)
 
+    def _fetch_photo(photo_url: str) -> bytes | None:
+        return _share_image(photo_url, referer="https://x.com/", timeout=8.0)
+
+    # Download real photos FIRST so fast images are never starved by slower video downloads.
+    raw_imgs: list[bytes] = []
+    if photo_urls:
+        if budget.active():
+            for u in photo_urls[:max_images]:
+                if budget.timeout(8.0, minimum=0.0) < 2.0:
+                    break
+                b = _fetch_photo(u)
+                if b:
+                    raw_imgs.append(b)
+        else:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                raw_imgs = [b for b in pool.map(_fetch_photo, photo_urls[:max_images]) if b]
+
     video_paths: list[Path] = []
     keyframe_sheets: list[Path] = []
+    fallback_thumbs: list[str] = []
     for vd in video_objs[:max_videos]:
+        if budget.active() and budget.timeout(15.0, minimum=0.0) < 10.0:
+            thumb = str(vd.get("thumbnail_url") or "").strip()
+            if thumb and thumb not in photo_urls and thumb not in fallback_thumbs:
+                fallback_thumbs.append(thumb)
+            continue
         cands = _extract_twitter_video_candidates(vd)
         try:
             vd_dur = float(vd.get("duration") or 0.0)
@@ -1976,6 +2029,7 @@ def _parse_twitter_user_media_via_api(
                         target_bytes=video_target_bytes,
                         hard_max_bytes=video_send_max_bytes,
                         max_duration_s=max_video_duration_s,
+                        deliver_in_budget=True,
                     )
                     if kf_path is not None and kf_path.is_file():
                         keyframe_sheets.append(kf_path)
@@ -1988,19 +2042,17 @@ def _parse_twitter_user_media_via_api(
             video_paths.append(downloaded)
         else:
             thumb = str(vd.get("thumbnail_url") or "").strip()
-            if thumb and thumb not in photo_urls and len(photo_urls) < max_images:
-                photo_urls.append(thumb)
+            if thumb and thumb not in photo_urls and thumb not in fallback_thumbs:
+                fallback_thumbs.append(thumb)
 
-    def _fetch_photo(photo_url: str) -> bytes | None:
-        return _share_image(photo_url, referer="https://x.com/", timeout=12.0)
-
-    raw_imgs: list[bytes] = []
-    if photo_urls:
-        if budget.active():
-            raw_imgs = [b for u in photo_urls[:max_images] if (b := _fetch_photo(u))]
-        else:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                raw_imgs = [b for b in pool.map(_fetch_photo, photo_urls[:max_images]) if b]
+    if fallback_thumbs and len(raw_imgs) < max_images:
+        slots = max_images - len(raw_imgs)
+        for u in fallback_thumbs[:slots]:
+            if budget.active() and budget.timeout(8.0, minimum=0.0) < 2.0:
+                break
+            b = _fetch_photo(u)
+            if b:
+                raw_imgs.append(b)
 
     img_paths = _save_original_images(raw_imgs, media_dir, prefix="xuser") if raw_imgs else []
     outbound_list: list[OutboundItem] = [
@@ -2743,7 +2795,7 @@ def _read_source(ctx, address, ttl_s):
             return _Reading(lease.hit.text, lease.hit.copy_record(), lease.files if is_x_user else (), cached=True)
 
         account = account_for(ctx)
-        if not shared and address.cache_key and account is not None:
+        if not shared and not is_x_user and address.cache_key and account is not None:
             last = load_last_share(ctx.db, ctx.scope.scope_id, account_id=account, ttl_s=ttl_s)
             previous = Target.parse(str(last.get("url") or "")) if last else None
             if (previous and previous.cache_key == address.cache_key and last.get("text")
