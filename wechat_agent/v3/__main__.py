@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--member", required=True, help="initial test member with schedule and report rights")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--charts", action="store_true", help="allow the initial member to plot their own figures")
     parser.add_argument("--voice-input", action="store_true", help="allow transcription of requested clips")
     parser.add_argument("--voice-output", action="store_true", help="allow speech synthesis")
     parser.add_argument("--vision", action="store_true", help="opt in to multimodal inputs on a vision-capable model")
@@ -65,7 +66,7 @@ def main():
             with LocalGateway(app, scope, args.device, token, port=args.port) as server:
                 bind_local(app.store, scope, args.member, vision=args.vision, web=args.web,
                            auto=args.auto_share, browser=args.public_browser, search=args.search,
-                           voice_input=args.voice_input, voice_output=args.voice_output)
+                           voice_input=args.voice_input, voice_output=args.voice_output, charts=args.charts)
                 with workers(app, scope):
                     print(encode({"endpoint": f"http://127.0.0.1:{server.server_port}"}), flush=True)
                     server.serve_forever(poll_interval=0.2)

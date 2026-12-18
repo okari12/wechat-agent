@@ -41,8 +41,8 @@ def wrap_lines(text, width, measure):
     return lines
 
 
-def image_bytes(report, theme="paper", font_path=None):
-    from PIL import Image, ImageDraw, ImageFont
+def typeface(font_path=None):
+    from PIL import ImageFont
 
     path = font_path or next((p for p in FONTS if Path(p).is_file()), "")
     if not path:
@@ -52,6 +52,14 @@ def image_bytes(report, theme="paper", font_path=None):
     def font(size):
         index = int(Path(path).name == "STHeiti Medium.ttc")
         return ImageFont.truetype(str(path), size, index=index, layout_engine=ImageFont.Layout.BASIC)
+
+    return font
+
+
+def image_bytes(report, theme="paper", font_path=None):
+    from PIL import Image, ImageDraw
+
+    font = typeface(font_path)
 
     def wrap(text, size, width=872):
         text = re.sub(r"[\U00010000-\U0010ffff\ufe0f]+", "·", text)

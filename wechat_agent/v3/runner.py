@@ -15,6 +15,7 @@ from .runtime import Deferred, RUN_LIMIT, check_lease, claim_run, finish_run
 from .turn import Turn
 
 MESSAGES = {
+    "chart_data": "没能核对这些数据。请按名称和数值成对列出，像“周一 8，周二 3”。",
     "voice_unavailable": "暂时没能读到这条语音，请重发或改用文字。",
     "voice_reference": "请引用你有权转写的一条原始语音。",
     "speech_limit": "本会话今天的语音额度已用完。",

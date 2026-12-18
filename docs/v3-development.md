@@ -182,3 +182,12 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 [Windows 语音接入](v3-windows.md#语音问答和引用转写)覆盖 U27、W04 的输入、分群授权、音色绑定和发送协议。输入与合成由不同的运行时开关和每日额度控制。主动提问走正常决策，引用转写直接返回证据，静默转写不发言。只有确认送达的本人对话进入短期上下文。
 
 运行 `python -m pytest -q tests/v3/test_speech*.py tests/v3/test_audio_transport.py tests/v3/test_wechat_voice.py` 可复测。测试不调用真实微信、声卡或付费服务。
+
+
+## 群报与自带数据画图
+
+群报、换主题、词云继续从本群有权限的报告和消息快照生成。`--charts` 只给新演练库的测试成员 `charts.draw`，已有群通过成员授权和 `charts` 技能开关控制。可以说“画一张折线图，标题用净增人数。周一 -12 人，周二 0 人，周三 43 人”。
+
+[绘图工具](../wechat_agent/v3/charts.py)接收当前请求里 2 到 12 组顺序一致的名称与数值，支持条形图和折线图。先逐对校验，再用本机中文字体绘制 PNG。长标签完整换行，缺少绘图依赖时发送文字表。单位混用、数据缺失或标签无法回查时请用户补充。外部文件、任意代码和模型给出的路径不参与绘制。
+
+`python -m evals.v3.creation --live --model "$MODEL" --base-url "$MODEL_BASE_URL"` 用虚构数据验证绘图、群报复用、引用转写和语音问答的能力选择。只会实际调用语言模型，模拟语音和送达。输出各项通过情况、动作、模型调用和用量。

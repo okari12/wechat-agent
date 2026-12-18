@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import cloud, conversation, evidence, features, jobs, media, memory, quotes, share_sources, shares, speech, stickers, vision, voice
+from . import charts, cloud, conversation, evidence, features, jobs, media, memory, quotes, share_sources, shares, speech, stickers, vision, voice
 from .agent import Skill
 from .assets import render_image
 from .calendar import local
@@ -12,7 +12,7 @@ from .contracts import Rejected, digest
 from .reporting import build_report, require_source
 from .storage import capabilities, policy
 from .reports import as_text
-from .skills import (ARCHIVE, DIALOGUE, FORTUNE, IMAGE_HISTORY, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS,
+from .skills import (ARCHIVE, CHARTS, DIALOGUE, FORTUNE, IMAGE_HISTORY, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS,
                      SCHEDULES, SEARCH, SHARED_MEMORY, SHARES, SPEAK, STICKERS, TRANSCRIBE, VISION)
 
 
@@ -47,6 +47,11 @@ def _history(app, run, args):
             path = ""
         return Reply(text, asset=path, derived=True)
     return Reply(evidence.read(app, run, args), derived=True)
+
+
+def _chart(app, run, args):
+    text, path = charts.build(app, run, args)
+    return Reply(text, asset=path, derived=True)
 
 
 def _transcribe(app, run, args):
@@ -137,6 +142,7 @@ def _can_search(db, s):
 HANDLERS = (
     Handler(FORTUNE, change=_fortune, examples=("今天运气怎么样",)),
     Handler(DIALOGUE, prepare=_dialogue, change=_control, examples=("我们重新聊吧",)),
+    Handler(CHARTS, prepare=_chart, requires=("charts.draw",), examples=("按这组数据画折线图，周一 8，周二 3",)),
     Handler(TRANSCRIBE, prepare=_transcribe, when=lambda db, s: voice.enabled(db, s, "input"),
             examples=("把我引用的这条语音转成文字",)),
     Handler(SPEAK, prepare=_dialogue, enabled_with=("dialogue",), when=lambda db, s: voice.enabled(db, s, "output"),

@@ -12,11 +12,11 @@ from . import audio
 from .contracts import identity
 
 MAX_IMAGE = 4 * 1024 * 1024
-_NAME = re.compile(r"v3-(?:report|sticker)-[0-9a-f]{32}-([0-9a-f]{64})\.png")
+_NAME = re.compile(r"v3-(?:report|sticker|chart)-[0-9a-f]{32}-([0-9a-f]{64})\.png")
 _VOICE = re.compile(r"v3-voice-[0-9a-f]{32}-([0-9a-f]{64})\.wav")
 
 
-def render_image(root: Path, payload: bytes, *, sticker=False) -> str:
+def render_image(root: Path, payload: bytes, *, sticker=False, chart=False) -> str:
     """Validate before publication, including PNG structure, size and layout bounds."""
     from PIL import Image
 
@@ -30,7 +30,7 @@ def render_image(root: Path, payload: bytes, *, sticker=False) -> str:
             image.verify()
     except (SyntaxError, OSError, Image.DecompressionBombError):
         raise ValueError("invalid_image") from None
-    kind = "sticker" if sticker else "report"
+    kind = "sticker" if sticker else "chart" if chart else "report"
     return _publish(root, kind, "png", payload)
 
 
