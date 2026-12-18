@@ -33,5 +33,12 @@ def configure(db, s, catalog, name, enabled):
     if not enabled and name in ("schedules", "group_insights"):
         db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active' "
                    "AND (? OR period!='')", (s, int(name == "schedules")))
+    if not enabled and name == "vision":
+        pause_image_watches(db, s)
     if not enabled and name == "shares":
         db.execute("DELETE FROM share_cache WHERE s=?", (s,))
+
+
+def pause_image_watches(db, s):
+    db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active' AND next_at=-1 "
+               "AND json_extract(rule,'$.images')=1", (s,))

@@ -40,7 +40,7 @@ def queue(db, scope, actor, job, now, key, occurrence, anchor, *, skip=False,
     elif overlap and busy(db, s, job.id, now):
         state, reason = "silent", "overlap"
     else:
-        state, reason = ("queued" if job.period else "committed"), ""
+        state, reason = ("queued" if job.period or job.rule["kind"] == "event" else "committed"), ""
     if not db.execute(
         "INSERT INTO runs(s,id,request_key,actor,job,job_rev,occurrence,anchor,through_seq,policy,"
         "memory,access,state,ready,deadline,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "

@@ -6,7 +6,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 
-from . import image_index
+from . import features, image_index
 from .contracts import Rejected, digest, identifier, identity
 from .storage import invalidate, policy
 
@@ -147,6 +147,7 @@ class Library:
             ).rowcount:
                 invalidate(db, s)
             if not enabled:
+                features.pause_image_watches(db, s)
                 db.execute("UPDATE media SET state='disabled' WHERE s=? AND state='pending'", (s,))
             if indexing == "off":
                 db.execute("DELETE FROM media_vectors WHERE s=?", (s,))

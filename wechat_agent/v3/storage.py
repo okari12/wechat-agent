@@ -103,6 +103,16 @@ CREATE TABLE IF NOT EXISTS jobs(
  PRIMARY KEY(s,id)
 );
 CREATE INDEX IF NOT EXISTS upcoming ON jobs(state,next_at);
+CREATE INDEX IF NOT EXISTS watching ON jobs(s,state) WHERE next_at=-1;
+CREATE TABLE IF NOT EXISTS activity(
+ s TEXT PRIMARY KEY REFERENCES scopes, day INTEGER NOT NULL, total INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS reset_count_after_exclusion AFTER UPDATE OF excluded ON events
+ WHEN NEW.excluded!=OLD.excluded BEGIN DELETE FROM activity WHERE s=OLD.s; END;
+CREATE TRIGGER IF NOT EXISTS reset_count_after_activation AFTER INSERT ON jobs
+ WHEN NEW.next_at=-1 BEGIN DELETE FROM activity WHERE s=NEW.s; END;
+CREATE TRIGGER IF NOT EXISTS reset_count_after_resume AFTER UPDATE ON jobs
+ WHEN NEW.next_at=-1 BEGIN DELETE FROM activity WHERE s=NEW.s; END;
 CREATE TABLE IF NOT EXISTS job_modes(
  s TEXT NOT NULL, job TEXT NOT NULL, focus TEXT NOT NULL, PRIMARY KEY(s,job),
  FOREIGN KEY(s,job) REFERENCES jobs(s,id)
@@ -134,6 +144,22 @@ CREATE TABLE IF NOT EXISTS runs(
  CHECK((job IS NULL AND event IS NOT NULL AND occurrence IS NULL AND job_rev IS NULL)
     OR (job IS NOT NULL AND event IS NULL AND occurrence IS NOT NULL AND job_rev IS NOT NULL))
 );
+CREATE TABLE IF NOT EXISTS watch_policy(
+ s TEXT PRIMARY KEY REFERENCES scopes, daily_checks INTEGER NOT NULL,
+ max_daily INTEGER NOT NULL, cooldown_s INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watch_batches(
+ s TEXT NOT NULL, job TEXT NOT NULL, run TEXT NOT NULL, day INTEGER NOT NULL,
+ image INTEGER NOT NULL, notice_at INTEGER, PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id),
+ FOREIGN KEY(s,job) REFERENCES jobs(s,id)
+);
+CREATE INDEX IF NOT EXISTS watch_budget ON watch_batches(s,day,job,notice_at);
+CREATE TABLE IF NOT EXISTS watch_sources(
+ s TEXT NOT NULL, job TEXT NOT NULL, event TEXT NOT NULL, run TEXT NOT NULL,
+ PRIMARY KEY(s,job,event), FOREIGN KEY(s,event) REFERENCES events(s,key),
+ FOREIGN KEY(s,run) REFERENCES watch_batches(s,run)
+);
+CREATE INDEX IF NOT EXISTS watch_material ON watch_sources(s,run);
 CREATE TABLE IF NOT EXISTS job_progress(
  s TEXT NOT NULL, job TEXT NOT NULL, through_seq INTEGER NOT NULL, until_ms INTEGER NOT NULL,
  PRIMARY KEY(s,job), FOREIGN KEY(s,job) REFERENCES jobs(s,id)
@@ -380,13 +406,13 @@ def valid(db, run):
     if not row or not row["enabled"]:
         return False
     if run["job"]:
-        job = db.execute("SELECT period,owner FROM jobs WHERE s=? AND id=? AND state='active' AND revision=?",
+        job = db.execute("SELECT period,owner,json_extract(rule,'$.kind') AS kind FROM jobs WHERE s=? AND id=? AND state='active' AND revision=?",
                          (run["s"], run["job"], run["job_rev"])).fetchone()
         if not job or job["owner"] != run["actor"]:
             return False
         # Fixed notifications depend only on the live plan. Disabling scheduling,
         # removing its grant or changing the plan revokes the job revision atomically.
-        if run["state"] == "committed" and not job["period"]:
+        if run["state"] == "committed" and not job["period"] and job["kind"] not in ("event", "condition"):
             return True
     if row["policy"] != run["policy"]:
         return False

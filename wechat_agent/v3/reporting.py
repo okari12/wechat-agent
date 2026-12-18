@@ -6,7 +6,7 @@ import json
 from .agent import parse
 from .calendar import PERIODS, window
 from .contracts import Rejected, encode
-from .history import recent, selected, timeline
+from .history import activity, recent, selected, timeline
 from .reports import Evidence, interpret, material, select_index
 from .runtime import check_lease, inputs
 from .skills import ANALYZE
@@ -64,6 +64,10 @@ def build_report(store, clock, infer, run, args):
             end = run["anchor"]
             index = recent(db, s, end, run["through_seq"], count)
             start = index[0]["at"] if index else end
+        elif run["request_key"].startswith("condition:"):
+            start, end = window(period, run["anchor"])
+            end += 1
+            index = activity(db, s, start, end, run["through_seq"])
         else:
             start, end = window(period, run["anchor"])
             index = timeline(db, s, start, end, run["through_seq"])

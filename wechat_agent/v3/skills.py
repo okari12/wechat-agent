@@ -45,7 +45,11 @@ SCHEDULES = Skill(
     '定期群报 {"action":"create","trigger":{"kind":"weekly","weekday":5,"hour":21},'
     '"period":"this_week","format":"image"}。查日程 {"action":"list"}。'
     '周期群报可加 focus=tasks 列出待办。只列未解决的问题用 focus=unresolved，持续跟进新进展用 focus=track，'
-    '后两者需 schedule.agent，用 period 指定取材范围、format=text。上个月是 previous_month。'
+    '只有明确委托持续监听才能创建 {"action":"create","trigger":{"kind":"event","topic":"招聘信息"}}。'
+    'topic 逐字取自委托，只有明确要求监听图片才加 images=true。两种监听均需 schedule.watch。'
+    '按当天消息数首次超过 N 条触发用 trigger={"kind":"condition","messages_gt":500}，配 period=today 或固定提醒 text。'
+    '只说今天而没有要求每天，在 condition 里加 today_only=true。'
+    '问题整理和跟进需 schedule.agent，用 period 指定取材范围、format=text。上个月是 previous_month。'
     '修改 {"action":"edit","ref":"当前候选的ref","changes":{"day":5}}。'
     '跳过下一期、暂停、恢复、取消分别用 skip、pause、resume、cancel，参数只有 action 和 ref。',
     JOB_ACTIONS,

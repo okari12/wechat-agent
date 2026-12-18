@@ -41,3 +41,18 @@ def selected(db, s, ids):
         f"WHERE s=? AND seq IN ({placeholders}) AND NOT excluded AND NOT request ORDER BY at,seq",
         (s, *ids),
     )
+
+
+LIVE_MS = 300_000
+
+
+def activity(db, s, start, end, through, *, count=False):
+    """The threshold and its report must measure precisely the same live events."""
+    fields = "count(*)" if count else "e.seq,e.actor,e.at,e.category,e.characters"
+    suffix = "" if count else " ORDER BY e.at,e.seq"
+    return db.execute(
+        f"SELECT {fields} FROM events e JOIN scopes c ON c.s=e.s WHERE e.s=? AND e.at>=? AND e.at<? "
+        "AND e.seq<=? AND e.origin='live' AND NOT e.request AND NOT e.excluded AND e.category!='' "
+        "AND e.actor!=c.account AND e.at<=e.received AND e.received-e.at<?" + suffix,
+        (s, start, end, through, LIVE_MS),
+    )

@@ -10,7 +10,7 @@ from . import access, burst, clues, conversation, devices, evidence, features, i
 from .actions import Registry
 from .agent import Kernel
 from .budget import Budget
-from . import follow_up, schedule_policy, scheduled, triggers
+from . import follow_up, schedule_policy, scheduled, signals, triggers, watches
 from .contracts import Message as Message
 from .contracts import Rejected, Scope, encode, identifier
 from .delivery import Delivery, enqueue
@@ -45,6 +45,8 @@ MESSAGES = {
     "time_passed": "提醒时间已过，请换一个未来的时间。",
     "interval_too_short": "提醒间隔低于本会话下限，请增加间隔。",
     "repeat_forbidden": "你还没有在这里创建循环提醒的权限。",
+    "invalid_topic": "请写出想持续关注的具体主题，最多 40 字。",
+    "watch_forbidden": "根据群消息持续触发需要本群的监听和记录读取权限。",
     "agent_forbidden": "在本群持续跟进问题需要读取记录和委托任务权限。",
     "report_forbidden": "你还没有使用这项群报功能的权限。",
     "schedule_limit": "当前日程数量已达上限。",
@@ -166,6 +168,14 @@ class Application(Intake):
     def memories(self, scope, actor, *, shared=False):
         with self.store.read() as db:
             return memory.visible(db, scope.key, actor, shared=shared)
+
+    def watch_policy(self, scope):
+        with self.store.read() as db:
+            return watches.status(db, scope.key, self.clock())
+
+    def set_watch_policy(self, scope, **options):
+        with self.store.write() as db:
+            watches.configure(db, scope.key, **options)
 
     def schedule_policy(self, scope):
         with self.store.read() as db:
@@ -309,6 +319,8 @@ class Application(Intake):
         else:
             args = self._decision(run)
             action = args["action"]
+            if run["job"] and action == "watch_event":
+                return signals.execute(self, run, args)
             if run["job"] and action == "follow_up":
                 return follow_up.execute(self, run, args)
             if action != "clarify":

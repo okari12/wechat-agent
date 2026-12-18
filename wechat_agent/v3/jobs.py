@@ -11,13 +11,13 @@ from .storage import grant_version, policy
 JOB_ACTIONS = ("create", "list", "edit", "skip", "pause", "resume", "cancel")
 
 
-def _job(row):
+def from_row(row):
     return Job(row["id"], row["revision"], json.loads(row["rule"]), row["text"], row["period"],
                row["format"], row["next_at"], row["state"], row["focus"])
 
 
 def owned(db, s, actor):
-    return [_job(row) for row in db.execute(
+    return [from_row(row) for row in db.execute(
         "SELECT j.*,coalesce(m.focus,'') AS focus FROM open_jobs j "
         "LEFT JOIN job_modes m ON m.s=j.s AND m.job=j.id WHERE j.s=? AND j.owner=? ORDER BY j.next_at,j.id",
         (s, actor))]
@@ -29,11 +29,12 @@ def _label(job):
              "this_month": "本月群报"}.get(job.period, job.text)
     if job.focus:
         title += " · " + {"tasks": "列待办", "unresolved": "未解决问题", "track": "持续跟进问题"}[job.focus]
-    return f"{title} · {triggers.stored(job.rule).label()}"
+    label = triggers.stored(job.rule).label()
+    return f"{title} · {label}" if title else label
 
 
 def _describe(job):
-    status = "等待投递" if not job.next_at else "下次 " + display(job.next_at)
+    status = "等待投递" if not job.next_at else "监听中" if job.next_at < 0 else "下次 " + display(job.next_at)
     if job.state == "paused":
         status = "已暂停"
     return f"{_label(job)} · {status} · 编号 {job.id[:6]}"
@@ -63,6 +64,13 @@ def _unique(db, s, actor, job):
 def _create(db, s, actor, args, now, kind, anchor):
     _keys(args, ("action", "trigger"), ("text", "period", "format", "focus"))
     rule = triggers.requested(args["trigger"], anchor, schedule_policy.limits(db, s)["min_interval"])
+    if rule.kind == "event":
+        _keys(args, ("action", "trigger"))
+        schedule_policy.permit(db, s, actor, "", kind, rule.fields(), "")
+        schedule_policy.capacity(db, s, actor)
+        job = Job(identity(), 1, rule.fields(), "", "", "text", -1, "active")
+        _unique(db, s, actor, job)
+        return job
     if ("period" in args) == ("text" in args):
         raise Rejected("invalid_arguments")
     period = args.get("period", "")
@@ -71,6 +79,7 @@ def _create(db, s, actor, args, now, kind, anchor):
     focus = args.get("focus", "")
     if "period" in args:
         if (period not in PERIODS or fmt not in ("text", "image")
+                or rule.kind == "condition" and (period != "today" or focus not in ("", "tasks"))
                 or focus not in ("", "tasks", "unresolved", "track")
                 or focus in ("track", "unresolved") and fmt != "text"
                 or focus == "track" and rule.kind == "at"):
@@ -181,7 +190,7 @@ def command(db, s, actor, key, args, now):
     if isinstance(args, dict) and args.get("action") == "run_now":
         _keys(args, ("action", "ref"))
         job = _find(db, s, actor, args["ref"])
-        if job.state != "active" or not job.next_at:
+        if job.state != "active" or job.next_at <= 0:
             raise Rejected("stale_job")
         schedule_policy.permit(db, s, actor, job.period, scope["kind"], job.rule, job.focus)
         answer = occurrences.manual(db, scope, actor, job, key, now)
@@ -194,6 +203,8 @@ def command(db, s, actor, key, args, now):
 
 def register_due(db, now, limit=32):
     """D4. Clock advancement, occurrence and the fixed text outbox are atomic."""
+    db.execute("UPDATE jobs SET state='cancelled',revision=revision+1 WHERE next_at=-1 AND state!='cancelled' "
+               "AND json_extract(rule,'$.until_ms')<=?", (now,))
     rows = db.execute(
         "SELECT j.*,c.kind,c.policy,c.memory,coalesce(m.focus,'') AS focus FROM jobs j JOIN scopes c ON c.s=j.s "
         "LEFT JOIN job_modes m ON m.s=j.s AND m.job=j.id "
@@ -202,7 +213,7 @@ def register_due(db, now, limit=32):
     registered = 0
     for row in rows:
         s, actor = row["s"], row["owner"]
-        job = _job(row)
+        job = from_row(row)
         rule = triggers.stored(job.rule)
         try:
             schedule_policy.permit(db, s, actor, job.period, row["kind"], job.rule, job.focus)

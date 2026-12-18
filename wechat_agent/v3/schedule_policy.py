@@ -43,6 +43,13 @@ DELEGATED = ("unresolved", "track")
 def permit(db, s, actor, period, kind, rule, focus):
     features.require(db, s, "schedules")
     caps = capabilities(db, s, actor)
+    watching = rule["kind"] in ("condition", "event")
+    if watching and (kind != "group" or not {"schedule.watch", "history.read"} <= caps):
+        raise Rejected("watch_forbidden")
+    if watching and rule.get("images"):
+        from .media import enabled
+        if "media.read" not in caps or not enabled(db, s) or not features.allowed(db, s, "vision"):
+            raise Rejected("watch_forbidden")
     if period:
         features.require(db, s, "group_insights")
         if focus in DELEGATED:
@@ -50,7 +57,7 @@ def permit(db, s, actor, period, kind, rule, focus):
                 raise Rejected("agent_forbidden")
         elif kind != "group" or not {"history.read", "schedule.report"} <= caps:
             raise Rejected("report_forbidden")
-    elif rule["kind"] != "at" and "schedule.repeat" not in caps:
+    elif not watching and rule["kind"] != "at" and "schedule.repeat" not in caps:
         raise Rejected("repeat_forbidden")
     if rule["kind"] == "every" and rule["minutes"] < limits(db, s)["min_interval"]:
         raise Rejected("interval_too_short")

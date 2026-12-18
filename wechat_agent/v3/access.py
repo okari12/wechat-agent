@@ -35,7 +35,7 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 def grant(db, scope, actor, caps):
     identifier(actor)
-    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "schedule.agent",
+    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch",
                                                 "history.read", "memory.manage",
                                                 "quotes.manage", "media.read", "links.read", "web.search"}:
         raise Rejected("invalid_grants")

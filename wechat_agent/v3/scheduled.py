@@ -18,7 +18,10 @@ def request(db, run):
     if not row:
         raise Rejected("stale_job")
     focus = row["focus"]
-    schedule_policy.permit(db, s, run["actor"], row["period"], policy(db, s)["kind"], json.loads(row["rule"]), focus)
+    rule = json.loads(row["rule"])
+    schedule_policy.permit(db, s, run["actor"], row["period"], policy(db, s)["kind"], rule, focus)
+    if rule["kind"] == "event":
+        return {"action": "watch_event", "topic": rule["topic"], "images": rule["images"]}
     if focus in schedule_policy.DELEGATED:
         return {"action": "follow_up", "period": row["period"], "focus": focus}
     args = {"action": "report", "period": row["period"], "format": row["format"]}

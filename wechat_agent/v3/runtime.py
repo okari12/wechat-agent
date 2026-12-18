@@ -4,15 +4,15 @@ from __future__ import annotations
 from dataclasses import asdict
 from itertools import islice
 
-from . import burst, media, participation, share_sources
+from . import burst, media, participation, share_sources, watches
 from .contracts import Message, Rejected, Scope, digest, encode, identity
-from .history import classify
+from .history import LIVE_MS, classify
 from .storage import grant_version, policy, trace, valid
 
 RUN_LIMIT = 3
 MODEL_LIMIT = 6
 LEASE_MS = 120_000
-TURN_MS = 300_000
+TURN_MS = LIVE_MS
 
 
 class Deferred(Exception):
@@ -37,11 +37,12 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
     accepted = request and fresh
     # Unreviewed native captions must not enter the ordinary quote, report or memory path.
     body = "[分享卡片]" if message.link else message.text
+    category, characters = classify(message.kind, body)
     cursor = db.execute(
         "INSERT INTO events(s,key,digest,actor,author,body,at,received,kind,origin,reply_to,request,"
         "category,characters) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (s, message.key, checksum, message.actor, message.author, body, message.at, now, message.kind,
-         "history" if backfill else "live", message.reply_to, int(request), *classify(message.kind, body)),
+         "history" if backfill else "live", message.reply_to, int(request), category, characters),
     )
     if fresh and not amendment:
         if burst.take_address(db, scope, message, now):
@@ -50,15 +51,16 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
         if merged := burst.merge(db, scope, message, cursor.lastrowid, now, quiet):
             return merged
     can_auto = share_sources.register(db, s, message)
-    auto = (allow_auto and can_auto and not backfill and not request and not amendment and not message.reply_to
-            and now - TURN_MS < message.at <= now + 60_000)
+    auto = allow_auto and can_auto and fresh and not request and not amendment and not message.reply_to
     if fresh:
         media.register(db, s, message, now)
     if amendment and not accepted:
         raise Rejected("invalid_amendment")
     mode = ""
-    if fresh and scope["kind"] == "group" and not (accepted or auto or amendment):
-        mode = participation.choose(db, s, message, cursor.lastrowid, now)
+    if fresh and scope["kind"] == "group" and not (accepted or amendment):
+        watched = watches.observe(db, scope, message, category, cursor.lastrowid, now)
+        if not auto and not watched:
+            mode = participation.choose(db, s, message, cursor.lastrowid, now)
     if amendment or not (accepted or auto or mode):
         return None
     run = identity()
@@ -210,6 +212,7 @@ def claim_run(db, now):
     while True:
         row = db.execute(
             "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND (attempts<? OR reason='waiting_media') "
+            "AND NOT EXISTS(SELECT 1 FROM runs other WHERE other.s=r.s AND other.job=r.job AND other.state='running') "
             "AND NOT EXISTS(SELECT 1 FROM runs prev WHERE prev.s=r.s AND prev.actor=r.actor "
             "AND prev.state IN ('queued','running') AND prev.rowid<r.rowid "
             "AND (prev.state!='queued' OR prev.reason!='waiting_media') "

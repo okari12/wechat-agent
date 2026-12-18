@@ -46,21 +46,27 @@ def _selection(db, run, args, events):
     return [db.execute(query, (s, e["key"])).fetchone() for e in reversed(sources[:count])], ""
 
 
-def _pin(app, run, args):
+def wait_for(db, run, rows, now):
     s, rid = run["s"], run["id"]
+    pending = [m["expires"] for m in rows if m["state"] == "pending" and m["expires"] > now]
+    until = min(run["anchor"] + WAIT_MS, *pending) if pending else now
+    if until > now and not db.execute("SELECT 1 FROM media_wait WHERE s=? AND run=?", (s, rid)).fetchone():
+        db.executemany("INSERT OR IGNORE INTO media_wait VALUES(?,?,?,?)",
+                       ((s, rid, m["event"], m["ordinal"]) for m in rows))
+        db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?", (until, s, rid))
+        finish_run(db, run, "queued", "waiting_media", now)
+        return True
+    return False
+
+
+def _pin(app, run, args):
+    s = run["s"]
     with app.store.write() as db:
         now = app.clock()
         check_lease(db, run, now)
         events = inputs(db, run)
         rows, card = _selection(db, run, args, events)
-        pending = [m["expires"] for m in rows if m["state"] == "pending" and m["expires"] > now]
-        until = min(run["anchor"] + WAIT_MS, *pending) if pending else now
-        if until > now and not db.execute("SELECT 1 FROM media_wait WHERE s=? AND run=?", (s, rid)).fetchone():
-            db.executemany("INSERT OR IGNORE INTO media_wait VALUES(?,?,?,?)",
-                           ((s, rid, m["event"], m["ordinal"]) for m in rows))
-            db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?", (until, s, rid))
-            finish_run(db, run, "queued", "waiting_media", now)
-        else:
+        if not wait_for(db, run, rows, now):
             context = {"request": clean(events[-1]["body"], 2000)}
             if card:
                 body = db.execute("SELECT body FROM events WHERE s=? AND key=?", (s, card)).fetchone()[0]
@@ -70,7 +76,7 @@ def _pin(app, run, args):
     raise Deferred()
 
 
-def _part(raw):
+def png_part(raw):
     """Single, upright frame with no EXIF, filename, saved thumbnail or auxiliary metadata."""
     from PIL import Image, ImageOps
     try:
@@ -99,7 +105,7 @@ def read(app, run, args):
         if row["state"] != "ready":
             continue
         try:
-            part, size = _part(media.load(app.store.root, run["s"], row["sha"]))
+            part, size = png_part(media.load(app.store.root, run["s"], row["sha"]))
         except Rejected:
             continue
         total += size
