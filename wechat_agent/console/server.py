@@ -59,7 +59,7 @@ class Conflict(PublicError):
     """A stale form must be reloaded before saving."""
 
 
-def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, relay=None):
+def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, relay=None, control=None):
     if relay is not None:
         mobile_origin = relay.origin
     audience = "phone" if mobile_origin else "mac"
@@ -76,7 +76,7 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
         def reply(self, data, status=200, mime="application/json"):
             raw = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
             self.send_response(status)
-            rejected = status >= 400 and self.command == "POST" and not self.reading_body
+            rejected = status >= 400 and self.command in ("POST", "PATCH") and not self.reading_body
             if rejected:
                 self.send_header("Connection", "close")
             # Only the allowlisted, public UI files have a compressed representation.
@@ -108,6 +108,8 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
             return True
 
         def do_GET(self):
+            if control and self.path.startswith("/v3/"):
+                return control.serve(self, panel, access, audience)
             if not self.allowed() or self.path not in ASSETS:
                 return self.reply({}, 404)
             file, mime = ASSETS[self.path]
@@ -132,7 +134,13 @@ def make_server(panel, access, *, port=8791, mobile_origin="", static=STATIC, re
                 content = content.replace("127.0.0.1 · 8790".encode(), "正在连接线上服务".encode())
             self.reply(content, mime=mime)
 
+        if control:
+            def do_PATCH(self):
+                return control.serve(self, panel, access, audience)
+
         def do_POST(self):
+            if control and self.path not in ("/api/login", "/api/exit"):
+                return control.serve(self, panel, access, audience)
             if not self.allowed(True):
                 return self.reply({"error": "管理地址无效"}, 403)
             if not re.fullmatch(r"/api/[A-Za-z][A-Za-z0-9_-]{0,47}", self.path):

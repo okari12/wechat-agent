@@ -8,6 +8,12 @@ from ..contracts import Rejected, digest, identity
 from . import library, records
 
 
+class Stale(Rejected):
+    def __init__(self, revision):
+        super().__init__("stale_revision")
+        self.revision = revision
+
+
 def _scope(row):
     return {"id": row["s"], "kind": row["kind"], "peer": row["peer"], "enabled": bool(row["enabled"])}
 
@@ -39,7 +45,7 @@ class Panel:
             )
 
     def request(self, method, path, args, *, token, audience):
-        if not isinstance(args, dict) or not path.startswith("/v3/"):
+        if not isinstance(args, dict) or not isinstance(path, str) or not path.startswith("/v3/"):
             raise Rejected("invalid_request")
         try:
             if method == "GET":
@@ -109,7 +115,6 @@ class Panel:
         return digest(sorted(r["id"] for r in self.sessions.devices(db, operator)))
 
     def _mutate(self, db, operator, method, path, args, prepared):
-        key = _request_key(args)
         s, row = "", None
         if method == "PATCH" and (match := re.fullmatch("/v3/scopes/([0-9a-f]{64})", path)):
             if set(args) != {"request_id", "revision", "section", "values"}:
@@ -135,6 +140,7 @@ class Panel:
             operator.require(s, "cancel")
         else:
             raise Rejected("unavailable")
+        key = _request_key(args)
         if s:
             row = management.get_scope(db, operator, s)
         if operation in ("revoke", "cancel") and set(args) != {"request_id", "revision"}:
@@ -161,8 +167,8 @@ class Panel:
                                    images=library.can_add(db, operator, s))
         elif operation == "thumbnail":
             data = library.confirm(db, operator, s, args, prepared)
-        elif args.get("revision") != version():
-            raise Rejected("stale_revision")
+        elif args.get("revision") != (current := version()):
+            raise Stale(current)
         elif operation == "revoke":
             self.sessions.revoke_device(db, operator, match[1])
         elif operation == "stickers":
