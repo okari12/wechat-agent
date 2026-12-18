@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import html
 import io
@@ -1986,22 +1987,8 @@ def _parse_twitter_user_media_via_api(
     if not tweet_summaries and skipped_nsfw:
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x_user", url)
 
-    def _fetch_photo(photo_url: str) -> bytes | None:
-        return _share_image(photo_url, referer="https://x.com/", timeout=8.0)
-
     # Download real photos FIRST so fast images are never starved by slower video downloads.
-    raw_imgs: list[bytes] = []
-    if photo_urls:
-        if budget.active():
-            for u in photo_urls[:max_images]:
-                if budget.timeout(8.0, minimum=0.0) < 2.0:
-                    break
-                b = _fetch_photo(u)
-                if b:
-                    raw_imgs.append(b)
-        else:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                raw_imgs = [b for b in pool.map(_fetch_photo, photo_urls[:max_images]) if b]
+    raw_imgs = _download_images_bounded(photo_urls[:max_images], referer="https://x.com/", timeout=8.0)
 
     video_paths: list[Path] = []
     keyframe_sheets: list[Path] = []
@@ -2047,12 +2034,7 @@ def _parse_twitter_user_media_via_api(
 
     if fallback_thumbs and len(raw_imgs) < max_images:
         slots = max_images - len(raw_imgs)
-        for u in fallback_thumbs[:slots]:
-            if budget.active() and budget.timeout(8.0, minimum=0.0) < 2.0:
-                break
-            b = _fetch_photo(u)
-            if b:
-                raw_imgs.append(b)
+        raw_imgs.extend(_download_images_bounded(fallback_thumbs[:slots], referer="https://x.com/", timeout=8.0))
 
     img_paths = _save_original_images(raw_imgs, media_dir, prefix="xuser") if raw_imgs else []
     outbound_list: list[OutboundItem] = [
@@ -2100,7 +2082,74 @@ _X_SEARCH_META_FILLER_RE = re.compile(
     r"(?:^|\s)(?:(?:近期|最近|最新|热门|公开|相关)+)?(?:推文|帖子|动态|推特)(?=\s|$)"
     r"|(?:^|\s)(?:近期|最近|最新|热门)(?=\s|$)"
 )
-_X_EXPLICIT_OP_RE = re.compile(r'(?:\bOR\b|[()"]|\bfrom:|\bto:|#)')
+_X_EXPLICIT_OP_RE = re.compile(r'(?:\bOR\b|[()"]|#)')
+_X_QUALIFIER_TOKEN_RE = re.compile(r"^-?(?:filter|from|to|lang|min_faves|min_retweets|since|until):\S+$", re.IGNORECASE)
+_X_IMAGE_SEARCH_INTENT_RE = re.compile(
+    r"(?:filter:images|截图|图片|配图|原图|照片|晒图|看图|发图|图看看)",
+    re.IGNORECASE,
+)
+
+
+def _download_images_bounded(
+    urls: list[str], *, referer: str, timeout: float = 10.0, max_workers: int = 3
+) -> list[bytes]:
+    if not urls:
+        return []
+    if len(urls) == 1:
+        b = _share_image(urls[0], referer=referer, timeout=timeout)
+        return [b] if b else []
+
+    def _one(u: str) -> bytes | None:
+        if budget.active() and budget.timeout(timeout, minimum=0.0) < 2.0:
+            return None
+        return _share_image(u, referer=referer, timeout=timeout)
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(urls))) as pool:
+        futs = [pool.submit(contextvars.copy_context().run, _one, u) for u in urls]
+        out: list[bytes] = []
+        for f in futs:
+            try:
+                b = f.result()
+                if b:
+                    out.append(b)
+            except Exception:
+                continue
+        return out
+
+
+def _download_x_search_images(
+    photo_groups: list[list[str]],
+    media_dir: Path | None,
+    *,
+    max_images: int = 6,
+    max_per_tweet: int = 3,
+) -> tuple[OutboundItem, ...]:
+    if media_dir is None:
+        return ()
+    chosen: list[str] = []
+    seen: set[str] = set()
+    for group in photo_groups:
+        taken = 0
+        for u in group:
+            if not u or u in seen:
+                continue
+            seen.add(u)
+            chosen.append(u)
+            taken += 1
+            if taken >= max_per_tweet or len(chosen) >= max_images:
+                break
+        if len(chosen) >= max_images:
+            break
+    if not chosen:
+        return ()
+    raw_imgs = _download_images_bounded(chosen, referer="https://x.com/", timeout=8.0)
+    if not raw_imgs:
+        return ()
+    img_paths = _save_original_images(raw_imgs, media_dir, prefix="xsearch")
+    return tuple(
+        OutboundItem(kind="image", media_url=f"/wechat/agent/media/{p.name}", media_file=p.name)
+        for p in img_paths
+    )
 
 
 def _extract_x_site_search_query(query: str) -> str:
@@ -2113,10 +2162,13 @@ def _extract_x_site_search_query(query: str) -> str:
     if not cleaned:
         return ""
     if not _X_EXPLICIT_OP_RE.search(cleaned):
-        tokens = cleaned.split()
-        if len(tokens) >= 3:
-            # X search strictly ANDs all space-separated terms; require primary token + any context token.
-            cleaned = f"{tokens[0]} ({' OR '.join(tokens[1:4])})"
+        raw_tokens = cleaned.split()
+        qualifiers = [t for t in raw_tokens if _X_QUALIFIER_TOKEN_RE.match(t)]
+        keywords = [t for t in raw_tokens if not _X_QUALIFIER_TOKEN_RE.match(t)]
+        if len(keywords) >= 3:
+            # X search strictly ANDs all space-separated terms; require primary keyword + any context keyword.
+            kw_expr = f"{keywords[0]} ({' OR '.join(keywords[1:4])})"
+            cleaned = " ".join([kw_expr, *qualifiers]).strip()
     return cleaned
 
 
@@ -2166,6 +2218,7 @@ def _twitterapi_search_tweets(
             is_bad = True
         if is_bad:
             continue
+        photos, _ = _extract_twitterapi_media(tw)
         tw_url = str(tw.get("url") or "").strip()
         if not tw_url and uname and tid:
             tw_url = f"https://x.com/{uname}/status/{tid}"
@@ -2178,6 +2231,7 @@ def _twitterapi_search_tweets(
             "likes": int(tw.get("likeCount") or 0),
             "retweets": int(tw.get("retweetCount") or 0),
             "created_at": str(tw.get("createdAt") or "").strip(),
+            "photos": photos,
         })
         if len(out) >= max_tweets:
             break
@@ -2189,33 +2243,43 @@ def _parse_twitter_search_via_api(
     url: str,
     *,
     api_key: str,
+    media_dir: Path | None = None,
     query_type: str = "Latest",
     max_tweets: int = 10,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     items = _twitterapi_search_tweets(query_text, api_key=api_key, query_type=query_type, max_tweets=max_tweets)
     if not items:
         return None
+    outbound_media = _download_x_search_images(
+        [list(it.get("photos") or ()) for it in items],
+        media_dir,
+        max_images=6,
+    )
     lines = [f"🐦 X 站内搜索结果 | 「{query_text}」（共 {len(items)} 条）"]
+    if outbound_media:
+        lines.append(f"🖼️ 已附带 {len(outbound_media)} 张相关推文原图（群聊多图将自动合并转发）")
     for it in items:
         who = f"{it['author']}（＠{it['handle']}）" if it["handle"] else it["author"]
         stat = f" [❤️{it['likes']} 🔁{it['retweets']}]" if (it["likes"] or it["retweets"]) else ""
+        ptag = f" [{len(it.get('photos') or ())}图]" if it.get("photos") else ""
         link = f" {it['url']}" if it["url"] else ""
-        lines.append(f"• {who}{stat}: {it['text'][:220]}{link}")
+        lines.append(f"• {who}{stat}{ptag}: {it['text'][:220]}{link}")
     body = _neutralize_external_mentions("\n".join(lines))
+    img_paths = [str(media_dir / m.media_file) for m in outbound_media if media_dir and m.media_file]
     rec: dict[str, Any] = {
         "platform": "x_search",
         "url": url,
         "title": f"X搜索 - {query_text}",
         "author": "X Search",
         "text": body,
-        "image_paths": [],
+        "image_paths": img_paths,
     }
-    return body, (), rec
+    return body, outbound_media, rec
 
 
 def _twitterapi_search_once(
     query: str, *, max_results: int, api_key: str
-) -> tuple[list[dict[str, str]], str]:
+) -> tuple[list[dict[str, Any]], str]:
     clean_q = _extract_x_site_search_query(query)
     if not clean_q:
         return [], "twitterapi_no_query"
@@ -2227,6 +2291,7 @@ def _twitterapi_search_once(
             "title": f"{it['author']} (@{it['handle']})" if it["handle"] else it["author"],
             "url": it["url"] or f"https://x.com/search?q={urllib.parse.quote(clean_q)}",
             "snippet": it["text"][:280],
+            "photos": list(it.get("photos") or ()),
         }
         for it in items[:max(max_results, 8)]
     ]
@@ -2261,7 +2326,9 @@ def parse_twitter_rich(
             f_val = (qs.get("f") or [""])[0].strip().lower()
             if q_val:
                 qtype = "Latest" if f_val == "live" else "Top"
-                return _parse_twitter_search_via_api(q_val, url, api_key=api_key, query_type=qtype)
+                return _parse_twitter_search_via_api(
+                    q_val, url, api_key=api_key, media_dir=media_dir, query_type=qtype
+                )
             return None
         else:
             mu = _X_USER_PROFILE_PATH_RE.match(parsed.path or "")
@@ -2417,15 +2484,7 @@ def parse_twitter_rich(
             elif cands:
                 video_notes.append("🎬 视频暂无法下载，已发封面图")
 
-    def fetch_photo(photo_url: str) -> bytes | None:
-        return _share_image(photo_url, referer="https://x.com/", timeout=12.0)
-
-    raw_imgs: list[bytes] = []
-    if img_urls and budget.active():
-        raw_imgs = [data for u in img_urls[:6] if (data := fetch_photo(u))]
-    elif img_urls:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            raw_imgs = [data for data in pool.map(fetch_photo, img_urls[:6]) if data]
+    raw_imgs = _download_images_bounded(img_urls[:6], referer="https://x.com/", timeout=10.0) if img_urls else []
 
     img_paths = _save_original_images(raw_imgs, media_dir, prefix="xpost") if raw_imgs else []
     outbound_list: list[OutboundItem] = [
@@ -2943,7 +3002,7 @@ def _read_source(ctx, address, ttl_s):
     """Cache the verified source before answering the caller's particular question."""
     url, target = address.url, address.public_page
     shared = bool(target) or address.platform == "web"
-    is_x_user = address.identity.startswith("x_user:")
+    is_x_user = address.identity.startswith(("x_user:", "x_search:"))
     media_dir = ctx.config.media_dir if ctx.config is not None else None
     with share_cache.acquire(address, ttl_s, policy=() if shared else None,
                              media_dir=media_dir if is_x_user else None,
@@ -3125,6 +3184,36 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     if not result["ok"]:
         return _degraded(str(result["error"] or "web_search_unavailable"))
+    if provider_name == "twitterapi_io":
+        media_dir = ctx.config.media_dir if ctx.config is not None else None
+        outbound_media: tuple[OutboundItem, ...] = ()
+        if media_dir is not None and _X_IMAGE_SEARCH_INTENT_RE.search(query):
+            photo_groups = [list(it.get("photos") or ()) for it in snippets]
+            outbound_media = _download_x_search_images(photo_groups, media_dir, max_images=6)
+        lines = [f"🔎 「{query}」（X 站内实时搜索，共 {len(snippets)} 条）"]
+        if outbound_media:
+            lines.append(f"🖼️ 已获取 {len(outbound_media)} 张相关推文原图（群聊多图将自动合并转发）")
+        for i, it in enumerate(snippets, 1):
+            ptag = f" [{len(it.get('photos') or ())}图]" if it.get("photos") else ""
+            lines.append(f"{i}. {it['title']}{ptag}: {it['snippet']}\n   {it['url']}")
+        text = _neutralize_external_mentions("\n".join(lines))
+        data = {
+            "query": query,
+            "provider": provider_name,
+            "attempts": attempts,
+            "providers_tried": tried,
+            "degraded": bool(result["degraded"]),
+            "stage": "complete",
+            "error": "",
+            "media_count": len(outbound_media),
+        }
+        return ToolResult(
+            ok=True,
+            data=data,
+            display_text=text,
+            llm_summary=text,
+            outbound_media=outbound_media,
+        )
     context_lines = [
         f"{i}. {it['title']}\n   {it['snippet']}\n   {it['url']}"
         for i, it in enumerate(snippets, 1)

@@ -414,3 +414,69 @@ def test_x_search_url_and_site_x_web_search_use_twitterapi_io(tmp_path: Path, mo
     #    and Chinese X-search intent ("在X上搜索 ... 最新推文") also routes to twitterapi_io.
     assert web_mod._extract_x_site_search_query("site:x.com 测试人物 近期热门推文 某大学 某热梗") == "测试人物 (某大学 OR 某热梗)"
     assert web_mod._extract_x_site_search_query("在X上搜索 测试人物 最新推文") == "测试人物"
+    assert web_mod._extract_x_site_search_query("site:x.com 某话题 某人物 聊天截图 filter:images") == "某话题 (某人物 OR 聊天截图) filter:images"
+
+
+def test_x_search_attaches_tweet_screenshots_directly_without_inner_llm(tmp_path: Path, monkeypatch: Any) -> None:
+    share_cache.clear()
+    fake_search = {
+        "tweets": [
+            {
+                "id": "9101",
+                "text": "最新群聊截图整理如下",
+                "url": "https://x.com/demo_news/status/9101",
+                "likeCount": 88,
+                "retweetCount": 12,
+                "author": {"name": "Demo News", "userName": "demo_news"},
+                "extendedEntities": {
+                    "media": [
+                        {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/shot1.jpg"},
+                        {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/shot2.jpg"},
+                    ]
+                },
+            }
+        ]
+    }
+    monkeypatch.setattr(web_mod, "_fetch_twitterapi_io_json", lambda *a, **kw: fake_search)
+    monkeypatch.setattr(web_mod, "_share_image", lambda u, **kw: _png_bytes((10, 20, 30)))
+
+    # 1. read_url("https://x.com/search?q=...") directly attaches photos
+    res_url = web_mod.parse_twitter_rich(
+        "https://x.com/search?q=%E6%B5%8B%E8%AF%95%E6%88%AA%E5%9B%BE&f=live",
+        tmp_path,
+        twitterapi_io_key="key-shot",
+    )
+    assert res_url is not None
+    txt, media, rec = res_url
+    assert len(media) == 2
+    assert all(m.kind == "image" for m in media)
+    assert "已附带 2 张相关推文原图" in txt
+    assert rec["platform"] == "x_search"
+
+    # 2. _h_web_search with screenshot intent attaches photos and skips inner LLM summary
+    cfg = AgentConfig(data_dir=tmp_path / "data", twitterapi_io_key="key-shot")
+    db = Database(cfg.db_path)
+    scope = Scope("group", "group:g3@chatroom", "g3@chatroom", display_name="测试群")
+    actor = Actor("user", "u1", "MemberA")
+
+    class _NoInnerLLM:
+        def chat(self, **kwargs: Any) -> Any:
+            raise AssertionError("twitterapi_io web_search should not call redundant inner LLM summary")
+
+    ctx = ToolContext(
+        scope=scope,
+        actor=actor,
+        memory=ScopedMemory(db, scope),
+        db=db,
+        registry=ToolRegistry(),
+        source="llm",
+        config=cfg,
+        provider=_NoInnerLLM(),
+    )
+    res_ws = web_mod._h_web_search(ctx, {"query": "site:x.com 测试话题 聊天截图 filter:images"})
+    assert res_ws.ok is True
+    assert res_ws.data["provider"] == "twitterapi_io"
+    assert res_ws.data["media_count"] == 2
+    assert len(res_ws.outbound_media) == 2
+    assert "已获取 2 张相关推文原图" in res_ws.display_text
+    db.close()
