@@ -1,0 +1,221 @@
+"""Private, content-addressed files. A short-lived ticket is bound to one source position."""
+from __future__ import annotations
+
+from hashlib import sha256
+from io import BytesIO
+import os
+from pathlib import Path
+
+from . import image_index
+from .contracts import Rejected, digest, identifier, identity
+from .storage import invalidate, policy
+
+MAX_BYTES = 8 << 20
+MAX_BATCH = 24 << 20
+UPLOAD_MS = 120_000
+MAX_PIXELS = 24_000_000
+FORMAT = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif"}
+VECTOR = image_index.VECTOR
+
+
+def enabled(db, s):
+    return bool(db.execute("SELECT 1 FROM media_policy WHERE s=? AND enabled", (s,)).fetchone())
+
+
+def register(db, s, message, now):
+    parts = ("1",) if message.kind == "image" else message.images
+    if not parts:
+        return
+    config = db.execute("SELECT generation FROM media_policy WHERE s=? AND enabled", (s,)).fetchone()
+    if config:
+        db.executemany(
+            "INSERT INTO media(s,event,ordinal,part,ticket,expires,state,generation,incomplete) "
+            "VALUES(?,?,?,?,?,?,'pending',?,?)",
+            ((s, message.key, i, path, identity(), now + UPLOAD_MS, config[0], int(message.images_incomplete))
+             for i, path in enumerate(parts, 1)),
+        )
+
+
+def candidates(db, run, events, grants):
+    """Take the input snapshot, including unavailable positions. Never fill gaps with later images."""
+    ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
+    args = (run["s"], run["through_seq"], run["actor"], int("history.read" in grants))
+    query = (
+        "SELECT e.key,e.actor,e.kind,e.at,e.seq FROM events e WHERE e.s=? AND e.seq<=? "
+        "AND (e.actor=? OR ?) AND NOT e.excluded AND e.kind IN ('image','card') "
+        "AND EXISTS (SELECT 1 FROM media m WHERE m.s=e.s AND m.event=e.key) "
+    )
+    if ref:
+        return True, db.execute(query + "AND e.key=?", (*args, ref)).fetchall()
+    own = db.execute(
+        query + "AND e.actor=? AND e.at BETWEEN ? AND ? ORDER BY e.at DESC,e.seq DESC LIMIT 9",
+        (*args, run["actor"], run["anchor"]-180_000, run["anchor"]+60_000),
+    ).fetchall()
+    if own or "history.read" not in grants:
+        return False, own
+    return False, db.execute(
+        query + "AND e.at BETWEEN ? AND ? ORDER BY e.at DESC,e.seq DESC LIMIT 2",
+        (*args, run["anchor"]-300_000, run["anchor"]+60_000),
+    ).fetchall()
+
+
+def hints(db, run, events, grants):
+    quoted, rows = candidates(db, run, events, grants)
+    if not rows:
+        return {"quoted": quoted, "count": 0}
+    card = rows[0]["kind"] == "card"
+    if card:
+        count = db.execute("SELECT COUNT(*) FROM media WHERE s=? AND event=?", (run["s"], rows[0]["key"])).fetchone()[0]
+    else:
+        count = next((i for i, e in enumerate(rows) if e["kind"] != "image"), len(rows))
+    return {"quoted": quoted, "own": rows[0]["actor"] == run["actor"], "forward": card, "count": count}
+
+
+def inspect_bytes(data, *, vector=False):
+    if not isinstance(data, bytes) or not 1 <= len(data) <= MAX_BYTES:
+        raise Rejected("invalid_media")
+    from PIL import Image
+    try:
+        with Image.open(BytesIO(data), formats=tuple(FORMAT)) as image:
+            if image.width * image.height > MAX_PIXELS or max(image.size) > 16384:
+                raise Rejected("invalid_media")
+            mime = FORMAT[image.format]
+            image.verify()
+        with Image.open(BytesIO(data), formats=tuple(FORMAT)) as image:
+            image.load()
+            descriptor = image.convert("RGB").resize((8, 8)).tobytes() if vector else b""
+        return mime, descriptor
+    except (KeyError, Image.DecompressionBombError, OSError, ValueError, SyntaxError, OverflowError):
+        raise Rejected("invalid_media") from None
+
+
+def _path(root: Path, s, sha):
+    return root / f"v3-media-{digest(s, sha)}.image"
+
+
+def load(root, s, sha):
+    file = _path(root, s, sha)
+    try:
+        if file.is_symlink() or not file.is_file() or not 1 <= file.stat().st_size <= MAX_BYTES:
+            raise Rejected("media_unavailable")
+        with file.open("rb") as stream:
+            data = stream.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES or sha256(data).hexdigest() != sha:
+            raise Rejected("media_unavailable")
+        return data
+    except OSError:
+        raise Rejected("media_unavailable") from None
+
+
+def _ticket(db, s, ticket, now):
+    policy(db, s)
+    row = db.execute(
+        "SELECT m.*,p.indexing FROM media m JOIN events e ON m.s=e.s AND m.event=e.key "
+        "JOIN media_policy p ON m.s=p.s AND m.generation=p.generation "
+        "WHERE m.s=? AND m.ticket=? AND p.enabled AND NOT e.excluded", (s, identifier(ticket)),
+    ).fetchone()
+    if not row or (row["state"] == "pending" and now >= row["expires"]):
+        raise Rejected("invalid_ticket")
+    return row
+
+
+def _finish(db, row, state, sha, now):
+    db.execute("UPDATE media SET state=?,sha=? WHERE s=? AND ticket=?", (state, sha, row["s"], row["ticket"]))
+    db.execute(
+        "UPDATE runs SET ready=? WHERE s=? AND state='queued' AND id IN "
+        "(SELECT run FROM media_wait WHERE s=? AND event=? AND ordinal=?) AND NOT EXISTS "
+        "(SELECT 1 FROM media_wait w JOIN media m ON m.s=w.s AND m.event=w.event AND m.ordinal=w.ordinal "
+        "WHERE w.s=runs.s AND w.run=runs.id AND m.state='pending' AND m.expires>?)",
+        (now, row["s"], row["s"], row["event"], row["ordinal"], now),
+    )
+
+
+class Library:
+    def __init__(self, store, clock):
+        self.store, self.clock = store, clock
+
+    def configure(self, scope, *, enabled, indexing="off"):
+        if type(enabled) is not bool or indexing not in ("off", "new", "all") or not enabled and indexing != "off":
+            raise Rejected("invalid_media_policy")
+        with self.store.write() as db:
+            s = scope.key
+            policy(db, s)
+            if db.execute(
+                "INSERT INTO media_policy VALUES(?,?,?,1) ON CONFLICT(s) DO UPDATE SET enabled=excluded.enabled,"
+                "indexing=excluded.indexing,generation=generation+(enabled!=excluded.enabled) "
+                "WHERE enabled!=excluded.enabled OR indexing!=excluded.indexing", (s, int(enabled), indexing)
+            ).rowcount:
+                invalidate(db, s)
+            if not enabled:
+                db.execute("UPDATE media SET state='disabled' WHERE s=? AND state='pending'", (s,))
+            if indexing == "off":
+                db.execute("DELETE FROM media_vectors WHERE s=?", (s,))
+                db.execute("DELETE FROM media_gaps WHERE s=?", (s,))
+
+    def status(self, scope):
+        with self.store.read() as db:
+            return image_index.status(db, scope.key, self.clock())
+
+    def reindex(self, scope, *, batch=4):
+        return image_index.reindex(self, scope.key, batch, load, inspect_bytes)
+
+    def similar(self, scope, actor, event, ordinal=1, *, limit=5):
+        with self.store.read() as db:
+            return image_index.similar(db, scope.key, actor, event, ordinal, limit=limit)
+
+    def tickets(self, scope, event):
+        with self.store.read() as db:
+            s = scope.key
+            policy(db, s)
+            rows = db.execute(
+                "SELECT m.ordinal,m.part,m.ticket,m.expires FROM media m JOIN events e ON e.s=m.s AND e.key=m.event "
+                "JOIN media_policy p ON m.s=p.s AND m.generation=p.generation "
+                "WHERE m.s=? AND m.event=? AND m.state='pending' AND NOT e.excluded AND p.enabled AND m.expires>? "
+                "ORDER BY m.ordinal", (s, identifier(event), self.clock()),
+            )
+            return [dict(row) for row in rows]
+
+    def unavailable(self, scope, ticket):
+        with self.store.write() as db:
+            now = self.clock()
+            row = _ticket(db, scope.key, ticket, now)
+            if row["state"] == "pending":
+                _finish(db, row, "unavailable", "", now)
+                return "unavailable"
+            return row["state"]
+
+    def upload(self, scope, ticket, data, sha):
+        s = scope.key
+        if not isinstance(data, bytes) or len(data) > MAX_BYTES or sha256(data).hexdigest() != sha:
+            raise Rejected("invalid_media")
+        with self.store.read() as db:
+            current = _ticket(db, s, ticket, self.clock())
+            if current["state"] != "pending":
+                if current["state"] == "ready" and current["sha"] == sha:
+                    return "ready"
+                raise Rejected("media_conflict")
+            exists = db.execute("SELECT 1 FROM media_vectors WHERE s=? AND sha=? AND version=?", (s, sha, VECTOR))
+            need_vector = current["indexing"] != "off" and not exists.fetchone()
+        mime, descriptor = inspect_bytes(data, vector=need_vector)
+        temp = _path(self.store.root, s, identity()).with_suffix(".part")
+        try:
+            with temp.open("xb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            with self.store.write() as db:
+                now = self.clock()
+                current = _ticket(db, s, ticket, now)
+                if current["state"] != "pending":
+                    if current["state"] == "ready" and current["sha"] == sha:
+                        return "ready"
+                    raise Rejected("media_conflict")
+                temp.replace(_path(self.store.root, s, sha))
+                db.execute("INSERT OR IGNORE INTO media_files VALUES(?,?,?,?,?)", (s, sha, len(data), mime, now))
+                db.execute("DELETE FROM media_gaps WHERE s=? AND sha=?", (s, sha))
+                if current["indexing"] != "off" and descriptor:
+                    db.execute("INSERT OR IGNORE INTO media_vectors VALUES(?,?,?,?)", (s, sha, VECTOR, descriptor))
+                _finish(db, current, "ready", sha, now)
+            return "ready"
+        finally:
+            temp.unlink(missing_ok=True)

@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--member", required=True, help="initial test member with schedule and report rights")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--vision", action="store_true", help="opt in to multimodal inputs on a vision-capable model")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--base-url", help="Chat Completions API base URL")
     group.add_argument("--codex-auth", type=Path, help="explicit provider auth path")
@@ -40,8 +41,9 @@ def main():
         identifier(args.member)
         identifier(args.device)
         with closing(provider_for(args)) as provider, closing(Application(args.data, provider=provider)) as app:
+            provider.supports_vision = args.vision
             with LocalGateway(app, scope, args.device, token, port=args.port) as server:
-                bind_local(app.store, scope, args.member)
+                bind_local(app.store, scope, args.member, vision=args.vision)
                 with workers(app, scope):
                     print(encode({"endpoint": f"http://127.0.0.1:{server.server_port}"}), flush=True)
                     server.serve_forever(poll_interval=0.2)

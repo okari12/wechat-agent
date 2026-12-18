@@ -8,6 +8,7 @@ from threading import Event, Thread
 
 from .assets import sweep
 from .calendar import DAY
+from .contracts import Rejected
 
 _LOG = logging.getLogger(__name__)
 
@@ -35,12 +36,26 @@ def workers(app, scope, *, interval=0.5):
                 _LOG.warning("v3_timer_storage_busy")
             stop.wait(interval)
 
+    def media_index():
+        warned = False
+        while not stop.is_set():
+            try:
+                state = app.media.reindex(scope, batch=2)["state"]
+                if state == "low_space" and not warned:
+                    _LOG.warning("v3_image_index_low_space")
+                warned = state == "low_space"
+            except (OSError, sqlite3.Error, Rejected, ImportError):
+                state = "blocked"
+                _LOG.warning("v3_image_index_paused")
+            stop.wait(0.25 if state == "batch" else 30)
+
     # Housekeeping is deliberately outside the scheduler and the write transaction.
     try:
         sweep(app.store, before_ms=app.clock() - 30 * DAY)
     except (OSError, sqlite3.Error):
         _LOG.warning("v3_cache_sweep_failed")
-    threads = [Thread(target=generate, name="v3-worker"), Thread(target=timers, name="v3-timer")]
+    threads = [Thread(target=generate, name="v3-worker"), Thread(target=timers, name="v3-timer"),
+               Thread(target=media_index, name="v3-image-index")]
     try:
         for thread in threads:
             thread.start()

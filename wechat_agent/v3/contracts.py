@@ -46,6 +46,13 @@ class Scope:
         return digest(self.account, self.kind, self.peer)
 
 
+def _part(value):
+    if not isinstance(value, str) or not value.isascii() or len(value) > 19:
+        return False
+    parts = value.split(".")
+    return len(parts) <= 5 and all(p.isdecimal() and not p.startswith("0") and 1 <= int(p) <= 512 for p in parts)
+
+
 @dataclass(frozen=True)
 class Message:
     key: str
@@ -56,12 +63,22 @@ class Message:
     author: str = ""
     kind: str = "text"
     reply_to: str = ""
+    images: tuple[str, ...] = ()
+    images_incomplete: bool = False
 
     def __post_init__(self):
         identifier(self.key)
         identifier(self.actor)
         if self.reply_to != "":
             identifier(self.reply_to)
+        if type(self.images) not in (tuple, list) or len(self.images) > 24:
+            raise Rejected("invalid_images")
+        if type(self.images_incomplete) is not bool or self.images_incomplete and self.kind != "card":
+            raise Rejected("invalid_images")
+        if self.images:
+            if self.kind != "card" or any(not _part(p) for p in self.images) or len(set(self.images)) != len(self.images):
+                raise Rejected("invalid_images")
+        object.__setattr__(self, "images", tuple(self.images))
         if self.kind not in ("text", "card", "bot", "system", "image", "sticker", "voice", "video"):
             raise Rejected("invalid_kind")
         if type(self.at) is not int or not 0 <= self.at < 4_102_444_800_000:

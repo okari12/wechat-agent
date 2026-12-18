@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 import time
 
-from . import access, clues, conversation, devices, evidence, jobs, memory, sharing
+from . import access, clues, conversation, devices, evidence, image_index, jobs, media, memory, sharing
 from .actions import Registry
 from .agent import Kernel
 from .budget import Budget
@@ -18,10 +18,14 @@ from .hooks import ContextHooks
 from .planning import DEFAULT_HOOKS, prepare
 from .providers import failure_code
 from .render import image_bytes
-from .runtime import Intake, MODEL_LIMIT, RUN_LIMIT, check_lease, claim_run, finish_run
+from .runtime import Deferred, Intake, MODEL_LIMIT, RUN_LIMIT, check_lease, claim_run, finish_run
 from .storage import Store, policy, trace
 
 MESSAGES = {
+    "image_not_found": "没有找到能确定的图片，请引用原图或转发记录再问。",
+    "media_unavailable": "没能读到对应的原图，请稍后引用再问，或重新发图。",
+    "media_limit": "这一组图片太多或太大，请分开问，每次最多 9 张、合计 24 MiB。",
+    "vision_unavailable": "当前模型没有启用看图，暂时读不了图片。",
     "turn_budget": "这次请求已到用量预算，请把任务拆小一点。",
     "input_budget": "这条消息过长，请单独说一下需要我做的事。",
     "stale_fact": "请先确认要修改的记录编号，我没有改动。",
@@ -59,6 +63,7 @@ class Application(Intake):
         self.actions = Registry()
         self.kernel = Kernel(self.actions.skills)
         self.delivery = Delivery(self.store, clock)
+        self.media = media.Library(self.store, clock)
 
     def close(self):
         self.store.close()
@@ -80,6 +85,10 @@ class Application(Intake):
         with self.store.write() as db:
             policy(db, s)
             memory.exclude(db, s, event)
+            image_index.exclude(db, s, event)
+
+    def set_media(self, scope, *, enabled, indexing="off"):
+        self.media.configure(scope, enabled=enabled, indexing=indexing)
 
     def set_persona(self, scope, *, name, style, voice=""):
         with self.store.write() as db:
@@ -159,8 +168,10 @@ class Application(Intake):
         with self.store.write() as db:
             return jobs.register_due(db, self.clock())
 
-    def _infer(self, run, stage, instructions, context, *, timeout_s=30.0):
-        payload, units = self.budget.fit(stage, instructions, context)
+    def _infer(self, run, stage, instructions, context, *, timeout_s=30.0, images=()):
+        payload, units = self.budget.fit(stage, instructions, context, image_count=len(images))
+        if images:
+            payload = [{"type": "text", "text": payload}, *images]
         s, rid = run["s"], run["id"]
         with self.store.write() as db:
             now = self.clock()
@@ -278,6 +289,8 @@ class Application(Intake):
             return None
         try:
             self._execute(run)
+        except Deferred:
+            pass
         except Rejected as exc:
             self._error(run, str(exc))
         except ValueError:

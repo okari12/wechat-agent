@@ -15,6 +15,11 @@ def configure(db, scope: Scope, *, enabled: bool):
                (scope.key, scope.account, scope.kind, scope.peer, int(enabled)))
     if not enabled:
         sharing.disable(db, scope.key)
+        db.execute("UPDATE media_policy SET enabled=0,generation=generation+1,indexing='off' WHERE s=?", (scope.key,))
+        db.execute("UPDATE media SET state='disabled' WHERE s=? AND state='pending'", (scope.key,))
+        db.execute("DELETE FROM media_wait WHERE s=?", (scope.key,))
+        db.execute("DELETE FROM media_vectors WHERE s=?", (scope.key,))
+        db.execute("DELETE FROM media_gaps WHERE s=?", (scope.key,))
         db.execute("DELETE FROM adapter_sessions WHERE s=?", (scope.key,))
         db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active'",
                    (scope.key,))
@@ -26,7 +31,7 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 def grant(db, scope, actor, caps):
     identifier(actor)
-    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read", "memory.manage", "quotes.manage"}:
+    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read", "memory.manage", "quotes.manage", "media.read"}:
         raise Rejected("invalid_grants")
     s = scope.key
     policy(db, s)
@@ -44,7 +49,7 @@ def grant(db, scope, actor, caps):
                    "WHERE s=? AND owner=? AND state='active' AND period!=''", (s, actor))
 
 
-def bind_local(store, scope, member):
+def bind_local(store, scope, member, *, vision=False):
     """Only a new single-scope rehearsal store receives the initial grant."""
     identifier(member)
     with store.write() as db:
@@ -59,4 +64,7 @@ def bind_local(store, scope, member):
         grants = {"schedule.repeat"}
         if scope.kind == "group":
             grants.update(("history.read", "schedule.report"))
+        if vision:
+            db.execute("INSERT INTO media_policy VALUES(?,1,'off',1)", (scope.key,))
+            grants.add("media.read")
         grant(db, scope, member, grants)

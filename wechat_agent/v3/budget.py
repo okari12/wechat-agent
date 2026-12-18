@@ -24,7 +24,7 @@ class Budget:
                 or self.reserve >= self.window or not callable(self.estimate)):
             raise ValueError("invalid_budget")
 
-    def fit(self, stage, instructions, context):
+    def fit(self, stage, instructions, context, *, image_count=0):
         data = context
         if stage == "answer":
             data = dict(context)
@@ -36,6 +36,8 @@ class Budget:
             units = self.estimate(instructions, payload)
             if type(units) is not int or units <= 0:
                 raise Rejected("input_budget")
+            # Images are normalized to at most 1536 px on either axis, one frame each.
+            units += 4096 * image_count
             if len(payload) + len(instructions) <= 20_000 and units + self.reserve <= self.window:
                 return payload, units
             if stage == "answer":

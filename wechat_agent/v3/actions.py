@@ -4,13 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import cloud, conversation, evidence, jobs, memory, quotes
+from . import cloud, conversation, evidence, jobs, memory, quotes, vision
 from .agent import Skill
 from .assets import render_image
 from .contracts import Rejected
 from .reporting import build_report
 from .reports import as_text
-from .skills import ARCHIVE, DIALOGUE, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS, SCHEDULES, SHARED_MEMORY
+from .skills import ARCHIVE, DIALOGUE, IMAGE_HISTORY, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS, SCHEDULES, SHARED_MEMORY, VISION
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,12 @@ def _history(app, run, args):
             path = ""
         return Reply(text, asset=path, derived=True)
     return Reply(evidence.read(app, run, args), derived=True)
+
+
+def _inspect(app, run, args):
+    if args["action"] == "image_history":
+        return Reply(vision.history(app, run, args), derived=True)
+    return Reply(vision.read(app, run, args), derived=True)
 
 
 def _report(app, run, args):
@@ -82,6 +88,8 @@ def _control(db, run, args, now):
 
 HANDLERS = (
     Handler(DIALOGUE, prepare=_dialogue, change=_control),
+    Handler(VISION, prepare=_inspect),
+    Handler(IMAGE_HISTORY, prepare=_inspect),
     Handler(REPORTS, prepare=_report),
     Handler(ARCHIVE, prepare=_history),
     Handler(QUOTES, change=_quotes),

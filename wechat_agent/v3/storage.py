@@ -34,6 +34,28 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS event_names ON events(s,author,seq);
 CREATE INDEX IF NOT EXISTS event_member ON events(s,actor,at,seq);
 CREATE INDEX IF NOT EXISTS replies ON events(s,reply_to,seq) WHERE reply_to!='';
+CREATE TABLE IF NOT EXISTS media_policy(
+ s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL, indexing TEXT NOT NULL, generation INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS media(
+ s TEXT NOT NULL, event TEXT NOT NULL, ordinal INTEGER NOT NULL, part TEXT NOT NULL,
+ ticket TEXT NOT NULL, expires INTEGER NOT NULL, state TEXT NOT NULL, sha TEXT NOT NULL DEFAULT '',
+ generation INTEGER NOT NULL, incomplete INTEGER NOT NULL, PRIMARY KEY(s,event,ordinal), UNIQUE(s,ticket),
+ FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
+CREATE INDEX IF NOT EXISTS media_hash ON media(s,sha);
+CREATE TABLE IF NOT EXISTS media_files(
+ s TEXT NOT NULL REFERENCES scopes, sha TEXT NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL,
+ created INTEGER NOT NULL, PRIMARY KEY(s,sha)
+);
+CREATE TABLE IF NOT EXISTS media_vectors(
+ s TEXT NOT NULL, sha TEXT NOT NULL, version TEXT NOT NULL, descriptor BLOB NOT NULL,
+ PRIMARY KEY(s,sha,version), FOREIGN KEY(s,sha) REFERENCES media_files(s,sha)
+);
+CREATE TABLE IF NOT EXISTS media_gaps(
+ s TEXT NOT NULL, sha TEXT NOT NULL, version TEXT NOT NULL,
+ PRIMARY KEY(s,sha,version), FOREIGN KEY(s,sha) REFERENCES media_files(s,sha)
+);
 CREATE TABLE IF NOT EXISTS quotes(
  s TEXT NOT NULL, number INTEGER NOT NULL, source TEXT NOT NULL, custom TEXT NOT NULL,
  active INTEGER NOT NULL, PRIMARY KEY(s,number), FOREIGN KEY(s,source) REFERENCES events(s,key)
@@ -92,6 +114,12 @@ CREATE TABLE IF NOT EXISTS clues(
  PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
 CREATE INDEX IF NOT EXISTS clues_per_day ON clues(s,day);
+CREATE TABLE IF NOT EXISTS media_wait(
+ s TEXT NOT NULL, run TEXT NOT NULL, event TEXT NOT NULL, ordinal INTEGER NOT NULL,
+ PRIMARY KEY(s,run,event,ordinal), FOREIGN KEY(s,run) REFERENCES runs(s,id),
+ FOREIGN KEY(s,event,ordinal) REFERENCES media(s,event,ordinal)
+);
+CREATE INDEX IF NOT EXISTS pending_media ON media_wait(s,event,ordinal);
 CREATE TABLE IF NOT EXISTS run_budget(
  s TEXT NOT NULL, run TEXT NOT NULL, reserved INTEGER NOT NULL,
  PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)

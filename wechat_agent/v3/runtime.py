@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from itertools import islice
 
+from . import media
 from .contracts import Message, Rejected, Scope, digest, identity
 from .history import classify
 from .storage import grant_version, policy, trace, valid
@@ -12,6 +13,10 @@ RUN_LIMIT = 3
 MODEL_LIMIT = 6
 LEASE_MS = 120_000
 TURN_MS = 300_000
+
+
+class Deferred(Exception):
+    """The run has released its lease and recorded a durable wakeup."""
 
 
 def _accept(db, s, message: Message, now, backfill, *, amendment=False):
@@ -34,6 +39,8 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False):
         (s, message.key, checksum, message.actor, message.author, message.text, message.at, now, message.kind,
          "history" if backfill else "live", message.reply_to, int(request), *classify(message.kind, message.text)),
     )
+    if not backfill:
+        media.register(db, s, message, now)
     if amendment and not accepted:
         raise Rejected("invalid_amendment")
     if amendment or not accepted:
@@ -87,6 +94,7 @@ class Intake:
             db.execute("INSERT INTO amendments VALUES(?,?,?,?)", (s, run_id, revision + 1, message.key))
             db.execute("UPDATE runs SET state='queued',revision=revision+1,decision=NULL,lease=NULL,"
                        "until_ms=NULL,ready=?,reason='' WHERE s=? AND id=?", (now, s, run_id))
+            db.execute("DELETE FROM media_wait WHERE s=? AND run=?", (s, run_id))
             db.execute("DELETE FROM reports WHERE s=? AND id=?", (s, run_id))
             trace(db, s, run_id, "input", "amended", now)
             return revision + 1
@@ -153,6 +161,7 @@ def finish_run(db, row, state, reason, now):
     db.execute("UPDATE runs SET state=?,reason=?,lease=NULL,until_ms=NULL WHERE s=? AND id=?",
                (state, reason, row["s"], row["id"]))
     if state != "queued":
+        db.execute("DELETE FROM media_wait WHERE s=? AND run=?", (row["s"], row["id"]))
         db.execute("UPDATE clues SET terms='[]' WHERE s=? AND run=?", (row["s"], row["id"]))
     trace(db, row["s"], row["id"], "run", reason, now)
 
@@ -173,6 +182,7 @@ def claim_run(db, now):
             "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND attempts<? "
             "AND NOT EXISTS(SELECT 1 FROM runs prev WHERE prev.s=r.s AND prev.actor=r.actor "
             "AND prev.state IN ('queued','running') AND prev.rowid<r.rowid "
+            "AND (prev.state!='queued' OR prev.reason!='waiting_media') "
             "AND prev.job IS NULL AND r.job IS NULL) ORDER BY ready,rowid LIMIT 1", (now, RUN_LIMIT),
         ).fetchone()
         if not row:

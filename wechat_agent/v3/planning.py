@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from . import jobs
+from . import jobs, media
 from .calendar import display
 from .contracts import Rejected
 from .hooks import Hint, Hook
@@ -69,4 +69,9 @@ def prepare(db, run):
         "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period, "rule": j.rule,
                   "next": display(j.next_at), "state": j.state} for j in candidates],
     }
+    if "media.read" in grants and media.enabled(db, s):
+        available.add("vision")
+        if "archive" in available:
+            available.add("image_history")
+        context["image_hints"] = media.hints(db, run, events, grants)
     return Prepared(context, available, tuple(hints), requests)
