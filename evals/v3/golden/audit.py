@@ -1,0 +1,79 @@
+"""Local replay of an evidence packet. Content hashes detect changes, not authorship."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict
+from hashlib import sha256
+
+from wechat_agent.v3.agent import parse
+
+from .catalog import CASES, REVISION
+from .measure import grade, summarize
+from .observation import Attempt, Observation, Packet
+from .release import trial_decision
+
+MAX_JSON = 12 * 1024**2
+
+
+def read(path, limit):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise ValueError("invalid_local_data")
+    return path.read_bytes()
+
+
+def load(path):
+    return None if path is None else parse(read(path, MAX_JSON).decode(), max_chars=MAX_JSON)
+
+
+def restore(folder, raw):
+    attrs = dict(raw)
+    attrs["attempts"] = [Attempt(**v) for v in attrs["attempts"]]
+    attrs["packets"] = [
+        Packet(**dict(v, parts=tuple(v["parts"]), dimensions=tuple(v["dimensions"]))) for v in attrs["packets"]
+    ]
+    obs = Observation(**attrs)
+    if obs.outputs:
+        raise ValueError("untrusted_bytes")
+    for p in obs.packets:
+        if p.kind == "image":
+            if not re.fullmatch("[a-f0-9]{64}", p.sha256):
+                raise ValueError("unverified_filename")
+            image = read(folder / (p.sha256 + ".png"), 4 * 1024**2)
+            if sha256(image).hexdigest() != p.sha256:
+                raise ValueError("changed_image")
+            obs.outputs[p.sha256] = image
+    return obs
+
+
+def verify(output):
+    if output.is_symlink():
+        raise ValueError("invalid_folder")
+    report = load(output / "report.json")
+    if report["suite_rev"] != REVISION:
+        raise ValueError("wrong_suite")
+    results = report["results"]
+    for item in results:
+        case = CASES.get(item["key"])
+        if not case or (output / case.key).is_symlink():
+            raise ValueError("unregistered_case")
+        folder = output / case.key
+        raw = read(folder / "evidence.json", MAX_JSON)
+        digest = sha256(raw).hexdigest()
+        if item["evidence_sha256"] != digest:
+            raise ValueError("changed_observation")
+        entry = parse(raw.decode(), max_chars=MAX_JSON)
+        if entry["case"] != json.loads(json.dumps(asdict(case))):
+            raise ValueError("changed_fixture")
+        replayed = grade(case, restore(folder, entry["observation"]), entry["judge"])
+        if dict(replayed, evidence_sha256=digest) != item:
+            raise ValueError("different_grade")
+    recomputed = summarize(results, live=report["live"], independent=report["independent_judge"])
+    if (
+        report["independent"] != recomputed
+        or report["production"] != "not_evaluated"
+        or report["test_group_quality"] != trial_decision(recomputed, report["feedback"], report["candidate_rev"])
+    ):
+        raise ValueError("changed_summary")
+    return report
