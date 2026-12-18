@@ -11,6 +11,7 @@ from .source import Transfer
 class Review(Transfer):
     out: sqlite3.Connection
     columns: dict = field(default_factory=dict)
+    origins: dict = field(default_factory=dict)
 
     def mapping(self, table, key):
         return self.db.execute(

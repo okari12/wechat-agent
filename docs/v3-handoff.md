@@ -18,6 +18,7 @@ python -m pytest -q tests/v3/test_handoff*.py tests/v3/test_backup.py
 | 转发第 1 张缺失、第 2 张与普通消息相同 | 保留顺序，同范围只保存一份，原件不变。越界路径、链接和坏图不导入 | [图片](../tests/v3/test_handoff_media.py) |
 | 旧版六条周期任务已推进到下一期 | 上期确认 1 条、未开始 2 条、不明 3 条。副本仅保留 1 条可继续的下期计划，无新增发送 | [日程与投递](../tests/v3/test_handoff_jobs.py) |
 | 新消息重复到达、改动权限及记忆，未知回执晚到 | 按原始尝试核对，新增消息只回填一次。旧端不能表示的任务单列，所有发送保持停止 | [回退](../tests/v3/test_handoff_return.py) |
+| 两条同秒消息、后补服务端编号、上传响应丢失、再次引用 | 重启后新消息各入库一次，按受控设备日志还原旧端去重键和引用。编号不全或别名冲突时停止 | [设备核对](../tests/v3/test_handoff_device.py) |
 | 换错封存摘要或目标已存在 | 停止发布，保留原目录 | [命令](../tests/v3/test_handoff_cli.py) |
 
 ## 正向核对
@@ -58,6 +59,14 @@ python -m wechat_agent.v3.handoff verify-return "$RETURN" --expected "$RETURN_SE
 `$RETURN_SEAL` 为 `reconcile` 返回的摘要。通过 `handoff.rollback.inspect` 只读核对旧版表、`handoff_jobs`、`handoff_work`、`handoff_deliveries`、`handoff_attempts`、`handoff_receipts` 和 `handoff_images`。`handoff_parent` 保存原始快照摘要，回退副本需与该快照及原始附件一起保留。旧端缺少的原始微信服务端编号不会从摘要反推。`handoff_events` 保存 V3 稳定键和回填事件编号的对应关系。
 
 回退副本禁用所有会话和自动发布。已执行的一次性计划标为已触发，取消保留，普通未来计划暂停。事件订阅、条件、间隔或群报等无法直接转成旧提醒的任务保留在核对表及原快照中。双方新增的排除记录合并，权限取仍有效的部分。没有确认凭证的 V3 成功记录会中止演练。旧命令只有在尝试、内容和归属都未变时才接纳迟到确认。
+
+## 核对切换期间的入站编号
+
+普通 `reconcile` 命令不访问设备。输出的 `new_events` 是回填条数，`native_events` 只统计有设备证据的新事件。无证据的记录使用内部编号，可用于核对内容，不能用于恢复接收。需还原原始微信编号时，在隔离环境按如下步骤操作。仅处理已授权且已暂停写入的设备和副本。
+
+1. 用 `handoff.device_log.requested(frozen, scope, expected=seal)` 取出该会话新增的稳定键。对每个绑定的范围分别操作。
+2. 在设备停止上传和发送、完成待查回执核对后，调用 `handoff.device_log.capture(device, chat, keys)`。`device` 指向该会话原先的 V3 设备日志，`chat` 是同一账号的只读接口。先后核对账号、日志版本、游标、同序号消息和本地与服务端编号。默认最多查最近 2048 条，最大 8192 条。结果仅在内存中传递，不保留消息正文。
+3. 合并各会话结果，将其传给 `handoff.rollback.reconcile(old, frozen, target, expected=seal, origins=records)`。在封存快照内复核范围、作者、时间、来源键和完整性，按旧版适配器使用的会话、创建时间原值和本地编号生成事件 ID。任意缺号、冲突或不一致都会取消此次输出。原始数据不变。
 
 ## 切换前还要做什么
 

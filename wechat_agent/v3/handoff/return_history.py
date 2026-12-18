@@ -8,6 +8,8 @@ from .permissions import GRANTS
 def _locate(t, key):
     if not key:
         return ""
+    if item := t.origins.get(key):
+        return item.event_id(t.scope.peer)
     row = t.db.execute(
         "SELECT source_key FROM migration_sources WHERE s=? AND new_id=? AND source_table IN "
         "('normalized_messages','group_messages') ORDER BY source_table DESC,source_key LIMIT 1",
@@ -107,6 +109,17 @@ def _excluded(t, eid):
     ).fetchone()
 
 
+def _reference_server(t, key, eid):
+    if not eid:
+        return ""
+    if item := t.origins.get(key):
+        return item.server
+    row = t.out.execute(
+        "SELECT server_msg_id FROM normalized_messages WHERE scope_id=? AND event_id=?", (t.old, eid)
+    ).fetchone()
+    return row[0] if row else ""
+
+
 def additions(t):
     count = 0
     for e in t.db.execute("SELECT * FROM events WHERE s=? ORDER BY seq", (t.s,)):
@@ -128,15 +141,18 @@ def additions(t):
             else ""
         )
         actor, name, body, bot = e["actor"], e["author"], e["body"], e["kind"] == "bot"
+        server = t.origins[key].server if key in t.origins else ""
+        ref_server = _reference_server(t, e["reply_to"], ref)
         t.out.execute(
             "INSERT OR IGNORE INTO inbound_events(event_id,scope_id,received_at,account_id,source_time,"
-            "ingest_mode,raw_msg_type) VALUES(?,?,?,?,?,'backfill',?)",
-            (eid, t.old, received, t.scope.account, at, e["kind"]),
+            "ingest_mode,raw_msg_type,server_msg_id) VALUES(?,?,?,?,?,'backfill',?,?)",
+            (eid, t.old, received, t.scope.account, at, e["kind"], server),
         )
         t.out.execute(
             "INSERT INTO normalized_messages(event_id,account_id,scope_id,sender_id,sender_name,is_bot,"
-            "msg_type,content,refer_event_id,source_time,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (eid, t.scope.account, t.old, actor, name, bot, e["kind"], body, ref, at, received),
+            "msg_type,content,refer_event_id,source_time,created_at,server_msg_id,refer_svrid) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (eid, t.scope.account, t.old, actor, name, bot, e["kind"], body, ref, at, received, server, ref_server),
         )
         if t.scope.kind == "group":
             t.out.execute(

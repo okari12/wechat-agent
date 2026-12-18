@@ -9,7 +9,7 @@ from wechat_agent.storage.db import SCHEMA_SQL
 
 from .. import backup
 from ..contracts import Rejected, Scope
-from . import return_dispatch, return_history
+from . import device_log, return_dispatch, return_history
 from .review import Review
 from .source import binding, snapshot
 
@@ -32,7 +32,7 @@ CREATE TABLE handoff_jobs(scope_id TEXT,job TEXT,legacy_id INTEGER,revision INTE
 """
 
 
-def _write(old, db, out, seal):
+def _write(old, db, out, seal, origins):
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='migration_header'").fetchone():
         raise Rejected("missing_binding")
     out.execute("PRAGMA foreign_keys=ON")
@@ -51,6 +51,7 @@ def _write(old, db, out, seal):
         return_dispatch.transfer(t)
     if not reviews:
         raise Rejected("missing_binding")
+    native = device_log.bind(reviews, origins)
     # Allocate new autoincrement IDs only after all original scopes have been copied.
     for t in reviews:
         return_dispatch.jobs(t)
@@ -59,7 +60,7 @@ def _write(old, db, out, seal):
         raise Rejected("invalid_return")
     counts = dict.fromkeys(("confirmed", "uncertain", "not_started", "closed"), 0)
     counts.update(out.execute("SELECT phase,count(*) FROM handoff_deliveries GROUP BY phase"))
-    return {"new_events": added, "revoked": revoked, "scopes": len(reviews), **counts}
+    return {"new_events": added, "native_events": native, "revoked": revoked, "scopes": len(reviews), **counts}
 
 
 @contextmanager
@@ -85,13 +86,13 @@ def inspect(root, *, expected):
         yield db
 
 
-def reconcile(source, frozen, target, *, expected):
+def reconcile(source, frozen, target, *, expected, origins=None):
     with backup._stage(target) as work:
         path = work / backup.DATABASE
         with backup.inspect(frozen, expected=expected) as db, snapshot(source) as old:
             db.row_factory = sqlite3.Row
             with closing(sqlite3.connect(path)) as out, out:
-                counts = _write(old, db, out, expected)
+                counts = _write(old, db, out, expected, origins)
         seal = backup._stream(path)
         with inspect(work, expected=seal):
             return {"seal": seal, **counts}
