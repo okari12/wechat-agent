@@ -1,6 +1,6 @@
 # 微信 Agent V3 首期开发说明
 
-[概要设计](v3-design.md) · [详细设计](v3-detail.md) · [验收场景](v3-acceptance.md) · [测试方案](v3-testing.md) · [旧版同输入对照](v3-comparison.md)
+[概要设计](v3-design.md) · [详细设计](v3-detail.md) · [验收场景](v3-acceptance.md) · [测试方案](v3-testing.md) · [独立质量验收](v3-quality.md) · [旧版同输入对照](v3-comparison.md)
 
 2026-12-18。本页从首期三条流程开始，列出隔离环境中能执行的功能。V3 使用独立入口、数据库、设备日志和消息协议。现有 V2 服务、微信登录和部署配置保持原状。
 

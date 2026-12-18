@@ -2,7 +2,7 @@
 
 轻量级、可自托管的个人与群聊微信 AI Agent 框架（v2.0）：原生 Function Calling、物理级多群记忆隔离、动态免 `@` 语义门控、输入/输出多层去重、小红书/B站富媒体链接解析、以及带四层评测门禁的受控自进化（Controlled RSI）。
 
-V3 独立开发中的群报、循环提醒和设备回执流程见[首期开发说明](docs/v3-development.md)。下文对应当前 V2 服务。
+V3 开发进度见[首期开发说明](docs/v3-development.md)和[独立质量验收](docs/v3-quality.md)。下文对应当前 V2 服务。
 
 ## 核心特性
 
