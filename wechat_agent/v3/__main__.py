@@ -8,7 +8,9 @@ from pathlib import Path
 import signal
 import sqlite3
 
+from . import metering
 from .access import bind_local
+from .budget import Budget
 from .app import Application
 from .console import start as console
 from .contracts import Scope, encode, identifier
@@ -31,6 +33,7 @@ def main():
     parser.add_argument("--member", help="initial test member with schedule and report rights")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--model-pricing", type=Path, help="operator-supplied price and daily limits JSON")
     parser.add_argument("--charts", action="store_true", help="allow the initial member to plot their own figures")
     parser.add_argument("--voice-input", action="store_true", help="allow transcription of requested clips")
     parser.add_argument("--voice-output", action="store_true", help="allow speech synthesis")
@@ -69,6 +72,10 @@ def main():
     if not 0 <= args.port <= 65535:
         parser.error("invalid port")
     try:
+        budget = Budget(rates=metering.load(args.model_pricing, args.model))
+    except (OSError, ValueError, ArithmeticError, RecursionError):
+        parser.error("Check --model-pricing rates, limits and selected model")
+    try:
         if args.vision:
             try:
                 from PIL import Image  # noqa: F401
@@ -81,7 +88,7 @@ def main():
         identifier(args.device)
         with (closing(provider_for(args)) as provider,
               speech_for(args.voice_input, args.voice_output) as speech,
-              closing(Application(args.data, provider=provider, speech_service=speech)) as app):
+              closing(Application(args.data, provider=provider, budget=budget, speech_service=speech)) as app):
             provider.supports_vision = args.vision
             if args.web:
                 app.web = PublicReader(allow_browser=args.public_browser, allow_search=args.search,

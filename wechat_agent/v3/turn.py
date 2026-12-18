@@ -7,7 +7,7 @@ from typing import Callable
 from .budget import Budget
 from .contracts import Rejected
 from .providers import failure_code
-from . import quota
+from . import metering, quota
 from .runtime import check_lease
 from .storage import Store, trace
 
@@ -31,6 +31,7 @@ class Turn:
             now = self.clock()
             current = check_lease(db, run, now)
             quota.reserve(db, current, now, self.budget, units)
+            ticket = metering.reserve(db, s, rid, stage, now, self.budget, units, self.provider)
             db.execute("UPDATE runs SET model_calls=model_calls+1 WHERE s=? AND id=?", (s, rid))
             trace(db, s, rid, stage, "model_started", now)
         try:
@@ -41,13 +42,15 @@ class Turn:
             )
         except Exception as exc:
             with self.store.write() as db:
-                trace(db, s, rid, stage, failure_code(exc), self.clock())
+                code = failure_code(exc)
+                metering.fail(db, ticket, exc, code)
+                trace(db, s, rid, stage, code, self.clock())
             raise Rejected("model_unavailable") from None
         done = getattr(response, "finish_reason", "stop") == "stop"
         lost = None
         with self.store.write() as db:
-            trace(db, s, rid, stage, "model_finished" if done else "model_incomplete", self.clock(),
-                  getattr(response, "input_tokens", 0), getattr(response, "output_tokens", 0))
+            tokens = metering.finish(db, ticket, self.budget.rates, response)
+            trace(db, s, rid, stage, "model_finished" if done else "model_incomplete", self.clock(), *tokens)
             try:
                 check_lease(db, run, self.clock())
             except Rejected as exc:

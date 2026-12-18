@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .contracts import Rejected, encode
+from .metering import Rates
 
 
 def conservative(instructions, payload):
@@ -18,10 +19,11 @@ class Budget:
     reserve: int = 4096
     per_turn: int = 160_000
     estimate: Callable = conservative
+    rates: Rates = Rates()
 
     def __post_init__(self):
         if (any(type(v) is not int or not 0 < v <= 10_000_000 for v in (self.window, self.reserve, self.per_turn))
-                or self.reserve >= self.window or not callable(self.estimate)):
+                or self.reserve >= self.window or not callable(self.estimate) or not isinstance(self.rates, Rates)):
             raise ValueError("invalid_budget")
 
     def fit(self, stage, instructions, context, *, image_count=0):

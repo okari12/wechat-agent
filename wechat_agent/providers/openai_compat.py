@@ -10,7 +10,7 @@ from typing import Any, Sequence
 
 import httpx
 
-from wechat_agent.providers.base import retry_connection
+from wechat_agent.providers.base import response_usage, retry_connection
 from wechat_agent.types import LLMResponse, ToolCall
 from wechat_agent.providers.tls import client_verify
 
@@ -30,6 +30,7 @@ class OpenAICompatProvider:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
+        self.meter_model = model
         self._client = httpx.Client(verify=client_verify())
 
     @retry_connection
@@ -95,8 +96,7 @@ class OpenAICompatProvider:
             content=content,
             tool_calls=tuple(parsed_calls),
             finish_reason=str(choice.get("finish_reason") or implicit_end),
-            input_tokens=int(usage.get("prompt_tokens") or 0),
-            output_tokens=int(usage.get("completion_tokens") or 0),
+            **response_usage(usage, "prompt_tokens", "completion_tokens"),
             raw_model=str(data.get("model") or self._model),
         )
 

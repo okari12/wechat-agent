@@ -8,9 +8,9 @@
 
 | 标记 | 数量 | 含义 |
 |---|---:|---|
-| 有隔离验证 | 65 | 有针对性的本地用例。使用合成群聊、可控时钟、模拟故障和设备，个别场景另有真实模型结果 |
+| 有隔离验证 | 66 | 有针对性的本地用例。使用合成群聊、可控时钟、模拟故障和设备，个别场景另有真实模型结果 |
 | 待实机 | 14 | 已有回放，还需要真实站点、系统、微信或授权设备验证 |
-| 部分 | 2 | 已实现部分行为，缺少对应功能或完整对比 |
+| 部分 | 1 | 已实现部分行为，缺少对应功能或完整对比 |
 | 停用 | 4 | 按计划移出默认能力或继续暂停，只验证隔离与留档 |
 
 模型样本、性能和复跑步骤见[开发说明](v3-development.md)。双端浏览器通过不等于真实手机完成私网配对。发布仍须逐项满足[放行条件](v3-acceptance.md#上线前的判断)。
@@ -86,7 +86,7 @@
 | A01 | 有隔离验证 | 中途补充与确认后的词云引用互不冒用 | [interrupts](../tests/v3/test_interrupts.py)、[report_dependencies](../tests/v3/test_report_dependencies.py) |
 | A02 | 有隔离验证 | 取消、超时与受限扩展权限经过故障注入 | [hooks](../tests/v3/test_hooks.py)、[interrupts](../tests/v3/test_interrupts.py) |
 | A03 | 有隔离验证 | 末尾技能仍可发现，重复技能与已停用能力拒绝挂载 | [actions](../tests/v3/test_actions.py)、[registry](../tests/v3/test_registry.py) |
-| A04 | 部分 | 不完整输出和错误分类已测，跨提供商效果与端到端用量还要对比 | [provider_contract](../tests/v3/test_provider_contract.py)、[context_budget](../tests/v3/test_context_budget.py)、[recovery](../tests/v3/test_recovery.py) |
+| A04 | 有隔离验证 | 两种模型协议的连接重试、读取超时、写入去重、产物与计量已对照 | [provider_parity](../tests/v3/test_provider_parity.py)、[provider_contract](../tests/v3/test_provider_contract.py)、[metering](../tests/v3/test_metering.py)、[context_budget](../tests/v3/test_context_budget.py)、[recovery](../tests/v3/test_recovery.py) |
 
 ## 日程与持续跟进
 

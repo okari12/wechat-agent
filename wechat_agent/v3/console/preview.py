@@ -1,10 +1,12 @@
 """One submitted sample, one isolated application, no route to a real outbox."""
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from .. import conversation, features, management, quota
+from .. import conversation, features, management, metering, quota
+from ..providers import failure_code
 from ..app import Application
 from ..contracts import Message, Rejected, Scope, digest
 from .panel import Stale
@@ -50,14 +52,27 @@ def run(panel, args, token, audience):
         try:
             with app.store.write() as db:
                 authorize(db)
-                quota.reserve_call(db, s, app.clock(), limits)
+                now = app.clock()
+                quota.reserve_call(db, s, now, limits)
+                units = app.budget.estimate(kw["instructions"], kw["messages"][0]["content"])
+                ticket = metering.reserve(db, s, digest("preview", args["request_id"]), "preview",
+                                          now, app.budget, units, app.provider)
         except Rejected as exc:
             denied = exc
             raise
-        return app.provider.chat(**kw)
+        try:
+            response = app.provider.chat(**kw)
+        except Exception as exc:
+            with app.store.write() as db:
+                metering.fail(db, ticket, exc, failure_code(exc))
+            raise
+        with app.store.write() as db:
+            metering.finish(db, ticket, app.budget.rates, response)
+        return response
 
     with TemporaryDirectory(prefix="console-sample-") as root, closing(Application(
-            Path(root), clock=app.clock, budget=app.budget, provider=SimpleNamespace(chat=chat), merge_ms=0)) as sample:
+            Path(root), clock=app.clock, budget=replace(app.budget, rates=metering.Rates()),
+            provider=SimpleNamespace(chat=chat), merge_ms=0)) as sample:
         sample.configure(scope, enabled=True)
         sample.grant(scope, "guest", {"schedule.repeat"})
         if role:

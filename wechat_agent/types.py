@@ -119,6 +119,8 @@ class LLMResponse:
     input_tokens: int = 0
     output_tokens: int = 0
     raw_model: str = ""
+    cached_input_tokens: int = 0
+    usage_reported: bool | None = None
 
 
 @dataclass(frozen=True)

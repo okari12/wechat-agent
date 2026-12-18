@@ -4,6 +4,7 @@ const v3 = (() => {
  const phone = onlineMode === 'phone', loginKey = 'onlineLogin';
  const state = {views:[],actions:{},changes:{},edits:new Set(),caps:[],scope:null,revision:'',busy:false};
  const errors = {
+  cost_limit:'本次请求超过剩余费用额度',unpriced_model:'当前模型与配置的单价不匹配',
   group_unavailable:'群目录暂不可用，刷新后再试',
   unavailable:'权限不足或内容已不可用',invalid_request:'请检查输入内容',invalid_arguments:'请检查输入内容',
   request_conflict:'这个请求已用于另一项操作',duplicate_job:'已有同样的日程',schedule_limit:'当前日程数量已达上限',

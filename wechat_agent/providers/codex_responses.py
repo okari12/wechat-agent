@@ -20,7 +20,7 @@ from typing import Any, Sequence
 
 import httpx
 
-from wechat_agent.providers.base import retry_connection
+from wechat_agent.providers.base import response_usage, retry_connection
 from wechat_agent.types import LLMResponse, ToolCall
 
 DEFAULT_CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
@@ -149,6 +149,7 @@ class CodexResponsesProvider:
         self._require_completion = require_completion
         self._auth_path = auth_path.expanduser()
         self._model = model
+        self.meter_model = model
         self._reasoning_effort = reasoning_effort
         self._url = url
         self._originator = originator
@@ -242,8 +243,7 @@ class CodexResponsesProvider:
         text_chunks: list[str] = []
         tool_calls: list[ToolCall] = []
         seen_calls: set[str] = set()
-        input_tokens = 0
-        output_tokens = 0
+        usage = {}
         finish_reason = "stop"
         completed = invalid = False
 
@@ -295,8 +295,6 @@ class CodexResponsesProvider:
                     response_obj = evt.get("response") or {}
                     completed = response_obj.get("status", "completed") == "completed"
                     usage = response_obj.get("usage") or {}
-                    input_tokens = int(usage.get("input_tokens") or 0)
-                    output_tokens = int(usage.get("output_tokens") or 0)
                     # Fallback text extraction if deltas were omitted
                     if not text_chunks:
                         for item in response_obj.get("output") or ():
@@ -317,8 +315,7 @@ class CodexResponsesProvider:
             content="".join(text_chunks).strip(),
             tool_calls=tuple(tool_calls),
             finish_reason=finish_reason,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            **response_usage(usage, "input_tokens", "output_tokens"),
             raw_model=self._model,
         )
 

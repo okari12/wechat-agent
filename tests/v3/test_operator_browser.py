@@ -83,6 +83,7 @@ def test_control_parity_on_real_browser(panel, width):
         assert p.locator("nav button").count() == 8
         assert p.locator("#v3Scope").input_value() == ROOM.key
         p.locator("#onlineOverview").wait_for()
+        assert "未定价 1 次" in p.locator("#page").inner_text()
         fit(p)
         go(p,1,"#plans")
         assert "每月" in p.locator("#plans").inner_text()
@@ -108,6 +109,7 @@ def test_control_parity_on_real_browser(panel, width):
         assert "发月报" not in p.locator("#page").inner_text()
         p.locator(".trace-row").first.click()
         p.locator("#traceDetail .stage").first.wait_for()
+        assert "未定价 1 次" in p.locator("#traceDetail").inner_text()
         action(p,"history")
         p.locator('dialog button[value="ok"]').click()
         p.get_by_text("<img src=x onerror=alert(1)>",exact=True).wait_for()

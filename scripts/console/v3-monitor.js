@@ -13,6 +13,7 @@
   input:'接收',delivery:'投递',intent:'意图识别',answer:'生成回复',dialogue:'日常对话',run:'执行',model_started:'模型请求',model_finished:'模型完成',
   received:'已接收',claimed:'开始处理',create:'创建日程',pause:'暂停',resume:'恢复',cancel:'取消日程',skill:'选择能力',report:'群报',read_share:'分享解读',
   admission:'参与判断',schedule:'定时触发',model_limit:'调用次数达到上限',turn_budget:'单轮用量达到上限',daily_limit:'今日额度已用完',
+  cost_limit:'模型费用额度不足',unpriced_model:'模型单价不匹配',
   model_unavailable:'模型未完成',access_changed:'权限或材料已变更',waiting_media:'等待原图',waiting_voice:'等待语音',
   waiting_report:'等待群报',review_denied:'审核拦截',review_unknown:'审核未完成',login_required:'需要登录',collecting:'等待合并',
  };
@@ -20,6 +21,14 @@
  const num=n=>Number(n||0).toLocaleString('zh-CN');
  const status=s=>flag(show(s),!['partial','uncertain','failed','expired','cancelled','stopped'].includes(s));
  const metric=(name,n,detail)=>card('<p>'+esc(name)+'</p><div class="stat">'+num(n)+'</div><small>'+esc(detail)+'</small>','metric compact');
+ const yuan=n=>'¥'+(n/1e9).toFixed(9).replace(/\.?0+$/,'');
+ function usage(m){
+  if(!m?.calls)return '';
+  return [m.settled?'估算 '+yuan(m.nano):'',m.unpriced?'未定价 '+num(m.unpriced)+' 次':'',
+   m.uncertain?'待核对 '+num(m.uncertain)+' 次'+(m.held?'（预留 '+yuan(m.held)+'）':''):'',
+   m.rejected?'未连接或被拒绝 '+num(m.rejected)+' 次':'',m.cached?'缓存命中 '+num(m.cached)+' tokens':''
+  ].filter(Boolean).join(' · ');
+ }
  const viewTrace=id=>btn('trace-'+id,'查看轨迹');
  function nextStep(d){
   if(!d.fresh)return '没有近期设备心跳，请检查适配器连接和微信窗口。';
@@ -40,7 +49,7 @@
    '<div><h2>'+esc(s.peer)+'</h2><p>'+esc(nextStep(d))+'</p></div>'+btn('tab5','运行记录')+'</section>'+
    '<div class="cards">'+metric('今日收件',m.inbound,'实时消息，不计历史补录')+
    metric('处理中',q.running,'另有 '+num(q.queued)+' 项排队')+
-   metric('今日模型调用',m.calls,'输入 '+num(m.input)+' · 输出 '+num(m.output)+' tokens')+'</div>'+
+   metric('今日模型调用',m.calls,'输入 '+num(m.input)+' · 输出 '+num(m.output)+' tokens'+(m.calls?' · '+usage(m.metering):''))+'</div>'+
    '<div class="grid">'+card(title('最近收件',chip('按接收顺序'))+(recent||empty('未找到接收记录')),'compact')+
    '<div class="stack">'+card(title('微信设备',flag(d.fresh?'心跳正常':d.seen?'心跳超时':'暂无心跳',d.fresh))+
     line('最近心跳',stamp(d.seen))+line('接收端',reported(d.read))+line('发送端',reported(d.desktop))+
@@ -82,6 +91,7 @@
   const box=$('#traceDetail');
   box.innerHTML=card(title('执行轨迹',status(t.outcome==='none'?t.state:t.outcome))+
    '<small class="run-key">'+esc(id)+'</small>'+between(chip(show(t.state)),chip('模型调用 '+t.model_calls+' 次'),chip('策略版本 '+t.policy))+
+   (t.metering?.calls?'<p>'+esc(usage(t.metering))+'</p>':'')+
    '<ol class="timeline">'+timeline+'</ol>'+parts+(links?row('关联运行'+links):'')+
    (stop?btn('stopRun','取消待处理步骤','danger'):''));
   v3.run=id;

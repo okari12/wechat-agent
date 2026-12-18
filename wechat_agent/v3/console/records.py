@@ -1,7 +1,7 @@
 """Read bounded projections. No raw payload, model output, URL, attempt, lease or actor in traces."""
 from __future__ import annotations
 
-from .. import devices, runtime
+from .. import devices, metering, runtime
 from ..calendar import window
 from ..contracts import Rejected
 
@@ -74,7 +74,8 @@ def trace(db, s, rid):
     for item in entries:
         item["elapsed_ms"] = max(0, item["at"]-previous)
         previous = item["at"]
-    return dict(row, links=links, delivery=parts, trace=entries, outcome=_outcome(db, s, rid, parts))
+    return dict(row, links=links, delivery=parts, trace=entries, outcome=_outcome(db, s, rid, parts),
+                metering=metering.summary(db, s, row["anchor"], run=rid))
 
 
 def overview(db, s, now):
@@ -86,9 +87,7 @@ def overview(db, s, now):
     state["ready"] = bool(state["receiving"] and adapter["desktop"] == "ready")
     start, _ = window("today", now)
     inbound = db.execute("SELECT count(*) FROM events WHERE s=? AND received>=? AND origin='live'", (s, start))
-    usage = db.execute("SELECT COALESCE(SUM(tokens_in),0),COALESCE(SUM(tokens_out),0),"
-                       "COUNT(*) FILTER (WHERE code='model_started') FROM trace WHERE s=? AND at>=?",
-                       (s, start)).fetchone()
+    usage = metering.summary(db, s, now)
     queue = db.execute("SELECT state,count(*) FROM runs WHERE s=? AND state IN ('queued','running') GROUP BY state", (s,))
     outbox = db.execute("SELECT state,count(*) FROM outbox WHERE s=? AND (ready>=? OR "
                         "state IN ('leased','pending','submitting','uncertain')) GROUP BY state", (s, start))
@@ -102,4 +101,5 @@ def overview(db, s, now):
         "LEFT JOIN fragments f ON f.s=e.s AND f.event=e.key LEFT JOIN amendments a ON a.s=e.s AND a.event=e.key "
         "WHERE e.s=? AND NOT e.excluded ORDER BY e.seq DESC LIMIT 12", (s,))
     return {"adapter": state, "inbound": inbound.fetchone()[0], "queue": dict(queue), "outbox": dict(outbox),
-            "recent": [dict(r) for r in events], "input": usage[0], "output": usage[1], "calls": usage[2]}
+            "recent": [dict(r) for r in events], "input": usage["input"], "output": usage["output"],
+            "calls": usage["calls"], "metering": usage}
