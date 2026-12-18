@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from .. import access, backup
 from ..contracts import Rejected, Scope
 from ..storage import Store
-from . import attachments, evidence, history, permissions
+from . import attachments, dispatch, evidence, history, permissions, plans, settings
 from .source import Transfer, binding, initialize, snapshot
 
 
@@ -28,18 +28,24 @@ def _load(source, store, *, scopes, now, personas, quotes, media_roots=None):
             row = binding(old, scope)
             t = Transfer(old, db, scope, now)
             permissions.transfer(t, row, personas)
+            enabled = settings.transfer(t) and bool(row["enabled"])
             history.transfer(t)
             attachments.transfer(t, roots.get(scope), store.root)
             evidence.transfer(t, quotes)
-            if not row["enabled"]:
+            plans.transfer(t, dispatch.transfer(t), enabled)
+            dispatch.archive(t)
+            if not enabled:
                 access.configure(db, scope, enabled=False)
-        return db.execute("SELECT COUNT(*) FROM migration_sources WHERE outcome LIKE 'held:%'").fetchone()[0]
+        held = db.execute("SELECT COUNT(*) FROM migration_sources WHERE outcome LIKE 'held:%'").fetchone()[0]
+        phases = dict.fromkeys(("not_started", "uncertain", "confirmed", "closed"), 0)
+        phases.update(db.execute("SELECT phase,count(*) FROM migration_dispatch GROUP BY phase"))
+        return {"held": held, **phases}
 
 
 def prepare(source, target, *, scopes, now, personas=None, quotes=None, media_roots=None):
     with TemporaryDirectory(prefix=".handoff-", dir=Path(target).parent) as folder:
         with closing(Store(Path(folder))) as store:
-            held = _load(
+            counts = _load(
                 source,
                 store,
                 scopes=scopes,
@@ -48,4 +54,4 @@ def prepare(source, target, *, scopes, now, personas=None, quotes=None, media_ro
                 quotes=quotes or {},
                 media_roots=media_roots,
             )
-        return {**backup.capture(folder, target), "held": held}
+        return {**backup.capture(folder, target), **counts}

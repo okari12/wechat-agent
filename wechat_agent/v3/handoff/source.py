@@ -55,6 +55,11 @@ def initialize(db):
         "new_id TEXT NOT NULL, digest TEXT NOT NULL, outcome TEXT NOT NULL,"
         "PRIMARY KEY(s,source_table,source_key)) WITHOUT ROWID"
     )
+    db.execute(
+        "CREATE TABLE migration_dispatch(s TEXT NOT NULL REFERENCES scopes, command TEXT NOT NULL,"
+        "attempt TEXT NOT NULL, job TEXT NOT NULL, phase TEXT NOT NULL, attempts INTEGER NOT NULL,"
+        "started INTEGER NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, PRIMARY KEY(s,command))"
+    )
     db.execute("CREATE INDEX migration_reverse ON migration_sources(s,new_id,source_table)")
     db.execute(
         "CREATE TABLE migration_header(s TEXT PRIMARY KEY REFERENCES scopes, legacy TEXT UNIQUE,"
