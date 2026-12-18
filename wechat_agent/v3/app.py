@@ -10,7 +10,7 @@ from . import access, burst, clues, conversation, devices, evidence, features, i
 from .actions import Registry
 from .agent import Kernel
 from .budget import Budget
-from . import schedule_policy, triggers
+from . import follow_up, schedule_policy, scheduled, triggers
 from .contracts import Message as Message
 from .contracts import Rejected, Scope, encode, identifier
 from .delivery import Delivery, enqueue
@@ -45,6 +45,7 @@ MESSAGES = {
     "time_passed": "提醒时间已过，请换一个未来的时间。",
     "interval_too_short": "提醒间隔低于本会话下限，请增加间隔。",
     "repeat_forbidden": "你还没有在这里创建循环提醒的权限。",
+    "agent_forbidden": "在本群持续跟进问题需要读取记录和委托任务权限。",
     "report_forbidden": "你还没有使用这项群报功能的权限。",
     "schedule_limit": "当前日程数量已达上限。",
     "stale_job": "这条日程已经变更或找不到了，请重新查看日程。",
@@ -188,7 +189,11 @@ class Application(Intake):
                 raise Rejected("invalid_preview")
             return {"zone": "Asia/Shanghai", "cron": triggers.stored(job.rule).cron(), "rule": job.rule,
                     "next_at": job.next_at if job.state == "active" and job.next_at > 0 else None, "state": job.state,
-                    "ref": old.ref if old else None, "period": job.period, "format": job.format, "text": job.text}
+                    "ref": old.ref if old else None, "focus": job.focus, "period": job.period, "format": job.format, "text": job.text}
+
+    def task_progress(self, scope, actor, job_id):
+        with self.store.read() as db:
+            return follow_up.progress(db, scope.key, actor, job_id)
 
     def run_job(self, scope, actor, ref, key):
         return self.manage(scope, actor, key, {"action": "run_now", "ref": ref})
@@ -261,8 +266,7 @@ class Application(Intake):
         with self.store.read() as db:
             check_lease(db, run, self.clock())
             if run["job"]:
-                job = db.execute("SELECT period,format FROM jobs WHERE s=? AND id=?", (s, run["job"])).fetchone()
-                return {"action": "report", **dict(job)}
+                return scheduled.request(db, run)
             prepared = prepare(db, run)
         context = prepared.context
         if "archive" in prepared.available:
@@ -305,6 +309,8 @@ class Application(Intake):
         else:
             args = self._decision(run)
             action = args["action"]
+            if run["job"] and action == "follow_up":
+                return follow_up.execute(self, run, args)
             if action != "clarify":
                 with self.store.read() as db:
                     check_lease(db, run, self.clock())

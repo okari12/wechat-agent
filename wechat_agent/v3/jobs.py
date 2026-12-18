@@ -13,18 +13,22 @@ JOB_ACTIONS = ("create", "list", "edit", "skip", "pause", "resume", "cancel")
 
 def _job(row):
     return Job(row["id"], row["revision"], json.loads(row["rule"]), row["text"], row["period"],
-               row["format"], row["next_at"], row["state"])
+               row["format"], row["next_at"], row["state"], row["focus"])
 
 
 def owned(db, s, actor):
     return [_job(row) for row in db.execute(
-        "SELECT * FROM open_jobs WHERE s=? AND owner=? ORDER BY next_at,id",
+        "SELECT j.*,coalesce(m.focus,'') AS focus FROM open_jobs j "
+        "LEFT JOIN job_modes m ON m.s=j.s AND m.job=j.id WHERE j.s=? AND j.owner=? ORDER BY j.next_at,j.id",
         (s, actor))]
 
 
 def _label(job):
     title = {"this_week": "本周群报", "today": "今日群报", "previous_week": "上周群报",
-             "rolling_week": "近七天群报"}.get(job.period, job.text)
+             "rolling_week": "近七天群报", "yesterday": "昨日群报", "previous_month": "上月群报",
+             "this_month": "本月群报"}.get(job.period, job.text)
+    if job.focus:
+        title += " · " + {"tasks": "列待办", "unresolved": "未解决问题", "track": "持续跟进问题"}[job.focus]
     return f"{title} · {triggers.stored(job.rule).label()}"
 
 
@@ -52,27 +56,31 @@ def _find(db, s, actor, ref):
 def _unique(db, s, actor, job):
     for old in owned(db, s, actor):
         if (job.id != old.id and triggers.signature(job.rule) == triggers.signature(old.rule) and job.text == old.text
-                and job.period == old.period and job.format == old.format):
+                and job.period == old.period and job.format == old.format and job.focus == old.focus):
             raise Rejected("duplicate_job")
 
 
 def _create(db, s, actor, args, now, kind, anchor):
-    _keys(args, ("action", "trigger"), ("text", "period", "format"))
+    _keys(args, ("action", "trigger"), ("text", "period", "format", "focus"))
     rule = triggers.requested(args["trigger"], anchor, schedule_policy.limits(db, s)["min_interval"])
     if ("period" in args) == ("text" in args):
         raise Rejected("invalid_arguments")
     period = args.get("period", "")
     fmt = args.get("format", "text")
     text = args.get("text", "")
+    focus = args.get("focus", "")
     if "period" in args:
-        if period not in PERIODS or fmt not in ("text", "image"):
+        if (period not in PERIODS or fmt not in ("text", "image")
+                or focus not in ("", "tasks", "unresolved", "track")
+                or focus in ("track", "unresolved") and fmt != "text"
+                or focus == "track" and rule.kind == "at"):
             raise Rejected("invalid_report")
-    elif (fmt != "text" or not isinstance(text, str) or not 1 <= len(text.strip()) <= 200
+    elif ("focus" in args or fmt != "text" or not isinstance(text, str) or not 1 <= len(text.strip()) <= 200
           or any(ord(c) < 32 for c in text) or "@" in text):
         raise Rejected("invalid_reminder")
-    schedule_policy.permit(db, s, actor, period, kind, rule.fields())
+    schedule_policy.permit(db, s, actor, period, kind, rule.fields(), focus)
     schedule_policy.capacity(db, s, actor)
-    job = Job(identity(), 1, rule.fields(), text.strip(), period, fmt, rule.next_after(now), "active")
+    job = Job(identity(), 1, rule.fields(), text.strip(), period, fmt, rule.next_after(now), "active", focus)
     _unique(db, s, actor, job)
     return job
 
@@ -109,11 +117,11 @@ def propose(db, s, actor, args, now, *, anchor=None):
     if old.next_at == 0 and action != "cancel":
         raise Rejected("stale_job")
     if action not in ("cancel", "pause", "edit"):
-        schedule_policy.permit(db, s, actor, old.period, scope["kind"], old.rule)
+        schedule_policy.permit(db, s, actor, old.period, scope["kind"], old.rule, old.focus)
     next_at, rule, state = old.next_at, old.rule, old.state
     if action == "edit":
         new = triggers.edit(old.rule, args["changes"], anchor, schedule_policy.limits(db, s)["min_interval"])
-        schedule_policy.permit(db, s, actor, old.period, scope["kind"], new.fields())
+        schedule_policy.permit(db, s, actor, old.period, scope["kind"], new.fields(), old.focus)
         rule, next_at = new.fields(), _after(db, s, old.id, new, now)
     elif action == "skip":
         if state != "active" or next_at <= now or rule["kind"] == "at":
@@ -125,7 +133,7 @@ def propose(db, s, actor, args, now, *, anchor=None):
         state, next_at = "active", max(next_at, _after(db, s, old.id, triggers.stored(rule), now))
     else:
         state = "paused" if action == "pause" else "cancelled"
-    job = Job(old.id, old.revision + 1, rule, old.text, old.period, old.format, next_at, state)
+    job = Job(old.id, old.revision + 1, rule, old.text, old.period, old.format, next_at, state, old.focus)
     if action == "edit":
         _unique(db, s, actor, job)
     if state == "cancelled":
@@ -141,6 +149,8 @@ def change(db, s, actor, args, now, *, anchor=None):
     if not old:
         db.execute("INSERT INTO jobs(s,id,owner,rule,text,period,format,next_at,state) VALUES(?,?,?,?,?,?,?,?,?)",
                    (s, job.id, actor, encode(job.rule), job.text, job.period, job.format, job.next_at, job.state))
+        if job.focus:
+            db.execute("INSERT INTO job_modes VALUES(?,?,?)", (s, job.id, job.focus))
         return answer
     if args["action"] == "skip":
         db.execute("INSERT INTO exceptions VALUES(?,?,?,?)", (s, old.id, old.next_at, job.revision))
@@ -173,7 +183,7 @@ def command(db, s, actor, key, args, now):
         job = _find(db, s, actor, args["ref"])
         if job.state != "active" or not job.next_at:
             raise Rejected("stale_job")
-        schedule_policy.permit(db, s, actor, job.period, scope["kind"], job.rule)
+        schedule_policy.permit(db, s, actor, job.period, scope["kind"], job.rule, job.focus)
         answer = occurrences.manual(db, scope, actor, job, key, now)
     else:
         answer = change(db, s, actor, args, now)
@@ -185,7 +195,8 @@ def command(db, s, actor, key, args, now):
 def register_due(db, now, limit=32):
     """D4. Clock advancement, occurrence and the fixed text outbox are atomic."""
     rows = db.execute(
-        "SELECT j.*,c.kind,c.policy,c.memory FROM jobs j JOIN scopes c ON c.s=j.s "
+        "SELECT j.*,c.kind,c.policy,c.memory,coalesce(m.focus,'') AS focus FROM jobs j JOIN scopes c ON c.s=j.s "
+        "LEFT JOIN job_modes m ON m.s=j.s AND m.job=j.id "
         "WHERE j.state='active' AND c.enabled=1 AND j.next_at>0 AND j.next_at<=? ORDER BY j.next_at LIMIT ?", (now, limit),
     ).fetchall()
     registered = 0
@@ -194,7 +205,7 @@ def register_due(db, now, limit=32):
         job = _job(row)
         rule = triggers.stored(job.rule)
         try:
-            schedule_policy.permit(db, s, actor, job.period, row["kind"], job.rule)
+            schedule_policy.permit(db, s, actor, job.period, row["kind"], job.rule, job.focus)
         except Rejected:
             db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND id=?", (s, job.id))
             continue

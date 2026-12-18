@@ -50,7 +50,7 @@ def build_report(store, clock, infer, run, args):
             if type(count) is not int or not 1 <= count <= 1000:
                 raise Rejected("invalid_count")
             keys.add("count")
-        elif period not in (*PERIODS, "yesterday"):
+        elif period not in PERIODS:
             raise Rejected("invalid_period")
         if (set(args) - keys or args.get("focus", "summary") not in ("tasks", "summary")
                 or args.get("format", "text") not in ("image", "text")):

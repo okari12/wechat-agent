@@ -32,7 +32,7 @@ def bounds(args, anchor, default="all"):
     if period == "previous_month":
         current = local(anchor).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         return stamp(local(stamp(current) - DAY).replace(day=1)), stamp(current)
-    if period not in (*PERIODS, "yesterday"):
+    if period not in PERIODS:
         raise Rejected("invalid_period")
     return window(period, anchor)
 

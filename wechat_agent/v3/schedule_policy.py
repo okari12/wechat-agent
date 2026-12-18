@@ -37,14 +37,36 @@ def capacity(db, s, actor):
         raise Rejected("schedule_limit")
 
 
-def permit(db, s, actor, period, kind, rule):
+DELEGATED = ("unresolved", "track")
+
+
+def permit(db, s, actor, period, kind, rule, focus):
     features.require(db, s, "schedules")
     caps = capabilities(db, s, actor)
     if period:
         features.require(db, s, "group_insights")
-        if kind != "group" or not {"history.read", "schedule.report"} <= caps:
+        if focus in DELEGATED:
+            if kind != "group" or not {"history.read", "schedule.agent"} <= caps:
+                raise Rejected("agent_forbidden")
+        elif kind != "group" or not {"history.read", "schedule.report"} <= caps:
             raise Rejected("report_forbidden")
     elif rule["kind"] != "at" and "schedule.repeat" not in caps:
         raise Rejected("repeat_forbidden")
     if rule["kind"] == "every" and rule["minutes"] < limits(db, s)["min_interval"]:
         raise Rejected("interval_too_short")
+
+
+def reconcile(db, s, actor):
+    """Recheck each live plan against the identical policy used at registration."""
+    import json
+
+    kind = policy(db, s)["kind"]
+    rows = db.execute(
+        "SELECT j.id,j.rule,j.period,m.focus FROM open_jobs j LEFT JOIN job_modes m ON m.s=j.s AND m.job=j.id "
+        "WHERE j.s=? AND j.owner=? AND j.state='active'", (s, actor),
+    ).fetchall()
+    for row in rows:
+        try:
+            permit(db, s, actor, row["period"], kind, json.loads(row["rule"]), row["focus"] or "")
+        except Rejected:
+            db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND id=?", (s, row["id"]))

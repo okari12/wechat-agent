@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 CN = timezone(timedelta(hours=8))
 DAY = 86_400_000
-PERIODS = ("today", "this_week", "previous_week", "rolling_week")
+PERIODS = ("today", "yesterday", "this_week", "previous_week", "rolling_week", "this_month", "previous_month")
 
 
 def local(ms: int) -> datetime:
@@ -36,6 +36,11 @@ def window(period: str, anchor: int) -> tuple[int, int]:
         return monday, anchor
     if period == "previous_week":
         return monday - 7 * DAY, monday
+    if period in ("this_month", "previous_month"):
+        month = today.replace(day=1)
+        if period == "this_month":
+            return stamp(month), anchor
+        return stamp((month - timedelta(days=1)).replace(day=1)), stamp(month)
     if period == "rolling_week":
         return anchor - 7 * DAY, anchor
     raise ValueError("invalid_period")

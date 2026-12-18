@@ -29,7 +29,7 @@ ARCHIVE = Skill(
 REPORTS = Skill(
     "group_insights",
     '总结本群时用 {"action":"report","period":"previous_week","format":"text"}。'
-    'period 选 today、yesterday、this_week、previous_week、rolling_week，format 选 text 或 image。'
+    'period 选 today、yesterday、this_week、previous_week、rolling_week、this_month、previous_month，format 选 text 或 image。'
     '指定最近若干条用 period=recent 加 count（1 到 1000），要求列出待办加 "focus":"tasks"。'
     '复用刚才的报告做长图用 {"action":"render","theme":"paper"}。',
     ("report", "render"),
@@ -44,6 +44,8 @@ SCHEDULES = Skill(
     '循环间隔 {"kind":"every","minutes":120}。定期提醒 {"action":"create","trigger":{"kind":"monthly","day":4},"text":"发月报"}。'
     '定期群报 {"action":"create","trigger":{"kind":"weekly","weekday":5,"hour":21},'
     '"period":"this_week","format":"image"}。查日程 {"action":"list"}。'
+    '周期群报可加 focus=tasks 列出待办。只列未解决的问题用 focus=unresolved，持续跟进新进展用 focus=track，'
+    '后两者需 schedule.agent，用 period 指定取材范围、format=text。上个月是 previous_month。'
     '修改 {"action":"edit","ref":"当前候选的ref","changes":{"day":5}}。'
     '跳过下一期、暂停、恢复、取消分别用 skip、pause、resume、cancel，参数只有 action 和 ref。',
     JOB_ACTIONS,

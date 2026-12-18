@@ -103,6 +103,10 @@ CREATE TABLE IF NOT EXISTS jobs(
  PRIMARY KEY(s,id)
 );
 CREATE INDEX IF NOT EXISTS upcoming ON jobs(state,next_at);
+CREATE TABLE IF NOT EXISTS job_modes(
+ s TEXT NOT NULL, job TEXT NOT NULL, focus TEXT NOT NULL, PRIMARY KEY(s,job),
+ FOREIGN KEY(s,job) REFERENCES jobs(s,id)
+);
 CREATE TABLE IF NOT EXISTS schedule_settings(
  s TEXT PRIMARY KEY REFERENCES scopes, per_member INTEGER NOT NULL,
  per_scope INTEGER NOT NULL, min_interval INTEGER NOT NULL
@@ -129,6 +133,21 @@ CREATE TABLE IF NOT EXISTS runs(
  FOREIGN KEY(s,event) REFERENCES events(s,key), FOREIGN KEY(s,job) REFERENCES jobs(s,id),
  CHECK((job IS NULL AND event IS NOT NULL AND occurrence IS NULL AND job_rev IS NULL)
     OR (job IS NOT NULL AND event IS NULL AND occurrence IS NOT NULL AND job_rev IS NOT NULL))
+);
+CREATE TABLE IF NOT EXISTS job_progress(
+ s TEXT NOT NULL, job TEXT NOT NULL, through_seq INTEGER NOT NULL, until_ms INTEGER NOT NULL,
+ PRIMARY KEY(s,job), FOREIGN KEY(s,job) REFERENCES jobs(s,id)
+);
+CREATE TABLE IF NOT EXISTS job_backlog(
+ s TEXT NOT NULL, job TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES events(seq),
+ PRIMARY KEY(s,job,seq), FOREIGN KEY(s,job) REFERENCES jobs(s,id)
+);
+CREATE TABLE IF NOT EXISTS job_updates(
+ s TEXT NOT NULL, job TEXT NOT NULL, source TEXT NOT NULL, version INTEGER NOT NULL, evidence TEXT NOT NULL,
+ status TEXT NOT NULL, run TEXT NOT NULL, PRIMARY KEY(s,job,source,version),
+ UNIQUE(s,job,source,evidence), FOREIGN KEY(s,job) REFERENCES jobs(s,id),
+ FOREIGN KEY(s,source) REFERENCES events(s,key), FOREIGN KEY(s,evidence) REFERENCES events(s,key),
+ FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
 CREATE INDEX IF NOT EXISTS runnable ON runs(state,ready);
 CREATE INDEX IF NOT EXISTS by_event ON runs(s,event);

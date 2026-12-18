@@ -115,6 +115,7 @@ class Job:
     format: str
     next_at: int
     state: str
+    focus: str = ""
 
     @property
     def ref(self):

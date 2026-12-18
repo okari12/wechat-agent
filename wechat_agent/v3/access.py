@@ -1,7 +1,7 @@
 """Scope and member access. Caller owns the transaction, including first-time setup."""
 from __future__ import annotations
 
-from . import share_sources, sharing
+from . import schedule_policy, share_sources, sharing
 from .contracts import Rejected, Scope, identifier
 from .storage import capabilities, policy
 
@@ -35,7 +35,8 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 def grant(db, scope, actor, caps):
     identifier(actor)
-    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read", "memory.manage",
+    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "schedule.agent",
+                                                "history.read", "memory.manage",
                                                 "quotes.manage", "media.read", "links.read", "web.search"}:
         raise Rejected("invalid_grants")
     s = scope.key
@@ -46,13 +47,7 @@ def grant(db, scope, actor, caps):
     db.executemany("INSERT INTO grants VALUES(?,?,?)", ((s, actor, cap) for cap in caps))
     db.execute("INSERT INTO members VALUES(?,?,1) ON CONFLICT(s,actor) "
                "DO UPDATE SET revision=revision+1", (s, actor))
-    if "schedule.repeat" not in caps:
-        db.execute("UPDATE jobs SET state='paused', revision=revision+1 "
-                   "WHERE s=? AND owner=? AND state='active' AND period='' "
-                   "AND json_extract(rule,'$.kind')!='at'", (s, actor))
-    if not {"schedule.report", "history.read"} <= caps:
-        db.execute("UPDATE jobs SET state='paused', revision=revision+1 "
-                   "WHERE s=? AND owner=? AND state='active' AND period!=''", (s, actor))
+    schedule_policy.reconcile(db, s, actor)
 
 
 def bind_local(store, scope, member, *, vision=False, web=False, auto=False, search=False, browser=False):

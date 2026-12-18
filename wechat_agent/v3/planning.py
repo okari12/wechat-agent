@@ -65,7 +65,7 @@ def prepare(db, run):
         "request": clean(requests[-1], 2000), "now": display(run["anchor"]),
         "earlier": [clean(text, 2000) for text in requests[:-1]],
         "grants": sorted(grants),
-        "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period, "rule": j.rule,
+        "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period, "rule": j.rule, "focus": j.focus,
                   "next": display(j.next_at) if j.next_at > 0 else None, "state": j.state} for j in candidates],
     }
     if "media.read" in grants and media.enabled(db, s) and switches.get("vision", True):

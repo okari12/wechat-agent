@@ -179,6 +179,8 @@ def heading(report):
     end = local(report["end"])
     if report.get("period") == "recent":
         return "群聊回顾", f"最近 {report['requested_count']} 条 · 截至 {display(report['end'])}"
+    if report.get("period") == "previous_month":
+        return "群聊月报", f"{start.year}年{start.month}月"
     if report.get("period") == "yesterday":
         return "群聊日报", f"{start.year}年{start.month}月{start.day}日"
     if start.weekday() == 0 and not any((start.hour, start.minute, start.second, start.microsecond)):
