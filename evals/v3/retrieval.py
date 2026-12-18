@@ -66,10 +66,10 @@ def _case(i, label):
     )
 
 
-def _corpus():
+def _corpus(labels):
     for n in range(1800):
         yield SCOPE, Message(f"noise{n}", "other", f"午休结束，第{n}条记录", NOW - 200000 + n, author="同学")
-    for i, label in enumerate(LABELS):
+    for i, label in enumerate(labels):
         author, term, _ = label
         cases = _case(i, label)
         at = NOW - 100000 + i
@@ -83,15 +83,20 @@ def _corpus():
             )
 
 
-def _seed(old, app):
+def seed_app(app, labels=LABELS):
     for scope in (SCOPE, *OTHER):
         app.configure(scope, enabled=True)
     app.grant(SCOPE, ACTOR, {"history.read"})
-    corpus = list(_corpus())
+    corpus = list(_corpus(labels))
     for scope in (SCOPE, *OTHER):
         app.backfill(scope, (msg for dest, msg in corpus if dest == scope))
-    for i in range(len(LABELS)):
+    for i in range(len(labels)):
         app.exclude(SCOPE, f"excluded{i}")
+    return corpus
+
+
+def _seed(old, app):
+    corpus = seed_app(app)
     prompt = "请分别查证以下成员和话题 " + " ".join(word for label in LABELS for word in label)
     anchor = Message("request", ACTOR, prompt, NOW, addressed=True)
     run = app.receive(SCOPE, anchor)
