@@ -34,7 +34,7 @@ class Prepared:
             if (not isinstance(body, str) or clean(body, 200) != body
                     or not any(body in source for source in self.requests)):
                 raise Rejected("invalid_reminder")
-        if "ref" in value and value["ref"] not in [candidate["ref"] for candidate in self.context["jobs"]]:
+        if value["action"] in jobs.JOB_ACTIONS and "ref" in value and value["ref"] not in [candidate["ref"] for candidate in self.context["jobs"]]:
             raise Rejected("stale_job")
 
 
@@ -45,10 +45,15 @@ def prepare(db, run):
     if sum(map(len, requests)) > 2000:
         raise Rejected("input_budget")
     candidates = jobs.owned(db, s, actor)
-    available = {"schedules"}
+    available = {"memory", "dialogue"}
     hints = []
     grants = capabilities(db, s, actor)
-    if policy(db, s)["kind"] == "group" and "history.read" in grants:
+    if candidates or "schedule.repeat" in grants:
+        available.add("schedules")
+    group = policy(db, s)["kind"] == "group"
+    if group and "memory.manage" in grants:
+        available.add("group_notes")
+    if group and "history.read" in grants:
         available.add("group_insights")
         ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
         last = previous(db, run, ref)
@@ -58,7 +63,7 @@ def prepare(db, run):
     context = {
         "request": clean(requests[-1], 2000), "now": display(run["anchor"]),
         "earlier": [clean(text, 2000) for text in requests[:-1]],
-        "allowed": sorted(grants),
+        "grants": sorted(grants),
         "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period, "rule": j.rule,
                   "next": display(j.next_at), "state": j.state} for j in candidates],
     }

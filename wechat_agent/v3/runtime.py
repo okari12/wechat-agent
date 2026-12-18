@@ -139,8 +139,8 @@ class Intake:
 
 def inputs(db, run):
     rows = db.execute(
-        "SELECT body,excluded,reply_to,1 AS revision FROM events WHERE s=? AND key=? "
-        "UNION ALL SELECT e.body,e.excluded,e.reply_to,a.revision FROM amendments a "
+        "SELECT body,excluded,reply_to,1 AS revision,key,seq FROM events WHERE s=? AND key=? "
+        "UNION ALL SELECT e.body,e.excluded,e.reply_to,a.revision,e.key,e.seq FROM amendments a "
         "JOIN events e ON e.s=a.s AND e.key=a.event WHERE a.s=? AND a.run=? ORDER BY revision",
         (run["s"], run["event"], run["s"], run["id"]),
     ).fetchall()

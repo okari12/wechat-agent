@@ -19,7 +19,8 @@ def previous(db, run, ref):
         "SELECT p.id,p.data,o.state FROM reports p JOIN runs r ON r.s=p.s AND r.report_id=p.id "
         "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 "
         "WHERE p.s=? AND r.actor=? AND p.memory=? AND r.policy=? AND r.access=? AND r.state='committed' "
-        "AND ((?='' AND r.anchor>=?) OR r.event=? OR o.id=?) "
+        "AND ((?='' AND r.anchor>=? AND r.through_seq>=coalesce((SELECT through_seq FROM conversation_resets "
+        "WHERE s=r.s AND actor=r.actor),0)) OR r.event=? OR o.id=?) "
         "AND r.rowid<(SELECT rowid FROM runs WHERE s=? AND id=?) ORDER BY r.rowid DESC LIMIT 1",
         (s, run["actor"], run["memory"], run["policy"], run["access"], ref,
          run["anchor"] - 30 * 60_000, ref, ref, s, run["id"]),

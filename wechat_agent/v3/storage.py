@@ -68,6 +68,12 @@ CREATE INDEX IF NOT EXISTS runnable ON runs(state,ready);
 CREATE INDEX IF NOT EXISTS by_event ON runs(s,event);
 CREATE INDEX IF NOT EXISTS expiring ON runs(until_ms) WHERE state='running';
 CREATE INDEX IF NOT EXISTS by_actor ON runs(s,actor,state);
+CREATE INDEX IF NOT EXISTS by_dialogue ON runs(s,actor,policy,access,memory,anchor)
+ WHERE state='committed' AND reason='answer';
+CREATE TABLE IF NOT EXISTS run_budget(
+ s TEXT NOT NULL, run TEXT NOT NULL, reserved INTEGER NOT NULL,
+ PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)
+);
 CREATE TABLE IF NOT EXISTS amendments(
  s TEXT NOT NULL, run TEXT NOT NULL, revision INTEGER NOT NULL, event TEXT NOT NULL,
  PRIMARY KEY(s,run,revision), UNIQUE(s,event),
@@ -76,6 +82,38 @@ CREATE TABLE IF NOT EXISTS amendments(
 CREATE TABLE IF NOT EXISTS reports(
  s TEXT NOT NULL, id TEXT NOT NULL, memory INTEGER NOT NULL, data TEXT NOT NULL,
  PRIMARY KEY(s,id), FOREIGN KEY(s,id) REFERENCES runs(s,id)
+);
+CREATE TABLE IF NOT EXISTS derived_outputs(
+ s TEXT NOT NULL, run TEXT NOT NULL, purpose TEXT NOT NULL,
+ PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)
+);
+CREATE TABLE IF NOT EXISTS facts(
+ s TEXT NOT NULL REFERENCES scopes, id TEXT NOT NULL, revision INTEGER NOT NULL, ref TEXT NOT NULL,
+ shared INTEGER NOT NULL, subject TEXT NOT NULL, member TEXT NOT NULL, text TEXT NOT NULL,
+ created INTEGER NOT NULL, active INTEGER NOT NULL, forgotten INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(s,id,revision), UNIQUE(s,ref)
+);
+CREATE INDEX IF NOT EXISTS visible_facts ON facts(s,shared,subject,active,created);
+CREATE TABLE IF NOT EXISTS fact_evidence(
+ s TEXT NOT NULL, fact TEXT NOT NULL, revision INTEGER NOT NULL, source TEXT NOT NULL,
+ PRIMARY KEY(s,fact,revision,source), UNIQUE(s,source),
+ FOREIGN KEY(s,fact,revision) REFERENCES facts(s,id,revision), FOREIGN KEY(s,source) REFERENCES events(s,key)
+);
+CREATE TABLE IF NOT EXISTS profile_policy(
+ s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS profile_fields(
+ s TEXT NOT NULL REFERENCES scopes, actor TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL,
+ origin TEXT NOT NULL, fact TEXT NOT NULL, version INTEGER NOT NULL, revision INTEGER NOT NULL,
+ active INTEGER NOT NULL, PRIMARY KEY(s,actor,field),
+ FOREIGN KEY(origin,fact,version) REFERENCES facts(s,id,revision)
+);
+CREATE INDEX IF NOT EXISTS profile_origin ON profile_fields(origin,fact) WHERE active;
+CREATE TABLE IF NOT EXISTS conversation_resets(
+ s TEXT NOT NULL REFERENCES scopes, actor TEXT NOT NULL, through_seq INTEGER NOT NULL, PRIMARY KEY(s,actor)
+);
+CREATE TABLE IF NOT EXISTS personas(
+ s TEXT PRIMARY KEY REFERENCES scopes, name TEXT NOT NULL, style TEXT NOT NULL, voice TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS outbox(
  s TEXT NOT NULL, id TEXT NOT NULL, run TEXT NOT NULL, part INTEGER NOT NULL,
@@ -195,13 +233,35 @@ def grant_version(db, s, actor):
     return row["revision"] if row else 0
 
 
+def invalidate(db, s):
+    db.execute("UPDATE scopes SET memory=memory+1 WHERE s=?", (s,))
+    # A request queued behind a correction has not read anything yet. Let it start
+    # against the new snapshot. Never re-authorize an in-flight run or cached output.
+    db.execute(
+        "UPDATE runs SET memory=(SELECT memory FROM scopes WHERE s=?) WHERE s=? AND state='queued' "
+        "AND attempts=0 AND model_calls=0 AND decision IS NULL AND job IS NULL AND NOT EXISTS "
+        "(SELECT 1 FROM events e WHERE e.s=runs.s AND e.key=runs.event AND e.excluded)",
+        (s, s),
+    )
+
+
 def valid(db, run):
     row = db.execute("SELECT enabled,policy,memory FROM scopes WHERE s=?", (run["s"],)).fetchone()
     if not row or not row["enabled"] or row["policy"] != run["policy"]:
         return False
     if grant_version(db, run["s"], run["actor"]) != run["access"]:
         return False
-    if row["memory"] != run["memory"] and (run["report_id"] or run["state"] != "committed"):
+    if row["memory"] != run["memory"] and (
+        run["report_id"] or run["state"] != "committed"
+        or db.execute("SELECT 1 FROM derived_outputs WHERE s=? AND run=?", (run["s"], run["id"])).fetchone()
+    ):
+        return False
+    if not run["job"] and db.execute(
+        "SELECT 1 FROM conversation_resets WHERE s=? AND actor=? AND through_seq>?",
+        (run["s"], run["actor"], run["through_seq"]),
+    ).fetchone() and (run["state"] != "committed" or db.execute(
+        "SELECT 1 FROM derived_outputs WHERE s=? AND run=?", (run["s"], run["id"])
+    ).fetchone()):
         return False
     if run["job"]:
         return db.execute("SELECT 1 FROM jobs WHERE s=? AND id=? AND state='active' AND revision=?",

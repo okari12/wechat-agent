@@ -1,6 +1,7 @@
 """Scope and member access. Caller owns the transaction, including first-time setup."""
 from __future__ import annotations
 
+from . import sharing
 from .contracts import Rejected, Scope, identifier
 from .storage import capabilities, policy
 
@@ -13,6 +14,7 @@ def configure(db, scope: Scope, *, enabled: bool):
                "WHERE enabled!=excluded.enabled",
                (scope.key, scope.account, scope.kind, scope.peer, int(enabled)))
     if not enabled:
+        sharing.disable(db, scope.key)
         db.execute("DELETE FROM adapter_sessions WHERE s=?", (scope.key,))
         db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active'",
                    (scope.key,))
@@ -24,7 +26,7 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 def grant(db, scope, actor, caps):
     identifier(actor)
-    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read"}:
+    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read", "memory.manage"}:
         raise Rejected("invalid_grants")
     s = scope.key
     policy(db, s)

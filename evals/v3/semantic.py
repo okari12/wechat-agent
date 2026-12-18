@@ -74,7 +74,8 @@ def evaluate(provider):
         for key, question in (("negative_no_create", "先不要创建每个月4号提醒发月报的日程"),
                               ("negative_quote", "同事说“每个月4号提醒发月报”，这句话什么意思？")):
             action, jobs, _ = turn(scenario(key), key, question)
-            checks[key] = action == "clarify" and not jobs
+            # Both clarification and an explanation are valid when no schedule was requested.
+            checks[key] = action in ("clarify", "answer") and not jobs
     return {"passed": sum(checks.values()), "checks": checks, "calls": calls, "reported_tokens": usage}
 
 

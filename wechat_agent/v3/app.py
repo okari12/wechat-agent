@@ -6,9 +6,10 @@ import sqlite3
 from pathlib import Path
 import time
 
-from . import access, devices, jobs
+from . import access, conversation, devices, jobs, memory, sharing
+from .actions import Registry
 from .agent import Kernel
-from .assets import render_image
+from .budget import Budget
 from .calendar import Rule
 from .contracts import Message as Message
 from .contracts import Rejected, Scope, encode, identifier
@@ -17,14 +18,16 @@ from .hooks import ContextHooks
 from .planning import DEFAULT_HOOKS, prepare
 from .providers import failure_code
 from .render import image_bytes
-from .reporting import build_report
-from .reports import as_text
 from .runtime import Intake, MODEL_LIMIT, RUN_LIMIT, check_lease, claim_run, finish_run
-from .skills import REPORTS, SCHEDULES
 from .storage import Store, policy, trace
 
 MESSAGES = {
+    "turn_budget": "这次请求已到用量预算，请把任务拆小一点。",
     "input_budget": "这条消息过长，请单独说一下需要我做的事。",
+    "stale_fact": "请先确认要修改的记录编号，我没有改动。",
+    "unknown_member": "没有找到唯一对应的群成员，可能有同名用户，请先确认身份。",
+    "invalid_fact": "请直接告诉我要长期记住的偏好，最多 120 字。",
+    "memory_full": "这里的记录已满，请先整理已有记录。",
     "invalid_reminder": "请直接写出要提醒的原话，最多 200 字。",
     "model_unavailable": "模型暂时不可用，这次没有完成操作。",
     "repeat_forbidden": "你还没有在这里创建循环提醒的权限。",
@@ -34,7 +37,7 @@ MESSAGES = {
     "duplicate_job": "已有相同日程，没有重复创建。",
     "ambiguous_job": "需要先确定你要修改哪条日程。",
     "no_report": "没有找到可以复用的群报，请先指定要总结的时间范围。",
-    "clarify": "请再说明一下要总结的时间范围，或要设置、修改的日程和时间。",
+    "clarify": "你想让我具体处理哪件事？如果要修改已有记录，也可以告诉我编号。",
 }
 
 
@@ -43,12 +46,15 @@ def clock_ms():
 
 
 class Application(Intake):
-    def __init__(self, root: Path, *, provider, clock=clock_ms, renderer=image_bytes, context_hooks=DEFAULT_HOOKS):
+    def __init__(self, root: Path, *, provider, clock=clock_ms, renderer=image_bytes,
+                 context_hooks=DEFAULT_HOOKS, budget=Budget()):
+        self.budget = budget
         self.hooks = ContextHooks(context_hooks)
         super().__init__(Store(root), clock)
         self.provider = provider
         self.renderer = renderer
-        self.kernel = Kernel((REPORTS, SCHEDULES))
+        self.actions = Registry()
+        self.kernel = Kernel(self.actions.skills)
         self.delivery = Delivery(self.store, clock)
 
     def close(self):
@@ -70,9 +76,42 @@ class Application(Intake):
         s = scope.key
         with self.store.write() as db:
             policy(db, s)
-            if db.execute("UPDATE events SET excluded=1 WHERE s=? AND key=? AND excluded=0",
-                          (s, event)).rowcount:
-                db.execute("UPDATE scopes SET memory=memory+1 WHERE s=?", (s,))
+            memory.exclude(db, s, event)
+
+    def set_persona(self, scope, *, name, style, voice=""):
+        with self.store.write() as db:
+            conversation.configure(db, scope.key, name=name, style=style, voice=voice)
+
+    def persona(self, scope):
+        with self.store.read() as db:
+            return conversation.persona(db, scope.key)
+
+    def allow_profile(self, scope, *, enabled):
+        with self.store.write() as db:
+            sharing.allow(db, scope, enabled)
+
+    def shared_profile(self, scope, actor):
+        with self.store.read() as db:
+            return sharing.profile(db, scope.key, actor)
+
+    def profile_revisions(self, scope, actor):
+        with self.store.read() as db:
+            policy(db, scope.key)
+            return dict(db.execute("SELECT field,revision FROM profile_fields WHERE s=? AND actor=?",
+                                   (scope.key, identifier(actor))))
+
+    def share_preference(self, source, target, actor, ref, **fields):
+        """For the authenticated member control plane. Never accept actor or target from a model."""
+        with self.store.write() as db:
+            return sharing.publish(db, source, target, actor, ref, **fields)
+
+    def withdraw_preference(self, scope, actor, field, *, revision):
+        with self.store.write() as db:
+            return sharing.withdraw(db, scope, actor, field, revision)
+
+    def memories(self, scope, actor, *, shared=False):
+        with self.store.read() as db:
+            return memory.visible(db, scope.key, actor, shared=shared)
 
     def jobs(self, scope, actor):
         with self.store.read() as db:
@@ -110,15 +149,14 @@ class Application(Intake):
             return jobs.register_due(db, self.clock())
 
     def _infer(self, run, stage, instructions, context):
-        payload = encode(context)
-        if len(payload) + len(instructions) > 20000:
-            raise Rejected("input_budget")
+        payload, units = self.budget.fit(stage, instructions, context)
         s, rid = run["s"], run["id"]
         with self.store.write() as db:
             now = self.clock()
             current = check_lease(db, run, now)
             if current["model_calls"] >= MODEL_LIMIT:
                 raise Rejected("model_limit")
+            self.budget.charge(db, s, rid, units)
             db.execute("UPDATE runs SET model_calls=model_calls+1 WHERE s=? AND id=?", (s, rid))
             trace(db, s, rid, stage, "model_started", now)
         try:
@@ -161,7 +199,16 @@ class Application(Intake):
             with self.store.write() as db:
                 for name, code in result.issues:
                     trace(db, s, run["id"], "context.enrich", f"{name}.{code}", self.clock())
-        decision = self.kernel.decide(context, prepared.available, lambda *args: self._infer(run, *args))
+        def expand(name):
+            read = self.actions.expansions.get(name)
+            if read:
+                with self.store.read() as db:
+                    check_lease(db, run, self.clock())
+                    return read(db, run)
+            return None
+
+        decision = self.kernel.decide(context, prepared.available, lambda *args: self._infer(run, *args),
+                                      expand=expand)
         prepared.validate(decision.value)
         with self.store.write() as db:
             check_lease(db, run, self.clock())
@@ -175,37 +222,18 @@ class Application(Intake):
         args = self._decision(run)
         action = args["action"]
         s, rid = run["s"], run["id"]
-        report = None
-        asset = ""
-        text = ""
-        if action in ("report", "render"):
-            report, report_id = build_report(self.store, self.clock, self._infer, run, args)
-            text = as_text(report)
-            if report["total"] and (action == "render" or args.get("format") == "image"):
-                try:
-                    payload = self.renderer(report, args.get("theme", "paper"))
-                    asset = render_image(self.store.root, payload)
-                    text = ""
-                except (OSError, ImportError, ValueError):
-                    text = "长图暂时无法生成，先发文字版。\n" + text
-        elif action == "clarify" and not args.get("reason"):
-            raise Rejected("clarify")
+        prepared = self.actions.prepare(self, run, args)
         try:
             with self.store.write() as db:
                 now = self.clock()
                 check_lease(db, run, now)
-                if report is not None:
-                    db.execute("UPDATE runs SET report_id=? WHERE s=? AND id=?", (report_id, s, rid))
-                elif action == "clarify":
-                    candidates = jobs.change(db, s, run["actor"], {"action": "list"}, now)
-                    text = "你想改哪一条？可以告诉我编号。\n" + candidates
-                else:
-                    text = jobs.change(db, s, run["actor"], args, now)
-                enqueue(db, s, rid, now, text, asset, deadline=run["deadline"] if run["job"] else None)
+                reply = self.actions.apply(db, run, args, now, prepared)
+                enqueue(db, s, rid, now, reply.text, reply.asset,
+                        deadline=run["deadline"] if run["job"] else None)
                 finish_run(db, run, "committed", action, now)
         except BaseException:
-            if asset:
-                (self.store.root / asset).unlink(missing_ok=True)
+            if prepared and prepared.asset:
+                (self.store.root / prepared.asset).unlink(missing_ok=True)
             raise
 
     def _error(self, run, code, retry=False):

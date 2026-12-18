@@ -1,0 +1,60 @@
+"""Joint prompt and action budgets independent of a provider's tokenizer."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+from .contracts import Rejected, encode
+
+
+def conservative(instructions, payload):
+    # One unit per UTF-8 byte plus a small allowance for the provider's envelope.
+    return len(instructions.encode("utf-8")) + len(payload.encode("utf-8")) + 128
+
+
+@dataclass(frozen=True)
+class Budget:
+    window: int = 65536
+    reserve: int = 4096
+    per_turn: int = 160_000
+    estimate: Callable = conservative
+
+    def __post_init__(self):
+        if (any(type(v) is not int or not 0 < v <= 10_000_000 for v in (self.window, self.reserve, self.per_turn))
+                or self.reserve >= self.window or not callable(self.estimate)):
+            raise ValueError("invalid_budget")
+
+    def fit(self, stage, instructions, context):
+        data = context
+        if stage == "answer":
+            data = dict(context)
+            for key in ("turns", "preferences", "group_notes"):
+                if key in context:
+                    data[key] = list(context[key])
+        while True:
+            payload = encode(data)
+            units = self.estimate(instructions, payload)
+            if type(units) is not int or units <= 0:
+                raise Rejected("input_budget")
+            if len(payload) + len(instructions) <= 20_000 and units + self.reserve <= self.window:
+                return payload, units
+            if stage == "answer":
+                if data.get("turns"):
+                    data["turns"].pop(0)
+                    continue
+                if data.get("group_notes"):
+                    data["group_notes"].pop()
+                    continue
+                if data.get("preferences"):
+                    data["preferences"].pop()
+                    continue
+            raise Rejected("input_budget")
+
+    def charge(self, db, s, run, units):
+        amount = units + self.reserve
+        if amount > self.per_turn or not db.execute(
+            "INSERT INTO run_budget VALUES(?,?,?) ON CONFLICT(s,run) DO UPDATE "
+            "SET reserved=reserved+excluded.reserved WHERE reserved+excluded.reserved<=?",
+            (s, run, amount, self.per_turn),
+        ).rowcount:
+            raise Rejected("turn_budget")
