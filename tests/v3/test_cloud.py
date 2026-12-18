@@ -73,3 +73,41 @@ def test_layout_has_no_overlap_and_is_repeatable():
         assert 0 <= x <= 940-w and 0 <= y <= 744-h
         for _, _, ax, ay, aw, ah in boxes[:i]:
             assert x+w <= ax or ax+aw <= x or y+h <= ay or ay+ah <= y
+
+
+def test_timed_wordcloud_uses_occurrence_cutoff_and_no_new_model_call(rig, monkeypatch):
+    from .support import WEEK
+    monkeypatch.setattr(cloud, "FONTS", ())
+    ask(rig, "weekly", "每周五晚上九点发本周的词云", dict(WEEK, format="wordcloud"))
+    assert "词云" in deliver(rig).text
+    item, = rig.app.jobs(ROOM, ALICE)
+    rig.now[0] = item.next_at + 5*60_000
+    rig.app.backfill(ROOM, [Message("before", "bob", "校对 计划", item.next_at-1),
+                            Message("after", "bob", "撤销", item.next_at)])
+    assert rig.app.register_due() == 1
+    rig.app.backfill(ROOM, [Message("late", "bob", "补录", item.next_at-100)])
+    assert rig.app.work_one()
+    result = deliver(rig).text
+    assert "1 条" in result and "校对" in result and "撤销" not in result and "补录" not in result
+    assert len(rig.model.calls) == 1
+
+
+def test_scheduled_wordcloud_obeys_archive_and_report_switches(rig):
+    from wechat_agent.v3.contracts import Rejected
+    from .support import WEEK
+    act = dict(WEEK, format="wordcloud")
+    with pytest.raises(Rejected):
+        rig.app.manage(ROOM, ALICE, "bad", dict(act, focus="tasks"))
+    with pytest.raises(Rejected):
+        rig.app.manage(ROOM, "bob", "no", act)
+    rig.app.manage(ROOM, ALICE, "original", act)
+    rig.app.manage(ROOM, ALICE, "normal", WEEK)
+    rig.app.set_skill(ROOM, "archive", enabled=False)
+    plans = {j.format: j for j in rig.app.jobs(ROOM, ALICE)}
+    assert plans["wordcloud"].state == "paused" and plans["image"].state == "active"
+    with pytest.raises(Rejected, match="skill_disabled"):
+        rig.app.manage(ROOM, ALICE, "resume", {"action":"resume", "ref":plans["wordcloud"].ref})
+    rig.app.set_skill(ROOM, "archive", enabled=True)
+    rig.app.manage(ROOM, ALICE, "resume2", {"action":"resume", "ref":plans["wordcloud"].ref})
+    rig.app.grant(ROOM, ALICE, {"history.read"})
+    assert all(j.state == "paused" for j in rig.app.jobs(ROOM, ALICE))

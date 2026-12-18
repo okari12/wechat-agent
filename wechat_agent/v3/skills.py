@@ -62,7 +62,7 @@ SCHEDULES = Skill(
     '循环间隔 {"kind":"every","minutes":120}。定期提醒 {"action":"create","trigger":{"kind":"monthly","day":4},"text":"发月报"}。'
     '定期群报 {"action":"create","trigger":{"kind":"weekly","weekday":5,"hour":21},'
     '"period":"this_week","format":"image"}。查日程 {"action":"list"}。'
-    '周期群报可加 focus=tasks 列出待办。只列未解决的问题用 focus=unresolved，持续跟进新进展用 focus=track，'
+    '定期词云用 period 和 format=wordcloud，不加 focus。周期群报可加 focus=tasks 列出待办。只列未解决的问题用 focus=unresolved，持续跟进新进展用 focus=track，'
     '只有明确委托持续监听才能创建 {"action":"create","trigger":{"kind":"event","topic":"招聘信息"}}。'
     'topic 逐字取自委托，只有明确要求监听图片才加 images=true。两种监听均需 schedule.watch。'
     '按当天消息数首次超过 N 条触发用 trigger={"kind":"condition","messages_gt":500}，配 period=today 或固定提醒 text。'
@@ -76,7 +76,7 @@ SCHEDULES = Skill(
     "改日期或时间只提供变化字段。用户只说改期时不得创建新任务。"
     "跳过指定月份必须与候选的下一次时间匹配，否则先问清具体日期。"
     "相对时间用 after_minutes，不要自行换算成绝对时间。编辑一次提醒用 local 或 after_minutes，编辑间隔用 minutes。"
-    "普通成员可创建一次提醒，循环提醒需 schedule.repeat。多个动作或超出以上范围时先澄清。明确要统计并发群报才用 period，"
+    "普通成员可创建一次提醒，循环提醒需 schedule.repeat。多个动作或超出以上范围时先澄清。明确要统计并发群报或词云才用 period，"
     "提醒发月报属于固定文字。不要向其他会话发送。",
 )
 

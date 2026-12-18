@@ -27,6 +27,8 @@ def _label(job):
     title = {"this_week": "本周群报", "today": "今日群报", "previous_week": "上周群报",
              "rolling_week": "近七天群报", "yesterday": "昨日群报", "previous_month": "上月群报",
              "this_month": "本月群报"}.get(job.period, job.text)
+    if job.format == "wordcloud":
+        title = title.removesuffix("群报") + "词云"
     if job.focus:
         title += " · " + {"tasks": "列待办", "unresolved": "未解决问题", "track": "持续跟进问题"}[job.focus]
     label = triggers.stored(job.rule).label()
@@ -78,7 +80,8 @@ def _create(db, s, actor, args, now, kind, anchor):
     text = args.get("text", "")
     focus = args.get("focus", "")
     if "period" in args:
-        if (period not in PERIODS or fmt not in ("text", "image")
+        if (period not in PERIODS or fmt not in ("text", "image", "wordcloud")
+                or fmt == "wordcloud" and (focus or rule.kind == "condition")
                 or rule.kind == "condition" and (period != "today" or focus not in ("", "tasks"))
                 or focus not in ("", "tasks", "unresolved", "track")
                 or focus in ("track", "unresolved") and fmt != "text"
@@ -87,7 +90,7 @@ def _create(db, s, actor, args, now, kind, anchor):
     elif ("focus" in args or fmt != "text" or not isinstance(text, str) or not 1 <= len(text.strip()) <= 200
           or any(ord(c) < 32 for c in text) or "@" in text):
         raise Rejected("invalid_reminder")
-    schedule_policy.permit(db, s, actor, period, kind, rule.fields(), focus)
+    schedule_policy.permit(db, s, actor, period, kind, rule.fields(), focus, fmt)
     schedule_policy.capacity(db, s, actor)
     job = Job(identity(), 1, rule.fields(), text.strip(), period, fmt, rule.next_after(now), "active", focus)
     _unique(db, s, actor, job)
@@ -126,11 +129,11 @@ def propose(db, s, actor, args, now, *, anchor=None):
     if old.next_at == 0 and action != "cancel":
         raise Rejected("stale_job")
     if action not in ("cancel", "pause", "edit"):
-        schedule_policy.permit(db, s, actor, old.period, scope["kind"], old.rule, old.focus)
+        schedule_policy.permit(db, s, actor, old.period, scope["kind"], old.rule, old.focus, old.format)
     next_at, rule, state = old.next_at, old.rule, old.state
     if action == "edit":
         new = triggers.edit(old.rule, args["changes"], anchor, schedule_policy.limits(db, s)["min_interval"])
-        schedule_policy.permit(db, s, actor, old.period, scope["kind"], new.fields(), old.focus)
+        schedule_policy.permit(db, s, actor, old.period, scope["kind"], new.fields(), old.focus, old.format)
         rule, next_at = new.fields(), _after(db, s, old.id, new, now)
     elif action == "skip":
         if state != "active" or next_at <= now or rule["kind"] == "at":
@@ -192,7 +195,7 @@ def command(db, s, actor, key, args, now):
         job = _find(db, s, actor, args["ref"])
         if job.state != "active" or job.next_at <= 0:
             raise Rejected("stale_job")
-        schedule_policy.permit(db, s, actor, job.period, scope["kind"], job.rule, job.focus)
+        schedule_policy.permit(db, s, actor, job.period, scope["kind"], job.rule, job.focus, job.format)
         answer = occurrences.manual(db, scope, actor, job, key, now)
     else:
         answer = change(db, s, actor, args, now)
@@ -216,7 +219,7 @@ def register_due(db, now, limit=32):
         job = from_row(row)
         rule = triggers.stored(job.rule)
         try:
-            schedule_policy.permit(db, s, actor, job.period, row["kind"], job.rule, job.focus)
+            schedule_policy.permit(db, s, actor, job.period, row["kind"], job.rule, job.focus, job.format)
         except Rejected:
             db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND id=?", (s, job.id))
             continue

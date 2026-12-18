@@ -90,7 +90,7 @@ class Archive:
         s = run["s"]
         authorize(db, s, run["actor"])
         start, end = bounds(args, run["anchor"], default)
-        request = inputs(db, run)[-1]["body"]
+        request = "" if run["job"] else inputs(db, run)[-1]["body"]
         clause = ("s=? AND at>=? AND at<? AND seq<=? AND NOT excluded AND NOT request AND category!='' "
                   "AND actor!=?")
         params = (s, start, end, run["through_seq"], policy(db, s)["account"])

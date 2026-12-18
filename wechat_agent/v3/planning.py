@@ -64,6 +64,7 @@ def prepare(db, run, registry):
         "earlier": [clean(text, 2000) for text in requests[:-1]],
         "grants": sorted(grants),
         "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period or j.rule.get("topic"), "rule": j.rule, "focus": j.focus,
+                  "format": j.format,
                   "next": display(j.next_at) if j.next_at > 0 else None, "state": j.state} for j in candidates],
     }
     if "voice_input" in available:

@@ -19,7 +19,9 @@ def request(db, run):
         raise Rejected("stale_job")
     focus = row["focus"]
     rule = json.loads(row["rule"])
-    schedule_policy.permit(db, s, run["actor"], row["period"], policy(db, s)["kind"], rule, focus)
+    schedule_policy.permit(db, s, run["actor"], row["period"], policy(db, s)["kind"], rule, focus, row["format"])
+    if row["format"] == "wordcloud":
+        return {"action": "wordcloud", "period": row["period"]}
     if rule["kind"] == "event":
         return {"action": "watch_event", "topic": rule["topic"], "images": rule["images"]}
     if focus in schedule_policy.DELEGATED:

@@ -40,7 +40,7 @@ def capacity(db, s, actor):
 DELEGATED = ("unresolved", "track")
 
 
-def permit(db, s, actor, period, kind, rule, focus):
+def permit(db, s, actor, period, kind, rule, focus, fmt="text"):
     features.require(db, s, "schedules")
     caps = capabilities(db, s, actor)
     watching = rule["kind"] in ("condition", "event")
@@ -52,6 +52,8 @@ def permit(db, s, actor, period, kind, rule, focus):
             raise Rejected("watch_forbidden")
     if period:
         features.require(db, s, "group_insights")
+        if fmt == "wordcloud":
+            features.require(db, s, "archive")
         if focus in DELEGATED:
             if kind != "group" or not {"history.read", "schedule.agent"} <= caps:
                 raise Rejected("agent_forbidden")
@@ -69,11 +71,11 @@ def reconcile(db, s, actor):
 
     kind = policy(db, s)["kind"]
     rows = db.execute(
-        "SELECT j.id,j.rule,j.period,m.focus FROM open_jobs j LEFT JOIN job_modes m ON m.s=j.s AND m.job=j.id "
+        "SELECT j.id,j.rule,j.period,j.format,m.focus FROM open_jobs j LEFT JOIN job_modes m ON m.s=j.s AND m.job=j.id "
         "WHERE j.s=? AND j.owner=? AND j.state='active'", (s, actor),
     ).fetchall()
     for row in rows:
         try:
-            permit(db, s, actor, row["period"], kind, json.loads(row["rule"]), row["focus"] or "")
+            permit(db, s, actor, row["period"], kind, json.loads(row["rule"]), row["focus"] or "", row["format"])
         except Rejected:
             db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND id=?", (s, row["id"]))
