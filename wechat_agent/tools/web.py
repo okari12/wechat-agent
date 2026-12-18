@@ -2416,11 +2416,11 @@ def _build_auto_url_reply(
 
 WEB_SEARCH_MAX_ATTEMPTS = 2
 WEB_SEARCH_BACKOFF_S = 0.25
-WEB_SEARCH_TOTAL_BUDGET_S = 10.0
+WEB_SEARCH_TOTAL_BUDGET_S = 18.0
 WEB_SEARCH_SUMMARY_TIMEOUT_S = 15.0
 # Reserve strictly > AgentLoop's 1.0s cutoff so tool results are never dropped by outer loop timeout.
 WEB_SEARCH_LOOP_HEADROOM_S = 2.5
-_WEB_SEARCH_TIMEOUT_S = 3.0
+_WEB_SEARCH_TIMEOUT_S = 8.0
 
 
 def _make_http_client(**kwargs: Any) -> httpx.Client:
