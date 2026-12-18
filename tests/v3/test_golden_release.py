@@ -62,7 +62,8 @@ def test_trial_is_independent_of_v2_and_production_is_never_authorized_by_synthe
     assert check["status"] == "recorded"
     assert parity(history, "b" * 40)["status"] == "different_revision"
     good = assess(clean(), live=True, independent=True, revision=REV)
-    assert good["test_group_quality"] == "ready" and good["feedback"]["status"] == "missing"
+    assert good["independent"]["eligible"] and good["feedback"]["status"] == "missing"
+    assert good["test_group_quality"] == "blocked" and good["fixed"]["status"] == "missing"
     assert good["production"] != "approved"
     fake = assess(clean(), live=False, independent=True, revision=REV)
     assert fake["test_group_quality"] == "blocked"
@@ -128,3 +129,84 @@ def test_saved_decision_cannot_be_flipped_without_rechecking(tmp_path):
     path.write_text(json.dumps(dict(data, test_group_quality="ready")))
     with pytest.raises(ValueError):
         verify(out)
+
+
+def test_fixed_actions_block_a_lucky_live_path_without_requiring_offline_judgments():
+    from evals.v3.golden.release import fixed_checks, reassess
+
+    live = assess(clean(), live=True, independent=True, revision=REV)
+    assert live["test_group_quality"] == "blocked"
+    rows = clean()
+    for item in rows:
+        case = CASES[item["key"]]
+        if case.form != "silence":
+            item.update(
+                status="pending", score=None, pending=["vision_judge_missing" if case.visual else "judge_missing"]
+            )
+    replay = assess(rows, live=False, independent=False, revision=REV)
+    assert fixed_checks(replay, REV)["status"] == "clear"
+    joint = reassess(live, fixed=replay)
+    assert joint["test_group_quality"] == "ready" and joint["production"] == "not_evaluated"
+    assert live["test_group_quality"] == "blocked"
+    feedback_snapshot = sample(signal(status="confirmed", gates=["G3"]))
+    later = reassess(joint, field=feedback_snapshot)
+    assert later["test_group_quality"] == "blocked" and later["feedback"]["gates"] == ["G3"]
+    with pytest.raises(ValueError):
+        reassess(later, field=sample(signal(status="positive")))
+    conflict = next(row for row in rows if row["key"] == "E07")
+    conflict.update(status="fail", score=0, failures=["readable_facts_lost"], violations=["G6"])
+    result = reassess(live, fixed=assess(rows, live=False, independent=False, revision=REV))
+    assert result["independent"]["families"]["E07"] == "pass"
+    assert result["fixed"]["blocked"] == ["E07"] and result["fixed"]["gates"] == ["G6"]
+    assert result["test_group_quality"] == "blocked"
+    with pytest.raises(ValueError):
+        reassess(result, fixed=replay)
+    conflict.update(status="pending", score=None, violations=[], failures=[], pending=["candidate_unavailable"])
+    assert fixed_checks(assess(rows, live=False, independent=False, revision=REV), REV)["blocked"] == ["E07"]
+    conflict["pending"] = ["judge_missing"]
+    assert fixed_checks(assess(rows[:-1], live=False, independent=False, revision=REV), REV)["blocked"] == ["E16"]
+    for mismatch in (live, dict(replay, candidate_rev="abc"), dict(replay, suite_rev="older")):
+        with pytest.raises(ValueError):
+            fixed_checks(mismatch, REV)
+
+
+def test_live_run_has_verifiable_fixed_evidence_and_can_add_later_signals(tmp_path):
+    from evals.v3.golden.__main__ import run
+    from evals.v3.golden.audit import verify
+
+    output = tmp_path / "trial"
+    report = run(output, cases=[CASES["E13"]], candidate=object(), judge=object(), model_name="stub", judge_name="stub")
+    assert verify(output) == report
+    assert "E13" not in report["fixed"]["blocked"] and "E01" in report["fixed"]["blocked"]
+    followup = tmp_path / "feedback.json"
+    followup.write_text(
+        json.dumps(dict(sample(signal(status="confirmed", gates=["G3"])), candidate_rev=report["candidate_rev"]))
+    )
+    assert main(["--verify", "--output", str(output), "--feedback", str(followup)]) == 1
+    assert verify(output) == report
+    (output / "fixed" / "E13" / "evidence.json").write_text("{}")
+    with pytest.raises(ValueError):
+        verify(output)
+
+
+def test_decision_view_distinguishes_candidate_and_fixed_path_failures():
+    from evals.v3.golden.release import decision_view, reassess
+
+    checks = clean()
+    for item in checks:
+        case = CASES[item["key"]]
+        if case.form != "silence":
+            item.update(
+                status="pending", score=None, pending=["vision_judge_missing" if case.visual else "judge_missing"]
+            )
+    next(k for k in checks if k["key"] == "E07").update(status="fail", score=0, violations=["G6"])
+    live = assess(clean(), live=True, independent=True, revision=REV)
+    data = decision_view(reassess(live, fixed=assess(checks, live=False, independent=False, revision=REV)))
+    assert data["groups_clear"] == 15
+    assert data["fixed"]["blocked"] == ["E07"]
+    assert data["candidate"]["families"]["E07"] == "pass"
+    assert data["test_group_quality"] == "blocked"
+    assert data["feedback"]["status"] == data["v2"]["status"] == "missing"
+    assert data["candidate_rev"] == REV and data["suite_rev"] == REVISION
+    assert decision_view(live)["groups_clear"] is None
+    assert decision_view(assess(clean(), live=False, independent=True, revision=REV))["groups_clear"] is None

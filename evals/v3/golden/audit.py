@@ -12,7 +12,7 @@ from wechat_agent.v3.agent import parse
 from .catalog import CASES, REVISION
 from .measure import grade, summarize
 from .observation import Attempt, Observation, Packet
-from .release import trial_decision
+from .release import fixed_checks, trial_decision
 
 MAX_JSON = 12 * 1024**2
 
@@ -47,12 +47,20 @@ def restore(folder, raw):
     return obs
 
 
-def verify(output):
+def verify(output, *, nested=False):
     if output.is_symlink():
         raise ValueError("invalid_folder")
     report = load(output / "report.json")
     if report["suite_rev"] != REVISION:
         raise ValueError("wrong_suite")
+    if type(report["live"]) is not bool or type(report["independent_judge"]) is not bool:
+        raise ValueError("invalid_mode")
+    if nested and (report["live"] or report["independent_judge"]):
+        raise ValueError("nested_live_evaluation")
+    fixed = None
+    if report["live"] and "fixed" in report:
+        fixed = verify(output / "fixed", nested=True)
+    checks = fixed_checks(fixed, report["candidate_rev"])
     results = report["results"]
     for item in results:
         case = CASES.get(item["key"])
@@ -73,7 +81,9 @@ def verify(output):
     if (
         report["independent"] != recomputed
         or report["production"] != "not_evaluated"
-        or report["test_group_quality"] != trial_decision(recomputed, report["feedback"], report["candidate_rev"])
+        or ("fixed" in report and report["fixed"] != checks)
+        or report["test_group_quality"]
+        != trial_decision(recomputed, report["feedback"], report["candidate_rev"], checks)
     ):
         raise ValueError("changed_summary")
     return report

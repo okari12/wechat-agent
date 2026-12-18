@@ -19,7 +19,7 @@ from .catalog import CASES, SUITE
 from .judge import review
 from .measure import grade
 from .observation import Observation
-from .release import assess, feedback, parity
+from .release import assess, decision_view, feedback, parity, reassess
 from .replay import exercise
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -69,6 +69,7 @@ def run(
     if not cases or len({c.key for c in cases}) != len(cases) or any(CASES.get(c.key) != c for c in cases):
         raise ValueError("invalid_selection")
     output.mkdir(mode=0o700)
+    fixed = run(output / "fixed", cases=cases, rev=revision) if candidate is not None else None
     results = []
     for case in cases:
         folder = output / case.key
@@ -100,6 +101,7 @@ def run(
         independent=judge is not None,
         field=field,
         comparison=comparison,
+        fixed=fixed,
     )
     report.update(
         candidate_model=model_name or "scripted",
@@ -120,6 +122,9 @@ def main(argv=None):
         "--cases", choices=list(CASES), nargs="+", help="Exact variant IDs. Omitting any variant blocks clearance."
     )
     parser.add_argument("--verify", action="store_true", help="Recheck a saved packet locally without calling a model")
+    parser.add_argument(
+        "--fixed", type=Path, help="Attach a matching offline replay to an older live run at verification"
+    )
     parser.add_argument("--feedback", type=Path, help="Local reviewed counts and pseudonymous issue labels")
     parser.add_argument("--parity", type=Path, help="Prior V2 comparison JSON. For diagnostics only.")
     parser.add_argument(
@@ -138,18 +143,22 @@ def main(argv=None):
                 args.cases,
                 args.live,
                 args.effort,
-                args.feedback,
-                args.parity,
                 args.model,
                 args.judge_model,
                 args.base_url,
                 args.codex_auth,
             )
         ):
-            parser.error("use --verify with --output only")
-        report = verify(args.output)
-        print(json.dumps(report["independent"], ensure_ascii=False, indent=2))
-        return 0 if report["test_group_quality"] == "ready" else 1
+            parser.error("--verify accepts only saved evidence, --feedback and --parity")
+        report = reassess(
+            verify(args.output),
+            fixed=verify(args.fixed) if args.fixed else None,
+            field=load(args.feedback),
+            comparison=load(args.parity),
+        )
+        return display(report)
+    if args.fixed:
+        parser.error("--fixed is only for --verify")
     if args.live and not (args.model and (args.codex_auth or args.base_url)):
         parser.error("--live requires --model and an explicit endpoint")
     if args.effort and not args.codex_auth:
@@ -194,17 +203,11 @@ def main(argv=None):
             comparison=comparison,
             effort=(args.effort or "medium") if args.codex_auth else "default",
         )
-    print(
-        json.dumps(
-            dict(
-                test_group_quality=report["test_group_quality"],
-                production=report["production"],
-                **report["independent"],
-            ),
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    return display(report)
+
+
+def display(report):
+    print(json.dumps(decision_view(report), ensure_ascii=False, indent=2))
     return 0 if report["test_group_quality"] == "ready" else 1
 
 

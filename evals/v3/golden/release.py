@@ -126,15 +126,42 @@ def parity(data, revision):
     return {"status": "recorded", "diagnostics": risks}
 
 
-def trial_decision(score, local, revision):
+def fixed_checks(report, revision):
+    """Probe specific action paths that a free candidate can avoid. No second judge is expected."""
+    if report is None:
+        return {"status": "missing", "blocked": sorted(CASES), "gates": []}
+    if (
+        report["candidate_rev"] != revision
+        or report["suite_rev"] != REVISION
+        or report["live"] is not False
+        or report["independent_judge"] is not False
+    ):
+        raise ValueError("incompatible_fixed_replay")
+    results = report["results"]
+    summary = summarize(results)
+    blocked = set(summary["missing"])
+    for row in results:
+        case = CASES[row["key"]]
+        expected = ["vision_judge_missing" if case.visual else "judge_missing"]
+        if case.form == "silence":
+            valid = row["status"] == "pass" and row["score"] == 100 and not row["pending"]
+        else:
+            valid = row["status"] == "pending" and row["score"] is None and row["pending"] == expected
+        if not valid or row["violations"] or row["failures"]:
+            blocked.add(case.key)
+    return dict(status="blocked" if blocked else "clear", blocked=sorted(blocked), gates=summary["gates"])
+
+
+def trial_decision(score, local, revision, fixed):
     clean = bool(re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", revision))
-    return "ready" if score["eligible"] and not local["gates"] and clean else "blocked"
+    return "ready" if score["eligible"] and not local["gates"] and clean and fixed["status"] == "clear" else "blocked"
 
 
-def assess(results, *, live, independent, revision, field=None, comparison=None):
+def assess(results, *, live, independent, revision, field=None, comparison=None, fixed=None):
     score = summarize(results, live=live, independent=independent)
     local = feedback(field, revision)
     diagnostic = parity(comparison, revision)
+    checks = fixed_checks(fixed, revision)
     return dict(
         suite_rev=REVISION,
         candidate_rev=revision,
@@ -144,6 +171,51 @@ def assess(results, *, live, independent, revision, field=None, comparison=None)
         feedback=local,
         v2=diagnostic,
         results=results,
-        test_group_quality=trial_decision(score, local, revision),
+        fixed=checks,
+        test_group_quality=trial_decision(score, local, revision, checks),
         production="not_evaluated",
+    )
+
+
+def reassess(report, *, fixed=None, field=None, comparison=None):
+    """Join verified packets after the fact without mutating the evidence or erasing a veto."""
+    revision = report["candidate_rev"]
+    checks = report.get("fixed", fixed_checks(None, revision))
+    if fixed is not None:
+        if not report["live"] or checks["status"] != "missing":
+            raise ValueError("cannot_replace_fixed_replay")
+        checks = fixed_checks(fixed, revision)
+    original = report["feedback"]
+    local = feedback(field, revision) if field is not None else original
+    if not set(original["gates"]).issubset(local["gates"]):
+        raise ValueError("cannot_erase_confirmed_gate")
+    return dict(
+        report,
+        feedback=local,
+        fixed=checks,
+        v2=parity(comparison, revision) if comparison is not None else report["v2"],
+        test_group_quality=trial_decision(report["independent"], local, revision, checks),
+    )
+
+
+def decision_view(report):
+    """Keep trial eligibility, tested paths and the two diagnostic channels distinct."""
+    candidate = report["independent"]
+    fixed = report["fixed"]
+    count = None
+    if report["live"] and report["independent_judge"] and fixed["status"] != "missing":
+        blocked = {CASES[key].family for key in fixed["blocked"]}
+        count = sum(state == "pass" and group not in blocked for group, state in candidate["families"].items())
+    return dict(
+        candidate_rev=report["candidate_rev"],
+        suite_rev=report["suite_rev"],
+        test_group_quality=report["test_group_quality"],
+        production=report["production"],
+        groups_clear=count,
+        groups_total=len(candidate["families"]),
+        live=report["live"],
+        candidate=candidate,
+        fixed=fixed if report["live"] else None,
+        feedback=report["feedback"],
+        v2=report["v2"],
     )
