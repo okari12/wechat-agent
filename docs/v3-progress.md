@@ -2,7 +2,7 @@
 
 2026-12-18 · 旧版对照 `c0af6fb` · 本地开发分支 `feat/v3-agent-foundation` · 尚未上线
 
-按[原设计](v3-design.md)的阶段 0 至 5 记录。设计、旧版样本和三个主流程已有验证结果。阶段 3 在补齐日常能力和控制台，阶段 4 的扩展已开始测效果。阶段 5 已有[迁移与回退的隔离演练](v3-handoff.md)。[同输入对照](v3-comparison.md)已覆盖五类请求和主动任务。回答盲评、部分场景的效率、真实设备和独占切换仍待验证。
+按[原设计](v3-design.md)的阶段 0 至 5 记录。设计、旧版样本和三个主流程已有验证结果。阶段 3 在补齐日常能力和控制台，阶段 4 的扩展已开始测效果。阶段 5 已有[迁移与回退的隔离演练](v3-handoff.md)。[同输入对照](v3-comparison.md)已覆盖五类请求和主动任务。首轮匿名打分已发现并复测两处回退。仍需扩大独立评审样本，复测效率、真实设备和独占切换。
 
 [原验收表](v3-acceptance.md)共 85 项。各项只记一次，优先列阻碍放行的因素。下列数字用于追踪证据，不能当作发布通过率。
 
@@ -41,7 +41,7 @@
 | U20 | 有隔离验证 | 公开查询与引用地址已核对，模拟限流和超时切换 | [shares](../tests/v3/test_shares.py)、[public_reader](../tests/v3/test_public_reader.py) |
 | U21 | 有隔离验证 | 只展示当前角色和本群可用的表情标签 | [stickers](../tests/v3/test_stickers.py) |
 | U22 | 待实机 | 已检验角色、来源和失效保护，微信表情到达待验 | [stickers](../tests/v3/test_stickers.py)、[device](../tests/v3/test_device.py) |
-| U23 | 有隔离验证 | 每月四号按北京时间九点提醒，重复事件只建一次 | [flows](../tests/v3/test_flows.py)、[semantic_eval](../tests/v3/test_semantic_eval.py) |
+| U23 | 有隔离验证 | 每月四号按北京时间九点提醒，重复事件只建一次 | [flows](../tests/v3/test_flows.py)、[semantic_eval](../tests/v3/test_semantic_eval.py)、[turn_parity](../tests/v3/test_turn_parity.py) |
 | U24 | 有隔离验证 | 成员查看自己的计划，管理员通过控制台查看本群计划 | [actions](../tests/v3/test_actions.py)、[operator_jobs](../tests/v3/test_operator_jobs.py) |
 | U25 | 有隔离验证 | 按身份、版本和请求区分跳过与取消 | [control](../tests/v3/test_control.py)、[actions](../tests/v3/test_actions.py) |
 | U26 | 有隔离验证 | 按日期、姓名、短词、明确引用和获准的图片描述检索 | [archive](../tests/v3/test_archive.py)、[archive_images](../tests/v3/test_archive_images.py)、[retrieval_eval](../tests/v3/test_retrieval_eval.py) |
@@ -118,9 +118,9 @@
 
 | 编号 | 状态 | 核查内容与缺口 | 本地用例 |
 |---|---|---|---|
-| R01 | 有隔离验证 | 两批4200条样本分别覆盖7个和6个有消息日期 | [reports](../tests/v3/test_reports.py)、[replay](../tests/v3/test_replay.py) |
+| R01 | 有隔离验证 | 两批4200条样本覆盖7个和6个活跃日期，18条同主题引用分条核实 | [reports](../tests/v3/test_reports.py)、[replay](../tests/v3/test_replay.py)、[blind_parity](../tests/v3/test_blind_parity.py) |
 | R02 | 有隔离验证 | 文字和换主题复用报告，下一次定时另取截止时间 | [flows](../tests/v3/test_flows.py)、[report_dependencies](../tests/v3/test_report_dependencies.py) |
-| R03 | 有隔离验证 | 群报模板与用户数据图表分开渲染，检查中文与来源 | [charts](../tests/v3/test_charts.py)、[layout](../tests/v3/test_layout.py)、[creation_eval](../tests/v3/test_creation_eval.py) |
+| R03 | 有隔离验证 | 群报模板与用户数据图表分开渲染，检查中文与来源、柱图数字与时间、空话题排版 | [charts](../tests/v3/test_charts.py)、[layout](../tests/v3/test_layout.py)、[creation_eval](../tests/v3/test_creation_eval.py)、[turn_parity](../tests/v3/test_turn_parity.py) |
 | R04 | 有隔离验证 | 周五晚恢复后仍按原计划时间截取，不吸收后续发言 | [flows](../tests/v3/test_flows.py)、[snapshot](../tests/v3/test_snapshot.py) |
 
 ## 微信收发
