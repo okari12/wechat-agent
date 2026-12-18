@@ -5,7 +5,7 @@ import re
 
 from .. import access, management
 from ..contracts import Rejected, digest, identity
-from . import records
+from . import library, records
 
 
 def _scope(row):
@@ -48,9 +48,13 @@ class Panel:
                     return self._view(db, operator, path, args)
             if method not in ("PATCH", "POST"):
                 raise Rejected("unavailable")
+            prepared = None
+            if method == "POST" and (match := re.fullmatch("/v3/stickers/([0-9a-f]{64})/thumbnail", path)):
+                _request_key(args)
+                prepared = library.thumbnail(self.app.store, self.sessions, token, audience, match[1], args)
             with self.app.store.write() as db:
                 operator = self.sessions.authority(db, token, audience)
-                return self._mutate(db, operator, method, path, args)
+                return self._mutate(db, operator, method, path, args, prepared)
         except Rejected:
             raise
         except (TypeError, ValueError, KeyError, OverflowError, RecursionError):
@@ -91,6 +95,8 @@ class Panel:
             data["settings"] = management.settings(self.app, db, operator, row)
             if operator.permits(row["s"], "observe"):
                 data["monitor"] = records.overview(db, row["s"], self.app.clock())
+            if row["enabled"] and operator.permits(row["s"], "stickers"):
+                data["stickers"] = library.listing(db, operator, row["s"])
             if operator.owner:
                 data.update(account=row["account"], **management.members(db, row, {}),
                             capabilities=sorted(access.CAPABILITIES))
@@ -100,7 +106,7 @@ class Panel:
     def _device_revision(self, db, operator):
         return digest(sorted(r["id"] for r in self.sessions.devices(db, operator)))
 
-    def _mutate(self, db, operator, method, path, args):
+    def _mutate(self, db, operator, method, path, args, prepared):
         key = _request_key(args)
         s, row = "", None
         if method == "PATCH" and (match := re.fullmatch("/v3/scopes/([0-9a-f]{64})", path)):
@@ -113,6 +119,9 @@ class Panel:
         elif match := re.fullmatch("/v3/devices/([0-9a-f]{32})/revoke", path):
             operation = "revoke"
             operator.require("", "devices")
+        elif match := re.fullmatch("/v3/stickers/([0-9a-f]{64})/(changes|thumbnail)", path):
+            s, operation = match[1], "stickers" if match[2] == "changes" else "thumbnail"
+            operator.require(s, "stickers")
         elif match := re.fullmatch("/v3/jobs/([0-9a-f]{64})/changes", path):
             s, operation = match[1], "schedule"
             operator.require(s, operation)
@@ -134,7 +143,7 @@ class Panel:
         if old:
             if old["digest"] != fingerprint:
                 raise Rejected("request_conflict")
-            if operation != "history":
+            if operation not in ("history", "thumbnail"):
                 return _reply({"saved": True}, old["revision"], key)
 
         def version():
@@ -146,11 +155,16 @@ class Panel:
         if operation == "history":
             if not row["enabled"]:
                 raise Rejected("unavailable")
-            data = records.history(db, s, {k: v for k, v in args.items() if k != "request_id"})
+            data = records.history(db, s, {k: v for k, v in args.items() if k != "request_id"},
+                                   images=library.can_add(db, operator, s))
+        elif operation == "thumbnail":
+            data = library.confirm(db, operator, s, args, prepared)
         elif args.get("revision") != version():
             raise Rejected("stale_revision")
         elif operation == "revoke":
             self.sessions.revoke_device(db, operator, match[1])
+        elif operation == "stickers":
+            library.change(db, operator, row, args)
         elif operation == "schedule":
             management.schedule(db, operator, row, args, self.app.clock())
         elif operation == "cancel":

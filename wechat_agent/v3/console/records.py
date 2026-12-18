@@ -21,11 +21,18 @@ def _page(rows):
     return {"items": items[:PAGE], "before": items[PAGE-1]["cursor"] if len(items) > PAGE else None}
 
 
-def history(db, s, args):
-    return _page(db.execute(
+def history(db, s, args, *, images=False):
+    batch = _page(db.execute(
         "SELECT seq AS cursor,body AS text,author,at,kind FROM events "
         "WHERE s=? AND seq<? AND NOT excluded ORDER BY seq DESC LIMIT ?",
         (s, _cursor(args), PAGE+1)))
+
+    if images:
+        for item in batch["items"]:
+            item["images"] = [r[0] for r in db.execute(
+                "SELECT ordinal FROM events e JOIN media m ON m.s=e.s AND m.event=e.key "
+                "WHERE e.s=? AND e.seq=? AND m.state='ready' ORDER BY ordinal", (s, item["cursor"]))]
+    return batch
 
 
 def _outcome(db, s, run, items):

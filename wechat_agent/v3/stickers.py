@@ -24,37 +24,42 @@ def collection(db, s):
     )}
 
 
-def save(app, scope, label, event, ordinal):
-    if (clean(identifier(label), 24) != label or any(c in label for c in "/\\:＠@")
-            or type(ordinal) is not int or not 1 <= ordinal <= 24):
+def source(db, s, event, ordinal):
+    if type(ordinal) is not int or not 1 <= ordinal <= 24:
         raise Rejected("invalid_sticker")
+    row = db.execute(
+        "SELECT m.sha FROM events e JOIN media m ON e.s=m.s AND e.key=m.event "
+        "WHERE e.s=? AND e.key=? AND m.ordinal=? AND m.state='ready' AND NOT e.excluded",
+        (s, identifier(event), ordinal),
+    ).fetchone()
+    if not row or not media.enabled(db, s):
+        raise Rejected("sticker_unavailable")
+    return conversation.persona(db, s)["name"], row[0]
+
+
+def attach(db, s, label, event, ordinal, expected):
+    if clean(identifier(label), 24) != label or any(c in label for c in "/\\:＠@"):
+        raise Rejected("invalid_sticker")
+    if source(db, s, event, ordinal) != expected:
+        raise Rejected("access_changed")
+    current = collection(db, s)
+    if label not in current and len(current) >= LIMIT:
+        raise Rejected("sticker_limit")
+    if db.execute(
+        "INSERT INTO stickers VALUES(?,?,?,?,?) ON CONFLICT(s,role_name,label) DO UPDATE "
+        "SET event=excluded.event,ordinal=excluded.ordinal WHERE event!=excluded.event OR ordinal!=excluded.ordinal",
+        (s, expected[0], label, event, ordinal),
+    ).rowcount:
+        invalidate(db, s)
+
+
+def save(app, scope, label, event, ordinal):
     s = scope.key
-
-    def ref(db):
-        row = db.execute(
-            "SELECT m.sha FROM events e JOIN media m ON e.s=m.s AND e.key=m.event "
-            "WHERE e.s=? AND e.key=? AND m.ordinal=? AND m.state='ready' AND NOT e.excluded",
-            (s, identifier(event), ordinal),
-        ).fetchone()
-        if not row or not media.enabled(db, s):
-            raise Rejected("sticker_unavailable")
-        return conversation.persona(db, s)["name"], row[0]
-
     with app.store.read() as db:
-        name, sha = ref(db)
-    media.load(app.store.root, s, sha)
+        expected = source(db, s, event, ordinal)
+    media.load(app.store.root, s, expected[1])
     with app.store.write() as db:
-        if ref(db) != (name, sha):
-            raise Rejected("access_changed")
-        current = collection(db, s)
-        if label not in current and len(current) >= LIMIT:
-            raise Rejected("sticker_limit")
-        if db.execute(
-            "INSERT INTO stickers VALUES(?,?,?,?,?) ON CONFLICT(s,role_name,label) DO UPDATE "
-            "SET event=excluded.event,ordinal=excluded.ordinal WHERE event!=excluded.event OR ordinal!=excluded.ordinal",
-            (s, name, label, event, ordinal),
-        ).rowcount:
-            invalidate(db, s)
+        attach(db, s, label, event, ordinal, expected)
 
 
 def remove(db, s, label):
