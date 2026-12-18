@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 import time
 
-from . import access, clues, conversation, devices, evidence, image_index, jobs, media, memory, sharing
+from . import access, clues, conversation, devices, evidence, image_index, jobs, media, memory, share_sources, sharing
 from .actions import Registry
 from .agent import Kernel
 from .budget import Budget
@@ -22,6 +22,8 @@ from .runtime import Deferred, Intake, MODEL_LIMIT, RUN_LIMIT, check_lease, clai
 from .storage import Store, policy, trace
 
 MESSAGES = {
+    "share_ambiguous": "请直接发链接或引用想让我读的那条分享。",
+    "invalid_query": "请写出要公开搜索的关键词，不要包含私人信息。",
     "image_not_found": "没有找到能确定的图片，请引用原图或转发记录再问。",
     "media_unavailable": "没能读到对应的原图，请稍后引用再问，或重新发图。",
     "media_limit": "这一组图片太多或太大，请分开问，每次最多 9 张、合计 24 MiB。",
@@ -54,12 +56,13 @@ def clock_ms():
 
 class Application(Intake):
     def __init__(self, root: Path, *, provider, clock=clock_ms, renderer=image_bytes,
-                 context_hooks=DEFAULT_HOOKS, budget=Budget()):
+                 context_hooks=DEFAULT_HOOKS, budget=Budget(), web=None):
         self.budget = budget
         self.hooks = ContextHooks(context_hooks)
         super().__init__(Store(root), clock)
         self.provider = provider
         self.renderer = renderer
+        self.web = web
         self.actions = Registry()
         self.kernel = Kernel(self.actions.skills)
         self.delivery = Delivery(self.store, clock)
@@ -86,6 +89,11 @@ class Application(Intake):
             policy(db, s)
             memory.exclude(db, s, event)
             image_index.exclude(db, s, event)
+            db.execute("DELETE FROM share_cache WHERE s=? AND event=?", (s, event))
+
+    def set_web(self, scope, *, enabled, browser=False, search=False, auto=False):
+        with self.store.write() as db:
+            share_sources.configure(db, scope.key, enabled=enabled, browser=browser, search=search, auto=auto)
 
     def set_media(self, scope, *, enabled, indexing="off"):
         self.media.configure(scope, enabled=enabled, indexing=indexing)

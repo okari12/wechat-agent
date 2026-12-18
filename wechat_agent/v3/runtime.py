@@ -4,8 +4,8 @@ from __future__ import annotations
 from dataclasses import asdict
 from itertools import islice
 
-from . import media
-from .contracts import Message, Rejected, Scope, digest, identity
+from . import media, share_sources
+from .contracts import Message, Rejected, Scope, digest, encode, identity
 from .history import classify
 from .storage import grant_version, policy, trace, valid
 
@@ -19,7 +19,7 @@ class Deferred(Exception):
     """The run has released its lease and recorded a durable wakeup."""
 
 
-def _accept(db, s, message: Message, now, backfill, *, amendment=False):
+def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_auto=False):
     checksum = digest(asdict(message))
     prior = db.execute("SELECT digest FROM events WHERE s=? AND key=?", (s, message.key)).fetchone()
     if prior:
@@ -33,26 +33,33 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False):
     request = (message.kind == "text" and bool(message.text.strip())
                and (message.addressed or scope["kind"] == "dm"))
     accepted = request and not backfill and now - TURN_MS < message.at <= now + 60_000
+    # Unreviewed native captions must not enter the ordinary quote, report or memory path.
+    body = "[分享卡片]" if message.link else message.text
     cursor = db.execute(
         "INSERT INTO events(s,key,digest,actor,author,body,at,received,kind,origin,reply_to,request,"
         "category,characters) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (s, message.key, checksum, message.actor, message.author, message.text, message.at, now, message.kind,
-         "history" if backfill else "live", message.reply_to, int(request), *classify(message.kind, message.text)),
+        (s, message.key, checksum, message.actor, message.author, body, message.at, now, message.kind,
+         "history" if backfill else "live", message.reply_to, int(request), *classify(message.kind, body)),
     )
+    can_auto = share_sources.register(db, s, message)
+    auto = (allow_auto and can_auto and not backfill and not request and not amendment and not message.reply_to
+            and now - TURN_MS < message.at <= now + 60_000)
     if not backfill:
         media.register(db, s, message, now)
     if amendment and not accepted:
         raise Rejected("invalid_amendment")
-    if amendment or not accepted:
+    if amendment or not (accepted or auto):
         return None
     run = identity()
     db.execute(
         "INSERT INTO runs(s,id,request_key,actor,event,anchor,through_seq,policy,memory,access,state,ready,deadline)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?)",
-        (s, run, "event:" + message.key, message.actor, message.key, now, cursor.lastrowid - 1,
+        (s, run, ("auto-share:" if auto else "event:") + message.key, message.actor, message.key, now, cursor.lastrowid - 1,
          scope["policy"], scope["memory"], grant_version(db, s, message.actor), now, now + TURN_MS),
     )
-    trace(db, s, run, "input", "received", now)
+    if auto:
+        db.execute("UPDATE runs SET decision=? WHERE s=? AND id=?", (encode({"action": "read_share"}), s, run))
+    trace(db, s, run, "input", "auto_share" if auto else "received", now)
     return run
 
 
@@ -63,7 +70,8 @@ class Intake:
 
     def receive(self, scope: Scope, message: Message):
         with self.store.write() as db:
-            return _accept(db, scope.key, message, self.clock(), False)
+            return _accept(db, scope.key, message, self.clock(), False,
+                           allow_auto=getattr(self, "web", None) is not None)
 
     def amend(self, scope, run_id, revision, message: Message):
         """Bind an explicit same-author correction without resetting the deadline or call budget."""
@@ -86,7 +94,7 @@ class Intake:
                 "AND state IN ('queued','running') AND attempts<? AND deadline>?",
                 (s, run_id, message.actor, revision, RUN_LIMIT, now),
             ).fetchone()
-            if not run or revision >= RUN_LIMIT or not valid(db, run):
+            if not run or revision >= RUN_LIMIT or share_sources.automatic(run) or not valid(db, run):
                 raise Rejected("stale_run")
             if db.execute("SELECT 1 FROM events WHERE s=? AND key=?", (s, message.key)).fetchone():
                 raise Rejected("source_conflict")

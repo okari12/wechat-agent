@@ -43,10 +43,12 @@ def public_target(url: str) -> str:
     return ""
 
 
-def render_public_share(url: str, timeout: float = 16) -> str | None:
+def render_public_share(url: str, timeout: float = 16, *, active_python=False) -> str | None:
     """One renderer at a time. Queueing, process startup and network share the same budget."""
     target = public_target(url)
     python = Path(__file__).resolve().parents[2] / ".venv-browser" / "bin" / "python"
+    if active_python and not python.is_file():
+        python = Path(sys.executable)
     if not target or not python.is_file() or timeout <= 1:
         return None
     started = time.monotonic()
@@ -163,8 +165,10 @@ def _browse(target: str, until: float = 0) -> str:
         route.abort()
 
     with sync_playwright() as pw:
+        linux_chrome = Path("/opt/google/chrome/chrome")
+        executable = {"executable_path": str(linux_chrome)} if linux_chrome.is_file() else {"channel": "chrome"}
         browser = pw.chromium.launch(
-            executable_path="/opt/google/chrome/chrome", chromium_sandbox=True, headless=True,
+            **executable, chromium_sandbox=True, headless=True,
             args=["--proxy-server=http://127.0.0.1:0", "--proxy-bypass-list=<-loopback>",
                   "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
         )

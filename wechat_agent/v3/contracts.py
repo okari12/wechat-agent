@@ -65,12 +65,19 @@ class Message:
     reply_to: str = ""
     images: tuple[str, ...] = ()
     images_incomplete: bool = False
+    link: str = ""
+    description: str = ""
 
     def __post_init__(self):
         identifier(self.key)
         identifier(self.actor)
         if self.reply_to != "":
             identifier(self.reply_to)
+        if (not isinstance(self.link, str) or not isinstance(self.description, str)
+                or len(self.link) > 2048 or len(self.description) > 1024
+                or any(c in self.link + self.description for c in ("\x00", "\r"))
+                or (self.link or self.description) and (self.kind != "card" or self.images or not self.link)):
+            raise Rejected("invalid_link")
         if type(self.images) not in (tuple, list) or len(self.images) > 24:
             raise Rejected("invalid_images")
         if type(self.images_incomplete) is not bool or self.images_incomplete and self.kind != "card":
@@ -92,6 +99,8 @@ class Message:
         try:
             self.text.encode("utf-8")
             self.author.encode("utf-8")
+            self.link.encode("utf-8")
+            self.description.encode("utf-8")
         except UnicodeError:
             raise Rejected("invalid_body") from None
 

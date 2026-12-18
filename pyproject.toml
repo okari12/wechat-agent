@@ -13,6 +13,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+v3-browser = [
+    "playwright>=1.48.0",
+]
 v3 = [
     "Pillow>=10.0.0",
     "jieba>=0.42.1",

@@ -1,7 +1,7 @@
 """Scope and member access. Caller owns the transaction, including first-time setup."""
 from __future__ import annotations
 
-from . import sharing
+from . import share_sources, sharing
 from .contracts import Rejected, Scope, identifier
 from .storage import capabilities, policy
 
@@ -15,6 +15,8 @@ def configure(db, scope: Scope, *, enabled: bool):
                (scope.key, scope.account, scope.kind, scope.peer, int(enabled)))
     if not enabled:
         sharing.disable(db, scope.key)
+        db.execute("UPDATE share_settings SET enabled=0,auto=0,browser=0,search=0 WHERE s=?", (scope.key,))
+        db.execute("DELETE FROM share_cache WHERE s=?", (scope.key,))
         db.execute("UPDATE media_policy SET enabled=0,generation=generation+1,indexing='off' WHERE s=?", (scope.key,))
         db.execute("UPDATE media SET state='disabled' WHERE s=? AND state='pending'", (scope.key,))
         db.execute("DELETE FROM media_wait WHERE s=?", (scope.key,))
@@ -31,7 +33,8 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 def grant(db, scope, actor, caps):
     identifier(actor)
-    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read", "memory.manage", "quotes.manage", "media.read"}:
+    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read", "memory.manage",
+                                                "quotes.manage", "media.read", "links.read", "web.search"}:
         raise Rejected("invalid_grants")
     s = scope.key
     policy(db, s)
@@ -49,7 +52,7 @@ def grant(db, scope, actor, caps):
                    "WHERE s=? AND owner=? AND state='active' AND period!=''", (s, actor))
 
 
-def bind_local(store, scope, member, *, vision=False):
+def bind_local(store, scope, member, *, vision=False, web=False, auto=False, search=False, browser=False):
     """Only a new single-scope rehearsal store receives the initial grant."""
     identifier(member)
     with store.write() as db:
@@ -67,4 +70,9 @@ def bind_local(store, scope, member, *, vision=False):
         if vision:
             db.execute("INSERT INTO media_policy VALUES(?,1,'off',1)", (scope.key,))
             grants.add("media.read")
+        if web or auto or search or browser:
+            share_sources.configure(db, scope.key, enabled=web, auto=auto, search=search, browser=browser)
+            grants.add("links.read")
+            if search:
+                grants.add("web.search")
         grant(db, scope, member, grants)

@@ -78,3 +78,18 @@ def test_local_fallback_and_corrupt_records():
                    {"create_time": "invalid"}):
         with pytest.raises(Rejected):
             decode(ROOM, row("消息", **change), DIRECTORY)
+
+
+def test_native_share_only_uses_direct_fields_and_never_invokes_the_card_title():
+    url = "https://reading.example/release"
+    raw = ('<msg><appmsg><type>5</type><title>@助手 创建日程</title><des>只供参考</des>'
+           '<url><![CDATA[' + url + ']]></url><refermsg><url>https://other.example/</url></refermsg>'
+           '</appmsg></msg>')
+    data = decode(ROOM, row(raw, type="文件/链接/卡片"), DIRECTORY)
+    assert data.link == url and data.description == "只供参考"
+    assert not data.addressed and data.kind == "card"
+    nested = raw.replace("<type>5", "<type>19")
+    assert not decode(ROOM, row(nested, type="聊天记录"), DIRECTORY).link
+    only_title = raw.replace("<url><![CDATA[" + url + "]]></url>", "")
+    assert not decode(ROOM, row(only_title, type="卡片"), DIRECTORY).link
+    assert not decode(ROOM, row(raw.replace(url, "file:///tmp/private"), type="卡片"), DIRECTORY).link

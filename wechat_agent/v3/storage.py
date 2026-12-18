@@ -34,6 +34,22 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS event_names ON events(s,author,seq);
 CREATE INDEX IF NOT EXISTS event_member ON events(s,actor,at,seq);
 CREATE INDEX IF NOT EXISTS replies ON events(s,reply_to,seq) WHERE reply_to!='';
+CREATE TABLE IF NOT EXISTS share_settings(
+ s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL, auto INTEGER NOT NULL,
+ browser INTEGER NOT NULL, search INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS share_sources(
+ s TEXT NOT NULL, event TEXT NOT NULL, ordinal INTEGER NOT NULL, url TEXT NOT NULL,
+ title TEXT NOT NULL, description TEXT NOT NULL,
+ PRIMARY KEY(s,event,ordinal), FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
+CREATE INDEX IF NOT EXISTS recent_shares ON events(s,at,seq) WHERE NOT excluded AND category='shares';
+CREATE TABLE IF NOT EXISTS share_cache(
+ s TEXT NOT NULL, cache_key TEXT NOT NULL, event TEXT NOT NULL, ordinal INTEGER NOT NULL, url TEXT NOT NULL,
+ title TEXT NOT NULL, body TEXT NOT NULL, channel TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+ PRIMARY KEY(s,cache_key), FOREIGN KEY(s,event,ordinal) REFERENCES share_sources(s,event,ordinal)
+);
+CREATE INDEX IF NOT EXISTS share_until ON share_cache(s,expires);
 CREATE TABLE IF NOT EXISTS media_policy(
  s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL, indexing TEXT NOT NULL, generation INTEGER NOT NULL
 );

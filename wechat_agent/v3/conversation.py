@@ -47,6 +47,17 @@ def help_text(db, run):
     scope = policy(db, run["s"])
     caps = capabilities(db, run["s"], run["actor"])
     lines = ["可以直接和我聊，也可以这样说", "· 记住我喜欢短回复", "· 我们重新聊吧"]
+    if "media.read" in caps:
+        from .media import enabled
+        if enabled(db, run["s"]):
+            lines.append("· 看看我刚才发的图，或者转发记录第十张")
+    if caps & {"links.read", "web.search"}:
+        from .share_sources import settings
+        web = settings(db, run["s"])
+        if web and "links.read" in caps:
+            lines.append("· 帮我读一下刚才的分享卡片")
+        if web and web["search"] and "web.search" in caps:
+            lines.append("· 公开搜索这个项目的最新发布")
     if "schedule.repeat" in caps:
         lines.extend(["· 每个月4号提醒发月报", "· 看看我的日程"])
     if scope["kind"] == "group" and "history.read" in caps:

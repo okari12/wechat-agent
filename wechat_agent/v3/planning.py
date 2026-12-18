@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from . import jobs, media
+from . import jobs, media, share_sources
 from .calendar import display
 from .contracts import Rejected
 from .hooks import Hint, Hook
@@ -74,4 +74,11 @@ def prepare(db, run):
         if "archive" in available:
             available.add("image_history")
         context["image_hints"] = media.hints(db, run, events, grants)
+    web = share_sources.settings(db, s)
+    if web and "links.read" in grants:
+        available.add("shares")
+        origin, choices = share_sources.candidates(db, run, events, grants)
+        context["share"] = {"origin": origin, "count": len(choices)}
+    if web and web["search"] and "web.search" in grants:
+        available.add("search")
     return Prepared(context, available, tuple(hints), requests)

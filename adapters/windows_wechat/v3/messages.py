@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 import re
 from xml.etree import ElementTree
 
+from wechat_agent.core.links import ShareCard
 from wechat_agent.v3.contracts import Message, Rejected, Scope, digest
 from . import records
 
@@ -61,7 +62,7 @@ def row_key(row):
 
 def _card(text):
     # An XML title is a new user request only for a native quote, never a forwarded record.
-    empty = ("card", "[卡片]", "")
+    empty = ("card", "[卡片]", "", "", "")
     if len(text) > 65536 or "<!" in text.replace("<![CDATA[", ""):
         return empty
     try:
@@ -75,10 +76,16 @@ def _card(text):
     kind = (app.findtext("type") or "").strip()
     ref = numeric((app.findtext("refermsg/svrid") or "").strip())
     if kind == "57" and title and ref:
-        return "text", title, source_key(ref)
+        return "text", title, source_key(ref), "", ""
     if kind == "19":
-        return "card", "[转发聊天记录]", ""
-    return "card", title[:256] or "[卡片]", ""
+        return "card", "[转发聊天记录]", "", "", ""
+    if kind in ("5", "33", "36", "51", "76"):
+        link = (app.findtext("url") or "").strip()
+        description = " ".join((app.findtext("des") or "").split())[:1024]
+        card = ShareCard.from_fields(link, title, description)
+        if card and len(link) <= 2048:
+            return "card", title[:256], "", link, card.description
+    return "card", title[:256] or "[卡片]", "", "", ""
 
 
 def _address(text, aliases):
@@ -119,6 +126,7 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
     if not isinstance(kind, str):
         raise Rejected("invalid_kind")
     reply, images, incomplete = "", (), False
+    link, description = "", ""
     if kind in _TYPES:
         kind, text = _TYPES[kind]
     elif kind in _CARDS:
@@ -127,7 +135,7 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
             kind, text = "card", item.summary()
             images, incomplete = item.paths, records.incomplete(item)
         else:
-            kind, text, reply = _card(text)
+            kind, text, reply, link, description = _card(text)
     elif kind == "文本":
         kind = "text"
     else:
@@ -144,4 +152,4 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
                 addressed, reply = True, verified
     return Message(row_key(row), sender, text, timestamp(row), addressed=addressed, kind=kind,
                    reply_to=reply, author=directory.display(sender)[:256],
-                   images=images, images_incomplete=incomplete)
+                   images=images, images_incomplete=incomplete, link=link, description=description)
