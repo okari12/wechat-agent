@@ -206,9 +206,16 @@ class PublicReader:
         if not self.allow_search:
             return []
         end = time.monotonic() + min(15, timeout_s)
-        for channel, link in endpoints(query):
+        channels = tuple(endpoints(query))
+        for i, (channel, link) in enumerate(channels):
+            left = len(channels) - i
+            now = time.monotonic()
+            if now >= end:
+                break
+            # Leave time for an independent channel without broadcasting a query in parallel.
+            deadline = end if left == 1 else now + min(3.0, (end - now) / left)
             try:
-                _, status, _, raw = self.http.get(link, end=end)
+                _, status, _, raw = self.http.get(link, end=deadline)
                 if status != 200:
                     continue
                 hits = []
@@ -217,7 +224,7 @@ class PublicReader:
                         continue
                     try:
                         url = self.target(row["link"])
-                        self.http.pin(url, end)
+                        self.http.pin(url, deadline)
                     except (ValueError, OSError):
                         continue
                     if not any(hit.url == url for hit in hits):

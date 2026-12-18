@@ -155,3 +155,51 @@ def test_browser_worker_uses_active_venv_when_dedicated_environment_is_absent(mo
     cmd, kw = calls[0]
     assert cmd[0] == sys.executable and "-I" in cmd and kw["input"] == PRODUCT
     assert "WECHAT_V3_MODEL_KEY" not in kw["env"] and "private" not in str(calls)
+
+
+@pytest.mark.parametrize("budget", [1.5, 12])
+def test_one_slow_search_transport_cannot_spend_the_fallback_deadline(monkeypatch, budget):
+    from types import SimpleNamespace
+    from wechat_agent.v3 import public_reader, public_http
+
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    for module in (public_reader, public_http):
+        monkeypatch.setattr(module, "time", clock)
+    web = PublicReader(allow_search=True)
+    calls = []
+
+    def fetch(url, *, end):
+        calls.append((url, end))
+        if len(calls) == 1:
+            now[0] = end
+            raise TimeoutError()
+        public_http.remaining(end)
+        return url, 200, "text/xml", (
+            "<rss><channel><item><title>发布</title><link>https://reading.example/n</link>"
+            "<description>修复消息队列</description></item></channel></rss>"
+        )
+
+    monkeypatch.setattr(web.http, "get", fetch)
+    monkeypatch.setattr(web.http, "pin", lambda url, end: public_http.remaining(end))
+    hits = web.search("发布", timeout_s=budget)
+    assert [h.title for h in hits] == ["发布"]
+    assert len(calls) == 2 and calls[0][0] != calls[1][0]
+    assert calls[0][1] <= 100 + min(3, budget / 2)
+    assert calls[1][1] == 100 + budget
+
+
+def test_rate_limited_search_uses_second_channel_without_repeating_the_first():
+    hosts = []
+
+    def respond(request):
+        hosts.append(request.headers["host"])
+        if len(hosts) == 1:
+            return httpx.Response(429)
+        payload = ("<rss><channel><item><title>更新</title><link>https://reading.example/article</link>"
+                   "<description>支持补录</description></item></channel></rss>")
+        return httpx.Response(200, text=payload, headers={"content-type": "application/rss+xml"})
+
+    hits = reader(respond).search("更新")
+    assert [h.text for h in hits] == ["支持补录"]
+    assert len(set(hosts)) == len(hosts) == 2
