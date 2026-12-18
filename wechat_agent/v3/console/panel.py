@@ -54,6 +54,10 @@ class Panel:
                     return self._view(db, operator, path, args)
             if method not in ("PATCH", "POST"):
                 raise Rejected("unavailable")
+            if method == "POST" and path == "/v3/preview":
+                from .preview import run
+                key = _request_key(args)
+                return _reply(run(self, args, token, audience), args["revision"], key)
             prepared = None
             if method == "POST" and (match := re.fullmatch("/v3/stickers/([0-9a-f]{64})/thumbnail", path)):
                 _request_key(args)

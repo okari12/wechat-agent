@@ -50,8 +50,12 @@ def reserve(db, run, now, budget, units):
     cfg = limits(db, s, budget)
     if run["model_calls"] >= cfg["max_calls"]:
         raise Rejected("model_limit")
+    reserve_call(db, s, now, cfg)
+    budget.charge(db, s, run["id"], units, limit=cfg["per_turn"])
+
+
+def reserve_call(db, s, now, cfg):
     if cfg["daily_calls"] and calls(db, s, now) >= cfg["daily_calls"]:
         raise Rejected("daily_limit")
-    budget.charge(db, s, run["id"], units, limit=cfg["per_turn"])
     day = window("today", now)[0]
     db.execute("INSERT INTO daily_usage VALUES(?,?,1) ON CONFLICT(s,day) DO UPDATE SET calls=calls+1", (s, day))

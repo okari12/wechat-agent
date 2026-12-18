@@ -8,7 +8,7 @@ from .panel import Stale
 
 STATUS = {"session_expired":403, "unavailable":404, "request_conflict":409, "stale_revision":409,
           "stale_job":409, "job_busy":409, "duplicate_job":409, "access_changed":409,
-          "body_too_large":413, "busy":503}
+          "preview_used":409, "daily_limit":429, "body_too_large":413, "busy":503}
 
 
 def _unique(items):
