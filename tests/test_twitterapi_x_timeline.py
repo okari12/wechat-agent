@@ -166,3 +166,70 @@ def test_parse_twitter_article_falls_back_to_twitterapi_io(tmp_path: Path, monke
     assert "Paragraph one on verification." in text
     assert media == ()
     assert rec["platform"] == "x"
+
+
+def test_x_user_media_paginates_cursor_and_does_not_block_on_possibly_sensitive_flag(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    pages = {
+        "": {
+            "status": "success",
+            "has_next_page": True,
+            "next_cursor": "CUR_2",
+            "data": {
+                "tweets": [
+                    {
+                        "id": "2001",
+                        "text": "普通街拍日常",
+                        "possiblySensitive": True,
+                        "author": {"name": "ArtistX", "userName": "artistx"},
+                        "media": [{"type": "photo", "media_url_https": "https://pbs.twimg.com/media/p1.jpg"}],
+                    },
+                    {
+                        "id": "2002",
+                        "text": "纯文字水一条",
+                        "author": {"name": "ArtistX", "userName": "artistx"},
+                    },
+                ]
+            },
+        },
+        "CUR_2": {
+            "status": "success",
+            "has_next_page": False,
+            "next_cursor": "",
+            "data": {
+                "tweets": [
+                    {
+                        "id": "2003",
+                        "text": "第二页插画",
+                        "author": {"name": "ArtistX", "userName": "artistx"},
+                        "media": [
+                            {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/p2.jpg"},
+                            {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/p3.jpg"},
+                        ],
+                    }
+                ]
+            },
+        },
+    }
+    seen_cursors: list[str] = []
+
+    def fake_api(path: str, params: dict[str, str], api_key: str) -> dict[str, Any] | None:
+        cur = params.get("cursor", "")
+        seen_cursors.append(cur)
+        return pages.get(cur)
+
+    monkeypatch.setattr(web_mod, "_fetch_twitterapi_io_json", fake_api)
+    monkeypatch.setattr(web_mod, "_share_image", lambda u, **kw: _png_bytes((1, 2, 3)))
+
+    res = web_mod.parse_twitter_rich(
+        "https://x.com/artistx/media",
+        tmp_path,
+        twitterapi_io_key="key-page",
+    )
+    assert res is not None
+    text, media, rec = res
+    assert seen_cursors == ["", "CUR_2"]
+    assert len(media) == 3
+    assert "3 张原图" in text
+    assert rec["platform"] == "x_user"

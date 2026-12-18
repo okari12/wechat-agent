@@ -1865,6 +1865,7 @@ def _parse_twitter_user_media_via_api(
     api_key: str,
     max_images: int = 9,
     max_videos: int = 2,
+    max_pages: int = 3,
     max_video_bytes: int = 100 * 1024 * 1024,
     video_target_bytes: int = 14 * 1024 * 1024,
     video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
@@ -1872,53 +1873,86 @@ def _parse_twitter_user_media_via_api(
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     if _is_nsfw_social_content(handle=handle):
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x_user", url)
-    data = _fetch_twitterapi_io_json(
-        "/twitter/user/last_tweets",
-        {"userName": handle, "includeReplies": "false"},
-        api_key,
-    )
-    if not data:
-        return None
-    tweets = (data.get("data") or {}).get("tweets") if isinstance(data.get("data"), dict) else data.get("tweets")
-    if not isinstance(tweets, list) or not tweets:
-        return None
 
     display_author = handle
     photo_urls: list[str] = []
     video_objs: list[dict[str, Any]] = []
     tweet_summaries: list[str] = []
+    seen_tweet_ids: set[str] = set()
     skipped_nsfw = 0
+    any_tweets = False
+    cursor = ""
 
-    for tw in tweets[:20]:
-        if not isinstance(tw, dict):
-            continue
-        author_obj = tw.get("author") if isinstance(tw.get("author"), dict) else {}
-        if author_obj.get("name"):
-            display_author = str(author_obj["name"])
-        tw_text = str(tw.get("text") or "").strip()
-        is_sens = bool(tw.get("possiblySensitive") or tw.get("possibly_sensitive"))
-        if _is_nsfw_social_content(handle=handle, author=display_author, text=tw_text, possibly_sensitive=is_sens):
-            skipped_nsfw += 1
-            continue
-        photos, videos = _extract_twitterapi_media(tw)
-        for pu in photos:
-            if pu not in photo_urls and len(photo_urls) < max_images:
-                photo_urls.append(pu)
-        for vd in videos:
-            if len(video_objs) < max_videos:
-                video_objs.append(vd)
-        if photos or videos or len(tweet_summaries) < 6:
+    for page_idx in range(max(1, int(max_pages))):
+        if page_idx > 0:
+            if len(photo_urls) >= max_images:
+                break
+            if budget.active() and budget.timeout(15.0, minimum=0.0) < 12.0:
+                break
+        params = {"userName": handle, "includeReplies": "false"}
+        if cursor:
+            params["cursor"] = cursor
+        data = _fetch_twitterapi_io_json("/twitter/user/last_tweets", params, api_key)
+        if not data:
+            break
+        tweets = (data.get("data") or {}).get("tweets") if isinstance(data.get("data"), dict) else data.get("tweets")
+        if not isinstance(tweets, list) or not tweets:
+            break
+        any_tweets = True
+
+        for tw in tweets[:20]:
+            if not isinstance(tw, dict):
+                continue
             tid = str(tw.get("id") or "").strip()
-            snippet = " ".join(tw_text.split())[:80] or "（纯图/视频）"
-            tag = []
-            if photos:
-                tag.append(f"{len(photos)}图")
-            if videos:
-                tag.append(f"{len(videos)}视频")
-            tag_s = f"[{'+'.join(tag)}] " if tag else ""
-            link_s = f" https://x.com/{handle}/status/{tid}" if tid else ""
-            tweet_summaries.append(f"• {tag_s}{snippet}{link_s}")
+            if tid:
+                if tid in seen_tweet_ids:
+                    continue
+                seen_tweet_ids.add(tid)
+            author_obj = tw.get("author") if isinstance(tw.get("author"), dict) else {}
+            if author_obj.get("name"):
+                display_author = str(author_obj["name"])
+            tw_text = str(tw.get("text") or "").strip()
+            # Do not blanket-block normal creators solely on X's noisy `possiblySensitive` flag;
+            # still skip individual tweets containing explicit/illegal text, and isolate Filtered per tweet.
+            try:
+                is_bad = _is_nsfw_social_content(
+                    handle=handle, author=display_author, text=tw_text, possibly_sensitive=False, cacheable=False,
+                )
+            except share_policy.Filtered:
+                is_bad = True
+            if is_bad:
+                skipped_nsfw += 1
+                continue
+            photos, videos = _extract_twitterapi_media(tw)
+            for pu in photos:
+                if pu not in photo_urls and len(photo_urls) < max_images:
+                    photo_urls.append(pu)
+            for vd in videos:
+                if len(video_objs) < max_videos:
+                    video_objs.append(vd)
+            if photos or videos or len(tweet_summaries) < 6:
+                snippet = " ".join(tw_text.split())[:80] or "（纯图/视频）"
+                tag = []
+                if photos:
+                    tag.append(f"{len(photos)}图")
+                if videos:
+                    tag.append(f"{len(videos)}视频")
+                tag_s = f"[{'+'.join(tag)}] " if tag else ""
+                link_s = f" https://x.com/{handle}/status/{tid}" if tid else ""
+                tweet_summaries.append(f"• {tag_s}{snippet}{link_s}")
 
+        next_cursor = str(
+            data.get("next_cursor")
+            or (data.get("data") or {}).get("next_cursor")
+            or ""
+        ).strip()
+        has_next = bool(data.get("has_next_page")) if "has_next_page" in data else bool(next_cursor)
+        if not has_next or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+
+    if not any_tweets:
+        return None
     if not tweet_summaries and skipped_nsfw:
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record("x_user", url)
 
