@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from . import (access, clues, conversation, features, media, participation, schedule_policy,
-               share_sources, sharing, video, voice, watches)
+from . import (access, clues, conversation, features, media, jobs, participation, schedule_policy,
+               share_sources, sharing, triggers, video, voice, watches)
 from .contracts import Rejected, Scope, digest, identifier
 from .storage import capabilities
 
@@ -107,15 +107,22 @@ def members(db, row, args):
     return {"members": items, "after": items[-1]["actor"] if len(rows) > limit else None}
 
 
+def _member(db, row, identity):
+    actor = identifier(identity)
+    if actor == row["account"] or not db.execute(
+            "SELECT 1 FROM members WHERE s=? AND actor=? UNION ALL "
+            "SELECT 1 FROM events WHERE s=? AND actor=? AND NOT excluded LIMIT 1",
+            (row["s"], actor, row["s"], actor)).fetchone():
+        raise Rejected("invalid_grants")
+    return actor
+
+
 def _grant(db, row, values):
     if set(values) != {"actor", "capabilities"}:
         raise Rejected("invalid_grants")
-    actor, rights = identifier(values["actor"]), values["capabilities"]
-    if (actor == row["account"] or not isinstance(rights, list) or any(not isinstance(k, str) for k in rights)
-            or len(set(rights)) != len(rights) or not db.execute(
-                "SELECT 1 FROM members WHERE s=? AND actor=? UNION ALL "
-                "SELECT 1 FROM events WHERE s=? AND actor=? AND NOT excluded LIMIT 1",
-                (row["s"], actor, row["s"], actor)).fetchone()):
+    actor, rights = _member(db, row, values["actor"]), values["capabilities"]
+    if (not isinstance(rights, list) or any(not isinstance(k, str) for k in rights)
+            or len(set(rights)) != len(rights)):
         raise Rejected("invalid_grants")
     access.grant(db, target(row), actor, set(rights))
 
@@ -153,3 +160,35 @@ def stop(db, row, run, now):
     current = db.execute("SELECT actor FROM runs WHERE s=? AND id=?", (row["s"], run)).fetchone()
     if not current or not cancel(db, target(row), current["actor"], run, now):
         raise Rejected("no_pending_work")
+
+
+def plans(db, operator, s):
+    operator.require(s, "schedule")
+    rows = db.execute(
+        "SELECT j.*,coalesce(m.focus,'') AS focus FROM open_jobs j "
+        "LEFT JOIN job_modes m ON m.s=j.s AND m.job=j.id WHERE j.s=? AND (? OR j.owner=?) "
+        "ORDER BY j.next_at,j.id", (s, operator.owner, operator.actor))
+    items = []
+    for row in rows:
+        job = jobs.from_row(row)
+        rule = {k: v for k, v in job.rule.items() if k != "topic"}
+        label = "主题监听" if rule["kind"] == "event" else triggers.stored(rule).label()
+        items.append(dict(id=job.id, ref=job.ref, rule=rule, label=label, revision=job.revision,
+                          state=job.state, owner=row["owner"], period=job.period, focus=job.focus,
+                          format=job.format, next_at=job.next_at))
+    return {"items": items, "actor": operator.actor}
+
+
+def schedule(db, operator, row, args, now):
+    s = row["s"]
+    operator.require(s, "schedule")
+    if set(args) != {"actor", "change", "revision", "request_id"}:
+        raise Rejected("invalid_request")
+    if not operator.owner and args["actor"] != operator.actor:
+        raise Rejected("unavailable")
+    actor = _member(db, row, args["actor"])
+    change = args["change"]
+    if not isinstance(change, dict) or change.get("action") == "list":
+        raise Rejected("invalid_request")
+    key = "console:" + digest(operator.device, args["request_id"])
+    jobs.command(db, s, actor, key, change, now)

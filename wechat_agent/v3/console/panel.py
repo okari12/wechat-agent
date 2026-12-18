@@ -72,6 +72,11 @@ class Panel:
             operator.require(match[1], "observe")
             management.get_scope(db, operator, match[1])
             return _reply(records.trace(db, *match.groups()))
+        if match := re.fullmatch("/v3/jobs/([0-9a-f]{64})", path):
+            row = management.get_scope(db, operator, match[1])
+            if not row["enabled"]:
+                raise Rejected("unavailable")
+            return _reply(management.plans(db, operator, row["s"]), management.revision(db, row))
         if path == "/v3/devices":
             items = self.sessions.devices(db, operator)
             return _reply(items, digest(sorted(item["id"] for item in items)))
@@ -108,6 +113,9 @@ class Panel:
         elif match := re.fullmatch("/v3/devices/([0-9a-f]{32})/revoke", path):
             operation = "revoke"
             operator.require("", "devices")
+        elif match := re.fullmatch("/v3/jobs/([0-9a-f]{64})/changes", path):
+            s, operation = match[1], "schedule"
+            operator.require(s, operation)
         elif match := re.fullmatch("/v3/history/([0-9a-f]{64})", path):
             s, operation = match[1], "history"
             operator.require(s, operation)
@@ -143,6 +151,8 @@ class Panel:
             raise Rejected("stale_revision")
         elif operation == "revoke":
             self.sessions.revoke_device(db, operator, match[1])
+        elif operation == "schedule":
+            management.schedule(db, operator, row, args, self.app.clock())
         elif operation == "cancel":
             management.stop(db, row, match[2], self.app.clock())
         else:
