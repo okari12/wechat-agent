@@ -157,3 +157,33 @@ def test_no_special_grants_still_advertise_personal_actions_and_empty_lookup(rig
     assert not {"pin", "report"} & set(basic["allowed"])
     assert opened["material"] == {"memory": []}
     assert rig.app.memories(ROOM, "bob")[0]["text"] == "喜欢雨天"
+
+
+def test_recent_text_and_voice_skip_expired_history_without_scanning_it(rig):
+    from wechat_agent.v3.conversation import DIALOGUE_MS, _turns
+
+    for key in ("voice", "text"):
+        chat(rig, key, key, key + " answer")
+        deliver(rig)
+    rig.app.receive(ROOM, Message("next", ALICE, "继续", rig.now[0], addressed=True))
+    with rig.app.store.write() as db:
+        db.execute("UPDATE runs SET reason='speak' WHERE s=? AND event='voice'", (ROOM.key,))
+        run = db.execute("SELECT * FROM runs WHERE s=? AND event='next'", (ROOM.key,)).fetchone()
+        db.execute(
+            "WITH RECURSIVE past(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM past WHERE n<1024) "
+            "INSERT INTO runs(s,id,request_key,actor,event,anchor,through_seq,policy,memory,access,"
+            "state,reason,ready,deadline) "
+            "SELECT s,'old-'||n,'expired-'||n,actor,event,anchor-?-n,through_seq,policy,memory,access,"
+            "'committed',CASE n%2 WHEN 0 THEN 'answer' ELSE 'speak' END,ready,deadline "
+            "FROM runs,past WHERE s=? AND id=?",
+            (DIALOGUE_MS, ROOM.key, run["id"]),
+        )
+        # Count SQLite instructions instead of depending on host speed or EXPLAIN text.
+        steps = []
+        db.set_progress_handler(lambda: steps.append(1), 1000)
+        try:
+            answers = [row["answer"] for row in _turns(db, run)]
+        finally:
+            db.set_progress_handler(None, 0)
+        assert answers == ["text answer", "voice answer"]
+        assert len(steps) < 3

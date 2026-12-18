@@ -243,8 +243,9 @@ CREATE INDEX IF NOT EXISTS runnable ON runs(state,ready);
 CREATE INDEX IF NOT EXISTS by_event ON runs(s,event);
 CREATE INDEX IF NOT EXISTS expiring ON runs(until_ms) WHERE state='running';
 CREATE INDEX IF NOT EXISTS by_actor ON runs(s,actor,state);
-CREATE INDEX IF NOT EXISTS by_dialogue ON runs(s,actor,policy,access,memory,anchor)
- WHERE state='committed' AND reason='answer';
+CREATE INDEX IF NOT EXISTS recent_dialogue ON runs(s,actor,policy,access,memory,anchor)
+ WHERE state='committed' AND reason IN ('answer','speak');
+DROP INDEX IF EXISTS by_dialogue;
 CREATE INDEX IF NOT EXISTS scope_running ON runs(s,state);
 CREATE TABLE IF NOT EXISTS features(
  s TEXT NOT NULL REFERENCES scopes, name TEXT NOT NULL, enabled INTEGER NOT NULL,
