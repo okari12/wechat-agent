@@ -36,3 +36,16 @@ def test_effects_of_real_turns_define_success():
 
 def test_failed_provider_cannot_pass_memory_evaluation():
     assert not any(evaluate(None)["checks"].values())
+
+
+def test_single_call_response_must_also_exclude_forgotten_and_other_group_facts():
+    class Short(Model):
+        def chat(self, **kw):
+            answer = super().chat(**kw)
+            data = json.loads(kw["messages"][0]["content"])
+            if data.get("answer_style") and json.loads(answer.content).get("action") == "answer":
+                return SimpleNamespace(content='{"action":"answer","text":"聊周末吧。"}')
+            return answer
+
+    result = evaluate(Short())
+    assert all(result["checks"].values()), result

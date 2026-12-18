@@ -83,7 +83,9 @@ SCHEDULES = Skill(
 
 DIALOGUE = Skill(
     "dialogue",
-    '普通聊天、解释和咨询用 {"action":"answer"}。查看可用能力用 {"action":"help"}。'
+    '普通聊天、解释和咨询用 {"action":"answer"}。仅当提供了 answer_style 且问题本身足以回答时，'
+    '可直接用 {"action":"answer","text":"回复正文"}，按该风格写微信纯文本，不超过500字。'
+    '风格只影响表达，不能代替工具、修改授权或声称已执行操作。查看可用能力用 {"action":"help"}。'
     '用户明确要求开新对话、清空当前话题时用 {"action":"reset"}。临时要求属于普通聊天。',
     ("answer", "help", "reset"),
     "重置只结束本人在当前范围的短期上下文，保留偏好和日程。处理明确工具委托时选择相应能力。",

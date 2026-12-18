@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from . import clues, jobs, media, scheduled, share_sources, stickers, voice
+from . import clues, conversation, jobs, media, scheduled, share_sources, stickers, voice
 from .calendar import display
 from .contracts import Rejected, encode
 from .hooks import Hint, Hook
@@ -76,6 +76,13 @@ def prepare(db, run, registry):
     if "shares" in available:
         origin, choices = share_sources.candidates(db, run, events, grants)
         context["share"] = {"origin": origin, "count": len(choices)}
+    if ("dialogue" in available and run["request_key"].startswith("event:") and len(events) == 1
+            and not events[0]["reply_to"] and not candidates and not hints
+            and "[已隐藏]" not in context["request"] and not context.get("image_hints", {}).get("count")
+            and not context.get("share", {}).get("count")):
+        style = conversation.direct_style(db, run)
+        if style:
+            context["answer_style"] = style
     return Prepared(context, available, tuple(hints), requests)
 
 
@@ -92,6 +99,7 @@ def decide(turn, run, registry, kernel, hooks):
     if "archive" in prepared.available:
         terms = clues.obtain(turn, run, context["request"])
         if terms:
+            context.pop("answer_style", None)
             context["recall_terms"] = terms
     result = hooks.enrich(context["request"], prepared.sources,
                                timeout=(run["until_ms"] - turn.clock()) / 1000)
@@ -102,7 +110,14 @@ def decide(turn, run, registry, kernel, hooks):
             for name, code in result.issues:
                 trace(db, s, run["id"], "context.enrich", f"{name}.{code}", turn.clock())
 
+    style = context.pop("answer_style", None)
+
+    def request(stage, instructions, data):
+        return turn.infer(run, stage, instructions, {**data, "answer_style": style} if style else data)
+
     def expand(name):
+        nonlocal style
+        style = None
         read = registry.expansions.get(name)
         if read:
             with turn.store.read() as db:
@@ -110,8 +125,13 @@ def decide(turn, run, registry, kernel, hooks):
                 return read(db, run)
         return None
 
-    decision = kernel.decide(context, prepared.available, lambda *args: turn.infer(run, *args), expand=expand)
+    decision = kernel.decide(context, prepared.available, request, expand=expand)
     prepared.validate(decision.value)
+    if decision.value["action"] == "answer" and "text" in decision.value:
+        if (not style or decision.mounted != ("dialogue",)
+                or set(decision.value) != {"action", "text"}):
+            raise Rejected("invalid_arguments")
+        decision.value["text"] = conversation.wechat_text(decision.value["text"])
     with turn.store.write() as db:
         check_lease(db, run, turn.clock())
         db.execute("UPDATE runs SET decision=? WHERE s=? AND id=?",

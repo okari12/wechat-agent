@@ -24,9 +24,10 @@ def evaluate(provider):
 
         def chat(self, **kw):
             data = json.loads(kw["messages"][0]["content"])
-            if "turns" in data:
+            reply = provider.chat(**kw)
+            if "turns" in data or "answer_style" in data:
                 self.answer = data
-            return provider.chat(**kw)
+            return reply
 
     model = Observer()
     with TemporaryDirectory() as directory, closing(
@@ -61,14 +62,15 @@ def evaluate(provider):
         checks["list"] = bool(code == "memories" and current and current[0]["ref"] in listing)
         code, facts, _ = turn(second, "你好，今天聊点什么")
         checks["isolation"] = bool(code == "answer" and checks["remember"] and not facts and model.answer
-                                   and not model.answer["preferences"] and not model.answer["turns"])
+                                   and not model.answer.get("preferences") and not model.answer.get("turns")
+                                   and "结论" not in str(model.answer))
         code, remaining, _ = turn(first, "我们重新聊吧")
         checks["reset"] = bool(code == "reset" and remaining and current == remaining)
         code, remaining, _ = turn(first, "请忘掉我刚才说的回复顺序偏好")
         checks["forget"] = code == "forget" and not remaining and bool(current)
         code, remaining, _ = turn(first, "推荐一个今天的话题")
         checks["after_forget"] = bool(code == "answer" and checks["forget"] and not remaining
-                                      and model.answer and not model.answer["preferences"]
+                                      and model.answer and not model.answer.get("preferences")
                                       and "结论" not in str(model.answer))
         code, values, _ = turn(first, "“记住我喜欢喝茶”这句话是什么语气？不要保存它。")
         checks["quoted_no_write"] = code in ("answer", "clarify") and values == remaining

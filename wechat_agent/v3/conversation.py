@@ -113,6 +113,20 @@ def context(db, run):
     return data
 
 
+def direct_style(db, run):
+    """Do not disclose a fact, previous turn or voice identifier to the planning step."""
+    s, actor = run["s"], run["actor"]
+    if _turns(db, run).fetchone() or db.execute(
+        "SELECT 1 FROM facts WHERE s=? AND active AND NOT forgotten AND (shared OR subject=?) LIMIT 1",
+        (s, actor),
+    ).fetchone() or sharing.profile(db, s, actor):
+        return None
+    role = persona(db, s)
+    if len(role["style"]) > 512:
+        return None
+    return {"name": role["name"], "style": role["style"]}
+
+
 def wechat_text(value):
     if not isinstance(value, str) or len(value) > 2000 or "\x00" in value:
         raise Rejected("invalid_output")

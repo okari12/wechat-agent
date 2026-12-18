@@ -118,6 +118,9 @@ def _fortune(db, run, args, now):
 
 
 def _dialogue(app, run, args):
+    if (args["action"] == "answer" and set(args) == {"action", "text"}
+            and run["request_key"].startswith("event:")):
+        return Reply(args["text"], derived=True)
     if set(args) != {"action"}:
         raise Rejected("invalid_arguments")
     if args["action"] in ("answer", "speak"):

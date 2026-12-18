@@ -81,3 +81,21 @@ def test_both_runtimes_replay_the_same_requests_without_external_network(variant
         assert turn["inputs"] and turn["calls"] and turn["begin_ms"] >= 0
         assert (turn["images"] > 0) == (kind == "media")
         assert not ({"prompt", "messages", "reply", "device"} & turn.keys())
+
+
+def test_first_chat_gets_a_one_call_reply_and_catalog_uses_less_text_than_original():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from evals.v3.parity.candidate import Session
+    from evals.v3.parity.fixed import Case
+    from evals.v3.parity.worker import run_turn
+
+    pytest.importorskip("PIL")
+    with TemporaryDirectory() as folder, Session(Path(folder), None) as session:
+        chat = run_turn(session, Case("chat", 0))
+        media = run_turn(session, Case("media", 0))
+    assert chat["calls"] == 1 and chat["ok"]
+    assert media["calls"] == 2 and media["images"] == 1 and media["ok"]
+    # Upper bounds from the original fixed provider requests. Count images separately.
+    assert chat["inputs"] <= 5275 and media["inputs"] <= 5414

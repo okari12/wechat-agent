@@ -68,12 +68,15 @@ class Kernel:
 
     def decide(self, context: dict, available: set[str], call: Callable, *, expand=None) -> Decision:
         visible = {name: s for name, s in self.skills.items() if name in available}
-        catalog = [{"name": s.name, "summary": s.title, "actions": s.actions} for s in visible.values()]
+        # The authorized action list already travels with the request.
+        catalog = {s.name: s.title for s in visible.values()}
         context = {**context, "allowed": [action for s in visible.values() for action in s.actions]}
         mounted = []
         while True:
             instructions = _BASE + "\n可用能力\n" + encode(catalog)
-            instructions += "".join("\n" + visible[name].guidance for name in mounted)
+            for name in mounted:
+                skill = visible[name]
+                instructions += "\n" + name + " " + encode(skill.actions) + "\n" + skill.guidance
             reply = parse(call("intent", instructions, context))
             action = reply.get("action")
             if not isinstance(action, str):

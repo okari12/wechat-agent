@@ -6,7 +6,7 @@ from math import ceil
 KINDS = ("chat", "tools", "links", "media", "reports")
 FLOOR = 20
 BASELINE = "c0af6fbbda97e69e9f4835826cc7d8dafd27b6c1"
-FIXTURE = "fixed-turns-1"
+FIXTURE = "fixed-turns-2"
 
 
 def percentile(values):

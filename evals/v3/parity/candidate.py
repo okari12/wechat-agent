@@ -13,12 +13,19 @@ from .fixed import ALLOW, HTML, NOW, STYLE, SUMMARY, Provider, encode, photo
 
 
 class Script(Provider):
+    def chat(self, **kw):
+        if not self.calls:
+            import json
+
+            self.direct = "answer_style" in json.loads(kw["messages"][0]["content"])
+        return super().chat(**kw)
+
     def response(self, case, i):
         answer = {"text": case.reply}
         replies = {
             "tools": [{"action": "create", "trigger": {"kind": "monthly", "day": case.day}, "text": "发月报"}],
             "reports": [{"action": "report", "period": "today", "format": "image"}, SUMMARY],
-            "chat": [{"action": "answer"}, answer],
+            "chat": [dict(answer, action="answer")] if self.direct else [{"action": "answer"}, answer],
             "media": [{"action": "inspect"}, answer],
             "links": [{"action": "read_share"}, ALLOW, dict(answer, refs=[1])],
         }[case.kind]
