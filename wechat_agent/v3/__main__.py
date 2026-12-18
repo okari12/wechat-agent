@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--voice-input", action="store_true", help="allow transcription of requested clips")
     parser.add_argument("--voice-output", action="store_true", help="allow speech synthesis")
     parser.add_argument("--vision", action="store_true", help="opt in to multimodal inputs on a vision-capable model")
+    parser.add_argument("--share-media", action="store_true", help="allow reviewed public share images and videos")
     parser.add_argument("--web", action="store_true", help="explicitly enable public URL reads")
     parser.add_argument("--public-browser", action="store_true", help="allow isolated public rendering for supported sites")
     parser.add_argument("--search", action="store_true", help="allow public search using explicit query text")
@@ -41,6 +42,8 @@ def main():
     args = parser.parse_args()
     if not args.web and (args.public_browser or args.search or args.auto_share):
         parser.error("--public-browser, --search and --auto-share require --web")
+    if args.share_media and not (args.web and args.vision):
+        parser.error("--share-media requires --web and --vision")
     if args.kind != "group" and args.auto_share:
         parser.error("--auto-share requires a group")
     token = os.environ.get("WECHAT_V3_ADAPTER_TOKEN", "")
@@ -62,11 +65,13 @@ def main():
               closing(Application(args.data, provider=provider, speech_service=speech)) as app):
             provider.supports_vision = args.vision
             if args.web:
-                app.web = PublicReader(allow_browser=args.public_browser, allow_search=args.search)
+                app.web = PublicReader(allow_browser=args.public_browser, allow_search=args.search,
+                                       allow_media=args.share_media)
             with LocalGateway(app, scope, args.device, token, port=args.port) as server:
                 bind_local(app.store, scope, args.member, vision=args.vision, web=args.web,
                            auto=args.auto_share, browser=args.public_browser, search=args.search,
-                           voice_input=args.voice_input, voice_output=args.voice_output, charts=args.charts)
+                           voice_input=args.voice_input, voice_output=args.voice_output, charts=args.charts,
+                           share_media=args.share_media)
                 with workers(app, scope):
                     print(encode({"endpoint": f"http://127.0.0.1:{server.server_port}"}), flush=True)
                     server.serve_forever(poll_interval=0.2)

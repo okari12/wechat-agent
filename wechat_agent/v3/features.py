@@ -38,7 +38,7 @@ def configure(db, s, catalog, name, enabled):
         db.execute("UPDATE voice_settings SET transcribe_all=0 WHERE s=?", (s,))
     if not enabled and name == "vision":
         pause_image_watches(db, s)
-    if not enabled and name == "shares":
+    if not enabled and name in ("shares", "share_media"):
         db.execute("DELETE FROM share_cache WHERE s=?", (s,))
 
 

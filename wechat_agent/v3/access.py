@@ -1,7 +1,7 @@
 """Scope and member access. Caller owns the transaction, including first-time setup."""
 from __future__ import annotations
 
-from . import schedule_policy, share_sources, sharing, voice
+from . import schedule_policy, share_sources, sharing, video, voice
 from .contracts import Rejected, Scope, identifier
 from .storage import capabilities, policy
 
@@ -17,6 +17,7 @@ def configure(db, scope: Scope, *, enabled: bool):
         sharing.disable(db, scope.key)
         db.execute("DELETE FROM voice_sources WHERE s=?", (scope.key,))
         db.execute("DELETE FROM voice_settings WHERE s=?", (scope.key,))
+        db.execute("DELETE FROM video_settings WHERE s=?", (scope.key,))
         db.execute("DELETE FROM participation WHERE s=?", (scope.key,))
         db.execute("DELETE FROM open_mentions WHERE s=?", (scope.key,))
         db.execute("UPDATE share_settings SET enabled=0,auto=0,browser=0,search=0 WHERE s=?", (scope.key,))
@@ -39,7 +40,7 @@ def grant(db, scope, actor, caps):
     identifier(actor)
     if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch",
                                                 "history.read", "memory.manage",
-                                                "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "web.search"}:
+                                                "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.media", "web.search"}:
         raise Rejected("invalid_grants")
     s = scope.key
     policy(db, s)
@@ -53,7 +54,7 @@ def grant(db, scope, actor, caps):
 
 
 def bind_local(store, scope, member, *, vision=False, web=False, auto=False, search=False, browser=False,
-               voice_input=False, voice_output=False, charts=False):
+               voice_input=False, voice_output=False, charts=False, share_media=False):
     """Only a new single-scope rehearsal store receives the initial grant."""
     identifier(member)
     with store.write() as db:
@@ -77,6 +78,11 @@ def bind_local(store, scope, member, *, vision=False, web=False, auto=False, sea
         if vision:
             db.execute("INSERT INTO media_policy VALUES(?,1,'off',1)", (scope.key,))
             grants.add("media.read")
+        if share_media:
+            if not web or not vision:
+                raise Rejected("invalid_video_settings")
+            video.configure(db, scope.key, enabled=True)
+            grants.add("links.media")
         if web or auto or search or browser:
             share_sources.configure(db, scope.key, enabled=web, auto=auto, search=search, browser=browser)
             grants.add("links.read")

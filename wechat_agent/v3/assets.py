@@ -8,11 +8,12 @@ from pathlib import Path
 import re
 import stat
 
-from . import audio
+from . import audio, video
 from .contracts import identity
 
 MAX_IMAGE = 4 * 1024 * 1024
-_NAME = re.compile(r"v3-(?:report|sticker|chart)-[0-9a-f]{32}-([0-9a-f]{64})\.png")
+_NAME = re.compile(r"v3-(?:report|sticker|chart|share)-[0-9a-f]{32}-([0-9a-f]{64})\.png")
+_VIDEO = re.compile(r"v3-video-[0-9a-f]{32}-([0-9a-f]{64})\.mp4")
 _VOICE = re.compile(r"v3-voice-[0-9a-f]{32}-([0-9a-f]{64})\.wav")
 
 
@@ -32,6 +33,56 @@ def render_image(root: Path, payload: bytes, *, sticker=False, chart=False) -> s
         raise ValueError("invalid_image") from None
     kind = "sticker" if sticker else "chart" if chart else "report"
     return _publish(root, kind, "png", payload)
+
+
+def render_share(root: Path, payload: bytes):
+    from .media import inspect_bytes
+    if len(payload) > MAX_IMAGE or not payload.startswith(b"\x89PNG"):
+        raise ValueError("invalid_image")
+    inspect_bytes(payload)
+    return _publish(root, "share", "png", payload)
+
+
+def publish_video(root: Path, source: Path):
+    if (source.is_symlink() or not source.is_file() or source.parent.parent.resolve() != root.resolve()
+            or not 16 <= source.stat().st_size <= video.MAX_SIZE):
+        raise ValueError("invalid_video")
+    with source.open("rb") as f:
+        checksum = _checksum(f)
+    name = f"v3-video-{identity()}-{checksum}.mp4"
+    source.replace(root/name)
+    return name
+
+
+def _checksum(stream):
+    value = sha256()
+    while chunk := stream.read(1 << 20):
+        value.update(chunk)
+    return value.hexdigest()
+
+
+def video_info(root: Path, name: str, *, verify=True):
+    match = _VIDEO.fullmatch(name)
+    path = root/name
+    if not match:
+        raise ValueError("invalid_video")
+    item = path.lstat()
+    if not stat.S_ISREG(item.st_mode) or item.st_nlink != 1 or not 16 <= item.st_size <= video.MAX_SIZE:
+        raise ValueError("invalid_video")
+    if verify:
+        with open(path, "rb", opener=lambda p, f: os.open(p, f | getattr(os, "O_NOFOLLOW", 0))) as stream:
+            if _checksum(stream) != match[1]:
+                raise ValueError("invalid_video")
+    return item.st_size, match[1]
+
+
+def read_chunk(root, name, offset):
+    size, _ = video_info(root, name, verify=False)
+    if type(offset) is not int or not 0 <= offset < size or offset % video.CHUNK:
+        raise ValueError("invalid_offset")
+    with open(root/name, "rb", opener=lambda p, f: os.open(p, f | getattr(os, "O_NOFOLLOW", 0))) as stream:
+        stream.seek(offset)
+        return stream.read(min(video.CHUNK, size-offset))
 
 
 def render_voice(root: Path, payload, max_duration):
@@ -81,7 +132,7 @@ def sweep(store, *, before_ms: int) -> int:
         )}
     for file in store.root.glob("v3-*"):
         name = file.name.removesuffix(".part")
-        if not (_NAME.fullmatch(name) or _VOICE.fullmatch(name)) or file.name in keep:
+        if not (_NAME.fullmatch(name) or _VOICE.fullmatch(name) or _VIDEO.fullmatch(name)) or file.name in keep:
             continue
         try:
             info = file.lstat()

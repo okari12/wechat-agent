@@ -21,6 +21,7 @@ def notify(state):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="V3 desktop adapter for one named test group")
     parser.add_argument("--mode", choices=["check", "receive", "duplex"], default="check")
+    parser.add_argument("--video", action="store_true", help="allow verified MP4 delivery in duplex mode")
     parser.add_argument("--voice-input", action="store_true", help="export requested local voice clips")
     parser.add_argument("--voice-output", action="store_true", help="allow native recording via VB-CABLE")
     parser.add_argument("--media", choices=("off", "files", "preview"), default="off")
@@ -34,6 +35,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.mode == "check" and args.voice_input:
         parser.error("check does not transfer voice clips")
+    if args.video and args.mode != "duplex":
+        parser.error("video output requires duplex")
     if args.voice_output and args.mode != "duplex":
         parser.error("voice output requires duplex")
     if args.media == "preview" and args.mode != "duplex":
@@ -56,6 +59,7 @@ def main(argv=None):
                 return
             device = stack.enter_context(Device(args.data, http, scope, args.device))
             if desktop is not None:
+                desktop.video_enabled = args.video and callable(getattr(desktop.gui, "send_file", None))
                 enable_voice(desktop, args.data, enabled=args.voice_output)
                 if desktop.recording_unresolved:
                     notify({"voice": "recording_unresolved"})

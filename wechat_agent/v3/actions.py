@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import charts, cloud, conversation, evidence, features, jobs, media, memory, quotes, share_sources, shares, speech, stickers, vision, voice
+from . import charts, cloud, conversation, evidence, features, jobs, media, memory, quotes, share_media, share_sources, shares, speech, stickers, vision, voice
 from .agent import Skill
 from .assets import render_image
 from .calendar import local
@@ -13,7 +13,7 @@ from .reporting import build_report, require_source
 from .storage import capabilities, policy
 from .reports import as_text
 from .skills import (ARCHIVE, CHARTS, DIALOGUE, FORTUNE, IMAGE_HISTORY, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS,
-                     SCHEDULES, SEARCH, SHARED_MEMORY, SHARES, SPEAK, STICKERS, TRANSCRIBE, VISION)
+                     SCHEDULES, SEARCH, SHARED_MEMORY, SHARES, SHARE_MEDIA, SPEAK, STICKERS, TRANSCRIBE, VISION)
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class Reply:
     report_id: str = ""
     derived: bool = False
     kind: str | None = None
+    attachments: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,10 @@ def _sticker(app, run, args):
 
 
 def _share(app, run, args):
-    return Reply(shares.read(app, run, args), derived=True)
+    result = shares.read(app, run, args)
+    if isinstance(result, str):
+        return Reply(result, derived=True)
+    return Reply(result.text, derived=True, attachments=result.parts)
 
 
 def _inspect(app, run, args):
@@ -148,6 +152,8 @@ HANDLERS = (
     Handler(SPEAK, prepare=_dialogue, enabled_with=("dialogue",), when=lambda db, s: voice.enabled(db, s, "output"),
             examples=("用语音和我打个招呼",)),
     Handler(STICKERS, prepare=_sticker, when=media.enabled, examples=("你有哪些表情",)),
+    Handler(SHARE_MEDIA, prepare=_share, requires=("links.read", "links.media"),
+            when=share_media.enabled, enabled_with=("shares",), examples=("帮我看看这篇分享里的视频画面",)),
     Handler(SHARES, prepare=_share, requires=("links.read",), when=_can_read, examples=("帮我读一下刚才的分享卡片",)),
     Handler(SEARCH, prepare=_share, requires=("web.search",), when=_can_search,
             examples=("公开搜索这个项目的最新发布",)),

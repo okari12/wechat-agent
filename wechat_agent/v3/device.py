@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from base64 import b64decode
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 
 import httpx
 
@@ -23,6 +24,7 @@ class Payload:
     text: str
     png: bytes
     wav: bytes = b""
+    video: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -224,12 +226,25 @@ class Device(AbstractContextManager):
         if not packet:
             return None
         attempt = identifier(packet["attempt"])
-        try:
-            payload = _payload(self.scope, packet)
-            if payload.wav and "voice" not in formats:
-                raise Rejected("unsupported_voice")
-        except (ValueError, TypeError, KeyError):
-            return self.post("outbox/receipt", {"attempt": attempt, "result": "failed"})["state"]
+        with ExitStack() as pending:
+            try:
+                if packet["kind"] == "video":
+                    if "video" not in formats:
+                        raise Rejected("unsupported_video")
+                    directory = pending.enter_context(TemporaryDirectory(prefix="v3-submit-", dir=self.path.parent))
+                    path = transfer.receive_video(self, packet, Path(directory))
+                    payload = Payload(self.scope, identifier(packet["item"]), "", b"", video=path)
+                else:
+                    payload = _payload(self.scope, packet)
+                    if payload.wav and "voice" not in formats:
+                        raise Rejected("unsupported_voice")
+            except (ValueError, TypeError, KeyError):
+                return self.post("outbox/receipt", {"attempt": attempt, "result": "failed"})["state"]
+            except (httpx.HTTPError, OSError):
+                return self.post("outbox/receipt", {"attempt": attempt, "result": "before_submit"})["state"]
+            return self._submit(payload, attempt, ready, submit)
+
+    def _submit(self, payload, attempt, ready, submit):
         if ready() is not True:
             return self.post("outbox/receipt", {"attempt": attempt, "result": "before_submit"})["state"]
         if self.post("outbox/begin", {"attempt": attempt})["permit"] is not True:

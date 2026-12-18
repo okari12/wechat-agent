@@ -11,7 +11,7 @@ from .agent import Kernel
 from .contracts import Rejected
 from .delivery import enqueue
 from .hooks import ContextHooks
-from .runtime import Deferred, RUN_LIMIT, check_lease, claim_run, finish_run
+from .runtime import Deferred, PUBLIC_ACTIONS, RUN_LIMIT, check_lease, claim_run, finish_run
 from .turn import Turn
 
 MESSAGES = {
@@ -64,7 +64,7 @@ class Runner:
     delegates: dict[str, Callable]
     sources: dict[str, Callable]
 
-    def _execute(self, turn, run):
+    def _execute(self, turn, run, lane):
         s, rid = run["s"], run["id"]
         source = self.sources.get(run["request_key"].partition(":")[0])
         if source and source(turn, run):
@@ -76,6 +76,12 @@ class Runner:
         else:
             args = planning.decide(turn, run, self.actions, self.kernel, self.hooks)
             action = args["action"]
+            if lane == "chat" and action in PUBLIC_ACTIONS:
+                with turn.store.write() as db:
+                    now = turn.clock()
+                    check_lease(db, run, now)
+                    finish_run(db, run, "queued", "waiting_share", now)
+                return
             if run["request_key"].startswith("event:"):
                 interrupts.check(turn, run)
             if run["job"] and action in self.delegates:
@@ -96,6 +102,8 @@ class Runner:
                     reply = self.actions.apply(db, run, args, now, prepared)
                 enqueue(db, s, rid, now, reply.text, reply.asset,
                         deadline=run["deadline"] if run["job"] else None, kind=reply.kind)
+                for position, part in enumerate(reply.attachments, 1):
+                    enqueue(db, s, rid, now, part.text, part.asset, part=position, kind=part.kind)
                 finish_run(db, run, "committed", action, now)
         except BaseException:
             if prepared and prepared.asset:
@@ -122,13 +130,13 @@ class Runner:
                 enqueue(db, run["s"], run["id"], now, message)
                 finish_run(db, run, "committed", code, now)
 
-    def step(self, turn: Turn):
+    def step(self, turn: Turn, *, lane=None):
         with turn.store.write() as db:
-            run = claim_run(db, turn.clock())
+            run = claim_run(db, turn.clock(), lane=lane)
         if not run:
             return None
         try:
-            self._execute(turn, run)
+            self._execute(turn, run, lane)
         except Deferred:
             pass
         except Rejected as exc:

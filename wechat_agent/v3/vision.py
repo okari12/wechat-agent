@@ -76,21 +76,29 @@ def _pin(app, run, args):
     raise Deferred()
 
 
-def png_part(raw):
+def normalized_png(raw, *, limit=1536):
     """Single, upright frame with no EXIF, filename, saved thumbnail or auxiliary metadata."""
     from PIL import Image, ImageOps
     try:
         with Image.open(BytesIO(raw), formats=tuple(media.FORMAT)) as source:
-            source.thumbnail((1536, 1536))
+            source.thumbnail((limit, limit))
             frame = ImageOps.exif_transpose(source).convert("RGBA")
             result = Image.new("RGB", frame.size, "white")
             result.paste(frame, mask=frame.getchannel("A"))
             output = BytesIO()
             result.save(output, format="PNG")
-            data = output.getvalue()
-            return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64encode(data).decode()}}, len(data)
+            return output.getvalue()
     except (OSError, ValueError, SyntaxError):
         raise Rejected("media_unavailable") from None
+
+
+def image_part(data):
+    return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64encode(data).decode()}}
+
+
+def png_part(raw):
+    data = normalized_png(raw)
+    return image_part(data), len(data)
 
 
 def read(app, run, args):

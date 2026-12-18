@@ -12,7 +12,7 @@ MAX_ATTEMPTS = 3
 
 def enqueue(db, s, run_id, now, text, asset="", part=0, *, deadline=None, kind=None):
     kind = kind or ("image" if asset else "text")
-    if kind not in ("text", "image", "voice") or bool(asset) != (kind != "text"):
+    if kind not in ("text", "image", "voice", "video") or bool(asset) != (kind != "text"):
         raise Rejected("invalid_packet")
     if not text and not asset:
         raise Rejected("empty_reply")
@@ -42,6 +42,9 @@ def _can_send(db, item):
 def _transition(db, item, state, now, *, ready=None):
     db.execute("UPDATE outbox SET state=?,ready=coalesce(?,ready) WHERE s=? AND id=?",
                (state, ready, item["s"], item["id"]))
+    if state in ("failed", "cancelled", "expired"):
+        db.execute("UPDATE outbox SET state='cancelled' WHERE s=? AND run=? AND part>? AND state='pending'",
+                   (item["s"], item["run"], item["part"]))
     trace(db, item["s"], item["run"], "delivery", state, now)
 
 
@@ -110,7 +113,7 @@ class Delivery:
         with self.store.write() as db:
             now = self.clock()
             row = _get(db, s, device, attempt)
-            if (row["state"] != "leased" or row["kind"] not in ("image", "voice") or row["current"] != attempt
+            if (row["state"] != "leased" or row["kind"] not in ("image", "voice", "video") or row["current"] != attempt
                     or row["until_ms"] <= now or not _can_send(db, row)):
                 return None
             source = db.execute(
@@ -127,6 +130,17 @@ class Delivery:
                        (text, s, row["id"]))
             trace(db, s, row["run"], "delivery", row["kind"]+"_fallback", now)
             return Packet(attempt, row["id"], "text", text, "", row["attempts"])
+
+    def video_asset(self, scope, device, attempt, lease):
+        with self.store.read() as db:
+            now, s = self.clock(), scope.key
+            row = _get(db, s, device, attempt)
+            if (not devices.require(db, s, device, lease, now) or row["state"] != "leased" or
+                    row["kind"] != "video" or row["current"] != attempt or row["until_ms"] <= now or
+                    not db.execute("SELECT 1 FROM attempt_leases WHERE s=? AND attempt=? AND lease=?",
+                                   (s, attempt, lease)).fetchone() or not _can_send(db, row)):
+                raise Rejected("invalid_chunk")
+            return row["asset"]
 
     def begin(self, scope, device, attempt, *, lease=None):
         s = scope.key

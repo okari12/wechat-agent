@@ -5,7 +5,7 @@ from hashlib import sha256
 
 import httpx
 
-from . import audio
+from . import audio, video
 from .contracts import Rejected, digest, identifier
 from .media import MAX_BATCH, MAX_BYTES
 
@@ -129,3 +129,37 @@ def voice_step(device, export):
     _send(device, ticket, data, "voice")
     db.execute("DELETE FROM voice_exports WHERE b=? AND fingerprint=?", (b, key))
     return True
+
+
+def receive_video(device, packet, folder):
+    size, checksum = packet["size"], packet["sha256"]
+    if (type(size) is not int or not 16 <= size <= video.MAX_SIZE
+            or not isinstance(checksum, str) or len(checksum) != 64):
+        raise Rejected("invalid_video")
+    path = folder / "clip.mp4"
+    value = sha256()
+    with path.open("xb") as out:
+        for offset in range(0, size, video.CHUNK):
+            request = {"attempt": identifier(packet["attempt"]), "offset": offset}
+            expected = min(video.CHUNK, size-offset)
+            with device.http.stream("POST", "outbox/chunk", json=request, headers=device.headers()) as response:
+                response.raise_for_status()
+                if (response.headers.get("content-type") != "application/octet-stream"
+                        or response.headers.get("content-encoding", "identity") != "identity"
+                        or response.headers.get("content-length") != str(expected)):
+                    raise Rejected("invalid_chunk")
+                count = 0
+                for chunk in response.iter_bytes():
+                    count += len(chunk)
+                    if count > expected:
+                        raise Rejected("invalid_chunk")
+                    value.update(chunk)
+                    out.write(chunk)
+                if count != expected:
+                    raise OSError("video_incomplete")
+    if value.hexdigest() != checksum or path.stat().st_size != size:
+        raise Rejected("invalid_checksum")
+    with path.open("rb") as f:
+        if f.read(12)[4:8] != b"ftyp":
+            raise Rejected("invalid_video")
+    return path

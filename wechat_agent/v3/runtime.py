@@ -13,6 +13,9 @@ RUN_LIMIT = 3
 MODEL_LIMIT = 6
 LEASE_MS = 120_000
 TURN_MS = LIVE_MS
+PUBLIC_ACTIONS = ("read_share", "inspect_share", "forward_share", "search")
+_RESUMABLE = ("waiting_media", "waiting_report", "waiting_voice", "waiting_share")
+_WAIT_SQL = "(" + ",".join("?" for _ in _RESUMABLE) + ")"
 
 
 class Deferred(Exception):
@@ -99,6 +102,20 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
     return run
 
 
+def outcome(states):
+    if not states:
+        return "none"
+    if "uncertain" in states:
+        return "uncertain"
+    if all(state == "confirmed" for state in states):
+        return "confirmed"
+    if "confirmed" in states:
+        return "partial"
+    if any(state in ("leased", "pending", "submitting") for state in states):
+        return "pending"
+    return "failed"
+
+
 class Intake:
     def __init__(self, store, clock, *, merge_ms=burst.QUIET_MS):
         if type(merge_ms) is not int or not 0 <= merge_ms <= burst.HARD_MS:
@@ -159,7 +176,11 @@ class Intake:
                 "SELECT state FROM outbox WHERE s=? AND run=? ORDER BY part", (s, run_id),
             )]
             link = db.execute("SELECT parent FROM run_links WHERE s=? AND child=?", (s, run_id)).fetchone()
-            return dict(row, trace=timeline, delivery=delivery, parent=link[0] if link else None)
+            result = outcome(delivery)
+            if (result == "confirmed" and len(delivery) > 1
+                    and any(t["code"] in ("image_fallback", "video_fallback") for t in timeline)):
+                result = "partial"
+            return dict(row, trace=timeline, delivery=delivery, outcome=result, parent=link[0] if link else None)
 
     def cancel(self, scope, actor, run_id):
         """Cancel one uncommitted request. Changing a schedule is a separate command."""
@@ -229,7 +250,14 @@ def finish_run(db, row, state, reason, now):
     trace(db, row["s"], row["id"], "run", reason, now)
 
 
-def claim_run(db, now):
+def claim_run(db, now, *, lane=None):
+    if lane not in (None, "chat", "share"):
+        raise ValueError("invalid_lane")
+    selector, args = "", ()
+    if lane:
+        names = ",".join("?" for _ in PUBLIC_ACTIONS)
+        selector = f"AND (coalesce(json_extract(r.decision,'$.action'),'') IN ({names}))=? "
+        args = (*PUBLIC_ACTIONS, int(lane == "share"))
     # Retry only abandoned generation. Committed work belongs to the outbox.
     stale = db.execute("SELECT * FROM runs WHERE (state='running' AND until_ms<=?) "
                        "OR (state IN ('queued','running') AND deadline<=?)", (now, now)).fetchall()
@@ -242,12 +270,13 @@ def claim_run(db, now):
             finish_run(db, row, "queued", "recovered", now)
     while True:
         row = db.execute(
-            "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND (attempts<? OR reason IN ('waiting_media','waiting_report','waiting_voice')) "
+            f"SELECT * FROM runs r WHERE state='queued' AND ready<=? AND (attempts<? OR reason IN {_WAIT_SQL}) {selector}"
             "AND NOT EXISTS(SELECT 1 FROM runs other WHERE other.s=r.s AND other.job=r.job AND other.state='running') "
             "AND NOT EXISTS(SELECT 1 FROM runs prev WHERE prev.s=r.s AND prev.actor=r.actor "
             "AND prev.state IN ('queued','running') AND prev.rowid<r.rowid "
-            "AND (prev.state!='queued' OR prev.reason NOT IN ('waiting_media','waiting_report','waiting_voice')) "
-            "AND prev.job IS NULL AND r.job IS NULL) ORDER BY ready,rowid LIMIT 1", (now, RUN_LIMIT),
+            f"AND (prev.state!='queued' OR prev.reason NOT IN {_WAIT_SQL}) "
+            "AND prev.job IS NULL AND r.job IS NULL) ORDER BY ready,rowid LIMIT 1",
+            (now, RUN_LIMIT, *_RESUMABLE, *args, *_RESUMABLE),
         ).fetchone()
         if not row:
             return None
@@ -255,10 +284,10 @@ def claim_run(db, now):
             finish_run(db, row, "cancelled", "access_changed", now)
             continue
         token = identity()
-        resume = row["reason"] in ("waiting_media", "waiting_report", "waiting_voice")
+        resume = row["reason"] in _RESUMABLE
         db.execute("UPDATE runs SET state='running',attempts=attempts+?,lease=?,until_ms=?,reason='' "
-                   "WHERE s=? AND id=? AND state='queued' AND (attempts<? OR reason IN ('waiting_media','waiting_report','waiting_voice'))",
-                   (int(not resume), token, min(now + LEASE_MS, row["deadline"]), row["s"], row["id"], RUN_LIMIT))
+                   f"WHERE s=? AND id=? AND state='queued' AND (attempts<? OR reason IN {_WAIT_SQL})",
+                   (int(not resume), token, min(now + LEASE_MS, row["deadline"]), row["s"], row["id"], RUN_LIMIT, *_RESUMABLE))
         trace(db, row["s"], row["id"], "run", "resumed" if resume else "claimed", now)
         return dict(db.execute("SELECT * FROM runs WHERE s=? AND id=?", (row["s"], row["id"])).fetchone())
 

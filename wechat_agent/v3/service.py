@@ -18,10 +18,10 @@ _LOG = logging.getLogger(__name__)
 def workers(app, scope, *, interval=0.5):
     stop = Event()
 
-    def generate():
+    def generate(lane):
         while not stop.is_set():
             try:
-                if app.work_one() is not None:
+                if app.work_one(lane=lane) is not None:
                     continue
             except sqlite3.Error:
                 _LOG.warning("v3_worker_storage_busy")
@@ -57,7 +57,9 @@ def workers(app, scope, *, interval=0.5):
         sweep(app.store, before_ms=app.clock() - 30 * DAY)
     except (OSError, sqlite3.Error):
         _LOG.warning("v3_cache_sweep_failed")
-    threads = [Thread(target=generate, name="v3-worker"), Thread(target=timers, name="v3-timer"),
+    threads = [Thread(target=generate, args=("chat",), name="v3-worker"),
+               Thread(target=generate, args=("share",), name="v3-shares"),
+               Thread(target=timers, name="v3-timer"),
                Thread(target=media_index, name="v3-image-index")]
     try:
         for thread in threads:

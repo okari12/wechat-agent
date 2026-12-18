@@ -77,7 +77,8 @@ class Bridge:
         if read == "ok":
             uploaded = self.device.upload()
             if desktop == "ready":
-                formats = ("voice",) if getattr(self.desktop, "play_voice", None) else ()
+                formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"))
+                                if getattr(self.desktop, flag, False))
                 delivery = self.device.poll(self.desktop.ready, self.desktop.submit, formats=formats)
             self.voice.advance()
             if desktop != "reading_media" and not getattr(self.desktop, "recording_unresolved", False):

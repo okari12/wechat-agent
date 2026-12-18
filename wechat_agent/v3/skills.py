@@ -126,6 +126,12 @@ IMAGE_HISTORY = Skill(
     '按明确引用或本人最近图片查。可以指定转发记录中的 ordinal 数字或 "last"。只查一张。',
 )
 
+SHARE_MEDIA = Skill(
+    "share_media", '明确要求把公开分享里的视频或配图转到群里用 {"action":"forward_share"}。'
+    '要分析网页视频画面或商品附图用 {"action":"inspect_share"}。普通网页摘要用 read_share。',
+    ("forward_share", "inspect_share"), "地址由程序从当前请求或已获准的引用解析，不填写 URL、文件、消息编号或发送目标。",
+)
+
 SHARES = Skill(
     "shares", '读、总结链接、微博和商品卡用 {"action":"read_share"}。share 表示可定位的分享。'
     'request 隐藏了实际网址，无需补全。多个候选也选此动作，由应用澄清。', ("read_share",),

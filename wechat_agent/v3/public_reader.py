@@ -6,12 +6,13 @@ from functools import partial
 from html.parser import HTMLParser
 import re
 import time
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from xml.etree import ElementTree
 
 import httpx
 
 from wechat_agent.tools.public_share import public_target, render_public_share
+from . import social_sources
 from .public_http import PublicHTTP, Unsafe as Unsafe, public_url as public_url, redact as redact, remaining, target
 
 _LIMITED = re.compile(r"请.{0,5}(?:登录|登陆)|(?:登录|登陆)(?:后|即可|查看更多)|需要登录|"
@@ -26,6 +27,10 @@ class Page:
     title: str = ""
     text: str = ""
     channel: str = "http"
+    video: str = ""
+    images: tuple[str, ...] = ()
+    duration: float = 0
+    video_bytes: int = 0
 
 
 def compact(value, size):
@@ -43,6 +48,8 @@ class _Article(HTMLParser):
         self.meta_title = ""
         self.heading = False
         self.depth = 0
+        self.in_video = False
+        self.clips, self.pictures = [], []
 
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style", "nav", "footer", "noscript", "svg", "template", "iframe"):
@@ -53,10 +60,20 @@ class _Article(HTMLParser):
             self.heading = True
         if tag in ("article", "main"):
             self.depth += 1
+        fields = dict(attrs)
+        if tag == "video":
+            self.in_video = True
+        if tag in ("source", "video") and self.in_video and len(self.clips) < 8:
+            self.clips.append(fields.get("src"))
+        if tag == "img" and self.depth and len(self.pictures) < 16:
+            self.pictures.append(fields.get("src"))
         if tag == "meta":
-            fields = dict(attrs)
             name = (fields.get("property") or fields.get("name") or "").lower()
             value = fields.get("content") or ""
+            if name in ("og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream") and len(self.clips) < 8:
+                self.clips.append(value)
+            if name in ("og:image", "og:image:url", "twitter:image") and len(self.pictures) < 16:
+                self.pictures.append(value)
             if name == "og:title":
                 self.meta_title = value
             if name in ("description", "og:description"):
@@ -67,6 +84,8 @@ class _Article(HTMLParser):
             if tag == self.ignored[-1]:
                 self.ignored.pop()
             return
+        if tag == "video":
+            self.in_video = False
         if tag == "title":
             self.heading = False
         if tag in ("article", "main"):
@@ -83,6 +102,20 @@ class _Article(HTMLParser):
                 self.article.append(value)
 
 
+def _assets(url, links):
+    candidates = []
+    for link in links:
+        if not link or len(link) > 2048:
+            continue
+        try:
+            resolved = public_url(urljoin(url, link))
+        except ValueError:
+            continue
+        if resolved != url and resolved not in candidates:
+            candidates.append(resolved)
+    return candidates
+
+
 def _resolve(url, status, kind, raw):
     if status == 401 or urlsplit(url).hostname == "passport.weibo.com":
         return Page("login_required", url)
@@ -90,13 +123,17 @@ def _resolve(url, status, kind, raw):
         return Page("restricted", url)
     if status != 200:
         return Page("unreadable", url)
-    title, description = "", ""
+    if kind == "video/mp4":
+        return Page("partial", url, channel="video", video=url)
+    title, description, assets = "", "", {}
     if kind == "text/plain":
         text = compact(raw, 6000)
     else:
         data = _Article()
         data.feed(raw)
         data.close()
+        assets = {"video": next(iter(_assets(url, data.clips)), ""),
+                  "images": tuple(_assets(url, data.pictures)[:4])}
         title = compact(" ".join(data.title) or data.meta_title, 180)
         description = compact(data.description, 500)
         text = compact(" ".join(data.article or data.body), 6000)
@@ -105,10 +142,10 @@ def _resolve(url, status, kind, raw):
     if _BLOCKED.search(title) or (len(text) < 400 and _BLOCKED.search(text)):
         return Page("restricted", url)
     if len(text) < 32:
-        if not (description or title or text):
+        if not (description or title or text or assets.get("video")):
             return Page("unreadable", url)
-        return Page("partial", url, title, description or text)
-    return Page("ok", url, title, text)
+        return Page("partial", url, title, description or text, **assets)
+    return Page("ok", url, title, text, **assets)
 
 
 class _Results(HTMLParser):
@@ -154,7 +191,8 @@ def search_rows(channel, raw):
 
 class PublicReader:
     def __init__(self, *, transport=None, resolve=None, render=None,
-                 allow_browser=True, allow_search=True):
+                 allow_browser=True, allow_search=True, allow_media=False):
+        self.allow_media = allow_media
         self.http = PublicHTTP(transport=transport, resolve=resolve)
         self.render = render or partial(render_public_share, active_python=True)
         self.allow_browser, self.allow_search = allow_browser, allow_search
@@ -163,7 +201,9 @@ class PublicReader:
         end = time.monotonic() + min(timeout_s, 20)
         initial = target(url)
         try:
-            page = _resolve(*self.http.get(initial, end=end))
+            address, status, kind, raw = self.http.get(initial, end=end)
+            page = _resolve(address, status, kind, raw)
+            page = social_sources.enrich(page, status, raw, self.http, end, self.allow_media)
         except Unsafe:
             raise
         except (TimeoutError, httpx.TimeoutException):
@@ -180,8 +220,20 @@ class PublicReader:
                 if text:
                     loaded = _resolve(known, 200, "text/plain", text)
                     if loaded.status != "unreadable":
-                        return Page(loaded.status, known, text=loaded.text, channel="browser")
+                        return Page(loaded.status, known, text=loaded.text, channel="browser",
+                                    video=page.video, images=page.images)
         return page
+
+    def download(self, url, file, *, kind, max_bytes, timeout_s):
+        if not self.allow_media:
+            raise Unsafe("media_disabled")
+        try:
+            return self.http.download(url, file, end=time.monotonic()+min(timeout_s, 60),
+                                      kind=kind, limit=max_bytes)
+        except httpx.TimeoutException:
+            raise TimeoutError() from None
+        except (httpx.HTTPError, httpx.InvalidURL):
+            raise OSError("media_unreadable") from None
 
     def search(self, query, *, timeout_s=12.0):
         if not self.allow_search:

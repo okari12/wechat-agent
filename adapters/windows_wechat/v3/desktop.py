@@ -6,7 +6,7 @@ import re
 from tempfile import TemporaryDirectory
 import time
 
-from wechat_agent.v3 import audio
+from wechat_agent.v3 import audio, video
 from wechat_agent.v3.contracts import Rejected, identifier
 from wechat_agent.v3.device import Confirmation, Payload
 from ..delivery import submit_group_text
@@ -31,6 +31,8 @@ def _own(row, account):
 
 
 def _matches_payload(row, payload):
+    if payload.video:
+        return row.get("type") == "视频"
     if payload.wav:
         if row.get("type") != "语音":
             return False
@@ -57,6 +59,7 @@ class Desktop:
         self.settle = settle or (lambda: time.sleep(0.25))
         self.timeout = timeout
         self.play_voice = play_voice
+        self.video_enabled = False
         self.recording_unresolved = False
 
     def _focused(self):
@@ -138,18 +141,28 @@ class Desktop:
                 return None
             time.sleep(0.15)
 
+    def _file(self, payload, path, send):
+        self.gate()
+        before = self._before()
+        if not self.ready():
+            return None
+        reply = send(str(path), who=None, verify=False)
+        if isinstance(reply, dict) and str(reply.get("status")).lower() in ("success", "ok", "成功"):
+            return self._confirm(payload, before)
+        return None
+
+    def _video(self, payload):
+        path = payload.video
+        if (not self.video_enabled or payload.wav or payload.text or payload.png or path.name != "clip.mp4"
+                or path.is_symlink() or not path.is_file() or not 16 <= path.stat().st_size <= video.MAX_SIZE):
+            return None
+        return self._file(payload, path, self.gui.send_file)
+
     def _image(self, payload):
         with TemporaryDirectory(prefix="wechat-v3-") as folder:
             path = Path(folder) / "report.png"
             path.write_bytes(payload.png)
-            self.gate()
-            before = self._before()
-            if not self.ready():
-                return None
-            reply = self.gui.send_image(str(path), who=None, verify=False)
-            if isinstance(reply, dict) and str(reply.get("status")).lower() in ("success", "ok", "成功"):
-                return self._confirm(payload, before)
-            return None
+            return self._file(payload, path, self.gui.send_image)
 
     def _voice(self, payload):
         if not self.play_voice or payload.text or payload.png:
@@ -172,6 +185,8 @@ class Desktop:
         if payload.scope != self.scope or not self.ready():
             return None
         try:
+            if payload.video:
+                return self._video(payload)
             if payload.wav:
                 return self._voice(payload)
             if payload.png:

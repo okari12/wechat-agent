@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS share_cache(
  PRIMARY KEY(s,cache_key), FOREIGN KEY(s,event,ordinal) REFERENCES share_sources(s,event,ordinal)
 );
 CREATE INDEX IF NOT EXISTS share_until ON share_cache(s,expires);
+CREATE TABLE IF NOT EXISTS share_payloads(
+ s TEXT NOT NULL, cache_key TEXT NOT NULL, part INTEGER NOT NULL, kind TEXT NOT NULL,
+ asset TEXT NOT NULL, preview TEXT NOT NULL, coverage TEXT NOT NULL, PRIMARY KEY(s,cache_key,part),
+ FOREIGN KEY(s,cache_key) REFERENCES share_cache(s,cache_key) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS video_settings(
+ s TEXT PRIMARY KEY REFERENCES scopes, value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS media_policy(
  s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL, indexing TEXT NOT NULL, generation INTEGER NOT NULL
 );

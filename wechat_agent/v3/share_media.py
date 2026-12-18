@@ -1,0 +1,215 @@
+"""Prepare public visuals in a private workspace. Publish only reviewed, verified parts."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+import shutil
+import time
+
+from . import assets, features, media, share_sources, video, vision
+from .contracts import Rejected
+from .public_http import Unsafe, remaining
+from .runtime import check_lease
+from .share_review import mark
+
+NOTES = {
+    "media_limit": "附件超过本群下载上限。",
+    "video_size": "视频压缩后仍无法满足本群发送大小限制。",
+    "video_invalid": "无法完整读取或转换该视频。",
+    "video_duration": "视频时长超过本群上限。",
+    "video_tools": "服务端缺少视频处理工具。",
+    "media_unreadable": "暂时没能读取分享中的附件。",
+    "media_timeout": "读取附件超时。",
+    "media_missing": "没有找到可以读取的公开配图或视频。",
+    "media_disabled": "本群未启用这类附件。",
+    "media_low_space": "可用空间不足，已暂停附件下载。",
+}
+
+
+@dataclass(frozen=True)
+class Visual:
+    kind: str
+    preview: bytes
+    path: Path | None = None
+    asset: str = ""
+
+
+@dataclass(frozen=True)
+class Attachment:
+    kind: str
+    text: str
+    asset: str
+
+
+@dataclass(frozen=True)
+class Result:
+    text: str
+    parts: tuple[Attachment, ...]
+
+
+@dataclass(frozen=True)
+class Material:
+    visuals: tuple[Visual, ...] = ()
+    note: str = ""
+    reused: bool = False
+
+    def sources(self):
+        return tuple("video_frame" if v.kind == "video" else "image" for v in self.visuals)
+
+    def images(self):
+        return tuple(vision.image_part(v.preview) for v in self.visuals)
+
+    def attachments(self, forward):
+        if not forward:
+            return ()
+        return tuple(Attachment(v.kind, "设备暂时无法发送这段视频。" if v.kind == "video" else
+                                f"第 {i} 张分享图片暂时无法发送。", v.asset)
+                     for i, v in enumerate(self.visuals, 1) if v.asset)
+
+
+def enabled(db, s):
+    return bool(share_sources.settings(db, s) and video.settings(db, s).enabled)
+
+
+def policy(db, turn, run, action):
+    explicit = action in ("forward_share", "inspect_share")
+    if not explicit and not share_sources.automatic(run):
+        return "", None
+    s = run["s"]
+    cfg = video.settings(db, s)
+    if (not cfg.enabled or not features.allowed(db, s, "share_media")
+            or not getattr(turn.web, "allow_media", False) or not getattr(turn.provider, "supports_vision", False)):
+        if explicit:
+            raise Rejected("skill_disabled")
+        return "", None
+    return ("inspect" if action == "inspect_share" else "forward"), cfg
+
+
+def lookup(turn, run, key, mode):
+    with turn.store.read() as db:
+        check_lease(db, run, turn.clock())
+        hit = share_sources.cached(db, run, key, turn.clock())
+        if not hit:
+            return None, None
+        parts = db.execute("SELECT * FROM share_payloads WHERE s=? AND cache_key=? ORDER BY part",
+                           (run["s"], key)).fetchall()
+    if not mode and not parts:
+        return hit, Material(reused=True)
+    if not mode or not 1 <= len(parts) <= 4:
+        return None, None
+    found = []
+    try:
+        for row in parts:
+            preview = assets.load_image(turn.store.root, row["preview"])
+            if row["kind"] == "video" and mode == "forward":
+                assets.video_info(turn.store.root, row["asset"])
+            if row["kind"] == "image" and row["asset"] != row["preview"]:
+                return None, None
+            found.append(Visual(row["kind"], preview, asset=row["asset"]))
+    except (OSError, ValueError):
+        return None, None
+    mark(turn, run, "share", "media_cache_hit")
+    return dict(hit, coverage=parts[0]["coverage"]), Material(tuple(found), reused=True)
+
+
+def _clip(turn, run, page, folder, cfg, end, inspect):
+    cap = cfg.source_limit(inspect)
+    if not cap:
+        raise Rejected("media_disabled")
+    if page.duration:
+        video.check_duration(page, cfg, page.url, inspect)
+    if page.video_bytes > cap:
+        raise Rejected("media_limit")
+    if shutil.disk_usage(folder).free < cap + (cfg.send_mb+512)*video.MiB:
+        raise Rejected("media_low_space")
+    source = folder/"source.mp4"
+    with source.open("xb") as stream:
+        turn.web.download(page.video, stream, kind="video", max_bytes=cap, timeout_s=remaining(end))
+    if source.stat().st_size > cap:
+        raise Rejected("media_limit")
+    info = video.probe(source, end)
+    video.check_duration(info, cfg, page.url, inspect)
+    sheet = video.frames(source, info, end)
+    media.inspect_bytes(sheet)
+    mark(turn, run, "video", "frames")
+    if inspect:
+        return Visual("video", sheet)
+    path, method = video.fit(source, folder, info, cfg, end)
+    mark(turn, run, "video", method)
+    return Visual("video", sheet, path=path)
+
+
+def _pictures(turn, run, page, cfg, end):
+    if not cfg.max_images:
+        raise Rejected("media_disabled")
+    result, left = [], media.MAX_BATCH
+    for url in page.images[:cfg.max_images]:
+        with turn.store.read() as db:
+            check_lease(db, run, turn.clock())
+        data = BytesIO()
+        turn.web.download(url, data, kind="image", max_bytes=min(media.MAX_BYTES, left), timeout_s=remaining(end))
+        raw = data.getvalue()
+        left -= len(raw)
+        if left < 0:
+            raise Rejected("media_limit")
+        media.inspect_bytes(raw)
+        result.append(Visual("image", vision.normalized_png(raw, limit=1080)))
+    return tuple(result)
+
+
+def gather(turn, run, page, folder, cfg, mode):
+    if not mode:
+        return Material()
+    inspect = mode == "inspect"
+    cap = (cfg.analysis_timeout_s or 30) if inspect else 65
+    end = time.monotonic()+min(cap, (run["until_ms"]-turn.clock())/1000-24)
+    try:
+        if page.video:
+            return Material((_clip(turn, run, page, folder, cfg, end, inspect),))
+        if page.images:
+            return Material(_pictures(turn, run, page, cfg, end))
+        if share_sources.automatic(run):
+            return Material()
+        raise Rejected("media_missing")
+    except (Rejected, Unsafe) as exc:
+        if str(exc) in ("lease_lost", "access_changed"):
+            raise
+        code = str(exc) if str(exc) in NOTES else "media_unreadable"
+    except TimeoutError:
+        code = "media_timeout"
+    except (ImportError, ValueError, OSError):
+        code = "media_unreadable"
+    mark(turn, run, "share_media", code)
+    return Material(note=NOTES[code])
+
+
+def save(turn, run, key, source, page, material):
+    """The TTL and scope of an artifact are those of its text. Never persist signed CDN links."""
+    if material.reused or not key or material.note:
+        return material
+    s, root = run["s"], turn.store.root
+    created, rows, stored = [], [], []
+    try:
+        for i, item in enumerate(material.visuals):
+            preview = assets.render_share(root, item.preview)
+            created.append(preview)
+            if item.kind == "image":
+                name = preview
+            elif item.path:
+                name = assets.publish_video(root, item.path)
+                created.append(name)
+            else:
+                name = ""
+            rows.append((s, key, i, item.kind, name, preview, page.status))
+            stored.append(Visual(item.kind, item.preview, asset=name))
+        with turn.store.write() as db:
+            now = turn.clock()
+            check_lease(db, run, now)
+            share_sources.save(db, s, key, source, page, now)
+            db.executemany("INSERT INTO share_payloads VALUES(?,?,?,?,?,?,?)", rows)
+    except BaseException:
+        for name in created:
+            (root/name).unlink(missing_ok=True)
+        raise
+    return Material(tuple(stored))

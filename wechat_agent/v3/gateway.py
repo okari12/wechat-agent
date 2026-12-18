@@ -14,7 +14,7 @@ import time
 
 from . import audio, devices, media
 from .agent import parse
-from .assets import load_image, load_voice
+from .assets import load_image, load_voice, video_info, read_chunk
 from .contracts import Message, Rejected, digest, encode, identifier
 from .reports import as_text
 
@@ -69,6 +69,14 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
         delivery = self.app.delivery
         packet = delivery.claim(self.scope, self.device, ready=ready, lease=lease)
         media = {}
+        if packet and packet.kind == "video":
+            try:
+                if "video" not in formats:
+                    raise ValueError("unsupported_video")
+                size, checksum = video_info(self.app.store.root, packet.asset)
+                media = {"size": size, "sha256": checksum}
+            except (OSError, ValueError):
+                packet = delivery.downgrade(self.scope, self.device, packet.attempt, _fallback)
         if packet and packet.kind in ("image", "voice"):
             try:
                 if packet.kind == "voice" and "voice" not in formats:
@@ -124,9 +132,15 @@ class LocalGateway(ThreadingMixIn, HTTPServer):
         if path == "/v3/outbox/claim":
             formats = data.get("formats", [])
             if (set(data) - {"formats"} != {"ready"} or not isinstance(formats, list)
-                    or len(formats) > 1 or any(f != "voice" for f in formats)):
+                    or len(formats) > 2 or any(f not in ("voice", "video") for f in formats)
+                    or len(set(formats)) != len(formats)):
                 raise Rejected("invalid_claim")
             return self._claim(data["ready"], lease, formats)
+        if path == "/v3/outbox/chunk":
+            if set(data) != {"attempt", "offset"}:
+                raise Rejected("invalid_chunk")
+            name = app.delivery.video_asset(scope, device, identifier(data["attempt"]), lease)
+            return read_chunk(app.store.root, name, data["offset"])
         if path == "/v3/outbox/begin":
             if set(data) != {"attempt"}:
                 raise Rejected("invalid_attempt")
@@ -162,9 +176,10 @@ class _Handler(BaseHTTPRequestHandler):
         return
 
     def respond(self, status, obj):
-        raw = encode(obj).encode("utf8")
+        binary = isinstance(obj, bytes)
+        raw = obj if binary else encode(obj).encode("utf8")
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", "application/octet-stream" if binary else "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")

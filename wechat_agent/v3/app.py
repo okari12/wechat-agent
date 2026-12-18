@@ -1,13 +1,14 @@
 """Composition and trusted operator API for the standalone application."""
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 from pathlib import Path
 import time
 
 from . import (access, burst, clues, conversation, devices, evidence, features, follow_up,
                image_index, jobs, media, memory, participation, schedule_policy, share_sources,
-               sharing, signals, speech, stickers, triggers, voice, watches)
+               sharing, signals, speech, stickers, triggers, video, voice, watches)
 from .actions import HANDLERS, Registry
 from .agent import Kernel
 from .budget import Budget
@@ -34,6 +35,8 @@ class Application(Intake):
         self.budget = budget
         self.speech = speech_service
         handlers = Registry((*HANDLERS, *extra_handlers), availability={
+            "share_media": lambda: getattr(self.web, "allow_media", False)
+                             and getattr(self.provider, "supports_vision", False),
             "voice_input": lambda: voice.available(self.speech, "input"),
             "voice_output": lambda: voice.available(self.speech, "output"),
         })
@@ -91,6 +94,14 @@ class Application(Intake):
     def set_web(self, scope, *, enabled, browser=False, search=False, auto=False):
         with self.store.write() as db:
             share_sources.configure(db, scope.key, enabled=enabled, browser=browser, search=search, auto=auto)
+
+    def video_settings(self, scope):
+        with self.store.read() as db:
+            return asdict(video.settings(db, scope.key))
+
+    def set_video(self, scope, **changes):
+        with self.store.write() as db:
+            return video.configure(db, scope.key, **changes)
 
     def set_voice(self, scope, **settings):
         with self.store.write() as db:
@@ -217,6 +228,6 @@ class Application(Intake):
         with self.store.write() as db:
             return jobs.register_due(db, self.clock())
 
-    def work_one(self):
+    def work_one(self, *, lane=None):
         turn = Turn(self.store, self.clock, self.provider, self.budget, self.renderer, self.web, self.speech)
-        return self.runner.step(turn)
+        return self.runner.step(turn, lane=lane)
