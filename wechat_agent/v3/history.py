@@ -1,0 +1,43 @@
+"""Projected history fields and scope-bound evidence lookups."""
+from __future__ import annotations
+
+
+def classify(kind: str, body: str) -> tuple[str, int]:
+    value = body.strip()
+    if kind in ("bot", "system") or not value or value.startswith("/"):
+        return "", 0
+    if kind == "sticker" or value in ("[表情包]", "[动画表情]", "[表情]"):
+        return "stickers", 0
+    if kind in ("image", "voice", "video") or value in ("[图片]", "[语音]", "[视频]"):
+        return "media", 0
+    if kind == "card" or "https://" in value.lower() or "http://" in value.lower():
+        return "shares", 0
+    return "text", len(value)
+
+
+def timeline(db, s, start, end, through):
+    return db.execute(
+        "SELECT seq,actor,at,category,characters FROM events "
+        "WHERE s=? AND at>=? AND at<? AND seq<=? AND NOT request AND NOT excluded AND category!='' "
+        "ORDER BY at,seq", (s, start, end, through),
+    )
+
+
+def recent(db, s, end, through, count):
+    rows = db.execute(
+        "SELECT seq,actor,at,category,characters FROM events "
+        "WHERE s=? AND at<? AND seq<=? AND NOT request AND NOT excluded AND category!='' "
+        "ORDER BY at DESC,seq DESC LIMIT ?", (s, end, through, count),
+    ).fetchall()
+    return rows[::-1]
+
+
+def selected(db, s, ids):
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    return db.execute(
+        "SELECT key,actor,substr(body,1,200),at,author,kind FROM events "
+        f"WHERE s=? AND seq IN ({placeholders}) AND NOT excluded AND NOT request ORDER BY at,seq",
+        (s, *ids),
+    )

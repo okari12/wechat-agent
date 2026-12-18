@@ -1,0 +1,65 @@
+"""Build a bounded, authorized view for the model. No model-selected identity or target."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+
+from . import jobs
+from .calendar import display
+from .contracts import Rejected
+from .hooks import Hint, Hook
+from .reporting import previous
+from .reports import clean
+from .runtime import inputs
+from .storage import capabilities, policy
+
+
+def _report_hint(view):
+    return tuple(h.key for h in view.sources if h.key == "last_report")
+
+
+DEFAULT_HOOKS = (Hook("recent_report", _report_hint),)
+
+
+@dataclass(frozen=True)
+class Prepared:
+    context: dict
+    available: set[str]
+    sources: tuple[Hint, ...]
+    requests: tuple[str, ...]
+
+    def validate(self, value):
+        if value["action"] == "create" and "text" in value:
+            body = value["text"]
+            if (not isinstance(body, str) or clean(body, 200) != body
+                    or not any(body in source for source in self.requests)):
+                raise Rejected("invalid_reminder")
+        if "ref" in value and value["ref"] not in [candidate["ref"] for candidate in self.context["jobs"]]:
+            raise Rejected("stale_job")
+
+
+def prepare(db, run):
+    s, actor = run["s"], run["actor"]
+    events = inputs(db, run)
+    requests = tuple(e["body"] for e in events)
+    if sum(map(len, requests)) > 2000:
+        raise Rejected("input_budget")
+    candidates = jobs.owned(db, s, actor)
+    available = {"schedules"}
+    hints = []
+    grants = capabilities(db, s, actor)
+    if policy(db, s)["kind"] == "group" and "history.read" in grants:
+        available.add("group_insights")
+        ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
+        last = previous(db, run, ref)
+        if last:
+            report = json.loads(last["data"])
+            hints.append(Hint("last_report", f"{display(report['start'])} 至 {display(report['end'])} 前"))
+    context = {
+        "request": clean(requests[-1], 2000), "now": display(run["anchor"]),
+        "earlier": [clean(text, 2000) for text in requests[:-1]],
+        "allowed": sorted(grants),
+        "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period, "rule": j.rule,
+                  "next": display(j.next_at), "state": j.state} for j in candidates],
+    }
+    return Prepared(context, available, tuple(hints), requests)

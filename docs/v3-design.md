@@ -6,7 +6,7 @@
 
 [如何部署](#部署与模块) · [消息处理](#消息处理) · [定时任务](#定时任务) · [如何落地](#实施顺序) · [后续优化](#后续优化)
 
-开发从[详细设计](v3-detail.md)开始，接口细节见[Agent 与扩展契约](v3-extensions.md)和[SQLite 与故障恢复](v3-storage.md)。配套设计包括[记忆与上下文](v3-memory.md)、[日程与主动任务](v3-scheduling.md)和[功能去向与验收清单](v3-acceptance.md)。验证安排见[测试方案](v3-testing.md)与[现有测试审查](v3-test-audit.md)。下文描述目标行为，文中群聊示例均为虚构。
+首期代码进度与复现方法见[开发说明](v3-development.md)。开发从[详细设计](v3-detail.md)开始，接口细节见[Agent 与扩展契约](v3-extensions.md)和[SQLite 与故障恢复](v3-storage.md)。配套设计包括[记忆与上下文](v3-memory.md)、[日程与主动任务](v3-scheduling.md)和[功能去向与验收清单](v3-acceptance.md)。验证安排见[测试方案](v3-testing.md)与[现有测试审查](v3-test-audit.md)。下文描述目标行为，文中群聊示例均为虚构。
 
 ## 要实现什么
 

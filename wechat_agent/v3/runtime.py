@@ -1,0 +1,197 @@
+"""Durable intake, execution ownership and model budget. No external I/O in write locks."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from itertools import islice
+
+from .contracts import Message, Rejected, Scope, digest, identity
+from .history import classify
+from .storage import grant_version, policy, trace, valid
+
+RUN_LIMIT = 3
+MODEL_LIMIT = 6
+LEASE_MS = 120_000
+TURN_MS = 300_000
+
+
+def _accept(db, s, message: Message, now, backfill, *, amendment=False):
+    checksum = digest(asdict(message))
+    prior = db.execute("SELECT digest FROM events WHERE s=? AND key=?", (s, message.key)).fetchone()
+    if prior:
+        if prior["digest"] != checksum:
+            raise Rejected("source_conflict")
+        row = db.execute("SELECT id FROM runs WHERE s=? AND event=? "
+                         "UNION ALL SELECT run FROM amendments WHERE s=? AND event=?",
+                         (s, message.key, s, message.key)).fetchone()
+        return row["id"] if row else None
+    scope = policy(db, s)
+    request = (message.kind == "text" and bool(message.text.strip())
+               and (message.addressed or scope["kind"] == "dm"))
+    accepted = request and not backfill and now - TURN_MS < message.at <= now + 60_000
+    cursor = db.execute(
+        "INSERT INTO events(s,key,digest,actor,author,body,at,received,kind,origin,reply_to,request,"
+        "category,characters) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (s, message.key, checksum, message.actor, message.author, message.text, message.at, now, message.kind,
+         "history" if backfill else "live", message.reply_to, int(request), *classify(message.kind, message.text)),
+    )
+    if amendment and not accepted:
+        raise Rejected("invalid_amendment")
+    if amendment or not accepted:
+        return None
+    run = identity()
+    db.execute(
+        "INSERT INTO runs(s,id,request_key,actor,event,anchor,through_seq,policy,memory,access,state,ready,deadline)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?)",
+        (s, run, "event:" + message.key, message.actor, message.key, now, cursor.lastrowid - 1,
+         scope["policy"], scope["memory"], grant_version(db, s, message.actor), now, now + TURN_MS),
+    )
+    trace(db, s, run, "input", "received", now)
+    return run
+
+
+class Intake:
+    def __init__(self, store, clock):
+        self.store = store
+        self.clock = clock
+
+    def receive(self, scope: Scope, message: Message):
+        with self.store.write() as db:
+            return _accept(db, scope.key, message, self.clock(), False)
+
+    def amend(self, scope, run_id, revision, message: Message):
+        """Bind an explicit same-author correction without resetting the deadline or call budget."""
+        if type(revision) is not int or revision < 1:
+            raise Rejected("stale_run")
+        s = scope.key
+        with self.store.write() as db:
+            now = self.clock()
+            previous = db.execute(
+                "SELECT a.run,a.revision,e.digest FROM amendments a JOIN events e ON e.s=a.s AND e.key=a.event "
+                "WHERE a.s=? AND a.event=?", (s, message.key),
+            ).fetchone()
+            if previous:
+                if (previous["run"] != run_id or previous["revision"] != revision + 1
+                        or previous["digest"] != digest(asdict(message))):
+                    raise Rejected("source_conflict")
+                return previous["revision"]
+            run = db.execute(
+                "SELECT * FROM runs WHERE s=? AND id=? AND actor=? AND revision=? AND job IS NULL "
+                "AND state IN ('queued','running') AND attempts<? AND deadline>?",
+                (s, run_id, message.actor, revision, RUN_LIMIT, now),
+            ).fetchone()
+            if not run or revision >= RUN_LIMIT or not valid(db, run):
+                raise Rejected("stale_run")
+            if db.execute("SELECT 1 FROM events WHERE s=? AND key=?", (s, message.key)).fetchone():
+                raise Rejected("source_conflict")
+            _accept(db, s, message, now, False, amendment=True)
+            db.execute("INSERT INTO amendments VALUES(?,?,?,?)", (s, run_id, revision + 1, message.key))
+            db.execute("UPDATE runs SET state='queued',revision=revision+1,decision=NULL,lease=NULL,"
+                       "until_ms=NULL,ready=?,reason='' WHERE s=? AND id=?", (now, s, run_id))
+            db.execute("DELETE FROM reports WHERE s=? AND id=?", (s, run_id))
+            trace(db, s, run_id, "input", "amended", now)
+            return revision + 1
+
+    def status(self, scope, actor, run_id):
+        """Return only bounded codes, timestamps and counters, with no message text."""
+        s = scope.key
+        with self.store.read() as db:
+            policy(db, s)
+            row = db.execute("SELECT state,reason,attempts,model_calls,revision FROM runs WHERE s=? AND id=? AND actor=?",
+                             (s, run_id, actor)).fetchone()
+            if row is None:
+                raise Rejected("run_not_found")
+            timeline = [dict(e) for e in db.execute(
+                "SELECT stage,code,at,tokens_in,tokens_out FROM trace WHERE s=? AND run=? ORDER BY seq",
+                (s, run_id),
+            )]
+            delivery = [e[0] for e in db.execute(
+                "SELECT state FROM outbox WHERE s=? AND run=? ORDER BY part", (s, run_id),
+            )]
+            return dict(row, trace=timeline, delivery=delivery)
+
+    def cancel(self, scope, actor, run_id):
+        """Cancel one uncommitted request. Changing a schedule is a separate command."""
+        with self.store.write() as db:
+            row = db.execute("SELECT * FROM runs WHERE s=? AND id=? AND actor=? AND event IS NOT NULL "
+                             "AND state IN ('queued','running')", (scope.key, run_id, actor)).fetchone()
+            if not row:
+                # An unsent report can be withdrawn. A committed schedule needs an explicit change.
+                changed = db.execute(
+                    "UPDATE outbox SET state='cancelled' WHERE s=? AND run=? AND state IN ('pending','leased') "
+                    "AND EXISTS (SELECT 1 FROM runs r WHERE r.s=outbox.s AND r.id=outbox.run AND r.actor=? "
+                    "AND r.event IS NOT NULL AND r.report_id IS NOT NULL AND r.state='committed')",
+                    (scope.key, run_id, actor),
+                ).rowcount
+                if changed:
+                    trace(db, scope.key, run_id, "delivery", "cancelled", self.clock())
+                return bool(changed)
+            finish_run(db, row, "cancelled", "user_cancelled", self.clock())
+            return True
+
+    def backfill(self, scope, messages):
+        data = iter(messages)
+        while batch := list(islice(data, 128)):
+            with self.store.write() as db:
+                now = self.clock()
+                for msg in batch:
+                    _accept(db, scope.key, msg, now, True)
+
+
+def inputs(db, run):
+    rows = db.execute(
+        "SELECT body,excluded,reply_to,1 AS revision FROM events WHERE s=? AND key=? "
+        "UNION ALL SELECT e.body,e.excluded,e.reply_to,a.revision FROM amendments a "
+        "JOIN events e ON e.s=a.s AND e.key=a.event WHERE a.s=? AND a.run=? ORDER BY revision",
+        (run["s"], run["event"], run["s"], run["id"]),
+    ).fetchall()
+    if len(rows) != run["revision"] or any(r["excluded"] for r in rows):
+        raise Rejected("access_changed")
+    return rows
+
+
+def finish_run(db, row, state, reason, now):
+    db.execute("UPDATE runs SET state=?,reason=?,lease=NULL,until_ms=NULL WHERE s=? AND id=?",
+               (state, reason, row["s"], row["id"]))
+    trace(db, row["s"], row["id"], "run", reason, now)
+
+
+def claim_run(db, now):
+    # Retry only abandoned generation. Committed work belongs to the outbox.
+    stale = db.execute("SELECT * FROM runs WHERE (state='running' AND until_ms<=?) "
+                       "OR (state IN ('queued','running') AND deadline<=?)", (now, now)).fetchall()
+    for row in stale:
+        if row["deadline"] <= now:
+            finish_run(db, row, "expired", "deadline", now)
+        elif row["attempts"] >= RUN_LIMIT:
+            finish_run(db, row, "failed", "attempt_limit", now)
+        else:
+            finish_run(db, row, "queued", "recovered", now)
+    while True:
+        row = db.execute(
+            "SELECT * FROM runs r WHERE state='queued' AND ready<=? AND attempts<? "
+            "AND NOT EXISTS(SELECT 1 FROM runs prev WHERE prev.s=r.s AND prev.actor=r.actor "
+            "AND prev.state IN ('queued','running') AND prev.rowid<r.rowid "
+            "AND prev.job IS NULL AND r.job IS NULL) ORDER BY ready,rowid LIMIT 1", (now, RUN_LIMIT),
+        ).fetchone()
+        if not row:
+            return None
+        if not valid(db, row):
+            finish_run(db, row, "cancelled", "access_changed", now)
+            continue
+        token = identity()
+        db.execute("UPDATE runs SET state='running',attempts=attempts+1,lease=?,until_ms=? "
+                   "WHERE s=? AND id=? AND state='queued' AND attempts<?",
+                   (token, min(now + LEASE_MS, row["deadline"]), row["s"], row["id"], RUN_LIMIT))
+        trace(db, row["s"], row["id"], "run", "claimed", now)
+        return dict(db.execute("SELECT * FROM runs WHERE s=? AND id=?", (row["s"], row["id"])).fetchone())
+
+
+def check_lease(db, run, now):
+    row = db.execute("SELECT * FROM runs WHERE s=? AND id=? AND state='running' AND lease=? "
+                     "AND revision=? AND until_ms>? AND deadline>?",
+                     (run["s"], run["id"], run["lease"], run["revision"], now, now)).fetchone()
+    if not row:
+        raise Rejected("lease_lost")
+    if not valid(db, row):
+        raise Rejected("access_changed")
+    return row

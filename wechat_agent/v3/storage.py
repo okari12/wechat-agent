@@ -1,0 +1,199 @@
+"""A single V3 file. Never migrate or open a V2 database as the V3 store."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+import sqlite3
+import threading
+
+from .contracts import Rejected
+from .hooks import require_host
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS scopes(
+ s TEXT PRIMARY KEY, account TEXT NOT NULL, kind TEXT NOT NULL, peer TEXT NOT NULL,
+ enabled INTEGER NOT NULL, policy INTEGER NOT NULL DEFAULT 1, memory INTEGER NOT NULL DEFAULT 1,
+ UNIQUE(account,kind,peer)
+);
+CREATE TABLE IF NOT EXISTS members(
+ s TEXT NOT NULL REFERENCES scopes, actor TEXT NOT NULL, revision INTEGER NOT NULL,
+ PRIMARY KEY(s,actor)
+);
+CREATE TABLE IF NOT EXISTS grants(
+ s TEXT NOT NULL REFERENCES scopes, actor TEXT NOT NULL, capability TEXT NOT NULL,
+ PRIMARY KEY(s,actor,capability)
+);
+CREATE TABLE IF NOT EXISTS events(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, s TEXT NOT NULL REFERENCES scopes, key TEXT NOT NULL,
+ digest TEXT NOT NULL, actor TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,
+ at INTEGER NOT NULL, received INTEGER NOT NULL, kind TEXT NOT NULL, origin TEXT NOT NULL,
+ reply_to TEXT NOT NULL, request INTEGER NOT NULL, excluded INTEGER NOT NULL DEFAULT 0,
+ category TEXT NOT NULL, characters INTEGER NOT NULL,
+ UNIQUE(s,key)
+);
+CREATE INDEX IF NOT EXISTS timeline ON events(s,at,seq,actor,category,characters)
+ WHERE NOT request AND NOT excluded AND category!='';
+CREATE TABLE IF NOT EXISTS jobs(
+ s TEXT NOT NULL REFERENCES scopes, id TEXT NOT NULL, owner TEXT NOT NULL,
+ rule TEXT NOT NULL, text TEXT NOT NULL, period TEXT NOT NULL, format TEXT NOT NULL,
+ next_at INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+ state TEXT NOT NULL CHECK(state IN ('active','paused','cancelled')),
+ PRIMARY KEY(s,id)
+);
+CREATE INDEX IF NOT EXISTS upcoming ON jobs(state,next_at);
+CREATE INDEX IF NOT EXISTS owners ON jobs(s,owner,state);
+CREATE TABLE IF NOT EXISTS exceptions(
+ s TEXT NOT NULL, job TEXT NOT NULL, occurrence INTEGER NOT NULL, revision INTEGER NOT NULL,
+ PRIMARY KEY(s,job,occurrence), FOREIGN KEY(s,job) REFERENCES jobs(s,id)
+);
+CREATE TABLE IF NOT EXISTS commands(
+ s TEXT NOT NULL REFERENCES scopes, actor TEXT NOT NULL, key TEXT NOT NULL,
+ digest TEXT NOT NULL, created INTEGER NOT NULL, policy INTEGER NOT NULL,
+ access INTEGER NOT NULL, response TEXT NOT NULL, PRIMARY KEY(s,actor,key)
+);
+CREATE TABLE IF NOT EXISTS runs(
+ s TEXT NOT NULL REFERENCES scopes, id TEXT NOT NULL, request_key TEXT NOT NULL,
+ actor TEXT NOT NULL, event TEXT, job TEXT, job_rev INTEGER, occurrence INTEGER,
+ anchor INTEGER NOT NULL, through_seq INTEGER NOT NULL, policy INTEGER NOT NULL, memory INTEGER NOT NULL, access INTEGER NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('queued','running','committed','failed','cancelled','expired')),
+ reason TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
+ lease TEXT, until_ms INTEGER, ready INTEGER NOT NULL, deadline INTEGER NOT NULL,
+ decision TEXT, report_id TEXT, model_calls INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(s,id), UNIQUE(s,request_key), UNIQUE(s,job,occurrence),
+ FOREIGN KEY(s,event) REFERENCES events(s,key), FOREIGN KEY(s,job) REFERENCES jobs(s,id),
+ CHECK((job IS NULL AND event IS NOT NULL AND occurrence IS NULL AND job_rev IS NULL)
+    OR (job IS NOT NULL AND event IS NULL AND occurrence IS NOT NULL AND job_rev IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS runnable ON runs(state,ready);
+CREATE INDEX IF NOT EXISTS by_event ON runs(s,event);
+CREATE INDEX IF NOT EXISTS expiring ON runs(until_ms) WHERE state='running';
+CREATE INDEX IF NOT EXISTS by_actor ON runs(s,actor,state);
+CREATE TABLE IF NOT EXISTS amendments(
+ s TEXT NOT NULL, run TEXT NOT NULL, revision INTEGER NOT NULL, event TEXT NOT NULL,
+ PRIMARY KEY(s,run,revision), UNIQUE(s,event),
+ FOREIGN KEY(s,run) REFERENCES runs(s,id), FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
+CREATE TABLE IF NOT EXISTS reports(
+ s TEXT NOT NULL, id TEXT NOT NULL, memory INTEGER NOT NULL, data TEXT NOT NULL,
+ PRIMARY KEY(s,id), FOREIGN KEY(s,id) REFERENCES runs(s,id)
+);
+CREATE TABLE IF NOT EXISTS outbox(
+ s TEXT NOT NULL, id TEXT NOT NULL, run TEXT NOT NULL, part INTEGER NOT NULL,
+ kind TEXT NOT NULL, text TEXT NOT NULL, asset TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','leased','submitting','uncertain','confirmed',
+       'cancelled','failed','expired')),
+ ready INTEGER NOT NULL, expires INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ current TEXT, until_ms INTEGER, PRIMARY KEY(s,id), UNIQUE(s,run,part),
+ FOREIGN KEY(s,run) REFERENCES runs(s,id)
+);
+CREATE INDEX IF NOT EXISTS send_queue ON outbox(s,state,ready);
+CREATE TABLE IF NOT EXISTS attempts(
+ s TEXT NOT NULL, id TEXT NOT NULL, item TEXT NOT NULL, number INTEGER NOT NULL,
+ device TEXT NOT NULL, claimed INTEGER NOT NULL, begun INTEGER, result TEXT,
+ PRIMARY KEY(s,id), UNIQUE(s,item,number), FOREIGN KEY(s,item) REFERENCES outbox(s,id)
+);
+CREATE TABLE IF NOT EXISTS receipts(
+ s TEXT NOT NULL, attempt TEXT NOT NULL, result TEXT NOT NULL, received INTEGER NOT NULL,
+ PRIMARY KEY(s,attempt,result), FOREIGN KEY(s,attempt) REFERENCES attempts(s,id)
+);
+CREATE TABLE IF NOT EXISTS senders(
+ account TEXT PRIMARY KEY, device TEXT NOT NULL, until_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trace(
+ seq INTEGER PRIMARY KEY, s TEXT NOT NULL, run TEXT NOT NULL, stage TEXT NOT NULL,
+ code TEXT NOT NULL, at INTEGER NOT NULL, tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL,
+ FOREIGN KEY(s,run) REFERENCES runs(s,id)
+);
+CREATE INDEX IF NOT EXISTS run_trace ON trace(s,run,seq);
+PRAGMA user_version=1;
+"""
+
+
+class Store:
+    def __init__(self, root: Path):
+        self.root = Path(root).resolve()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = self.root / "v3.sqlite3"
+        if self.path.is_symlink():
+            raise Rejected("unsafe_path")
+        self._lock = threading.Lock()
+        self._writer = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        db = self._writer
+        db.row_factory = sqlite3.Row
+        try:
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+                raise Rejected("unsupported_schema")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                if db.execute("PRAGMA application_id").fetchone()[0] != 0x57584133:
+                    raise Rejected("foreign_database")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.executescript("BEGIN IMMEDIATE;\nPRAGMA application_id=0x57584133;\n" + _SCHEMA + "COMMIT;")
+        except BaseException:
+            db.close()
+            raise
+
+    @contextmanager
+    def write(self):
+        require_host()
+        with self._lock:
+            db = self._writer
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+
+    @contextmanager
+    def read(self):
+        require_host()
+        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
+        db.execute("PRAGMA foreign_keys=ON")
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("BEGIN")
+            yield db
+        finally:
+            db.close()
+
+    def close(self):
+        require_host()
+        with self._lock:
+            self._writer.close()
+
+
+def trace(db, s, run, stage, code, now, tokens_in=0, tokens_out=0):
+    db.execute("INSERT INTO trace(s,run,stage,code,at,tokens_in,tokens_out) VALUES(?,?,?,?,?,?,?)",
+               (s, run, stage, code, now, tokens_in, tokens_out))
+
+
+def policy(db, s):
+    row = db.execute("SELECT * FROM scopes WHERE s=?", (s,)).fetchone()
+    if row is None or not row["enabled"]:
+        raise Rejected("scope_disabled")
+    return row
+
+
+def capabilities(db, s, actor):
+    return {r[0] for r in db.execute("SELECT capability FROM grants WHERE s=? AND actor=?", (s, actor))}
+
+
+def grant_version(db, s, actor):
+    row = db.execute("SELECT revision FROM members WHERE s=? AND actor=?", (s, actor)).fetchone()
+    return row["revision"] if row else 0
+
+
+def valid(db, run):
+    row = db.execute("SELECT enabled,policy,memory FROM scopes WHERE s=?", (run["s"],)).fetchone()
+    if not row or not row["enabled"] or row["policy"] != run["policy"]:
+        return False
+    if grant_version(db, run["s"], run["actor"]) != run["access"]:
+        return False
+    if row["memory"] != run["memory"] and (run["report_id"] or run["state"] != "committed"):
+        return False
+    if run["job"]:
+        return db.execute("SELECT 1 FROM jobs WHERE s=? AND id=? AND state='active' AND revision=?",
+                          (run["s"], run["job"], run["job_rev"])).fetchone() is not None
+    return True

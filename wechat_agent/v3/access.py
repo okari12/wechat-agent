@@ -1,0 +1,59 @@
+"""Scope and member access. Caller owns the transaction, including first-time setup."""
+from __future__ import annotations
+
+from .contracts import Rejected, Scope, identifier
+from .storage import capabilities, policy
+
+
+def configure(db, scope: Scope, *, enabled: bool):
+    if type(enabled) is not bool:
+        raise Rejected("invalid_policy")
+    db.execute("INSERT INTO scopes(s,account,kind,peer,enabled) VALUES(?,?,?,?,?) "
+               "ON CONFLICT(s) DO UPDATE SET enabled=excluded.enabled,policy=policy+1 "
+               "WHERE enabled!=excluded.enabled",
+               (scope.key, scope.account, scope.kind, scope.peer, int(enabled)))
+    if not enabled:
+        db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active'",
+                   (scope.key,))
+        db.execute("UPDATE runs SET state='cancelled',reason='disabled' WHERE s=? "
+                   "AND state IN ('running','queued')", (scope.key,))
+        db.execute("UPDATE outbox SET state='cancelled' WHERE s=? AND state IN ('pending','leased')",
+                   (scope.key,))
+
+
+def grant(db, scope, actor, caps):
+    identifier(actor)
+    if not isinstance(caps, set) or caps - {"schedule.repeat", "schedule.report", "history.read"}:
+        raise Rejected("invalid_grants")
+    s = scope.key
+    policy(db, s)
+    if capabilities(db, s, actor) == caps:
+        return
+    db.execute("DELETE FROM grants WHERE s=? AND actor=?", (s, actor))
+    db.executemany("INSERT INTO grants VALUES(?,?,?)", ((s, actor, cap) for cap in caps))
+    db.execute("INSERT INTO members VALUES(?,?,1) ON CONFLICT(s,actor) "
+               "DO UPDATE SET revision=revision+1", (s, actor))
+    if "schedule.repeat" not in caps:
+        db.execute("UPDATE jobs SET state='paused', revision=revision+1 "
+                   "WHERE s=? AND owner=? AND state='active' AND period=''", (s, actor))
+    if not {"schedule.report", "history.read"} <= caps:
+        db.execute("UPDATE jobs SET state='paused', revision=revision+1 "
+                   "WHERE s=? AND owner=? AND state='active' AND period!=''", (s, actor))
+
+
+def bind_local(store, scope, member):
+    """Only a new single-scope rehearsal store receives the initial grant."""
+    identifier(member)
+    with store.write() as db:
+        existing = db.execute("SELECT s,enabled FROM scopes").fetchall()
+        if existing:
+            if (len(existing) != 1 or existing[0]["s"] != scope.key or not existing[0]["enabled"]
+                    or not db.execute("SELECT 1 FROM members WHERE s=? AND actor=?",
+                                      (scope.key, member)).fetchone()):
+                raise Rejected("scope_or_owner_mismatch")
+            return
+        configure(db, scope, enabled=True)
+        grants = {"schedule.repeat"}
+        if scope.kind == "group":
+            grants.update(("history.read", "schedule.report"))
+        grant(db, scope, member, grants)
