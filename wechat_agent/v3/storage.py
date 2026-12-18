@@ -365,6 +365,8 @@ class Store:
     def __init__(self, root: Path):
         self.root = Path(root).resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if (self.root / "inspection.sqlite3").exists():
+            raise Rejected("isolated_snapshot")
         self.path = self.root / "v3.sqlite3"
         if self.path.is_symlink():
             raise Rejected("unsafe_path")

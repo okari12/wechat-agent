@@ -205,3 +205,18 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 | 同时补建 | 1.960 | 0.065 | 4,173,592 字节 | 240 |
 
 两组各保留 120 条不同消息，群报查询、固定提醒确认均为 120 次，额外投递 0 次。模拟低空间时均暂停，恢复后各有 241 个有效索引。独立用例还验证解码中途磁盘压力、不同连接占用写锁以及进程重开后的续建。结果只描述这份合成负载。
+
+
+## 隔离恢复演练
+
+[快照工具](../wechat_agent/v3/backup.py)仅用于 V3 演练库。`$DATA` 指向一个已经初始化的应用目录。`$COPY` 和 `$REVIEW` 分别是尚不存在的备份和恢复目录。父目录应位于受保护的本地磁盘。副本包含原始业务数据和媒体，未加密。不得放入代码仓库、共享盘或群聊。
+
+```bash
+python -m wechat_agent.v3.backup capture "$DATA" "$COPY"
+python -m wechat_agent.v3.backup verify "$COPY" --seal "$SEAL"
+python -m wechat_agent.v3.backup restore "$COPY" "$REVIEW" --seal "$SEAL"
+```
+
+首次命令会返回 `seal`、会话数、文件数和缺失数。将 `seal` 单独保管，作为后续两条命令的 `$SEAL`。工具按已提交的 SQLite 快照核对外键、完整性和各会话统计，覆盖引用、遗忘、权限、日程、投递和回执。清单只收录由数据库引用的媒体，不扫描微信目录。事先缺失的文件会被标记，媒体大小或摘要与登记不符时停止。核验时额外检查快照和媒体自封存后是否变化。
+
+恢复目录里的 `inspection.sqlite3` 仅供 `backup.inspect` 只读检查。恢复不会启动会话、调用模型、续发提醒或补交回执。应用拒绝把这两个目录作为服务库。恢复到可发送状态之前，还须独立核对快照后的新事件、撤权、遗忘、任务变更、所有权和设备投递凭证。见[回退约束](v3-storage.md)和[恢复测试](../tests/v3/test_backup.py)。
