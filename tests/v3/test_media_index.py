@@ -137,3 +137,63 @@ def test_reference_finds_prior_discussion_without_sending_the_picture(photos):
     rig.app.exclude(ROOM, "old")
     ask(rig, "repeat", "这图以前发过吗", {"action": "image_history"})
     assert "没有找到" in deliver(rig).text
+
+
+def test_backfill_yields_to_a_foreground_transaction_and_can_resume(photos):
+    from concurrent.futures import ThreadPoolExecutor
+
+    rig = photos
+    put(rig, offer(rig, "old"), picture())
+    rig.app.set_media(ROOM, enabled=True, indexing="all")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with rig.app.store.write():
+            future = pool.submit(rig.app.media.reindex, ROOM)
+            assert future.result(timeout=1) == {"state":"busy", "processed":0}
+    assert rig.app.media.status(ROOM)["indexed"] == 0
+    assert rig.app.media.reindex(ROOM) == {"state":"batch", "processed":1}
+
+
+def test_index_rechecks_space_after_decoding_and_commits_only_completed_work(photos, monkeypatch):
+    from wechat_agent.v3 import image_index
+
+    rig = photos
+    for i, color in enumerate(["blue", "green", "red"]):
+        put(rig, offer(rig, f"old-{i}"), picture(color))
+    rig.app.set_media(ROOM, enabled=True, indexing="all")
+    decode = media.inspect_bytes
+    free = SimpleNamespace(free=image_index.MIN_FREE*2)
+    decoded = []
+
+    def inspect(raw, *, vector=False):
+        decoded.append(sha256(raw).hexdigest())
+        if len(decoded) == 2:
+            free.free = 1
+        return decode(raw, vector=vector)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "inspect_bytes", inspect)
+        patch.setattr("shutil.disk_usage", lambda _: free)
+        assert rig.app.media.reindex(ROOM) == {"state":"low_space", "processed":1}
+        assert rig.app.media.status(ROOM)["indexed"] == 1
+        assert rig.app.media.reindex(ROOM) == {"state":"low_space", "processed":0}
+        assert len(decoded) == 2
+    app = rig.reopen()
+    assert app.media.reindex(ROOM) == {"state":"batch", "processed":2}
+    assert app.media.status(ROOM)["indexed"] == 3
+
+
+def test_rebuild_does_not_hold_the_writer_behind_an_external_busy_database(photos):
+    from concurrent.futures import ThreadPoolExecutor
+
+    rig = photos
+    put(rig, offer(rig, "old"), picture())
+    rig.app.set_media(ROOM, enabled=True, indexing="all")
+    peer = rig.reopen()
+    with rig.app.store.write() as db:
+        initial = db.execute("PRAGMA busy_timeout").fetchone()[0]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with peer.store.write():
+            assert pool.submit(rig.app.media.reindex, ROOM).result(timeout=1) == {"state":"busy", "processed":0}
+    with rig.app.store.write() as db:
+        assert db.execute("PRAGMA busy_timeout").fetchone()[0] == initial
+    assert rig.app.media.reindex(ROOM)["processed"] == 1

@@ -385,18 +385,43 @@ class Store:
             db.close()
             raise
 
-    @contextmanager
-    def write(self):
-        require_host()
-        with self._lock:
-            db = self._writer
+    def _try_begin(self):
+        db = self._writer
+        timeout = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            db.execute("PRAGMA busy_timeout=0")
             db.execute("BEGIN IMMEDIATE")
+            return True
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 255) in (5, 6) or "locked" in str(exc).lower():
+                return False
+            raise
+        finally:
+            db.execute(f"PRAGMA busy_timeout={timeout}")
+
+    @contextmanager
+    def write(self, *, background=False):
+        """Let an in-flight short transaction finish, but never park the indexer in a long queue."""
+        require_host()
+        if not self._lock.acquire(timeout=0.001 if background else -1):
+            yield None
+            return
+        try:
+            db = self._writer
+            if background:
+                if not self._try_begin():
+                    yield None
+                    return
+            else:
+                db.execute("BEGIN IMMEDIATE")
             try:
                 yield db
                 db.commit()
             except BaseException:
                 db.rollback()
                 raise
+        finally:
+            self._lock.release()
 
     @contextmanager
     def read(self):

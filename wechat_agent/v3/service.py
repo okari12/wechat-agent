@@ -50,7 +50,7 @@ def workers(app, scope, *, interval=0.5):
             except (OSError, sqlite3.Error, Rejected, ImportError):
                 state = "blocked"
                 _LOG.warning("v3_image_index_paused")
-            stop.wait(0.25 if state == "batch" else 30)
+            stop.wait({"batch": 0.25, "busy": 1}.get(state, 30))
 
     # Housekeeping is deliberately outside the scheduler and the write transaction.
     try:

@@ -73,7 +73,11 @@ def reindex(library, s, batch, load, inspect):
             _, vector = inspect(load(library.store.root, s, sha), vector=True)
         except Rejected:
             vector = None
-        with library.store.write() as db:
+        if shutil.disk_usage(library.store.root).free < MIN_FREE:
+            return {"state": "low_space", "processed": count}
+        with library.store.write(background=True) as db:
+            if db is None:
+                return {"state": "busy", "processed": count}
             current = _config(db, s)
             if not current or current["indexing"] != "all" or current["generation"] != cfg["generation"]:
                 return {"state": "disabled", "processed": count}
