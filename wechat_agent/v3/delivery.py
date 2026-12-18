@@ -1,6 +1,7 @@
 """D7–D9. A lease is never evidence of submission or receipt."""
 from __future__ import annotations
 
+from . import devices
 from .contracts import Packet, Rejected, identity, identifier
 from .storage import trace, valid
 
@@ -61,12 +62,14 @@ class Delivery:
                 state = "pending"
             _transition(db, row, state, now)
 
-    def claim(self, scope, device, *, ready=True):
+    def claim(self, scope, device, *, ready=True, lease=None):
         identifier(device)
         s = scope.key
         with self.store.write() as db:
             now = self.clock()
             self.recover(db, s, now)
+            if lease is not None and not devices.require(db, s, device, lease, now):
+                return None
             if not ready:
                 return None
             owner = db.execute("SELECT * FROM senders WHERE account=?", (scope.account,)).fetchone()
@@ -93,6 +96,8 @@ class Delivery:
             number = row["attempts"] + 1
             db.execute("INSERT INTO attempts(s,id,item,number,device,claimed) VALUES(?,?,?,?,?,?)",
                        (s, attempt, row["id"], number, device, now))
+            if lease is not None:
+                db.execute("INSERT INTO attempt_leases VALUES(?,?,?)", (s, attempt, lease))
             trace(db, s, row["run"], "delivery", "leased", now)
             return Packet(attempt, row["id"], row["kind"], row["text"], row["asset"], number)
 
@@ -118,11 +123,17 @@ class Delivery:
             trace(db, s, row["run"], "delivery", "image_fallback", now)
             return Packet(attempt, row["id"], "text", text, "", row["attempts"])
 
-    def begin(self, scope, device, attempt):
+    def begin(self, scope, device, attempt, *, lease=None):
         s = scope.key
         with self.store.write() as db:
             now = self.clock()
             row = _get(db, s, device, attempt)
+            if lease is not None and (
+                not devices.require(db, s, device, lease, now)
+                or not db.execute("SELECT 1 FROM attempt_leases WHERE s=? AND attempt=? AND lease=?",
+                                  (s, attempt, lease)).fetchone()
+            ):
+                return False
             if row["state"] != "leased" or row["current"] != attempt or row["until_ms"] <= now:
                 return False
             owner = db.execute("SELECT 1 FROM senders WHERE account=? AND device=? AND until_ms>?",

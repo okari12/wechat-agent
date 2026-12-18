@@ -24,7 +24,9 @@ class OpenAICompatProvider:
         base_url: str,
         api_key: str,
         model: str,
+        require_completion: bool = False,
     ) -> None:
+        self._require_completion = require_completion
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
@@ -88,10 +90,11 @@ class OpenAICompatProvider:
             )
 
         usage = data.get("usage") or {}
+        implicit_end = "incomplete" if self._require_completion else ("tool_calls" if parsed_calls else "stop")
         return LLMResponse(
             content=content,
             tool_calls=tuple(parsed_calls),
-            finish_reason=str(choice.get("finish_reason") or ("tool_calls" if parsed_calls else "stop")),
+            finish_reason=str(choice.get("finish_reason") or implicit_end),
             input_tokens=int(usage.get("prompt_tokens") or 0),
             output_tokens=int(usage.get("completion_tokens") or 0),
             raw_model=str(data.get("model") or self._model),

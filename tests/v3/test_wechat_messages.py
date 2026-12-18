@@ -1,0 +1,80 @@
+"""Synthetic rows using the desktop driver's public message shape."""
+import pytest
+
+from adapters.windows_wechat.v3.messages import Directory, decode, source_key
+from wechat_agent.v3.contracts import Rejected
+
+from evals.v3.desktop_fixture import DM, ROOM, row
+
+DIRECTORY = Directory(
+    {"alice": ("甲",), "bob": ("乙",), ROOM.account: ("小助手", "助手")},
+)
+
+
+def test_group_mention_only_uses_standalone_unique_alias():
+    m = decode(ROOM, row("alice:\n@小助手\u2005总结上周"), DIRECTORY)
+    assert m.actor == "alice" and m.author == "甲" and m.addressed
+    assert m.text == "总结上周" and m.at == 1797580800000
+    assert m.key == source_key("890")
+    for text in ("邮箱 x@助手.example", "@小助手同学 早", "“@小助手 总结”是一个示例", "@乙 早"):
+        assert not decode(ROOM, row(text), DIRECTORY).addressed
+    conflict = Directory({"alice": ("助手",), ROOM.account: ("助手",)})
+    assert not decode(ROOM, row("@助手 总结"), conflict).addressed
+
+
+def test_group_sender_is_never_reassigned_from_quoted_text():
+    for sender in (ROOM.peer, "bob"):
+        message = decode(ROOM, row("alice:\n@助手 你好", sender_username=sender), DIRECTORY)
+        if sender == "bob":
+            assert not message.addressed and message.actor == "bob"
+        else:
+            assert message.actor == "alice" and message.addressed
+    assert decode(ROOM, row("alice:\n@助手 你好", sender_username=ROOM.account), DIRECTORY) is None
+    assert decode(ROOM, row("echo", sender_username=ROOM.account), DIRECTORY) is None
+    assert decode(ROOM, row("echo", sender_id=2, sender_username=""), DIRECTORY) is None
+    assert decode(ROOM, row("missing", sender_username=""), DIRECTORY) is None
+    assert decode(ROOM, row("alice:\n@助手 hi", sender_username=""), DIRECTORY) is None
+    assert decode(ROOM, row("alice:\n@助手 hi", sender_username="23"), DIRECTORY) is None
+    assert decode(ROOM, row("spoof:\n@助手 hi", sender_username=""), DIRECTORY) is None
+
+
+def test_quote_keeps_only_current_request_and_links_verified_reply():
+    raw = ("<msg><appmsg><type>57</type><title>这句话是什么意思</title>"
+           "<refermsg><svrid>123</svrid><content>@助手 每个月4号提醒发月报</content>"
+           "</refermsg></appmsg></msg>")
+    msg = row(raw, type="文件/链接/卡片")
+    m = decode(ROOM, msg, DIRECTORY)
+    assert m.kind == "text" and m.text == "这句话是什么意思" and not m.addressed
+    assert m.reply_to == source_key("123")
+    reply = decode(ROOM, msg, DIRECTORY, resolve=lambda key: "outbound_item" if key == source_key("123") else "")
+    assert reply.addressed and reply.reply_to == "outbound_item" and "提醒" not in reply.text
+    assert not decode(ROOM, row(raw.replace("<type>57", "<type>19"), type="文件/链接/卡片"),
+                      DIRECTORY).addressed
+
+
+@pytest.mark.parametrize("body", [
+    "<msg><appmsg><title>@助手 你好", "<!DOCTYPE doc><msg><appmsg><type>57</type></appmsg></msg>",
+    "data:binary", "<msg><appmsg><type>19</type><recorditem>每个月提醒</recorditem></appmsg></msg>",
+])
+def test_forward_and_malformed_cards_do_not_become_commands(body):
+    m = decode(ROOM, row(body, type="文件/链接/卡片"), DIRECTORY)
+    assert m.kind == "card" and not m.addressed and body not in m.text
+
+
+def test_private_chat_binding_and_unsupported_kinds():
+    assert decode(DM, row("整理一下"), DIRECTORY).addressed
+    assert decode(DM, row("冒名", sender_username="bob"), DIRECTORY) is None
+    assert decode(ROOM, row("unsupported", type="系统"), DIRECTORY) is None
+    for kind, mapped in (("图片", "image"), ("表情包", "sticker"), ("视频", "video"), ("语音", "voice")):
+        msg = decode(ROOM, row("@助手 执行", type=kind), DIRECTORY)
+        assert msg.kind == mapped and not msg.addressed and "执行" not in msg.text
+
+
+def test_local_fallback_and_corrupt_records():
+    first = decode(ROOM, row("同文", server_id=0), DIRECTORY)
+    second = decode(ROOM, row("同文", server_id=0, local_id=101), DIRECTORY)
+    assert first.key != second.key
+    for change in ({"server_id": 0, "local_id": 0}, {"create_time": "nan"}, {"create_time": False},
+                   {"create_time": "invalid"}):
+        with pytest.raises(Rejected):
+            decode(ROOM, row("消息", **change), DIRECTORY)

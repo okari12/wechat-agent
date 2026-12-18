@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 import time
 
-from . import access, jobs
+from . import access, devices, jobs
 from .agent import Kernel
 from .assets import render_image
 from .calendar import Rule
@@ -15,6 +15,7 @@ from .contracts import Rejected, Scope, encode, identifier
 from .delivery import Delivery, enqueue
 from .hooks import ContextHooks
 from .planning import DEFAULT_HOOKS, prepare
+from .providers import failure_code
 from .render import image_bytes
 from .reporting import build_report
 from .reports import as_text
@@ -52,6 +53,9 @@ class Application(Intake):
 
     def close(self):
         self.store.close()
+
+    def device_status(self, scope, device):
+        return devices.status(self, scope, device)
 
     def configure(self, scope: Scope, *, enabled: bool):
         with self.store.write() as db:
@@ -123,14 +127,17 @@ class Application(Intake):
                 instructions=instructions, messages=[{"role": "user", "content": payload}],
                 tools=(), timeout_s=min(30, (current["until_ms"] - now) / 1000),
             )
-        except Exception:
+        except Exception as exc:
             with self.store.write() as db:
-                trace(db, s, rid, stage, "model_unavailable", self.clock())
+                trace(db, s, rid, stage, failure_code(exc), self.clock())
             raise Rejected("model_unavailable") from None
+        done = getattr(response, "finish_reason", "stop") == "stop"
         with self.store.write() as db:
-            trace(db, s, rid, stage, "model_finished", self.clock(),
+            trace(db, s, rid, stage, "model_finished" if done else "model_incomplete", self.clock(),
                   getattr(response, "input_tokens", 0), getattr(response, "output_tokens", 0))
             check_lease(db, run, self.clock())
+        if not done:
+            raise Rejected("model_unavailable")
         if getattr(response, "tool_calls", ()):
             raise Rejected("invalid_output")
         return response.content

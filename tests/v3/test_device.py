@@ -153,3 +153,33 @@ def test_manual_report_flows_through_device_to_verified_png(rig, tmp_path):
     image, = received
     assert image.scope == ROOM and not image.text and image.png.startswith(b"\x89PNG")
     assert rig.app.status(ROOM, ALICE, run)["delivery"] == ["confirmed"]
+
+
+def test_confirmed_native_reply_mapping_is_persistent_and_account_bound(rig, tmp_path):
+    from wechat_agent.v3.device import Confirmation
+    run = ask(rig, "m", MONTHLY, MONTH)
+    journal = tmp_path / "desktop"
+    with running_gateway(rig.app) as http:
+        with Device(journal, http, ROOM, "desk") as device:
+            observed = []
+
+            def submit(packet):
+                observed.append(packet.item)
+                return Confirmation("source-1")
+
+            assert device.poll(lambda: True, submit) == "confirmed"
+            assert rig.app.status(ROOM, ALICE, run)["delivery"] == ["confirmed"]
+        with Device(journal, http, ROOM, "desk") as restarted:
+            assert restarted.resolve("source-1") == observed[0]
+            assert not restarted.resolve("missing")
+        with Device(journal, http, Scope("other", ROOM.kind, ROOM.peer), "desk") as other:
+            assert not other.resolve("source-1")
+
+
+def test_one_native_message_cannot_confirm_two_outbound_items(rig, tmp_path):
+    from wechat_agent.v3.device import Confirmation
+    ask(rig, "m", MONTHLY, MONTH)
+    ask(rig, "other", "列表", {"action": "list"})
+    with running_gateway(rig.app) as http, Device(tmp_path / "desktop", http, ROOM, "desk") as device:
+        assert device.poll(lambda: True, lambda _: Confirmation("native")) == "confirmed"
+        assert device.poll(lambda: True, lambda _: Confirmation("native")) == "uncertain"

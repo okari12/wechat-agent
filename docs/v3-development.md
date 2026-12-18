@@ -50,7 +50,9 @@ python scripts/privacy_check.py
 python -m evals.v3.semantic --live --model "$MODEL" --base-url "$MODEL_BASE_URL"
 ```
 
-使用 Chat Completions 时，通过进程环境 `WECHAT_V3_MODEL_KEY` 提供所选服务的密钥。使用 Codex Responses 时，改用 `--codex-auth` 指定已配置的认证文件。两条路径使用同一个决策内核。当前已验证评分器、模型协议和故障处理，真实模型的通过率、费用与事实准确性仍待评测。
+使用 Chat Completions 时，通过进程环境 `WECHAT_V3_MODEL_KEY` 提供所选服务的密钥。使用 Codex Responses 时，改用 `--codex-auth` 指定已配置的认证文件。两条路径使用同一个决策内核。2026-12-18 使用开发环境中可用的 `gpt-6.3-astra` 验证，开启完成标志检查后，本轮 8 项通过，9 次调用，模型报告输入 4532、输出 250 个 token。另一次[桌面演练](v3-windows.md)通过 9 项检查，3 次调用，输入 1833、输出 399 个 token。评测只覆盖这批合成输入，事实准确性还需要按场景人工复核。
+
+V3 只执行明确完成的模型响应。Chat Completions 需要 `finish_reason=stop`，Codex Responses 需要 `response.completed`。流中断、截断、模型拒绝或缺少结束标记都不能落地写操作。轨迹记录有界错误类别，不保存供应商错误正文。
 
 ## 本机服务与模拟设备
 
@@ -63,10 +65,11 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 
 命令使用专用目录，只在 `127.0.0.1` 监听。启动时以 JSON 打印本机地址，默认由系统分配端口。输入由调用方提供。第一次启动给示例成员授予循环提醒、本群历史读取和定时群报权限。重启沿用现有授权，停用的会话不会自动开启。不要让演练服务指向实际微信或复用生产数据目录。
 
-[设备端口](../wechat_agent/v3/device.py)接受绑定到上述端点的 `httpx.Client`，`base_url` 为启动地址加 `/v3/`，使用 `Authorization: Bearer` 加同一适配器令牌，关闭环境代理。`Device` 自动附带 `X-V3-Binding`，校验账号、会话类型、目标和设备的一致性。服务端从启动参数绑定目标。跨机器的传输认证、设备登记与吊销留给正式接入。
+[设备端口](../wechat_agent/v3/device.py)接受绑定到上述端点的 `httpx.Client`，`base_url` 为启动地址加 `/v3/`，使用 `Authorization: Bearer` 加同一适配器令牌，关闭环境代理。`Device` 自动附带 `X-V3-Binding`，校验账号、会话类型、目标和设备的一致性。服务端从启动参数绑定目标。首次使用需登记设备实例并定期续约。调用 `Device.heartbeat` 后客户端会携带 `X-V3-Lease`。Windows 端只连本机回环或经证书验证的 HTTPS。参见 [Windows 接入与设备状态](v3-windows.md)。
 
 | POST 路径 | 请求内容 | 结果 |
 |---|---|---|
+| `/v3/heartbeat` | 协议、实例、读取状态、窗口状态与计数 | 返回实例租约，有效期 30 秒。已失效的实例不能领取或开始发送 |
 | `/v3/events` | `Message` 字段，时间为 UTC 毫秒 | 同键同内容返回原运行编号。普通群消息只存档，明确提问才进入处理队列 |
 | `/v3/history` | `events` 数组，最多 128 条 | 只补录历史，整批校验，不启动请求 |
 | `/v3/runs/status`、`/v3/runs/cancel` | `actor` 和 `run` | 查询本人运行轨迹、取消未提交工作或拦截未发送的手动报告 |
@@ -75,7 +78,7 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 | `/v3/outbox/begin` | `attempt` | 重新核对租约、版本和权限，签发一次性提交许可 |
 | `/v3/outbox/receipt` | `attempt` 与 `result` | 记录 `confirmed`、`before_submit`、`failed` 或 `uncertain`。已开始后无确认证据时禁止自动重发 |
 
-真实 HTTP 示例见[设备集成测试](../tests/v3/test_device.py)和[服务进程测试](../tests/v3/test_cli.py)。`Device.stage` 在推进微信读取位置前保存事件。`upload` 只清除已确认入库的临时副本，冲突项单独保留。`poll` 先补回执再领取，平台回调只有拿到发送成功证据才能返回 `True`。当前测试模拟该回调，没有驱动真实微信桌面。
+真实 HTTP 示例见[设备集成测试](../tests/v3/test_device.py)和[服务进程测试](../tests/v3/test_cli.py)。`Device.stage` 在推进微信读取位置前保存事件。`upload` 只清除已确认入库的临时副本，冲突项单独保留。`poll` 先补回执再领取，Windows 平台回调拿到平台证据后返回 `Confirmation`，确认提交到服务端后才能关联后续引用。Windows 宿主机的 97 条聚焦测试已通过，包含真实 Win32 互斥检查。窗口、微信数据和发送回执均使用替身。
 
 ## 代码入口与边界
 

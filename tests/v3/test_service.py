@@ -17,6 +17,14 @@ from .http_support import event, running_gateway
 from .support import ALICE, MONTH, ROOM, ask, deliver
 
 
+def test_large_events_always_receive_a_reason_even_on_windows(rig):
+    with running_gateway(rig.app) as client:
+        for size in (263000, 300000, 410000, 520000) * 4:
+            response = client.post("events", json=dict(event(rig), text="x" * size))
+            assert response.status_code == 413 and response.json() == {"error": "too_large"}
+        assert client.post("events", json=event(rig)).status_code == 200
+
+
 def test_requires_binding_and_well_formed_json(rig, capsys):
     with pytest.raises(ValueError):
         LocalGateway(rig.app, ROOM, "desk", "short", port=0)

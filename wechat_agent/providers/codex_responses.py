@@ -144,7 +144,9 @@ class CodexResponsesProvider:
         reasoning_effort: str = "low",
         url: str = DEFAULT_CODEX_URL,
         originator: str = "wechat-agent",
+        require_completion: bool = False,
     ) -> None:
+        self._require_completion = require_completion
         self._auth_path = auth_path.expanduser()
         self._model = model
         self._reasoning_effort = reasoning_effort
@@ -243,6 +245,7 @@ class CodexResponsesProvider:
         input_tokens = 0
         output_tokens = 0
         finish_reason = "stop"
+        completed = invalid = False
 
         with self._client.stream("POST", self._url, headers=headers, json=body, timeout=timeout_s) as resp:
             if resp.status_code == 401:
@@ -260,9 +263,12 @@ class CodexResponsesProvider:
                 try:
                     evt = json.loads(data_str)
                 except ValueError:
+                    invalid = True
                     continue
 
                 etype = str(evt.get("type") or "")
+                if completed or etype in ("response.failed", "response.incomplete", "response.cancelled"):
+                    invalid = True
                 if etype == "response.output_text.delta":
                     delta = evt.get("delta")
                     if isinstance(delta, str):
@@ -287,6 +293,7 @@ class CodexResponsesProvider:
                             )
                 elif etype == "response.completed":
                     response_obj = evt.get("response") or {}
+                    completed = response_obj.get("status", "completed") == "completed"
                     usage = response_obj.get("usage") or {}
                     input_tokens = int(usage.get("input_tokens") or 0)
                     output_tokens = int(usage.get("output_tokens") or 0)
@@ -301,7 +308,9 @@ class CodexResponsesProvider:
                     msg = str((evt.get("error") or {}).get("message") or evt)
                     raise CodexProviderError(f"Codex SSE error: {msg}")
 
-        if tool_calls:
+        if self._require_completion and (not completed or invalid):
+            finish_reason = "incomplete"
+        elif tool_calls:
             finish_reason = "tool_calls"
 
         return LLMResponse(

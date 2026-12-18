@@ -1,0 +1,167 @@
+"""One foreground group. Native UI and message history have separate responsibilities."""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import time
+
+from wechat_agent.v3.contracts import Rejected, identifier
+from wechat_agent.v3.device import Confirmation, Payload
+from ..delivery import submit_group_text
+from .inbound import check_account, sequence
+from .messages import numeric, source_key
+
+
+def _matches(title, name):
+    if not name:
+        return False
+    return name == title or bool(re.fullmatch(
+        re.escape(name) + r"\s*(?:\([0-9]+\)|（[0-9]+）)", title,
+    ))
+
+
+def _own(row, account):
+    sender = str(row.get("sender_username") or "")
+    if sender and not sender.isdecimal():
+        return sender == account
+    return row.get("is_self") is True or str(row.get("sender_id")) == "2"
+
+
+def _matches_payload(row, payload):
+    if payload.png:
+        return row.get("type") == "图片"
+    if row.get("type") != "文本" or not isinstance(row.get("content"), str):
+        return False
+    text = row["content"].replace("\r\n", "\n")
+    wanted = payload.text.replace("\r\n", "\n")
+    return text == wanted or text == payload.scope.account + ":\n" + wanted
+
+
+class Desktop:
+    """Never select a conversation, wake a window, or clear a draft."""
+
+    def __init__(self, chat, gui, scope, title, *, active, gate, settle=None, timeout=5):
+        if scope.kind != "group" or identifier(title).strip() != title or title.endswith("@chatroom"):
+            raise Rejected("named_group_required")
+        self.chat, self.gui, self.scope, self.title = chat, gui, scope, title
+        self.active, self.gate = active, gate
+        self.settle = settle or (lambda: time.sleep(0.25))
+        self.timeout = timeout
+
+    def _focused(self):
+        return self.active(self.gui.main_hwnd) is True
+
+    def _target(self, current):
+        if not _matches(current, self.title):
+            return "wrong_window"
+        groups = self.chat.get_groups()
+        bound = [g for g in groups if g.get("username") == self.scope.peer]
+        if len(bound) != 1 or bound[0].get("name") != self.title:
+            return "wrong_target"
+        if any(_matches(current, (g.get("name") or "").strip())
+               for g in groups if g.get("username") != self.scope.peer):
+            return "ambiguous_title"
+        return "ready"
+
+    def state(self, *, check_draft=True):
+        try:
+            check_account(self.chat, self.scope)
+            if not self._focused():
+                return "unfocused"
+            ui = self.gui._get_uia()
+            if not ui or not ui.ensure_window(wake=False):
+                return "window_unavailable"
+            current = (ui.current_chat() or "").strip()
+            state = self._target(current)
+            if state != "ready":
+                return state
+            field = ui._chat_input()
+            if field is None or not field.IsEnabled or field.IsOffscreen:
+                return "input_unavailable"
+            if check_draft:
+                value = ui._read_edit_value(field)
+                if not isinstance(value, str):
+                    return "input_unavailable"
+                if value.rstrip("\r\n"):
+                    return "draft"
+            if not self._focused() or (ui.current_chat() or "").strip() != current:
+                return "wrong_window"
+            check_account(self.chat, self.scope)
+            return "ready"
+        except Rejected as exc:
+            return str(exc)
+        except Exception:
+            return "desktop_unavailable"
+
+    def ready(self):
+        return self.state() == "ready"
+
+    def _before(self):
+        rows = self.chat.get_messages(self.scope.peer, limit=32)
+        if rows is None:
+            raise Rejected("history_unavailable")
+        return max((sequence(r) for r in rows), default=0), {numeric(r.get("server_id")) for r in rows}
+
+    def _confirm(self, payload, before):
+        high, seen = before
+        until = time.monotonic() + self.timeout
+        while True:
+            check_account(self.chat, self.scope)
+            recent = self.chat.get_messages(self.scope.peer, limit=32)
+            if recent is None or len(recent) >= 32 and min(map(sequence, recent)) > high:
+                return None
+            candidates = [r for r in recent if sequence(r) > high and _own(r, self.scope.account)]
+            if len(candidates) > 1:
+                return None
+            if candidates:
+                row = candidates[0]
+                if not _matches_payload(row, payload):
+                    return None
+                server = numeric(row.get("server_id"))
+                if server and server not in seen:
+                    check_account(self.chat, self.scope)
+                    return Confirmation(source_key(server))
+            if time.monotonic() >= until:
+                return None
+            time.sleep(0.15)
+
+    def _image(self, payload):
+        with TemporaryDirectory(prefix="wechat-v3-") as folder:
+            path = Path(folder) / "report.png"
+            path.write_bytes(payload.png)
+            self.gate()
+            before = self._before()
+            if not self.ready():
+                return None
+            reply = self.gui.send_image(str(path), who=None, verify=False)
+            if isinstance(reply, dict) and str(reply.get("status")).lower() in ("success", "ok", "成功"):
+                return self._confirm(payload, before)
+            return None
+
+    def submit(self, payload: Payload):
+        if payload.scope != self.scope or not self.ready():
+            return None
+        try:
+            if payload.png:
+                return self._image(payload)
+            before = None
+
+            def last_check():
+                nonlocal before
+                self.gate()
+                before = self._before()
+                if self.state(check_draft=False) != "ready":
+                    raise Rejected("target_changed")
+
+            ui = self.gui._get_uia()
+            result = submit_group_text(
+                ui, payload.text, lambda current: _matches(current, self.title), self._focused,
+                lambda: bool(check_account(self.chat, self.scope)), gate=last_check, settle=self.settle,
+            )
+            if result == "submitted" and before is not None:
+                return self._confirm(payload, before)
+        except Exception:
+            # The gateway already granted permission. Only positive evidence can settle this item.
+            return None
+        return None

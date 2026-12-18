@@ -193,7 +193,11 @@ def heading(report):
 
 def topic_title(topic):
     label = {"todo": "待办", "proposal": "提议", "decision": "结论"}.get(topic["kind"])
-    return label + " · " + topic["title"] if label else topic["title"]
+    title = topic["title"]
+    if not label:
+        return title
+    body = re.sub(rf"^(?:【{label}】|{label}\s*[：:·｜|—-])\s*", "", title)
+    return label + " · " + body if body and body != label else label
 
 
 def topic_time(topic):

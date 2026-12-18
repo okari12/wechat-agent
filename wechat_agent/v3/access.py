@@ -13,6 +13,7 @@ def configure(db, scope: Scope, *, enabled: bool):
                "WHERE enabled!=excluded.enabled",
                (scope.key, scope.account, scope.kind, scope.peer, int(enabled)))
     if not enabled:
+        db.execute("DELETE FROM adapter_sessions WHERE s=?", (scope.key,))
         db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active'",
                    (scope.key,))
         db.execute("UPDATE runs SET state='cancelled',reason='disabled' WHERE s=? "

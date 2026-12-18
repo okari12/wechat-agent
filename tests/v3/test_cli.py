@@ -12,10 +12,12 @@ from threading import Event, Thread
 import time
 
 import httpx
+
 import pytest
 
 from evals.v3.scenarios import MONTHLY
 from wechat_agent.v3.contracts import digest, Scope
+from .http_support import handshake
 from .support import MONTH
 
 
@@ -23,7 +25,7 @@ class Stub(BaseHTTPRequestHandler):
     def do_POST(self):
         incoming = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, incoming))
-        reply = json.dumps({"choices": [{"message": {"content": json.dumps(MONTH)}}]}).encode()
+        reply = json.dumps({"choices": [{"message": {"content": json.dumps(MONTH)}, "finish_reason": "stop"}]}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(reply)))
         self.end_headers()
@@ -54,6 +56,7 @@ def service(root, endpoint):
         with httpx.Client(base_url=json.loads(line)["endpoint"] + "/v3/", trust_env=False,
                           headers={"Authorization": "Bearer " + key, "X-V3-Binding": digest(
                               Scope("sample", "group", "test-group").key, "desk")}, timeout=4) as client:
+            handshake(client)
             yield client
     finally:
         if proc.poll() is None:

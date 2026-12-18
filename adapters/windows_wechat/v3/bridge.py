@@ -1,0 +1,105 @@
+"""Foreground adapter loop. The transport may use TLS or an authenticated local tunnel."""
+from __future__ import annotations
+
+import sqlite3
+import ssl
+import time
+from urllib.parse import urlsplit
+
+import httpx
+
+from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.devices import READ_STATES
+from .inbound import Inbox
+
+
+def client_for(endpoint, token, *, ca=None):
+    if not token.isascii() or not token.isprintable() or not 32 <= len(token.strip()) <= 256:
+        raise ValueError("invalid_token")
+    url = urlsplit(endpoint)
+    if (not url.hostname or url.username is not None or url.password is not None
+            or url.path not in ("", "/") or url.query or url.fragment
+            or "\\" in endpoint or any(ch.isspace() for ch in endpoint)
+            or not (url.scheme == "https" or
+                    (url.scheme == "http" and url.hostname == "127.0.0.1" and url.port and not ca))):
+        raise ValueError("invalid_endpoint")
+    tls = ssl.create_default_context(cafile=ca) if ca else True
+    return httpx.Client(base_url=f"{url.scheme}://{url.netloc}/v3/",
+                        headers={"Authorization": "Bearer " + token},
+                        timeout=httpx.Timeout(10.0, connect=4.0), trust_env=False,
+                        verify=tls, follow_redirects=False)
+
+
+class Bridge:
+    """One cursor, one device and one UI thread. No service state lives in the GUI driver."""
+
+    def __init__(self, device, chat, desktop=None):
+        self.device, self.desktop = device, desktop
+        self.inbox = Inbox(device, chat)
+        self._last = None
+        self._next = 0
+
+    def _heartbeat(self, read, desktop):
+        data = (read, desktop, self.inbox.rejected, self.device.counters())
+        if self._last != data or time.monotonic() >= self._next:
+            valid = self.device.heartbeat(read=read, desktop=desktop, rejected=self.inbox.rejected)
+            self._next = time.monotonic() + min(10, valid / 3000)
+            self._last = data
+
+    def tick(self):
+        read = "ok"
+        if self.device.counters()["receipts"]:
+            # A native quote may refer to a confirmation whose HTTP response was lost.
+            self.device.reconcile()
+        try:
+            self.inbox.scan()
+        except Rejected as exc:
+            read = str(exc) if str(exc) in READ_STATES else "history_unavailable"
+        except sqlite3.Error:
+            read = "storage_failure"
+        except Exception:
+            read = "history_unavailable"
+        desktop = "receive_only"
+        if self.desktop is not None:
+            desktop = self.desktop.state() if read == "ok" else "desktop_unavailable"
+        self._heartbeat(read, desktop)
+        uploaded, delivery = 0, None
+        if read == "ok":
+            uploaded = self.device.upload()
+            if desktop == "ready":
+                delivery = self.device.poll(self.desktop.ready, self.desktop.submit)
+        self._heartbeat(read, desktop)
+        return {"read": read, "desktop": desktop, "uploaded": uploaded, "delivery": delivery,
+                **self.device.counters()}
+
+    def close(self):
+        if self.device.lease:
+            try:
+                self.device.heartbeat(read="stopped", desktop="stopped", rejected=self.inbox.rejected)
+            except (httpx.HTTPError, sqlite3.Error, ValueError, KeyError):
+                pass
+
+    def run(self, stop, *, notify, interval=1.0):
+        delay, prior = interval, None
+        try:
+            while not stop.is_set():
+                try:
+                    result = self.tick()
+                    state = {k: result[k] for k in ("read", "desktop", "blocked", "receipts")}
+                    delay = interval if result["read"] == "ok" else min(10, 2 * delay)
+                except httpx.HTTPStatusError as exc:
+                    self._next = 0
+                    status = exc.response.status_code
+                    state = {"gateway": {401: "unauthorized", 403: "disabled", 409: "conflict"}.get(
+                        status, "unavailable")}
+                    delay = min(30, 2 * delay)
+                except (httpx.HTTPError, ValueError, KeyError, sqlite3.Error, OSError):
+                    self._next = 0
+                    state = {"gateway": "unavailable"}
+                    delay = min(30, 2 * delay)
+                if state != prior:
+                    notify(state)
+                    prior = state
+                stop.wait(delay)
+        finally:
+            self.close()

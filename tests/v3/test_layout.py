@@ -47,3 +47,25 @@ def test_wrapping_preserves_text_without_orphan_punctuation(value):
         assert all(len(line) <= width for line in lines)
         assert "".join(lines) == value
         assert all(line[0] not in "，。、」" and line[-1] != "「" for line in lines)
+
+
+@pytest.mark.parametrize("title", ["待办：补齐说明", "待办: 补齐说明", "待办 · 补齐说明", "【待办】补齐说明"])
+def test_model_label_is_not_duplicated_by_text_or_png(title):
+    from wechat_agent.v3.reports import topic_title
+    assert topic_title({"kind": "todo", "title": title}) == "待办 · 补齐说明"
+    assert topic_title({"kind": "todo", "title": "待办事项列表"}) == "待办 · 待办事项列表"
+
+
+@pytest.mark.parametrize("token", ["24", "12月", "18:20", "Windows", "3.12", "SDK"])
+def test_numbers_and_short_english_words_stay_together(token):
+    from wechat_agent.v3.render import wrap_lines
+    value = "这次我们导出了" + token + "份文件，需要继续确认。"
+    lines = wrap_lines(value, 8, len)
+    assert "".join(lines) == value and all(len(line) <= 8 for line in lines)
+    assert any(token in line for line in lines)
+
+
+def test_ascii_word_longer_than_the_line_can_still_be_split():
+    from wechat_agent.v3.render import wrap_lines
+    lines = wrap_lines("a" * 80, 7, len)
+    assert "".join(lines) == "a" * 80 and max(map(len, lines)) <= 7

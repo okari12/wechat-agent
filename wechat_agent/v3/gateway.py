@@ -8,7 +8,9 @@ from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import sqlite3
+import time
 
+from . import devices
 from .agent import parse
 from .assets import load_image
 from .contracts import Message, Rejected, digest, encode, identifier
@@ -41,11 +43,11 @@ class LocalGateway(HTTPServer):
         self.binding = digest(scope.key, self.device)
         super().__init__(("127.0.0.1", port), _Handler)
 
-    def _claim(self, ready):
+    def _claim(self, ready, lease):
         if type(ready) is not bool:
             raise Rejected("invalid_ready")
         delivery = self.app.delivery
-        packet = delivery.claim(self.scope, self.device, ready=ready)
+        packet = delivery.claim(self.scope, self.device, ready=ready, lease=lease)
         media = {}
         if packet and packet.kind == "image":
             try:
@@ -59,8 +61,13 @@ class LocalGateway(HTTPServer):
         del result["asset"]
         return {"packet": {**result, **media}}
 
-    def dispatch(self, path, data):
+    def dispatch(self, path, data, lease):
         app, scope, device = self.app, self.scope, self.device
+        if path == "/v3/heartbeat":
+            return devices.heartbeat(app, scope, device, data)
+        if path != "/v3/outbox/receipt":
+            with app.store.read() as db:
+                devices.require(db, scope.key, device, lease, app.clock())
         if path == "/v3/events":
             return {"run": app.receive(scope, _message(data))}
         if path == "/v3/history":
@@ -72,11 +79,11 @@ class LocalGateway(HTTPServer):
         if path == "/v3/outbox/claim":
             if set(data) != {"ready"}:
                 raise Rejected("invalid_claim")
-            return self._claim(data["ready"])
+            return self._claim(data["ready"], lease)
         if path == "/v3/outbox/begin":
             if set(data) != {"attempt"}:
                 raise Rejected("invalid_attempt")
-            return {"permit": app.delivery.begin(scope, device, identifier(data["attempt"]))}
+            return {"permit": app.delivery.begin(scope, device, identifier(data["attempt"]), lease=lease)}
         if path == "/v3/outbox/receipt":
             if set(data) != {"attempt", "result"}:
                 raise Rejected("invalid_receipt")
@@ -117,30 +124,54 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def reject_unread(self, status, reason):
+        # On Windows closing with unread bytes can reset the connection and lose the
+        # error response. Never parse the body or wait on unbounded or ambiguous frames.
+        self.respond(status, {"error": reason})
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+            return
+        value = lengths[0]
+        if not value.isascii() or not value.isdecimal() or len(value) > 9:
+            return
+        remaining = min(4 * MAX_BODY, int(value))
+        deadline = time.monotonic() + 0.25
+        try:
+            while remaining and (left := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(left)
+                chunk = self.rfile.read1(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+
     def do_POST(self):
         auth = self.headers.get_all("Authorization", [])
         if len(auth) != 1 or not compare_digest(auth[0].encode("latin1"), self.server.auth):
-            return self.respond(401, {"error": "unauthorized"})
+            return self.reject_unread(401, "unauthorized")
         binding = self.headers.get_all("X-V3-Binding", [])
         if binding != [self.server.binding]:
-            return self.respond(409, {"error": "wrong_binding"})
+            return self.reject_unread(409, "wrong_binding")
         if self.headers.get_content_type() != "application/json":
-            return self.respond(415, {"error": "json_required"})
+            return self.reject_unread(415, "json_required")
         lengths = self.headers.get_all("Content-Length", [])
         if (self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1
                 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0]) > 9):
             return self.respond(400, {"error": "invalid_length"})
         length = int(lengths[0])
         if length > MAX_BODY:
-            return self.respond(413, {"error": "too_large"})
+            return self.reject_unread(413, "too_large")
         try:
             body = self.rfile.read(length)
             if len(body) != length:
                 raise Rejected("incomplete")
             data = parse(body.decode("utf-8"), max_chars=MAX_BODY)
-            result = self.server.dispatch(self.path, data)
+            leases = self.headers.get_all("X-V3-Lease", [])
+            result = self.server.dispatch(self.path, data, leases[0] if len(leases) == 1 else "")
         except Rejected as exc:
-            status = {"source_conflict": 409, "scope_disabled": 403, "run_not_found": 404,
+            status = {"device_busy": 409, "stale_device": 409, "intake_paused": 409,
+                      "source_conflict": 409, "scope_disabled": 403, "run_not_found": 404,
                       "attempt_not_found": 404, "not_found": 404}.get(str(exc), 400)
             return self.respond(status, {"error": str(exc)})
         except (ValueError, TimeoutError):

@@ -1,0 +1,149 @@
+"""Durable, conversation-scoped desktop intake. No window or clipboard dependency."""
+from __future__ import annotations
+
+import time
+
+from wechat_agent.v3.contracts import Rejected, digest
+from .messages import Directory, decode, numeric, source_key
+
+
+def check_account(chat, scope):
+    info = chat.get_self_info()
+    if not info or info.get("username") != scope.account:
+        raise Rejected("wrong_account")
+    return info
+
+
+def directory(chat, scope, info):
+    if scope.kind == "dm":
+        return Directory({scope.peer: (str(chat.get_nickname(scope.peer) or "")[:256],)})
+    groups = [g for g in chat.get_groups() if g.get("username") == scope.peer]
+    if len(groups) != 1:
+        raise Rejected("group_unavailable")
+    names = {}
+    for m in groups[0].get("members") or ():
+        user = m.get("username")
+        if not user:
+            continue
+        names[user] = tuple(dict.fromkeys(
+            str(m[k]).strip() for k in ("room_nick", "display_name", "nick_name", "remark")
+            if m.get(k) and str(m[k]).strip() and m[k] != user
+        ))
+    if info.get("nick_name"):
+        names[scope.account] = names.get(scope.account, ()) + (info["nick_name"],)
+    return Directory(names)
+
+
+def sequence(row):
+    raw = numeric(row.get("sort_seq"))
+    if not raw or int(raw) > 2**63 - 1:
+        raise Rejected("invalid_sequence")
+    return int(raw)
+
+
+def _aliases(row):
+    # The native server ID may arrive after local insertion or change the ordering field.
+    local = numeric(row.get("local_id"))
+    server = numeric(row.get("server_id"))
+    if local:
+        yield digest("slot", str(row.get("shard") or ""), local, str(row.get("create_time")))
+    if server:
+        yield source_key(server)
+
+
+class Inbox:
+    def __init__(self, device, chat, *, page=32, ceiling=2048):
+        if not 1 <= page <= ceiling <= 8192:
+            raise ValueError("invalid_page")
+        self.device, self.chat = device, chat
+        self.page, self.ceiling = page, ceiling
+        self.db, self.scope, self.binding = device.db, device.scope, device.binding
+        self.rejected = 0
+        self._refresh_at = 0
+        self._directory = None
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS wx_cursor(b TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS wx_seen(
+                b TEXT, alias TEXT, source TEXT NOT NULL, PRIMARY KEY(b,alias)
+            );
+        """)
+
+    def _read(self, mark):
+        limit = self.page
+        while True:
+            rows = self.chat.get_messages(self.scope.peer, limit=limit)
+            if rows is None:
+                raise Rejected("history_unavailable")
+            batch = []
+            for row in rows:
+                try:
+                    sequence(row)
+                except (Rejected, AttributeError):
+                    continue
+                batch.append(row)
+            batch.sort(key=lambda row: (sequence(row), int(numeric(row.get("local_id")) or 0)))
+            high = sequence(batch[-1]) if batch else 0
+            if mark and high < mark:
+                raise Rejected("history_regressed")
+            # On first connection read the entire top sequence, even if it spans several pages.
+            floor = high if mark is None else mark
+            if len(rows) < limit or batch and sequence(batch[0]) < floor:
+                self.rejected += len(rows) - len(batch)
+                return batch
+            if limit == self.ceiling:
+                raise Rejected("history_gap")
+            limit = min(self.ceiling, limit * 2)
+
+    def _stage(self, row, initial):
+        aliases = list(_aliases(row))
+        if not aliases:
+            self.rejected += 1
+            return False
+        keys = {match[0] for alias in aliases if (match := self.db.execute(
+            "SELECT source FROM wx_seen WHERE b=? AND alias=?", (self.binding, alias)
+        ).fetchone())}
+        if len(keys) > 1:
+            self.rejected += 1
+            return False
+        source = next(iter(keys), aliases[0])
+        message = None
+        if not initial and not keys:
+            try:
+                message = decode(self.scope, row, self._directory, resolve=self.device.resolve)
+            except Rejected:
+                self.rejected += 1
+            if message is not None:
+                source = message.key
+                self.device.stage(message)
+        self.db.executemany("INSERT OR IGNORE INTO wx_seen VALUES(?,?,?)",
+                            ((self.binding, alias, source) for alias in aliases))
+        return message is not None
+
+    def scan(self):
+        """Bootstrap without replay. Subsequent scans include ties at the high-water mark."""
+        info = check_account(self.chat, self.scope)
+        current = self.db.execute("SELECT seq FROM wx_cursor WHERE b=?", (self.binding,)).fetchone()
+        mark = current[0] if current else None
+        batch = self._read(mark)
+        if self._directory is None or time.monotonic() >= self._refresh_at:
+            self._directory = directory(self.chat, self.scope, info)
+            self._refresh_at = time.monotonic() + 60
+        check_account(self.chat, self.scope)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            # A second reader might have advanced while the native call was in flight.
+            if self.db.execute("SELECT seq FROM wx_cursor WHERE b=?", (self.binding,)).fetchone() != current:
+                raise Rejected("cursor_changed")
+            count = 0
+            high = mark or 0
+            for row in batch:
+                seq = sequence(row)
+                if mark is None or seq >= mark:
+                    count += self._stage(row, mark is None)
+                high = max(high, seq)
+            self.db.execute("INSERT OR REPLACE INTO wx_cursor VALUES(?,?)", (self.binding, high))
+            self.db.commit()
+            return count
+        except BaseException:
+            self.db.rollback()
+            raise

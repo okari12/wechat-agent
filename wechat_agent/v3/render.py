@@ -18,17 +18,25 @@ FONTS = (
 
 def wrap_lines(text, width, measure):
     """Balance a short last line and keep closing punctuation with the preceding text."""
-    lines = []
+    # Never divide a short number, date, time or Latin word across two lines.
+    keep = set()
+    for token in re.finditer(r"[a-zA-Z0-9]+(?:[.:/_-][a-zA-Z0-9]+)*(?:年|月|日|%)?", text):
+        if measure(token[0]) <= width:
+            keep.update(range(token.start() + 1, token.end()))
+    lines, start = [], 0
     while text:
         cut = 1
         while cut < len(text) and measure(text[:cut + 1]) <= width:
             cut += 1
         if cut < len(text):
-            if len(text) - cut < 5:
-                cut = max(1, (len(text) + 1) // 2)
-            while cut > 1 and (text[cut] in "，。、；：！？）》】」”’…,.!? " or text[cut - 1] in "（《【「“‘"):
-                cut -= 1
+            limits = [i for i in range(1, cut + 1) if start + i not in keep]
+            natural = [i for i in limits if text[i] not in "，。、；：！？）》】」”’…,.!? "
+                       and text[i - 1] not in "（《【「“‘"]
+            choices = natural or limits or [cut]
+            target = (len(text) + 1) // 2 if len(text) - cut < 5 else cut
+            cut = min(choices, key=lambda i: abs(target - i))
         lines.append(text[:cut])
+        start += cut
         text = text[cut:]
     return lines
 

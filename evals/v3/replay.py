@@ -13,31 +13,10 @@ from wechat_agent.v3.calendar import stamp, display
 from wechat_agent.v3.reports import Evidence, select
 
 from .baseline import measure
-from .scenarios import FRIDAY, MONDAY, MONTHLY, WEEKLY, history
+from .scenarios import DATA, FRIDAY, MONDAY, MONTHLY, WEEKLY, history
 
 SCOPE = Scope("demo", "group", "sample")
 ACTOR = "alice"
-# Source numbers refer to chronological text and share cards. Media contributes to totals only.
-DATA = (
-    (0, 9, "甲", "周五前先把导出流程走一遍，谁来测中文文件名？"),
-    (0, 9, "乙", "我测一下带空格的路径。"),
-    (0, 10, "丙", "我负责核对导出后的数量。"),
-    (1, 18, "乙", "我复现了，目录里带空格时导出失败。"),
-    (1, 18, "甲", "把目录名和文件名分开测一下。"),
-    (1, 18, "乙", "文件名用中文没问题，确实是目录名。"),
-    (2, 11, "甲", "换了输出目录，中文和空格都能正常导出了。"),
-    (2, 15, "丙", "这次导出了 24 份，数量也对得上。"),
-    (3, 9, "丁", "同名文件会不会直接覆盖？"),
-    (3, 10, "乙", "先别关问题，等周五再测一次。"),
-    (4, 17, "甲", "新版本已经放到原来的地方了。"),
-    (4, 18, "丙", "我检查了重复文件和覆盖选项，结果都正确。"),
-    (4, 18, "乙", "我原来那条带空格的路径也能用了。"),
-    (4, 18, "甲", "那这个问题可以关了。"),
-    (5, 12, "丁", "能把导出步骤写到说明里吗？"),
-    (5, 19, "甲", "最好也写清楚同名文件怎么处理。"),
-    (6, 16, "丙", "我来补说明，周一一起看。"),
-    (6, 18, "乙", "周一我再照着说明试一遍。"),
-)
 TOPICS = [
     {"title": "带空格的路径能导出了", "body": "周二定位到问题出在目录名。周三更换输出目录后，中文文件名和带空格的路径都能正常导出，"
      "24 份文件的数量也对上了。", "refs": [1, 4, 6, 7, 8]},

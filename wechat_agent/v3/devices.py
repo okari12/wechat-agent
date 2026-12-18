@@ -1,0 +1,64 @@
+"""Transport presence and revocable instance leases. All times are server times."""
+from __future__ import annotations
+
+import re
+
+from .contracts import Rejected, identity, identifier
+from .storage import policy
+
+FRESH_MS = 30_000
+READ_STATES = ("ok", "wrong_account", "group_unavailable", "history_unavailable", "history_gap",
+               "history_regressed", "cursor_changed", "storage_failure", "stopped")
+DESKTOP_STATES = ("ready", "receive_only", "unfocused", "wrong_account", "wrong_window",
+                  "wrong_target", "ambiguous_title", "window_unavailable", "input_unavailable",
+                  "draft", "desktop_unavailable", "stopped")
+COUNTERS = ("pending", "blocked", "receipts", "rejected")
+
+
+def _row(db, s, device):
+    return db.execute("SELECT * FROM adapter_sessions WHERE s=? AND device=?", (s, device)).fetchone()
+
+
+def _fresh(row, now):
+    return row is not None and row["read"] != "stopped" and 0 <= now - row["seen"] < FRESH_MS
+
+
+def heartbeat(app, scope, device, data):
+    if (set(data) != {"protocol", "instance", "read", "desktop", *COUNTERS}
+            or type(data["protocol"]) is not int or data["protocol"] != 3
+            or not isinstance(data["instance"], str) or not re.fullmatch("[a-f0-9]{32}", data["instance"])
+            or data["read"] not in READ_STATES or data["desktop"] not in DESKTOP_STATES
+            or any(type(data[k]) is not int or not 0 <= data[k] < 2**31 for k in COUNTERS)):
+        raise Rejected("invalid_heartbeat")
+    with app.store.write() as db:
+        s, now = scope.key, app.clock()
+        policy(db, s)
+        previous = _row(db, s, device)
+        if _fresh(previous, now) and previous["instance"] != data["instance"]:
+            raise Rejected("device_busy")
+        lease = previous["lease"] if _fresh(previous, now) else identity()
+        db.execute("INSERT OR REPLACE INTO adapter_sessions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   (s, device, data["instance"], lease, now, data["read"], data["desktop"],
+                    *(data[k] for k in COUNTERS)))
+        return {"lease": lease, "valid_ms": FRESH_MS}
+
+
+def require(db, s, device, lease, now):
+    row = _row(db, s, device)
+    if not _fresh(row, now) or row["lease"] != lease:
+        raise Rejected("stale_device")
+    if row["read"] != "ok":
+        raise Rejected("intake_paused")
+    return row["desktop"] == "ready"
+
+
+def status(app, scope, device):
+    with app.store.read() as db:
+        policy(db, scope.key)
+        row = _row(db, scope.key, identifier(device))
+        if not row:
+            return {"fresh": False, "receiving": False, "ready": False, "seen": None}
+        fresh = _fresh(row, app.clock())
+        listening = fresh and row["read"] == "ok"
+        return {"fresh": fresh, "receiving": listening, "ready": listening and row["desktop"] == "ready",
+                **{key: row[key] for key in ("seen", "read", "desktop", *COUNTERS)}}

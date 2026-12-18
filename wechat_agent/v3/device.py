@@ -12,7 +12,7 @@ import sqlite3
 import httpx
 
 from .assets import MAX_IMAGE
-from .contracts import Message, Rejected, Scope, digest, encode, identifier
+from .contracts import Message, Rejected, Scope, digest, encode, identifier, identity
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,14 @@ class Payload:
     item: str
     text: str
     png: bytes
+
+
+@dataclass(frozen=True)
+class Confirmation:
+    source: str
+
+    def __post_init__(self):
+        identifier(self.source)
 
 
 def _payload(scope, packet):
@@ -42,6 +50,8 @@ class Device(AbstractContextManager):
         self.scope = scope
         self.binding = digest(scope.key, identifier(device))
         self.http = http
+        self.instance = identity()
+        self.lease = ""
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = root / "v3-device.sqlite3"
         if self.path.is_symlink():
@@ -51,6 +61,9 @@ class Device(AbstractContextManager):
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS uploads(
                 b TEXT, source TEXT, payload TEXT NOT NULL, blocked TEXT NOT NULL DEFAULT '', PRIMARY KEY(b,source)
+            );
+            CREATE TABLE IF NOT EXISTS reply_links(
+                b TEXT, source TEXT, item TEXT NOT NULL, PRIMARY KEY(b,source), UNIQUE(b,item)
             );
             CREATE TABLE IF NOT EXISTS submissions(
                 b TEXT, item TEXT, attempt TEXT NOT NULL, result TEXT NOT NULL,
@@ -66,9 +79,28 @@ class Device(AbstractContextManager):
         self.close()
 
     def post(self, path, data):
-        response = self.http.post(path, json=data, headers={"X-V3-Binding": self.binding})
+        headers = {"X-V3-Binding": self.binding}
+        if self.lease:
+            headers["X-V3-Lease"] = self.lease
+        response = self.http.post(path, json=data, headers=headers)
         response.raise_for_status()
         return response.json()
+
+    def counters(self):
+        pending, blocked = self.db.execute(
+            "SELECT count(*) FILTER (WHERE blocked=''),count(*) FILTER (WHERE blocked!='') "
+            "FROM uploads WHERE b=?", (self.binding,),
+        ).fetchone()
+        receipts = self.db.execute(
+            "SELECT count(*) FROM submissions WHERE b=? AND acknowledged=0", (self.binding,)
+        ).fetchone()[0]
+        return {"pending": pending, "blocked": blocked, "receipts": receipts}
+
+    def heartbeat(self, *, read, desktop, rejected):
+        result = self.post("heartbeat", {"protocol": 3, "instance": self.instance, "read": read,
+                                         "desktop": desktop, "rejected": rejected, **self.counters()})
+        self.lease = identifier(result["lease"])
+        return result["valid_ms"]
 
     def stage(self, message: Message):
         """Call before advancing the native input cursor. Retain raw data only until acceptance."""
@@ -118,6 +150,33 @@ class Device(AbstractContextManager):
                         (self.binding, attempt, result))
         return state
 
+    def resolve(self, source):
+        """Never treat unconfirmed or cross-conversation quotes as a reply to this bot."""
+        row = self.db.execute(
+            "SELECT l.item FROM reply_links l JOIN submissions s ON s.b=l.b AND s.item=l.item "
+            "WHERE l.b=? AND l.source=? AND s.result='confirmed' AND s.acknowledged=1",
+            (self.binding, source),
+        ).fetchone()
+        return row[0] if row else ""
+
+    def _record(self, payload, attempt, result):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            confirmed = result is True
+            if isinstance(result, Confirmation):
+                confirmed = self.db.execute(
+                    "INSERT OR IGNORE INTO reply_links(b,source,item) VALUES(?,?,?)",
+                    (self.binding, result.source, payload.item),
+                ).rowcount == 1
+            outcome = "confirmed" if confirmed else "uncertain"
+            self.db.execute("UPDATE submissions SET result=?,acknowledged=0 WHERE b=? AND attempt=?",
+                            (outcome, self.binding, attempt))
+            self.db.commit()
+            return outcome
+        except BaseException:
+            self.db.rollback()
+            raise
+
     def reconcile(self):
         # A process may have died during the native call. Reconcile metadata only.
         pending = self.db.execute(
@@ -128,7 +187,7 @@ class Device(AbstractContextManager):
             self._ack(attempt, result)
 
     def poll(self, ready, submit):
-        """Submit at most one item. Return True from submit only with platform confirmation."""
+        """Submit once. A confirmed native source can also identify a later quoted reply."""
         self.reconcile()
         packet = self.post("outbox/claim", {"ready": ready() is True})["packet"]
         if not packet:
@@ -149,10 +208,7 @@ class Device(AbstractContextManager):
         ).rowcount:
             return self.post("outbox/receipt", {"attempt": attempt, "result": "uncertain"})["state"]
         try:
-            confirmed = ready() is True and submit(payload) is True
+            result = submit(payload) if ready() is True else None
         except Exception:
-            confirmed = False
-        outcome = "confirmed" if confirmed else "uncertain"
-        self.db.execute("UPDATE submissions SET result=? WHERE b=? AND attempt=?",
-                        (outcome, self.binding, attempt))
-        return self._ack(attempt, outcome)
+            result = None
+        return self._ack(attempt, self._record(payload, attempt, result))
