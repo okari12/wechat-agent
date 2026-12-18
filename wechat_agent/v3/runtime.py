@@ -41,7 +41,9 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
     accepted = request and fresh
     # Unreviewed native captions must not enter the ordinary quote, report or memory path.
     body = "[语音]" if message.kind == "voice" else "[分享卡片]" if message.link else message.text
-    category, characters = classify(message.kind, "" if message.kind == "voice" and not message.text.strip() else body)
+    # Native backfills can label our own sent text as ordinary chat.
+    kind = "bot" if message.actor == scope["account"] else message.kind
+    category, characters = classify(kind, "" if message.kind == "voice" and not message.text.strip() else body)
     cursor = db.execute(
         "INSERT INTO events(s,key,digest,actor,author,body,at,received,kind,origin,reply_to,request,"
         "category,characters) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",

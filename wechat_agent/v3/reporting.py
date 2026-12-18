@@ -7,7 +7,7 @@ from . import features
 from .agent import parse
 from .calendar import PERIODS, window
 from .contracts import Rejected, encode
-from .history import activity, recent, selected, timeline
+from .history import activity, recent, relations, selected, timeline
 from .reports import Evidence, interpret, material, select_index
 from .runtime import Deferred, check_lease, finish_run, inputs
 from .skills import ANALYZE
@@ -103,7 +103,8 @@ def build_report(store, clock, infer, run, args):
         else:
             start, end = window(period, run["anchor"])
             index = timeline(db, s, start, end, run["through_seq"])
-        sample = select_index(index, lambda ids: (Evidence(*r) for r in selected(db, s, ids)))
+        links = relations(db, s, start, end, run["through_seq"])
+        sample = select_index(index, lambda ids: (Evidence(*r) for r in selected(db, s, ids)), links=links)
     analysis = {}
     if sample.rows:
         try:

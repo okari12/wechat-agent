@@ -10,6 +10,7 @@ import re
 from typing import Iterable
 
 from .calendar import DAY, local, display
+from . import report_sampling
 from .history import classify
 from .excerpts import clean, clip
 from .contracts import encode
@@ -36,6 +37,7 @@ class Sample:
     coverage: tuple[tuple[str, int, int], ...]
     rows: tuple[Evidence, ...]
     formats: dict[str, int]
+    links: tuple[tuple[int, int, str], ...] = ()
 
 
 def _allocate(counts: dict, limit: int) -> dict:
@@ -70,16 +72,17 @@ def select(rows: Iterable[Evidence], limit: int = 100) -> Sample:
     return select_index(indexed, lambda ids: [values[i] for i in ids], limit)
 
 
-def select_index(index, fetch, limit: int = 100) -> Sample:
+def select_index(index, fetch, limit: int = 100, *, links=()) -> Sample:
     """Count on a covering index. Keep integer positions and read at most limit bodies."""
     if not 8 <= limit <= MAX_SAMPLE:
         raise ValueError("invalid_sample_limit")
     hours = [0] * 24
-    people = set()
+    people = {}
     characters = 0
     formats = dict.fromkeys(("text", "shares", "media", "stickers"), 0)
     days = Counter()
     buckets = defaultdict(lambda: array("q"))
+    speakers = defaultdict(lambda: array("I"))
     for seq, actor, at, category, length in index:
         if not category:
             continue
@@ -87,26 +90,29 @@ def select_index(index, fetch, limit: int = 100) -> Sample:
         days[day] += 1
         hours[hour] += 1
         formats[category] += 1
-        people.add(actor)
+        speaker = people.setdefault(actor, len(people))
         characters += length
         if category in ("text", "shares"):
             buckets[day, hour].append(seq)
+            speakers[day, hour].append(speaker)
     populations = Counter()
     for (day, _), bucket in buckets.items():
         populations[day] += len(bucket)
+    visible, weights = report_sampling.in_snapshot(links, buckets)
     quotas = _allocate(populations, limit)
     picked = []
     for day in sorted(quotas):
         slots = {h: len(buckets[day, h]) for h in range(24) if (day, h) in buckets}
-        for hour, n in _allocate(slots, quotas[day]).items():
-            bucket = buckets[day, hour]
-            for i in range(n):
-                picked.append(bucket[i * (len(bucket) - 1) // max(1, n - 1)])
+        hours_selected = _allocate(slots, quotas[day])
+        report_sampling.prefer_hours(buckets, day, hours_selected, weights)
+        for hour, n in hours_selected.items():
+            picked.extend(report_sampling.pick(buckets[day, hour], speakers[day, hour], n, weights))
     coverage = tuple((local(d * DAY).date().isoformat(), days[d], quotas.get(d, 0)) for d in sorted(days))
     evidence = tuple(fetch(picked))
     if len(evidence) != len(picked):
         raise ValueError("missing_evidence")
-    return Sample(sum(hours), len(people), characters, tuple(hours), coverage, evidence, formats)
+    return Sample(sum(hours), len(people), characters, tuple(hours), coverage, evidence, formats,
+                  report_sampling.references(visible, picked))
 
 
 def plain(text, limit):
@@ -120,15 +126,23 @@ def plain(text, limit):
 def material(sample: Sample) -> list:
     aliases = {}
     rows = []
+    parents = defaultdict(list)
+    for child, parent, relation in sample.links:
+        if len(parents[child]) < 2:
+            parents[child].append([relation, parent])
     allowance = 18_700 // max(1, len(sample.rows))
     byte_allowance = 57_000 // max(1, len(sample.rows))
     for i, row in enumerate(sample.rows, 1):
         line = [i, display(row.at), aliases.setdefault(row.actor, len(aliases) + 1), ""]
+        if i in parents:
+            line.append(parents[i])
+            if len(encode(line)) + 32 > allowance:
+                line.pop()
         body = clean(row.text, None)
         # Allow for JSON escapes and four-byte characters without dropping the last date.
         size = min(len(body), 512, allowance - len(encode(line)))
         while size > 0:
-            line[-1] = clip(body, size)
+            line[3] = clip(body, size)
             serialized = encode(line)
             if len(serialized) <= allowance and len(serialized.encode("utf8")) <= byte_allowance:
                 break

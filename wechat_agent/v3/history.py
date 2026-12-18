@@ -34,6 +34,18 @@ def recent(db, s, end, through, count):
     return rows[::-1]
 
 
+def relations(db, s, start, end, through):
+    """Return references only. The sampler intersects both endpoints with its own eligible rows."""
+    bounds = (s, start, end, through)
+    return db.execute(
+        "SELECT p.seq,c.seq,'reply' FROM events c JOIN events p ON p.s=c.s AND p.key=c.reply_to "
+        "WHERE c.s=? AND c.reply_to!='' AND c.at>=? AND c.at<? AND c.seq<=? "
+        "UNION ALL SELECT p.seq,c.seq,r.relation FROM evidence_edges r "
+        "JOIN events p ON p.s=r.s AND p.key=r.parent JOIN events c ON c.s=r.s AND c.key=r.child "
+        "WHERE r.s=? AND c.at>=? AND c.at<? AND c.seq<=?", (*bounds, *bounds),
+    )
+
+
 def selected(db, s, ids):
     """Stream only selected rows. Keep at most one full source in memory at a time."""
     if not ids:
