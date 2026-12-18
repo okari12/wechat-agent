@@ -40,7 +40,8 @@ REPORTS = Skill(
 
 SCHEDULES = Skill(
     "schedules",
-    '定期提醒 {"action":"create","trigger":{"kind":"monthly","day":4},"text":"发月报"}。'
+    '一次提醒 trigger 为 {"kind":"at","after_minutes":30} 或 {"kind":"at","local":"YYYY-MM-DD HH:MM"}，'
+    '循环间隔 {"kind":"every","minutes":120}。定期提醒 {"action":"create","trigger":{"kind":"monthly","day":4},"text":"发月报"}。'
     '定期群报 {"action":"create","trigger":{"kind":"weekly","weekday":5,"hour":21},'
     '"period":"this_week","format":"image"}。查日程 {"action":"list"}。'
     '修改 {"action":"edit","ref":"当前候选的ref","changes":{"day":5}}。'
@@ -50,7 +51,8 @@ SCHEDULES = Skill(
     "hour 和 minute 为北京时间整数，未指定时默认 09:00。text 必须逐字摘取用户委托中的提醒正文，不能改写。"
     "改日期或时间只提供变化字段。用户只说改期时不得创建新任务。"
     "跳过指定月份必须与候选的下一次时间匹配，否则先问清具体日期。"
-    "用户要一次性提醒、多个动作或超出以上范围时先澄清。明确要统计并发群报才用 period，"
+    "相对时间用 after_minutes，不要自行换算成绝对时间。编辑一次提醒用 local 或 after_minutes，编辑间隔用 minutes。"
+    "普通成员可创建一次提醒，循环提醒需 schedule.repeat。多个动作或超出以上范围时先澄清。明确要统计并发群报才用 period，"
     "提醒发月报属于固定文字。不要向其他会话发送。",
 )
 

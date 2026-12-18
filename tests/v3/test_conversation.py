@@ -119,6 +119,7 @@ def test_help_is_limited_to_allowed_actions_and_does_not_disclose_admin_tools(ri
     ask(rig, "h", "这里能做什么", {"action": "help"}, "bob")
     basic = deliver(rig).text
     assert "记住" in basic and "本周" not in basic and "管理员" not in basic
+    assert "半小时后" in basic and "每个月" not in basic
     ask(rig, "h2", "你能做什么", {"action": "help"})
     allowed = deliver(rig).text
     assert "每个月" in allowed and "总结" in allowed and "管理员" not in allowed
@@ -152,6 +153,7 @@ def test_no_special_grants_still_advertise_personal_actions_and_empty_lookup(rig
     rig.app.work_one()
     basic, opened = map(text_of, rig.model.calls)
     assert {"answer", "remember", "memories", "reset"} <= set(basic["allowed"])
-    assert not {"create", "pin", "report"} & set(basic["allowed"])
+    assert {"create", "list"} <= set(basic["allowed"]) and "schedule.repeat" not in basic["grants"]
+    assert not {"pin", "report"} & set(basic["allowed"])
     assert opened["material"] == {"memory": []}
     assert rig.app.memories(ROOM, "bob")[0]["text"] == "喜欢雨天"

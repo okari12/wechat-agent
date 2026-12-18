@@ -3,14 +3,12 @@ from __future__ import annotations
 
 import json
 
-from . import features
-from .calendar import DAY, PERIODS, Rule, display, window
+from . import features, occurrences, schedule_policy, triggers
+from .calendar import PERIODS, display
 from .contracts import Job, Rejected, digest, encode, identifier, identity
-from .delivery import enqueue
-from .storage import capabilities, grant_version, policy, trace
+from .storage import grant_version, policy
 
 JOB_ACTIONS = ("create", "list", "edit", "skip", "pause", "resume", "cancel")
-JOB_LIMIT = 15
 
 
 def _job(row):
@@ -20,29 +18,20 @@ def _job(row):
 
 def owned(db, s, actor):
     return [_job(row) for row in db.execute(
-        "SELECT * FROM jobs WHERE s=? AND owner=? AND state!='cancelled' ORDER BY next_at,id",
+        "SELECT * FROM open_jobs WHERE s=? AND owner=? ORDER BY next_at,id",
         (s, actor))]
-
-
-def _permission(db, s, actor, period, kind):
-    features.require(db, s, "schedules")
-    caps = capabilities(db, s, actor)
-    if period:
-        features.require(db, s, "group_insights")
-        if kind != "group" or not {"history.read", "schedule.report"} <= caps:
-            raise Rejected("report_forbidden")
-    elif "schedule.repeat" not in caps:
-        raise Rejected("repeat_forbidden")
 
 
 def _label(job):
     title = {"this_week": "本周群报", "today": "今日群报", "previous_week": "上周群报",
              "rolling_week": "近七天群报"}.get(job.period, job.text)
-    return f"{title} · {Rule.parse(job.rule).label()}"
+    return f"{title} · {triggers.stored(job.rule).label()}"
 
 
 def _describe(job):
-    status = "已暂停" if job.state == "paused" else "下次 " + display(job.next_at)
+    status = "等待投递" if not job.next_at else "下次 " + display(job.next_at)
+    if job.state == "paused":
+        status = "已暂停"
     return f"{_label(job)} · {status} · 编号 {job.id[:6]}"
 
 
@@ -62,14 +51,14 @@ def _find(db, s, actor, ref):
 
 def _unique(db, s, actor, job):
     for old in owned(db, s, actor):
-        if (job.id != old.id and job.rule == old.rule and job.text == old.text
+        if (job.id != old.id and triggers.signature(job.rule) == triggers.signature(old.rule) and job.text == old.text
                 and job.period == old.period and job.format == old.format):
             raise Rejected("duplicate_job")
 
 
-def _create(db, s, actor, args, now, kind):
+def _create(db, s, actor, args, now, kind, anchor):
     _keys(args, ("action", "trigger"), ("text", "period", "format"))
-    rule = Rule.parse(args["trigger"])
+    rule = triggers.requested(args["trigger"], anchor, schedule_policy.limits(db, s)["min_interval"])
     if ("period" in args) == ("text" in args):
         raise Rejected("invalid_arguments")
     period = args.get("period", "")
@@ -81,10 +70,8 @@ def _create(db, s, actor, args, now, kind):
     elif (fmt != "text" or not isinstance(text, str) or not 1 <= len(text.strip()) <= 200
           or any(ord(c) < 32 for c in text) or "@" in text):
         raise Rejected("invalid_reminder")
-    _permission(db, s, actor, period, kind)
-    count = db.execute("SELECT count(*) FROM jobs WHERE s=? AND state!='cancelled'", (s,)).fetchone()[0]
-    if count >= JOB_LIMIT:
-        raise Rejected("schedule_limit")
+    schedule_policy.permit(db, s, actor, period, kind, rule.fields())
+    schedule_policy.capacity(db, s, actor)
     job = Job(identity(), 1, rule.fields(), text.strip(), period, fmt, rule.next_after(now), "active")
     _unique(db, s, actor, job)
     return job
@@ -98,11 +85,12 @@ def _after(db, s, job_id, rule, after):
     return candidate
 
 
-def propose(db, s, actor, args, now):
+def propose(db, s, actor, args, now, *, anchor=None):
     """Validate and calculate the result without mutating the schedule."""
     if not isinstance(args, dict):
         raise Rejected("invalid_arguments")
     scope = policy(db, s)
+    anchor = now if anchor is None else anchor
     action = args.get("action")
     place = "本群" if scope["kind"] == "group" else "本对话"
     if action == "list":
@@ -112,29 +100,29 @@ def propose(db, s, actor, args, now):
         result = "\n".join(f"{i}. {_describe(j)}" for i, j in enumerate(jobs, 1)) or "你在这里没有进行中的日程。"
         return None, None, result
     if action == "create":
-        job = _create(db, s, actor, args, now, scope["kind"])
+        job = _create(db, s, actor, args, now, scope["kind"], anchor)
         return None, job, f"已设置，发送到{place}（北京时间）\n{_describe(job)}"
     if action not in ("edit", "skip", "pause", "resume", "cancel"):
         raise Rejected("unsupported_action")
     _keys(args, ("action", "ref", "changes") if action == "edit" else ("action", "ref"))
     old = _find(db, s, actor, args["ref"])
-    if action not in ("cancel", "pause"):
-        _permission(db, s, actor, old.period, scope["kind"])
+    if old.next_at == 0 and action != "cancel":
+        raise Rejected("stale_job")
+    if action not in ("cancel", "pause", "edit"):
+        schedule_policy.permit(db, s, actor, old.period, scope["kind"], old.rule)
     next_at, rule, state = old.next_at, old.rule, old.state
     if action == "edit":
-        patch = args["changes"]
-        if not isinstance(patch, dict) or not patch or patch.keys() - {"day", "weekday", "hour", "minute"}:
-            raise Rejected("invalid_arguments")
-        new = Rule.parse({**old.rule, **patch})
+        new = triggers.edit(old.rule, args["changes"], anchor, schedule_policy.limits(db, s)["min_interval"])
+        schedule_policy.permit(db, s, actor, old.period, scope["kind"], new.fields())
         rule, next_at = new.fields(), _after(db, s, old.id, new, now)
     elif action == "skip":
-        if state != "active" or next_at <= now:
+        if state != "active" or next_at <= now or rule["kind"] == "at":
             raise Rejected("stale_job")
-        next_at = _after(db, s, old.id, Rule.parse(rule), next_at)
+        next_at = _after(db, s, old.id, triggers.stored(rule), next_at)
     elif action == "resume":
         if state != "paused":
             raise Rejected("stale_job")
-        state, next_at = "active", max(next_at, _after(db, s, old.id, Rule.parse(rule), now))
+        state, next_at = "active", max(next_at, _after(db, s, old.id, triggers.stored(rule), now))
     else:
         state = "paused" if action == "pause" else "cancelled"
     job = Job(old.id, old.revision + 1, rule, old.text, old.period, old.format, next_at, state)
@@ -146,8 +134,8 @@ def propose(db, s, actor, args, now):
     return old, job, f"{prefix}（北京时间）\n{_describe(job)}"
 
 
-def change(db, s, actor, args, now):
-    old, job, answer = propose(db, s, actor, args, now)
+def change(db, s, actor, args, now, *, anchor=None):
+    old, job, answer = propose(db, s, actor, args, now, anchor=anchor)
     if not job:
         return answer
     if not old:
@@ -180,7 +168,15 @@ def command(db, s, actor, key, args, now):
         if prev["access"] != version or prev["policy"] != scope["policy"]:
             raise Rejected("access_changed")
         return prev["response"]
-    answer = change(db, s, actor, args, now)
+    if isinstance(args, dict) and args.get("action") == "run_now":
+        _keys(args, ("action", "ref"))
+        job = _find(db, s, actor, args["ref"])
+        if job.state != "active" or not job.next_at:
+            raise Rejected("stale_job")
+        schedule_policy.permit(db, s, actor, job.period, scope["kind"], job.rule)
+        answer = occurrences.manual(db, scope, actor, job, key, now)
+    else:
+        answer = change(db, s, actor, args, now)
     db.execute("INSERT INTO commands VALUES(?,?,?,?,?,?,?,?)",
                (s, actor, key, checksum, now, scope["policy"], version, answer))
     return answer
@@ -190,15 +186,15 @@ def register_due(db, now, limit=32):
     """D4. Clock advancement, occurrence and the fixed text outbox are atomic."""
     rows = db.execute(
         "SELECT j.*,c.kind,c.policy,c.memory FROM jobs j JOIN scopes c ON c.s=j.s "
-        "WHERE j.state='active' AND c.enabled=1 AND j.next_at<=? ORDER BY j.next_at LIMIT ?", (now, limit),
+        "WHERE j.state='active' AND c.enabled=1 AND j.next_at>0 AND j.next_at<=? ORDER BY j.next_at LIMIT ?", (now, limit),
     ).fetchall()
     registered = 0
     for row in rows:
         s, actor = row["s"], row["owner"]
         job = _job(row)
-        rule = Rule.parse(job.rule)
+        rule = triggers.stored(job.rule)
         try:
-            _permission(db, s, actor, job.period, row["kind"])
+            schedule_policy.permit(db, s, actor, job.period, row["kind"], job.rule)
         except Rejected:
             db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND id=?", (s, job.id))
             continue
@@ -207,30 +203,12 @@ def register_due(db, now, limit=32):
         if occurrence < job.next_at:
             raise Rejected("invalid_occurrence")
         if db.execute("UPDATE jobs SET next_at=? WHERE s=? AND id=? AND revision=? AND next_at=?",
-                      (_after(db, s, job.id, rule, now), s, job.id, job.revision, job.next_at)).rowcount != 1:
+                      (0 if rule.kind == "at" else _after(db, s, job.id, rule, now),
+                       s, job.id, job.revision, job.next_at)).rowcount != 1:
             continue
-        through = db.execute("SELECT coalesce(max(seq),0) FROM events WHERE s=?", (s,)).fetchone()[0]
-        run = identity()
-        deadline = occurrence + (DAY if job.period else 900_000)
-        if job.period == "today":
-            deadline = window("today", occurrence)[0] + DAY
-        elif job.period == "this_week":
-            deadline = min(deadline, window("this_week", occurrence)[0] + 7 * DAY)
-        state = "expired" if deadline <= now else ("queued" if job.period else "committed")
-        reason = "missed_window" if state == "expired" else ""
-        if db.execute("SELECT 1 FROM exceptions WHERE s=? AND job=? AND occurrence=?",
-                      (s, job.id, occurrence)).fetchone():
-            state, reason = "cancelled", "skipped"
-        if not db.execute(
-            "INSERT INTO runs(s,id,request_key,actor,job,job_rev,occurrence,anchor,through_seq,policy,"
-            "memory,access,state,ready,deadline,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(s,job,occurrence) DO NOTHING",
-            (s, run, f"timer:{job.id}:{occurrence}", actor, job.id, job.revision, occurrence,
-             occurrence, through, row["policy"], row["memory"], grant_version(db, s, actor), state, now, deadline, reason),
-        ).rowcount:
-            continue
-        trace(db, s, run, "schedule", reason or state, now)
-        if state == "committed":
-            enqueue(db, s, run, now, f"定时提醒 · {job.text}", deadline=deadline)
-        registered += 1
+        skip = db.execute("SELECT 1 FROM exceptions WHERE s=? AND job=? AND occurrence=?",
+                          (s, job.id, occurrence)).fetchone()
+        key = f"timer:{job.id}:{occurrence}"
+        if occurrences.queue(db, row, actor, job, now, key, occurrence, occurrence, skip=bool(skip)):
+            registered += 1
     return registered

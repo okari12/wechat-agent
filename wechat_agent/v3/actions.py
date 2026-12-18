@@ -70,7 +70,7 @@ def _report(app, run, args):
 
 
 def _schedule(db, run, args, now):
-    return Reply(jobs.change(db, run["s"], run["actor"], args, now))
+    return Reply(jobs.change(db, run["s"], run["actor"], args, now, anchor=run["anchor"]))
 
 
 def _quotes(db, run, args, now):

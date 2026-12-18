@@ -114,7 +114,7 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 - [应用入口](../wechat_agent/v3/app.py)组合服务。[运行时](../wechat_agent/v3/runtime.py)负责去重、领取、修订和停止，[存储](../wechat_agent/v3/storage.py)维护隔离、权限版本和轨迹。投递与执行分别最多三次，计数跨重启保留。
 - [决策内核](../wechat_agent/v3/agent.py)只处理受限 JSON 和按需展开的 [Skill](../wechat_agent/v3/skills.py)。授权和写入由程序检查。[上下文 Hook](../wechat_agent/v3/hooks.py)只选择已授权的提示。单项最多等 50 ms，合计最多 100 ms。仅注册受信的本地代码。
 - [群报](../wechat_agent/v3/reporting.py)把时间窗、入库位置和授权版本绑定到一次任务。话题有可追溯编号，无法据此自动判定语义正确。模型分析异常时保留统计。启动清理只处理本服务生成、超过 30 天且没有待投或待查引用的缓存。
-- [日程](../wechat_agent/v3/jobs.py)支持每天、每周、每月及每月最后一天。短月没有指定日期时跳过。管理入口 `Application.preview` 和 `manage` 与聊天共用规则和版本检查。管理入口只供可信宿主调用。完整控制台尚未接入。
+- [日程](../wechat_agent/v3/jobs.py)支持单次、固定间隔、每天、每周、每月及每月最后一天。短月没有指定日期时跳过。管理入口 `Application.preview` 和 `manage` 与聊天共用规则和版本检查。管理入口只供可信宿主调用。完整控制台尚未接入。
 - [发送](../wechat_agent/v3/delivery.py)和[设备日志](../wechat_agent/v3/device.py)分别记录服务端许可与设备端尝试。两侧分别使用 `v3.sqlite3` 和 `v3-device.sqlite3`。生成结果与微信确认分开统计。
 
 ## 切换前的缺口
@@ -134,3 +134,11 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 默认需要明确提问。群管理员可以通过 `set_participation(scope, free=True, echo=False, bubble=False, cooldown_s=180, max_daily=8, quiet_s=3600)` 分别开启免提及、三人复读或安静后的接话。每次传入整套配置。进行中的正式请求优先。候选间最少隔五秒，预留发言名额、冷却与北京时间每日上限跨重启保留。模型可以保持安静，判断失败时静默。参与判断只读当前一句和必要标签，不能调用日程或记忆。使用 `participation(scope)` 查看预留与已用名额。
 
 `save_sticker(scope, label, event, ordinal=1)` 将群内获准且已收到的图片登记到当前角色下，最多 32 个标签。用 `stickers(scope)` 查看，`remove_sticker(scope, label)` 移除。以静态 PNG 发送，复读和安静后接话允许仅发表情。删除来源、切换群或角色后不能沿用旧选择。[参与行为](../tests/v3/test_participation.py)、[表情](../tests/v3/test_stickers.py)和[功能开关](../tests/v3/test_skill_policy.py)有独立回归测试。
+
+
+## 持久日程
+
+- 普通成员可说“半小时后提醒我发月报”。`at` 接受 `after_minutes` 或北京时间 `local`（`YYYY-MM-DD HH:MM`）。相对时间绑定到服务收到消息的时刻。登记到期后保留取消待发的能力，等待提交期间显示“等待投递”。过期时间不自动挪到第二天。
+- 授予 `schedule.repeat` 后可说“每两小时提醒一次”。`every` 的 `minutes` 决定间隔，跨停机保持相位。支持直接设置五段 `cron` 中固定分、时，日或周几至多指定一项，月为 `*` 的日历。拒绝组合表达式和附加命令。月末使用单独规则。
+- `schedule_policy(scope)` 查看使用量。`set_schedule_policy(scope, per_member=5, per_scope=15, min_interval=15)` 设置会话内的个人上限、总上限和最短间隔分钟数。调低数量上限只影响新建。调高最短间隔会暂停不符合要求的计划。
+- 管理端调用 `run_job(scope, actor, ref, key)` 立即执行一次。请求键按会话和成员去重，结果是运行编号。手动运行不推进日历。正常到点时已在执行或等待回执的同一计划不会再生成一份，轨迹标记 `overlap`。到点后优先处理应到的计划。固定提醒不调用模型，发送确认另行记录。详见[时间与并发测试](../tests/v3/test_triggers.py)。

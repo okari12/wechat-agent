@@ -48,7 +48,8 @@ def grant(db, scope, actor, caps):
                "DO UPDATE SET revision=revision+1", (s, actor))
     if "schedule.repeat" not in caps:
         db.execute("UPDATE jobs SET state='paused', revision=revision+1 "
-                   "WHERE s=? AND owner=? AND state='active' AND period=''", (s, actor))
+                   "WHERE s=? AND owner=? AND state='active' AND period='' "
+                   "AND json_extract(rule,'$.kind')!='at'", (s, actor))
     if not {"schedule.report", "history.read"} <= caps:
         db.execute("UPDATE jobs SET state='paused', revision=revision+1 "
                    "WHERE s=? AND owner=? AND state='active' AND period!=''", (s, actor))

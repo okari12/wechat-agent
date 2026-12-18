@@ -103,6 +103,10 @@ CREATE TABLE IF NOT EXISTS jobs(
  PRIMARY KEY(s,id)
 );
 CREATE INDEX IF NOT EXISTS upcoming ON jobs(state,next_at);
+CREATE TABLE IF NOT EXISTS schedule_settings(
+ s TEXT PRIMARY KEY REFERENCES scopes, per_member INTEGER NOT NULL,
+ per_scope INTEGER NOT NULL, min_interval INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS owners ON jobs(s,owner,state);
 CREATE TABLE IF NOT EXISTS exceptions(
  s TEXT NOT NULL, job TEXT NOT NULL, occurrence INTEGER NOT NULL, revision INTEGER NOT NULL,
@@ -248,6 +252,16 @@ CREATE TABLE IF NOT EXISTS trace(
  FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
 CREATE INDEX IF NOT EXISTS run_trace ON trace(s,run,seq);
+-- A single scheduled occurrence has no following time (0). Keep it cancellable
+-- until generation and all pending submissions finish. Non-clock plans use -1.
+CREATE VIEW IF NOT EXISTS open_jobs AS
+ SELECT j.* FROM jobs j WHERE j.state!='cancelled' AND (j.next_at!=0 OR EXISTS (
+   SELECT 1 FROM runs r WHERE r.s=j.s AND r.job=j.id AND r.job_rev=j.revision AND
+   (r.state IN ('queued','running') OR EXISTS (
+      SELECT 1 FROM outbox o WHERE o.s=r.s AND o.run=r.id
+      AND o.state IN ('pending','leased','submitting')
+   ))
+ ));
 PRAGMA user_version=1;
 """
 

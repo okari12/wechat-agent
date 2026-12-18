@@ -63,11 +63,13 @@ def help_text(db, run):
             lines.append("· 帮我读一下刚才的分享卡片")
         if web and web["search"] and "web.search" in caps and switches.get("search", True):
             lines.append("· 公开搜索这个项目的最新发布")
-    if "schedule.repeat" in caps and switches.get("schedules", True):
-        lines.extend(["· 每个月4号提醒发月报", "· 看看我的日程"])
+    if switches.get("schedules", True):
+        lines.extend(["· 半小时后提醒我发月报", "· 看看我的日程"])
+        if "schedule.repeat" in caps:
+            lines.append("· 每个月4号提醒发月报")
     if scope["kind"] == "group" and "history.read" in caps and switches.get("group_insights", True):
         lines.append("· 总结上周，最后列待办，再做成长图")
-        if {"schedule.repeat", "schedule.report"} <= caps and switches.get("schedules", True):
+        if "schedule.report" in caps and switches.get("schedules", True):
             lines.append("· 每周五晚上九点发本群周报")
     return "\n".join(lines)
 

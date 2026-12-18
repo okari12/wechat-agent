@@ -46,11 +46,9 @@ def prepare(db, run):
         raise Rejected("input_budget")
     switches = features.flags(db, s)
     candidates = jobs.owned(db, s, actor) if switches.get("schedules", True) else []
-    available = {"memory", "dialogue"}
+    available = {"memory", "dialogue", "schedules"}
     hints = []
     grants = capabilities(db, s, actor)
-    if candidates or "schedule.repeat" in grants:
-        available.add("schedules")
     group = policy(db, s)["kind"] == "group"
     if group and "memory.manage" in grants:
         available.add("group_notes")
@@ -68,7 +66,7 @@ def prepare(db, run):
         "earlier": [clean(text, 2000) for text in requests[:-1]],
         "grants": sorted(grants),
         "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period, "rule": j.rule,
-                  "next": display(j.next_at), "state": j.state} for j in candidates],
+                  "next": display(j.next_at) if j.next_at > 0 else None, "state": j.state} for j in candidates],
     }
     if "media.read" in grants and media.enabled(db, s) and switches.get("vision", True):
         available.add("vision")
