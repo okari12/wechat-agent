@@ -5,6 +5,13 @@ import re
 from ..contracts import Rejected, digest, encode
 
 
+def proof(row):
+    """Fields that must not change when a receipt arrives after the freeze."""
+    return digest(
+        {key: row[key] for key in row.keys() if key not in {"status", "updated_at", "last_error", "lease_until"}}
+    )
+
+
 def phase(row):
     status = row["status"]
     attempts, started = row["attempts"], row["delivery_started"]
@@ -39,7 +46,7 @@ def transfer(t):
         if job and outcome in ("uncertain", "not_started"):
             unresolved.add(job)
         t.db.execute(
-            "INSERT INTO migration_dispatch VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO migration_dispatch VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
                 t.s,
                 key,
@@ -50,6 +57,7 @@ def transfer(t):
                 row["delivery_started"],
                 row["created_at"],
                 row["updated_at"],
+                proof(row),
             ),
         )
         t.note("outbound_commands", key, row, job, outcome)

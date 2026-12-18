@@ -58,7 +58,8 @@ def initialize(db):
     db.execute(
         "CREATE TABLE migration_dispatch(s TEXT NOT NULL REFERENCES scopes, command TEXT NOT NULL,"
         "attempt TEXT NOT NULL, job TEXT NOT NULL, phase TEXT NOT NULL, attempts INTEGER NOT NULL,"
-        "started INTEGER NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, PRIMARY KEY(s,command))"
+        "started INTEGER NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, proof TEXT NOT NULL,"
+        "PRIMARY KEY(s,command))"
     )
     db.execute("CREATE INDEX migration_reverse ON migration_sources(s,new_id,source_table)")
     db.execute(
