@@ -8,6 +8,7 @@ import threading
 
 from .contracts import Rejected
 from .hooks import require_host
+from .readers import Readers
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS scopes(
@@ -412,6 +413,7 @@ class Store:
         if self.path.is_symlink():
             raise Rejected("unsafe_path")
         self._lock = threading.Lock()
+        self._readers = Readers(self.path)
         self._writer = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
         db = self._writer
         db.row_factory = sqlite3.Row
@@ -469,18 +471,13 @@ class Store:
     @contextmanager
     def read(self):
         require_host()
-        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
-        db.execute("PRAGMA foreign_keys=ON")
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("BEGIN")
-            yield db
-        finally:
-            db.close()
+        with self._readers.read() as view:
+            yield view
 
     def close(self):
         require_host()
         with self._lock:
+            self._readers.close()
             self._writer.close()
 
 
