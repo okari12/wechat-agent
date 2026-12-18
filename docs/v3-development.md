@@ -18,7 +18,7 @@
 
 ## 在仓库根目录重跑
 
-使用 Python 3.10 及以上和项目开发依赖。生成图片需要 Pillow 和一款 [渲染器识别的中文字体](../wechat_agent/v3/render.py)。Linux 可使用 Noto Sans CJK。仅运行文字版可省略图片依赖。
+使用 Python 3.10 及以上和项目开发依赖。生成图片需要 Pillow 和一款 [渲染器识别的中文字体](../wechat_agent/v3/render.py)。Linux 可使用 Noto Sans CJK、文泉驿微米黑或文泉驿正黑。群报、图表和词云共用字体探测，自动选择时会跳过损坏的字体文件。已在 Linux 临时目录用系统现有的文泉驿正黑生成 1080 × 1796 的中文日报，无需改动服务。仅运行文字版可省略图片依赖。
 
 ```bash
 python -m pip install -e '.[dev]' 'Pillow>=10'

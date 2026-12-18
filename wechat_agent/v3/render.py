@@ -10,8 +10,11 @@ from .reports import coverage_text, heading, no_topics, topic_members, topic_tim
 
 FONTS = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
     "C:/Windows/Fonts/msyh.ttc",
 )
 
@@ -41,17 +44,26 @@ def wrap_lines(text, width, measure):
     return lines
 
 
-def typeface(font_path=None):
+def typeface(font_path=None, *, candidates=None):
     from PIL import ImageFont
 
-    path = font_path or next((p for p in FONTS if Path(p).is_file()), "")
-    if not path:
+    choices = FONTS if candidates is None else candidates
+    paths = [font_path] if font_path else [p for p in choices if Path(p).is_file()]
+    if not paths:
         raise OSError("missing_font")
 
-    @lru_cache(maxsize=16)
+    @lru_cache(maxsize=64)
     def font(size):
-        index = int(Path(path).name == "STHeiti Medium.ttc")
-        return ImageFont.truetype(str(path), size, index=index, layout_engine=ImageFont.Layout.BASIC)
+        while paths:
+            path = paths[0]
+            index = int(Path(path).name == "STHeiti Medium.ttc")
+            try:
+                return ImageFont.truetype(str(path), size, index=index, layout_engine=ImageFont.Layout.BASIC)
+            except OSError:
+                if font_path:
+                    raise
+                paths.pop(0)
+        raise OSError("missing_font")
 
     return font
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections import Counter
 from functools import lru_cache
 from io import BytesIO
-from pathlib import Path
 import json
 import re
 from tempfile import TemporaryDirectory
@@ -14,7 +13,7 @@ from .history import LIVE_MS
 from .reporting import require_source
 from .storage import policy
 from .contracts import Rejected
-from .render import FONTS
+from .render import FONTS, typeface
 from .reports import clean
 from .runtime import check_lease
 
@@ -120,15 +119,8 @@ def place(data, measure):
 
 
 def draw_cloud(label, total, data):
-    from PIL import Image, ImageDraw, ImageFont
-    path = next((p for p in FONTS if Path(p).is_file()), "")
-    if not path:
-        raise OSError("missing_font")
-
-    @lru_cache(maxsize=64)
-    def font(size):
-        return ImageFont.truetype(path, size, index=int(Path(path).name == "STHeiti Medium.ttc"),
-                                  layout_engine=ImageFont.Layout.BASIC)
+    from PIL import Image, ImageDraw
+    font = typeface(candidates=FONTS)
 
     def measure(word, size):
         left, top, right, bottom = font(size).getbbox(word)

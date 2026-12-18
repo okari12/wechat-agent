@@ -117,3 +117,32 @@ def test_hourly_figure_shows_counts_and_does_not_clip_timestamps_or_author_names
         assert 0 <= x1 < x2 <= 1080, text
         for other, (a, b, c, d) in labels[:i]:
             assert x1 >= c or a >= x2 or y1 >= d or b >= y2, (text, other)
+
+
+@pytest.mark.parametrize("available", [
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+])
+def test_linux_cjk_discovery_when_only_one_common_font_exists(monkeypatch, available):
+    font_api = pytest.importorskip("PIL.ImageFont")
+    from wechat_agent.v3 import cloud, render
+
+    monkeypatch.setattr(Path, "is_file", lambda path: path.as_posix() == available)
+    monkeypatch.setattr(font_api, "truetype", lambda path, size, **kwargs: (path, size))
+    assert render.typeface()(36) == (available, 36)
+    assert render.typeface(candidates=cloud.FONTS)(30) == (available, 30)
+
+
+def test_damaged_installed_font_falls_through_without_masking_explicit_path(monkeypatch, tmp_path):
+    pytest.importorskip("PIL.ImageFont")
+    from wechat_agent.v3 import render
+
+    working = next((p for p in FONTS if Path(p).is_file()), "")
+    if not working:
+        pytest.skip("CJK font required")
+    damaged = tmp_path / "invalid-font.ttc"
+    damaged.write_bytes(b"not a font")
+    monkeypatch.setattr(render, "FONTS", (str(damaged), working))
+    assert render.typeface()(29).getlength("校对") > 0
+    with pytest.raises(OSError):
+        render.typeface(damaged)(29)
