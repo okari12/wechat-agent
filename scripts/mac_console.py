@@ -13,12 +13,20 @@ BASE = Path(__file__).resolve().parent
 HELPER = BASE / "ConsoleWindow"
 
 
+def v3_directory(cfg):
+    root = cfg["v3_data"]
+    if (not isinstance(root, str) or len(root) > 512
+            or not re.fullmatch(r"(?:/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)+", root)):
+        raise ValueError("请检查 V3 数据目录")
+    return root
+
+
 def settings(path):
     if (path.is_symlink() or not path.is_file() or path.stat().st_size > 2048 or
             os.name != "nt" and (path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077)):
         raise ValueError("配置文件权限无效")
     cfg = json.loads(path.read_text("utf-8"))
-    if not isinstance(cfg, dict) or set(cfg) != {"target","jump","port"}:
+    if not isinstance(cfg, dict) or set(cfg) - {"v3_data"} != {"target","jump","port"}:
         raise ValueError("配置字段无效")
     for key in ("jump", "target"):
         value = cfg[key]
@@ -28,6 +36,8 @@ def settings(path):
             raise ValueError("请检查 SSH 地址")
     if type(cfg["port"]) is not int or not 1024 <= cfg["port"] <= 65535:
         raise ValueError("请检查 SSH 端口")
+    if "v3_data" in cfg:
+        v3_directory(cfg)
     return cfg
 
 
@@ -42,7 +52,9 @@ def ssh(cfg, action):
     if action == "attach":
         addr = f"127.0.0.1:{cfg['port']}"
         cmd += ["-L", f"{addr}:{addr}"]
-    return cmd + [cfg["target"], "cd /opt/wechat-agent && exec .venv/bin/python -I -B -m wechat_agent.console " + action]
+    module = ("wechat_agent.v3.console " + action + " --data " + v3_directory(cfg)
+              if "v3_data" in cfg else "wechat_agent.console " + action)
+    return cmd + [cfg["target"], "cd /opt/wechat-agent && exec .venv/bin/python -I -B -m " + module]
 
 
 def window(data):

@@ -10,6 +10,7 @@ import sqlite3
 
 from .access import bind_local
 from .app import Application
+from .console import start as console
 from .contracts import Scope, encode, identifier
 from .gateway import LocalGateway
 from .providers import provider_for, speech_for
@@ -81,7 +82,7 @@ def main():
                            auto=args.auto_share, browser=args.public_browser, search=args.search,
                            voice_input=args.voice_input, voice_output=args.voice_output, charts=args.charts,
                            share_media=args.share_media)
-                with workers(app, scope):
+                with workers(app, scope), closing(console(app)):
                     print(encode({"endpoint": f"http://127.0.0.1:{server.server_port}"}), flush=True)
                     server.serve_forever(poll_interval=0.2)
     except (ValueError, OSError, sqlite3.Error):

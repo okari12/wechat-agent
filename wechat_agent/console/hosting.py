@@ -8,7 +8,6 @@ from pathlib import Path
 import threading
 
 from .access import Access
-from .panel import OnlinePanel
 from .server import STATIC, make_server
 
 LOG = logging.getLogger(__name__)
@@ -58,19 +57,25 @@ class Hosting:
 
 
 def start(runtime):
+    def build():
+        from .panel import OnlinePanel
+        return OnlinePanel(runtime), Access(runtime.config.data_dir / ".console")
+
+    return serve(runtime.config.data_dir / ".console", build)
+
+
+def serve(home, build, *, control=None):
     hosting = Hosting()
-    home = runtime.config.data_dir / ".console"
     try:
         if not (home / "listen.json").is_file():
             return hosting
         cfg, static = _config(home)
-        access = Access(home)
-        panel = OnlinePanel(runtime)
-        hosting.add(make_server(panel, access, port=cfg["port"], static=static))
+        panel, access = build()
+        hosting.add(make_server(panel, access, port=cfg["port"], static=static, control=control))
         if "mobile" in cfg:
             from .mobile import load
             relay = load(home, cfg["mobile"])
-            hosting.add(make_server(panel, access, relay=relay, static=static))
+            hosting.add(make_server(panel, access, relay=relay, static=static, control=control))
     except Exception as exc:
         # Keep the main gateway alive even if the admin port is occupied.
         LOG.error("%s console unavailable (%s)", "Mobile" if hosting.listeners else "Online", type(exc).__name__)
