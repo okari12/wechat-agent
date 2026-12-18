@@ -1,6 +1,8 @@
 """Projected history fields and scope-bound evidence lookups."""
 from __future__ import annotations
 
+from .excerpts import excerpt
+
 
 def classify(kind: str, body: str) -> tuple[str, int]:
     value = body.strip()
@@ -33,14 +35,20 @@ def recent(db, s, end, through, count):
 
 
 def selected(db, s, ids):
+    """Stream only selected rows. Keep at most one full source in memory at a time."""
     if not ids:
-        return []
+        return
     placeholders = ",".join("?" for _ in ids)
-    return db.execute(
-        "SELECT key,actor,substr(body,1,200),at,author,kind FROM events "
+    limit = min(512, max(96, 19_000 // len(ids)))
+    for key, actor, body, at, author, kind in db.execute(
+        "SELECT key,actor,body,at,author,kind FROM events "
         f"WHERE s=? AND seq IN ({placeholders}) AND NOT excluded AND NOT request ORDER BY at,seq",
         (s, *ids),
-    )
+    ):
+        if len(body) > limit:
+            # Redaction can reduce an entire link to a short string. It is never a verbatim quote.
+            body, kind = excerpt(body, limit), "excerpt"
+        yield key, actor, body, at, author, kind
 
 
 LIVE_MS = 300_000

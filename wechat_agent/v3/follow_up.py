@@ -7,8 +7,9 @@ from .agent import parse
 from .calendar import display, window
 from .contracts import Rejected
 from .delivery import enqueue
-from .history import selected
-from .reports import Evidence, clean, select_index
+from .excerpts import excerpt
+from .history import LIVE_MS, selected
+from .reports import Evidence, select_index
 from .runtime import check_lease, finish_run
 from .storage import policy, trace
 
@@ -40,9 +41,9 @@ class Change:
     version: int
 
     def text(self):
-        line = f"{STATUSES[self.status]} · {display(self.question.at)}  {clean(self.question.text, 54)}"
+        line = f"{STATUSES[self.status]} · {display(self.question.at)}  {excerpt(self.question.text, 54)}"
         if self.question.key != self.evidence.key:
-            line += f"\n  {display(self.evidence.at)}  {clean(self.evidence.text, 54)}"
+            line += f"\n  {display(self.evidence.at)}  {excerpt(self.evidence.text, 54)}"
         return line
 
 
@@ -76,10 +77,17 @@ def _snapshot(db, run, period, track):
     cursor = db.execute("SELECT * FROM job_progress WHERE s=? AND job=?", (s, job)).fetchone() if track else None
     if cursor:
         pending = db.execute(
-            "SELECT q.key,q.actor,substr(q.body,1,160),q.at,u.version,u.status " + _CURRENT +
+            "SELECT q.key,q.actor,q.body,q.at,u.version,u.status " + _CURRENT +
             " AND u.status!='resolved' ORDER BY e.at DESC,e.seq DESC LIMIT 20", (s, job),
         ).fetchall()
-        start = min(start, cursor["until_ms"])
+        # A live message may arrive just after we freeze through_seq, with a
+        # timestamp just before the cutoff. Never cross the first requested day.
+        first = db.execute(
+            "SELECT min(anchor) FROM runs WHERE s=? AND job=? AND state IN ('silent','committed','failed')",
+            (s, job),
+        ).fetchone()[0]
+        lower = window(period, first)[0] if first is not None else cursor["until_ms"]
+        start = max(lower, cursor["until_ms"] - LIVE_MS)
     elif track:
         # After an initial failure keep the initial window, including across midnight.
         earliest = db.execute(
@@ -89,10 +97,12 @@ def _snapshot(db, run, period, track):
         start = min(start, window(period, earliest)[0])
     eligible = (
         "SELECT seq,actor,at,category,characters FROM events WHERE s=? AND at>=? AND at<? AND seq<=? "
-        "AND category='text' AND NOT request AND NOT excluded AND (?=0 OR (origin='live' AND (seq>? OR at>=?))) "
+        "AND category='text' AND NOT request AND NOT excluded AND actor!=(SELECT account FROM scopes WHERE s=?) "
     )
-    values = (s, start, end, run["through_seq"], int(bool(cursor)),
-              cursor["through_seq"] if cursor else 0, cursor["until_ms"] if cursor else 0)
+    values = (s, start, end, run["through_seq"], s)
+    if cursor:
+        eligible += ("AND origin='live' AND (at>=? OR (seq>? AND received BETWEEN at AND at+?)) ")
+        values += (cursor["until_ms"], cursor["through_seq"], LIVE_MS)
     if track:
         old = {r[0] for r in db.execute("SELECT seq FROM job_backlog WHERE s=? AND job=?", (s, job))}
         ids = [r[0] for r in db.execute(
@@ -105,14 +115,14 @@ def _snapshot(db, run, period, track):
     else:
         rows = db.execute(eligible + "ORDER BY at,seq", values)
         sample = select_index(rows, lambda ids: (Evidence(*r) for r in selected(db, s, ids)), limit=80)
-    known = [Evidence(*row[:4]) for row in pending]
+    known = [Evidence(row[0], row[1], excerpt(row[2], 160), row[3]) for row in pending]
     return sample, known, {r[0]: r[4] for r in pending}, end
 
 
 def _classify(app, run, page, known, versions):
     aliases = {}
     rows = [*known, *page]
-    lines = [[i, display(row.at), aliases.setdefault(row.actor, len(aliases) + 1), clean(row.text, 96)]
+    lines = [[i, display(row.at), aliases.setdefault(row.actor, len(aliases) + 1), excerpt(row.text, 96)]
              for i, row in enumerate(rows, 1)]
     raw = parse(app.infer(run, "follow_up", PROMPT, {"pending": lines[:len(known)], "new": lines[len(known):]}))
     if set(raw) != {"issues"} or not isinstance(raw["issues"], list) or len(raw["issues"]) > 8:

@@ -11,6 +11,7 @@ from typing import Iterable
 
 from .calendar import DAY, local, display
 from .history import classify
+from .excerpts import clean, clip
 from .contracts import encode
 
 MAX_SAMPLE = 240
@@ -108,15 +109,6 @@ def select_index(index, fetch, limit: int = 100) -> Sample:
     return Sample(sum(hours), len(people), characters, tuple(hours), coverage, evidence, formats)
 
 
-def clean(text, limit=128):
-    if not isinstance(text, str):
-        return ""
-    value = " ".join(text.split())
-    value = re.sub(r"https?://\S+|(?<!\w)sk-[\w.=-]{8,}|wxid_\w+|\b\d+@chatroom\b"
-                   r"|(?<!\d)1[3-9]\d{9}(?!\d)|\b(?:\d{1,3}\.){3}\d{1,3}\b", "[已隐藏]", value, flags=re.I)
-    return value.replace("@", "＠")[:limit]
-
-
 def plain(text, limit):
     """Remove formatting marks from model prose without altering extracted quotes."""
     value = clean(text, limit * 2)
@@ -128,12 +120,19 @@ def plain(text, limit):
 def material(sample: Sample) -> list:
     aliases = {}
     rows = []
-    allowance = 19_000 // max(1, len(sample.rows))
+    allowance = 18_700 // max(1, len(sample.rows))
+    byte_allowance = 57_000 // max(1, len(sample.rows))
     for i, row in enumerate(sample.rows, 1):
-        line = [i, display(row.at), aliases.setdefault(row.actor, len(aliases) + 1), clean(row.text)]
-        # Bound the encoded payload while preserving every selected time slot and reference.
-        while len(encode(line)) > allowance and line[-1]:
-            line[-1] = line[-1][:len(line[-1]) * 3 // 4]
+        line = [i, display(row.at), aliases.setdefault(row.actor, len(aliases) + 1), ""]
+        body = clean(row.text, None)
+        # Allow for JSON escapes and four-byte characters without dropping the last date.
+        size = min(len(body), 512, allowance - len(encode(line)))
+        while size > 0:
+            line[-1] = clip(body, size)
+            serialized = encode(line)
+            if len(serialized) <= allowance and len(serialized.encode("utf8")) <= byte_allowance:
+                break
+            size = size * 3 // 4
         rows.append(line)
     return rows
 

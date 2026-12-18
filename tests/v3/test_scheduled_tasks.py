@@ -182,3 +182,45 @@ def test_question_closed_in_later_batch_never_notifies_stale_open_status(rig):
     rig.model.replies = [{"issues": [OPEN]}, {"issues": [dict(OPEN, evidence=2, status="resolved")]}]
     assert due(rig)["state"] == "silent"
     assert not rig.app.delivery.claim(ROOM, "desk") and len(rig.model.calls) == 2
+
+
+def test_pending_issue_keeps_the_final_question_in_both_model_input_and_delivery(rig):
+    rig.app.grant(ROOM, ALICE, CAPS)
+    rig.app.manage(ROOM, ALICE, "track", TRACK)
+    add(rig, "q", "bob", "还在测试。" + "操作记录" * 300 + "最后还是超时，怎么办？")
+    assert due(rig, {"issues": [OPEN]})["state"] == "committed"
+    material = json.loads(rig.model.calls[-1]["messages"][0]["content"])
+    assert material["new"][0][-1].endswith("怎么办？")
+    assert deliver(rig).text.endswith("怎么办？")
+    add(rig, "answer", "bob", "重新登录后确认已解决")
+    due(rig, {"issues": [{"source": 1, "evidence": 2, "status": "resolved"}]})
+    second = json.loads(rig.model.calls[-1]["messages"][0]["content"])
+    assert second["pending"][0][-1].endswith("怎么办？")
+    assert "已解决" in deliver(rig).text
+
+
+def test_next_scan_recovers_a_late_live_message_once_but_never_reopens_old_history(rig):
+    rig.app.grant(ROOM, ALICE, CAPS)
+    rig.app.manage(ROOM, ALICE, "track", TRACK)
+    assert due(rig)["state"] == "silent"
+    previous = rig.now[0]
+    rig.app.backfill(ROOM, [Message("old", "bob", "离线旧问题", previous - 1000)])
+    add(rig, "stale", "bob", "过期补投", 600_000)
+    add(rig, "same", ROOM.account, "微信自己的文本", 1000)
+    add(rig, "q", "bob", "两秒前的进度呢？", 2000)
+    add(rig, "edge", "chris", "刚好跨过截止", 0)
+    assert due(rig, {"issues": [OPEN]})["state"] == "committed"
+    evidence = json.loads(rig.model.calls[-1]["messages"][0]["content"])["new"]
+    assert [r[-1] for r in evidence] == ["两秒前的进度呢？", "刚好跨过截止"]
+    assert "两秒前" in deliver(rig).text
+    rig.app = rig.reopen()
+    assert due(rig)["state"] == "silent" and len(rig.model.calls) == 1
+
+
+def test_daily_tracking_does_not_go_before_the_first_requested_midnight(rig):
+    rig.app.grant(ROOM, ALICE, CAPS)
+    args = dict(TRACK, trigger={"kind": "daily", "hour": 0})
+    rig.app.manage(ROOM, ALICE, "start_at_midnight", args)
+    assert due(rig)["state"] == "silent"
+    add(rig, "q", "bob", "超出用户最初的日期", 2000)
+    assert due(rig)["state"] == "silent" and not rig.model.calls

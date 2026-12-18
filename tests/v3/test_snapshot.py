@@ -53,3 +53,48 @@ def test_positional_selection_fetches_only_picked_rows_once():
     result = select_index(((i, r.actor, r.at, "text", len(r.text)) for i, r in enumerate(rows)), fetch)
     assert len(called) == 1 and len(called[0]) == 100
     assert result == select(rows)
+
+
+def test_late_correction_survives_both_sql_and_model_length_limits(rig):
+    import json
+
+    secret = "13900001111"
+    message = "原计划周三发布。" + ("评审记录" * 240) + f" {secret} " + "更正，本周延期，周三不发布。"
+    rig.app.backfill(ROOM, [Message(f"long-{i}", "a", message, stamp(MONDAY) + i) for i in range(100)])
+    rig.model.replies.extend(
+        [
+            {"action": "report", "period": "previous_week"},
+            {"topics": [{"title": "调整", "body": "延期", "refs": [1, 100]}], "quotes": [1]},
+        ]
+    )
+    run = rig.app.receive(ROOM, Message("request", ALICE, "上周群报", rig.now[0], True))
+    assert rig.app.work_one() == run
+    prompt = rig.model.calls[1]["messages"][0]["content"]
+    rows = json.loads(prompt)
+    assert len(rows) == 100 and len(prompt) <= 19_200 and secret not in prompt
+    assert all(text.startswith("原计划") and "省略" in text and text.endswith("周三不发布。") for *_, text in rows)
+    report = rig.app.report(ROOM, run)
+    assert not report["quotes"] and report["characters"] == len(message) * 100
+
+
+def test_long_url_that_collapses_to_a_few_characters_never_becomes_a_quote(rig):
+    link = "https://example.org/" + "x" * 2200
+    raw = "通知 " + link + " 最终已取消"
+    rig.app.backfill(ROOM, [Message("post", "a", raw, stamp(MONDAY))])
+    rig.model.replies.extend([{"action": "report", "period": "previous_week"}, {"topics": [], "quotes": [1]}])
+    run = rig.app.receive(ROOM, Message("query", ALICE, "上周讨论了什么", rig.now[0], True))
+    rig.app.work_one()
+    prompt = rig.model.calls[1]["messages"][0]["content"]
+    assert "最终已取消" in prompt and "xxx" not in prompt and "example" not in prompt
+    assert rig.app.report(ROOM, run)["quotes"] == []
+
+
+def test_escaped_text_preserves_last_day_and_stays_inside_the_request_budget():
+    from wechat_agent.v3.reports import material
+    from wechat_agent.v3.budget import Budget
+    from wechat_agent.v3.skills import ANALYZE
+
+    rows = [Evidence(str(i), "a", '"\\' * 180 + "改为周一", stamp(MONDAY) + i) for i in range(240)]
+    actual = material(select(rows, 240))
+    assert len(actual) == 240 and all(m[-1].endswith("改为周一") for m in actual)
+    assert Budget().fit("analysis", ANALYZE, actual)
