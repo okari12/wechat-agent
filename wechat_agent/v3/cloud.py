@@ -156,17 +156,13 @@ def draw_cloud(label, total, data):
         return out.getvalue()
 
 
-def build(app, run, args):
+def prepare(app, run, args):
     source = require_source(app, run) if args == {"action": "wordcloud", "source": "report"} else None
     with app.store.read() as db:
         check_lease(db, run, app.clock())
         label, total, data = frequency(db, run, args, source)
     if not data:
-        return "这段时间没有足够文字可以生成词云。", b""
+        return "这段时间没有足够文字可以生成词云。", None
     lines = [f"{label} · {total} 条发言的词频"]
     lines.extend(f"{word}  {count} 次" for word, count in data[:12])
-    try:
-        image = draw_cloud(label, total, data)
-    except (ImportError, ValueError, OSError):
-        image = b""
-    return "\n".join(lines), image
+    return "\n".join(lines), lambda: draw_cloud(label, total, data)

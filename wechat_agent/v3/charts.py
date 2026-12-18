@@ -7,7 +7,6 @@ from io import BytesIO
 import re
 import unicodedata
 
-from .assets import render_image
 from .contracts import Rejected
 from .render import typeface, wrap_lines
 from .reports import clean
@@ -87,15 +86,10 @@ def validate(source, args):
     return Series(kind, title or ("数据对比" if kind == "bar" else "变化趋势"), unit, tuple(points))
 
 
-def build(turn, run, args):
+def prepare(turn, run, args):
     with turn.store.read() as db:
         check_lease(db, run, turn.clock())
-        data = validate(inputs(db, run)[-1]["body"], args)
-    try:
-        path = render_image(turn.store.root, draw(data), chart=True)
-    except (ImportError, ValueError, OSError):
-        path = ""
-    return data.table(), path
+        return validate(inputs(db, run)[-1]["body"], args)
 
 
 def draw(data):

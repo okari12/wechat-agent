@@ -50,15 +50,18 @@ def test_local_wordcloud_is_bounded_and_recoverable_if_blob_disappears(rig):
 def test_missing_font_still_has_frequencies_without_excluded_words(rig, monkeypatch):
     populate(rig)
     monkeypatch.setattr(cloud, "FONTS", ())
-    ask(rig, "a", "给我上周词云", CMD)
+    run = ask(rig, "a", "给我上周词云", CMD)
     message = deliver(rig).text
+    trace = rig.app.status(ROOM, ALICE, run)["trace"]
+    assert [t["code"] for t in trace if t["stage"] == "render"] in (["missing_font"], ["missing_renderer"])
     assert all(w in message for w in ("词频", "月报", "210", "100 条", "12-07"))
     assert not any(w in message for w in ("本周", "隐藏", "定时", "机器人", "example"))
 
 
 def test_no_wordcloud_for_empty_window_or_wrong_scope(rig):
-    ask(rig, "a", "看看上周词云", CMD)
+    run = ask(rig, "a", "看看上周词云", CMD)
     assert "没有" in deliver(rig).text
+    assert all(t["stage"] != "render" for t in rig.app.status(ROOM, ALICE, run)["trace"])
     populate(rig)
     ask(rig, "b", "看看上周词云", CMD, "bob")
     assert not deliver(rig).asset

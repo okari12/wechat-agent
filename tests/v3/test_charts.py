@@ -86,9 +86,14 @@ def test_number_matching_does_not_merge_digits_from_labels_decimal_or_ranges():
 
 def test_missing_font_uses_verified_table_without_changing_data(charts, monkeypatch):
     from wechat_agent.v3 import charts as drawing
-    monkeypatch.setattr(drawing, "draw", lambda *_: (_ for _ in ()).throw(OSError()))
-    ask(charts, "table", INPUT, CHART)
+    monkeypatch.setattr(drawing, "draw", lambda *_: (_ for _ in ()).throw(OSError("missing_font")))
+    run = ask(charts, "table", INPUT, CHART)
     row = deliver(charts)
+    from wechat_agent.v3.console import records
+    with charts.app.store.read() as db:
+        details = records.trace(db, ROOM.key, run)
+    assert [t["code"] for t in details["trace"] if t["stage"] == "render"] == ["missing_font"]
+    assert details["outcome"] == "confirmed"
     assert row.kind == "text" and all(word in row.text for word in ("本周净增", "-12", "周二", "43", "人"))
     assert len(charts.model.calls) == 1
 

@@ -95,6 +95,10 @@ def test_plain_text_only_fallback_after_render_error(rig):
     reply = deliver(rig)
     assert "文字版" in reply.text and "internal" not in reply.text
     assert reply.kind == "text" and not reply.asset
+    status = rig.app.status(ROOM, ALICE, run)
+    assert status["outcome"] == "confirmed"
+    assert [t["code"] for t in status["trace"] if t["stage"] == "render"] == ["render_failed"]
+    assert "internal" not in str(status)
 
 
 def test_real_png_and_confirmed_report_theme_change(rig):
