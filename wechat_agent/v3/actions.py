@@ -24,6 +24,7 @@ class Reply:
     derived: bool = False
     kind: str | None = None
     attachments: tuple = ()
+    on_commit: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -76,7 +77,8 @@ def _share(app, run, args):
 def _inspect(app, run, args):
     if args["action"] == "image_history":
         return Reply(vision.history(app, run, args), derived=True)
-    return Reply(vision.read(app, run, args), derived=True)
+    text, note = vision.read(app, run, args)
+    return Reply(text, derived=True, on_commit=note.save if note else None)
 
 
 def _report(app, run, args):
@@ -242,6 +244,8 @@ class Registry:
         if action == "help":
             return Reply(self.help(db, run))
         reply = prepared or self.actions[action].change(db, run, args, now)
+        if reply.on_commit:
+            reply.on_commit(db, run, now)
         if reply.report_id:
             db.execute("UPDATE runs SET report_id=? WHERE s=? AND id=?", (reply.report_id, run["s"], run["id"]))
         if reply.derived:

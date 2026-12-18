@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import re
 
+from . import image_notes
 from .calendar import CN, DAY, PERIODS, display, local, stamp, window
 from .contracts import Rejected
 from .reports import clean, select_index
@@ -74,7 +75,8 @@ def line(row, term=""):
     pos = value.casefold().find(term.casefold()) if term else 0
     start = max(0, pos - 30)
     snippet = ("…" if start else "") + value[start:start+130] + ("…" if start+130 < len(value) else "")
-    return f"{display(row['at'])}  {name(row)}\n{snippet}"
+    label = row["source_label"] if "source_label" in row.keys() else ""
+    return f"{display(row['at'])}  {name(row)}\n{label}{snippet}"
 
 
 @dataclass(frozen=True)
@@ -138,13 +140,16 @@ class Archive:
         sample = select_index(index, fetch, limit)
         return sample.total, sample.rows
 
-    def exact(self, db, args):
+    def exact(self, db, args, run):
         keyword = args.get("keyword", "")
         if ("keyword" in args and (not isinstance(keyword, str) or not keyword.strip() or len(keyword) > 64
                                   or keyword not in self.request or clean(keyword) != keyword)
                 or not keyword and "member" not in args and not self.reference):
             raise Rejected("invalid_keyword")
-        total, items = self.find(db, [keyword] if keyword else [])
+        if image_notes.allowed(db, run["s"], run["actor"]):
+            total, items = image_notes.find(db, run, self, keyword)
+        else:
+            total, items = self.find(db, [keyword] if keyword else [])
         header = f"{dates(self.start, self.end)} · 命中 {total} 条，显示 {len(items)} 条"
         return "\n\n".join([header] + [line(row, keyword) for row in items])
 

@@ -82,6 +82,19 @@ CREATE TABLE IF NOT EXISTS media_vectors(
  s TEXT NOT NULL, sha TEXT NOT NULL, version TEXT NOT NULL, descriptor BLOB NOT NULL,
  PRIMARY KEY(s,sha,version), FOREIGN KEY(s,sha) REFERENCES media_files(s,sha)
 );
+CREATE TABLE IF NOT EXISTS image_notes(
+ s TEXT NOT NULL, event TEXT NOT NULL, ordinal INTEGER NOT NULL, sha TEXT NOT NULL,
+ request TEXT NOT NULL, caption TEXT NOT NULL, created INTEGER NOT NULL,
+ PRIMARY KEY(s,event,ordinal), FOREIGN KEY(s,event,ordinal) REFERENCES media(s,event,ordinal),
+ FOREIGN KEY(s,request) REFERENCES events(s,key)
+);
+CREATE INDEX IF NOT EXISTS note_origin ON image_notes(s,request);
+CREATE TRIGGER IF NOT EXISTS forget_image_notes AFTER UPDATE OF excluded ON events
+ WHEN NEW.excluded=1 BEGIN
+ DELETE FROM image_notes WHERE s=NEW.s AND (event=NEW.key OR request=NEW.key);
+END;
+CREATE TRIGGER IF NOT EXISTS disable_image_notes AFTER UPDATE ON media_policy
+ WHEN NEW.enabled=0 OR NEW.indexing='off' BEGIN DELETE FROM image_notes WHERE s=NEW.s; END;
 CREATE TABLE IF NOT EXISTS media_gaps(
  s TEXT NOT NULL, sha TEXT NOT NULL, version TEXT NOT NULL,
  PRIMARY KEY(s,sha,version), FOREIGN KEY(s,sha) REFERENCES media_files(s,sha)

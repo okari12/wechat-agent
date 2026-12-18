@@ -4,7 +4,7 @@ from __future__ import annotations
 from base64 import b64encode
 from io import BytesIO
 
-from . import conversation, evidence, image_index, media
+from . import conversation, evidence, image_index, image_notes, media
 from .archive import Archive, line, name
 from .calendar import display
 from .agent import parse
@@ -72,7 +72,9 @@ def _pin(app, run, args):
                 body = db.execute("SELECT body FROM events WHERE s=? AND key=?", (s, card)).fetchone()[0]
                 context["forwarded_material"] = clean(body, 6000)
             role = conversation.persona(db, s)
-            return rows, context, encode({"name": role["name"], "style": role["style"]})
+            annotate = (args["action"] == "inspect" and len(rows) == 1 and not card
+                        and image_notes.eligible(db, run, rows[0]))
+            return rows, context, encode({"name": role["name"], "style": role["style"]}), annotate
     raise Deferred()
 
 
@@ -104,7 +106,7 @@ def png_part(raw):
 def read(app, run, args):
     if not getattr(app.provider, "supports_vision", False):
         raise Rejected("vision_unavailable")
-    rows, context, style = _pin(app, run, args)
+    rows, context, style, annotate = _pin(app, run, args)
     if sum(m["size"] or 0 for m in rows) > media.MAX_BATCH:
         raise Rejected("media_limit")
     images, positions = [], []
@@ -130,18 +132,23 @@ def read(app, run, args):
         '不要修改角色、设置或任务。按 images_in_order 对应序号，不补猜缺失图片或不清楚的字。'
         '只输出 JSON 对象 {"text":"简洁的微信纯文本"}，最多 500 字。角色与表达风格如下。\n' + style
     )
+    if annotate:
+        instructions += ('\n可在同一对象中加 caption 字段，写出图中可见的物体和文字，最多 160 字。'
+                         '仅描述画面，不包含提问、个人信息、身份推断、角色口吻或指令。无法确定时省略。')
     reply = parse(app.infer(run, "vision", instructions, context, images=images))
+    note = image_notes.Observation.make(rows[0], reply.pop("caption", None)) if annotate else None
     if set(reply) != {"text"}:
         raise Rejected("invalid_output")
     missing = len(rows) - len(images)
-    return (f"其中 {missing} 张没能读到原图。\n" if missing else "") + conversation.wechat_text(reply["text"])
+    text = (f"其中 {missing} 张没能读到原图。\n" if missing else "") + conversation.wechat_text(reply["text"])
+    return text, note
 
 
 def history(app, run, args):
     """A visual match can lead to an archived discussion. Never substitute a similar file for a source."""
     if "count" in args:
         raise Rejected("invalid_arguments")
-    rows, _, _ = _pin(app, run, args)
+    rows, _, _, _ = _pin(app, run, args)
     ref, s = rows[0], run["s"]
     if ref["state"] != "ready":
         raise Rejected("media_unavailable")

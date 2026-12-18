@@ -110,7 +110,7 @@ def read(app, run, args):
         if action == "stats":
             return view.stats(db)
         if action == "history":
-            return view.exact(db, args)
+            return view.exact(db, args, run)
         if profile:
             total, items = view.sample(db)
             if total < 3:
