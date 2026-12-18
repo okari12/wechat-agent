@@ -82,8 +82,8 @@ def access(db, run, *, search=False):
     return cfg, grants
 
 
-def cache_key(url, config):
-    return digest("public-text-1", url, config["browser"])
+def cache_key(url, config, reader_identity):
+    return digest("public-text-2", url, config["browser"], reader_identity)
 
 
 def cached(db, run, key, now):

@@ -33,8 +33,8 @@ def _error(app, run, code):
 
 
 def _source(app, run, row, cfg, mode):
-    url = target(row["url"])
-    key = share_sources.cache_key(url, cfg)
+    url = getattr(app.web, "target", target)(row["url"])
+    key = share_sources.cache_key(url, cfg, getattr(app.web, "cache_identity", ()))
     if mode:
         key = digest(key, mode)
     hit, cached = share_media.lookup(app, run, key, mode)
@@ -42,13 +42,13 @@ def _source(app, run, row, cfg, mode):
         mark(app, run, "share", "cache_hit")
         status = hit["coverage"] if mode else "ok"
         return Page(status, hit["url"], hit["title"], hit["body"], hit["channel"]), None, cached
-    page = app.web.read(url, browser=bool(cfg["browser"]), timeout_s=16)
+    page = app.web.read(url, browser=bool(cfg["browser"]), media=bool(mode), timeout_s=16)
     if page.status not in ("ok", "partial", "restricted", "login_required", "unreadable"):
         raise Rejected("invalid_page")
     mark(app, run, "share", page.status)
     if page.channel == "browser":
         mark(app, run, "share", "browser")
-    return replace(page, url=redact(page.url), title=page.title[:180], text=page.text[:6000]), key, None
+    return replace(page, url=getattr(app.web, "redact", redact)(page.url), title=page.title[:180], text=page.text[:6000]), key, None
 
 
 def _query(value, request):
@@ -83,7 +83,7 @@ def _summarize(app, run, request, style, pages, label, items, visuals):
     citations = []
     for ident in dict.fromkeys(refs):
         item = pages[ident-1]
-        url = redact(item.url)
+        url = getattr(app.web, "redact", redact)(item.url)
         if len(url) > 360:
             url = urlsplit(url).hostname
         citations.append((plain(item.title, 48) + " " if item.title else "") + url)
@@ -116,7 +116,8 @@ def read(app, run, args):
             if blocked := screen(app, run, text=term):
                 return blocked
             hits = app.web.search(term, timeout_s=12)
-            pages = [replace(hit, url=redact(hit.url), title=hit.title[:160], text=hit.text[:500])
+            pages = [replace(hit, url=getattr(app.web, "redact", redact)(hit.url),
+                             title=hit.title[:160], text=hit.text[:500])
                      for hit in hits[:5] if hit.status == "ok" and hit.text]
             if not pages:
                 return _error(app, run, "no_results")

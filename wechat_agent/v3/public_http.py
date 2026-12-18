@@ -9,11 +9,9 @@ import re
 import socket
 from threading import BoundedSemaphore
 import time
-from urllib.parse import parse_qs, unquote_plus, urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote_plus, urljoin, urlsplit, urlunsplit
 
 import httpx
-
-from wechat_agent.tools.public_share import public_target
 
 LIMIT = 2 << 20
 _DNS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="v3-public-dns")
@@ -47,33 +45,14 @@ def public_url(value):
 
 def target(value):
     value = public_url(value)
-    known = public_target(value)
-    if known:
-        return known
     p = urlsplit(value)
     kept = [item for item in p.query.split("&")
             if not unquote_plus(item.partition("=")[0]).lower().startswith("utm_")]
     return p._replace(query="&".join(kept)).geturl()
 
 
-def episode(url):
-    p = urlsplit(url)
-    if p.hostname not in ("bilibili.com", "www.bilibili.com", "m.bilibili.com"):
-        return None
-    ident = re.fullmatch(r"/(?:video/)?(BV[A-Za-z0-9]{10})/?", p.path)
-    if not ident:
-        return None
-    parts = parse_qs(p.query, keep_blank_values=True).get("p", ["1"])
-    if len(parts) != 1 or not re.fullmatch(r"[1-9][0-9]{0,4}", parts[0]):
-        raise Unsafe("invalid_episode")
-    return ident[1], int(parts[0])
-
-
 def redact(value):
-    public = public_url(value)
-    specific = episode(public)
-    query = f"p={specific[1]}" if specific and specific[1] != 1 else ""
-    return urlsplit(public)._replace(query=query).geturl()
+    return urlsplit(public_url(value))._replace(query="").geturl()
 
 
 def remaining(end):
@@ -84,7 +63,8 @@ def remaining(end):
 
 
 class PublicHTTP:
-    def __init__(self, *, transport=None, resolve=None):
+    def __init__(self, *, transport=None, resolve=None, referer=None):
+        self.referer = referer
         self.transport, self.resolve = transport, resolve or socket.getaddrinfo
 
     def pin(self, url, end):
@@ -106,7 +86,7 @@ class PublicHTTP:
         return str(min(ips, key=lambda ip: ip.version))
 
     @contextmanager
-    def stream(self, raw, *, end, accept):
+    def stream(self, raw, *, end, accept, redirects=True):
         url = public_url(raw)
         for _ in range(6):
             host = urlsplit(url).hostname
@@ -114,14 +94,12 @@ class PublicHTTP:
             pinned = httpx.URL(url).copy_with(host=addr)
             headers = {"Host": host, "Accept-Encoding": "identity", "Accept": accept,
                        "User-Agent": "Mozilla/5.0 (compatible; WechatReader/3.0)"}
-            if host in ("api.bilibili.com", "bilivideo.com") or host.endswith(".bilivideo.com"):
-                headers["Referer"] = "https://www.bilibili.com/"
-            elif host.endswith((".xhscdn.com", ".xhscdn.net")):
-                headers["Referer"] = "https://www.xiaohongshu.com/"
+            if self.referer and (ref := self.referer(host)):
+                headers["Referer"] = ref
             with httpx.Client(transport=self.transport, trust_env=False, follow_redirects=False,
                               timeout=min(6, remaining(end))) as client:
                 with client.stream("GET", pinned, headers=headers, extensions={"sni_hostname": host}) as response:
-                    if response.is_redirect and "location" in response.headers:
+                    if redirects and response.is_redirect and "location" in response.headers:
                         url = public_url(urljoin(url, response.headers["location"]))
                         continue
                     yield url, response
@@ -152,7 +130,7 @@ class PublicHTTP:
             return url, 200, kind, body.decode(encoding, errors="replace")
 
     def metadata(self, url, end):
-        with self.stream(url, end=end, accept="application/json") as (final, response):
+        with self.stream(url, end=end, accept="application/json", redirects=False) as (final, response):
             if (final != url or response.status_code != 200
                     or response.headers.get("content-type", "").split(";")[0] != "application/json"
                     or response.headers.get("content-encoding", "identity") != "identity"):

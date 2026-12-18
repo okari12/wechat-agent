@@ -4,14 +4,20 @@ import json
 import httpx
 import pytest
 
-from wechat_agent.v3.public_http import redact
-from .test_public_reader import BODY, reader
+from wechat_agent.v3.sites import configured
+from .test_public_reader import BODY, reader as base_reader
+
+SITES = configured(("bilibili", "xiaohongshu"))
 
 ID = "a"*24
 NOTE = "https://www.xiaohongshu.com/explore/"+ID
 BV = "BV1234567890"
 VIDEO = "https://www.bilibili.com/video/"+BV
 CDN = "https://demo.bilivideo.com/post.mp4?sig=rotating"
+
+
+def reader(handler, **kw):
+    return base_reader(handler, sites=SITES, **kw)
 
 
 def note_html(data):
@@ -64,7 +70,7 @@ def test_bilibili_requested_part_only_preserved_in_citation_and_video_lookup():
     url = VIDEO+"?p=2&share_token=private"
     page = reader(api(calls), allow_media=True).read(url)
     assert page.status == "ok" and "示例" in page.title and "导言" not in page.title
-    assert redact(page.url) == VIDEO+"?p=2" and "private" not in page.url
+    assert SITES.redact(page.url) == VIDEO+"?p=2" and "private" not in page.url
     assert page.duration == 90 and page.video == CDN
     assert len(calls) == 3
     plain = reader(api([])).read(url)
@@ -83,3 +89,14 @@ def test_no_private_or_login_gated_playback(kw):
         assert page.status == "login_required" and len(calls)==2
     else:
         assert page.status == "partial" and "示例" in page.title
+
+
+def test_text_request_never_calls_playback_api_even_with_service_media_permission():
+    calls = []
+    page = reader(api(calls), allow_media=True).read(VIDEO+"?p=2", media=False)
+    assert not page.video and len(calls)==2 and "示例" in page.title
+
+
+def test_no_id_in_direct_mobile_note_cannot_replace_page_with_recommendation():
+    raw = note_html({"noteData": {"data": {"noteData": {"title": "推荐的另一篇", "desc": BODY}}}})
+    assert reader(lambda _: httpx.Response(200, html=raw)).read(NOTE).status == "unreadable"

@@ -31,16 +31,22 @@ def movies(tmp_path_factory):
 
 def test_independent_limits_are_scoped_dynamic_and_do_not_mutate_defaults(rig):
     from wechat_agent.v3.video import Limits, MiB
+    from wechat_agent.v3.sites import configured
     from .test_shares import OTHER
     rig.app.configure(OTHER, enabled=True)
     assert not rig.app.video_settings(ROOM)["enabled"]
-    rig.app.set_video(ROOM, enabled=True, download_mb=160, send_mb=56, duration_s=900, bilibili_s=320,
+    rig.app.set_video(ROOM, enabled=True, download_mb=160, send_mb=56, duration_s=900, site_duration_s={"bilibili": 320},
                       analysis_mb=13, analysis_s=80, analysis_timeout_s=15)
     cfg = Limits(**rig.reopen().video_settings(ROOM))
     assert cfg.source_limit(False) == 160*MiB and cfg.source_limit(True) == 13*MiB
-    assert cfg.seconds("https://www.bilibili.com/video/demo", False) == 320
-    assert cfg.seconds("https://bilibili.com.example/demo", False) == 900
-    assert cfg.seconds("https://player.bilibili.com/demo", True) == 80
+    sites = configured(("bilibili",))
+    profile = sites.duration("https://www.bilibili.com/video/demo")
+    assert cfg.seconds(False, profile) == 320
+    assert cfg.seconds(False, sites.duration("https://bilibili.com.example/demo")) == 900
+    assert cfg.seconds(False, configured(()).duration("https://www.bilibili.com/video/demo")) == 900
+    assert cfg.seconds(True, sites.duration("https://player.bilibili.com/demo")) == 80
+    assert Limits().seconds(False, profile) == 300
+    assert Limits(site_duration_s={"bilibili": 0}).seconds(False, profile) == 480
     assert Limits(**rig.app.video_settings(OTHER)) == Limits()
     assert not rig.app.video_settings(OTHER)["enabled"]
     with rig.app.store.read() as db:
@@ -48,6 +54,8 @@ def test_independent_limits_are_scoped_dynamic_and_do_not_mutate_defaults(rig):
 
 
 @pytest.mark.parametrize("bad", [dict(enabled=1), dict(duration_s=True), dict(download_mb=201),
+                               dict(site_duration_s={"example": 1801}), dict(site_duration_s={"": 30}),
+                               dict(site_duration_s=0), dict(site_duration_s={"example": False}),
                                dict(duration_s=3601), dict(target_mb=51, send_mb=50), dict(send_mb=0),
                                dict(analysis_timeout_s=-1), dict(max_images=5), dict(unknown=0)])
 def test_invalid_limits_fail_as_a_single_change(rig, bad):
@@ -90,9 +98,9 @@ def test_forbidden_inputs_never_opened_and_no_partial_video(movies, tmp_path, mo
     with pytest.raises(TimeoutError):
         video.frames(movies[0], info, time.monotonic()-1)
     with pytest.raises(Rejected, match="video_duration"):
-        video.check_duration(info, video.Limits(duration_s=1), "https://example.org/test", False)
+        video.check_duration(info, video.Limits(duration_s=1).seconds(False))
     with pytest.raises(Rejected, match="video_duration"):
-        video.check_duration(info, video.Limits(analysis_s=1), "https://example.org/test", True)
+        video.check_duration(info, video.Limits(analysis_s=1).seconds(True))
     dest = tmp_path/"incomplete"
     dest.mkdir()
     monkeypatch.setattr(video, "probe", lambda *a: replace(info, duration=0.2))

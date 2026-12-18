@@ -5,6 +5,9 @@ import httpx
 import pytest
 
 from wechat_agent.v3.public_reader import PublicReader, Unsafe, public_url, redact, target
+from wechat_agent.v3.sites import configured
+
+BROWSER_SITES = configured(('weibo', 'xiaohongshu'))
 
 HOST = "https://reading.example/post"
 POST = "https://weibo.com/1234/Abcdef"
@@ -32,8 +35,8 @@ def test_untrusted_native_url_has_a_strict_shape(url):
 
 
 def test_tracking_only_removal_preserves_resource_identity_and_no_signature_in_public_reference():
-    assert target(POST+"?share_token=hidden#old") == POST
-    assert target(PRODUCT+"?token=hidden") == PRODUCT
+    assert BROWSER_SITES.target(POST+"?share_token=hidden#old") == POST
+    assert BROWSER_SITES.target(PRODUCT+"?token=hidden") == PRODUCT
     assert target(HOST+"?utm_source=test&p=1#section") == HOST+"?p=1"
     assert target(HOST+"?version=2") != target(HOST+"?version=3")
     assert redact(HOST+"?private=secret#extra") == HOST
@@ -90,13 +93,13 @@ def test_browser_only_for_exact_public_targets_and_only_after_incomplete_origina
         calls.append(url)
         return BODY
     blank = lambda req: httpx.Response(200, text="<html><body></body></html>", headers={"content-type":"text/html"})
-    backend = reader(blank, render=render)
+    backend = reader(blank, render=render, sites=BROWSER_SITES)
     result = backend.read(page + "?share_token=hidden", browser=True)
     assert result.text == BODY and result.channel == "browser"
     assert backend.read(page, browser=False).status == "unreadable"
     assert backend.read(HOST, browser=True).status == "unreadable"
     assert calls == [page]
-    full = reader(lambda req: httpx.Response(200, text=BODY), render=render)
+    full = reader(lambda req: httpx.Response(200, text=BODY), render=render, sites=BROWSER_SITES)
     assert full.read(page, browser=True).channel == "http"
     assert calls == [page]
 
@@ -119,7 +122,7 @@ def test_search_result_sources_are_public_and_bound_to_actual_result():
 
 def test_short_product_caption_and_price_survive_dynamic_rendering():
     backend = reader(lambda req: httpx.Response(200, text="小红书"),
-                     render=lambda url, *, timeout: "便携支架 页面标价 58 元")
+                     sites=BROWSER_SITES, render=lambda url, *, timeout: "便携支架 页面标价 58 元")
     page = backend.read(PRODUCT, browser=True)
     assert page.channel == "browser" and "58" in page.text and page.status == "partial"
 
@@ -133,7 +136,7 @@ def test_timeout_is_not_silently_converted_into_an_empty_article():
 
 def test_direct_browser_rejects_a_verification_screen_even_if_it_is_long():
     backend = reader(lambda req: httpx.Response(200, text="小红书"),
-                     render=lambda url, *, timeout: "安全验证" + "无法读取"*6)
+                     sites=BROWSER_SITES, render=lambda url, *, timeout: "安全验证" + "无法读取"*6)
     page = backend.read(PRODUCT, browser=True)
     assert page.status == "restricted" and not page.text
 

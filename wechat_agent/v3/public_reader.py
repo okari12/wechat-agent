@@ -2,18 +2,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
 from html.parser import HTMLParser
 import re
 import time
-from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
-from xml.etree import ElementTree
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from wechat_agent.tools.public_share import public_target, render_public_share
-from . import social_sources
-from .public_http import PublicHTTP, Unsafe as Unsafe, public_url as public_url, redact as redact, remaining, target
+from .public_http import PublicHTTP, Unsafe as Unsafe, public_url as public_url, remaining
+from .public_http import redact as redact, target as target
+from .sites import Registry
+from .sites.search import endpoints, search_rows
 
 _LIMITED = re.compile(r"请.{0,5}(?:登录|登陆)|(?:登录|登陆)(?:后|即可|查看更多)|需要登录|"
                       r"(?:log|sign) in (?:to|for)|login required|^登录$", re.I)
@@ -117,7 +116,7 @@ def _assets(url, links):
 
 
 def _resolve(url, status, kind, raw):
-    if status == 401 or urlsplit(url).hostname == "passport.weibo.com":
+    if status == 401:
         return Page("login_required", url)
     if status in (403, 429):
         return Page("restricted", url)
@@ -148,69 +147,36 @@ def _resolve(url, status, kind, raw):
     return Page("ok", url, title, text, **assets)
 
 
-class _Results(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.found = []
-        self.current = ""
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            fields = dict(attrs)
-            styles = (fields.get("class") or "").split()
-            if "result__a" in styles:
-                href = fields.get("href") or ""
-                if href.startswith(("//duckduckgo.com/l/", "https://duckduckgo.com/l/", "/l/")):
-                    href = parse_qs(urlsplit(href).query).get("uddg", [""])[0]
-                self.current = "title"
-                self.found.append({"link": href, "title": "", "description": ""})
-            elif self.found and "result__snippet" in styles:
-                self.current = "description"
-
-    def handle_endtag(self, tag):
-        if tag == "a":
-            self.current = ""
-
-    def handle_data(self, text):
-        if self.current:
-            self.found[-1][self.current] += text[:500]
-
-
-def search_rows(channel, raw):
-    if channel == "duckduckgo":
-        html = _Results()
-        html.feed(raw)
-        html.close()
-        return html.found[:10]
-    if "<!" in raw.replace("<![CDATA[", ""):
-        return []
-    root = ElementTree.fromstring(raw)
-    return [{k: item.findtext(k, "") for k in ("title", "link", "description")}
-            for item in root.findall("./channel/item")[:10]]
-
-
 class PublicReader:
-    def __init__(self, *, transport=None, resolve=None, render=None,
+    def __init__(self, *, transport=None, resolve=None, render=None, sites=Registry(),
                  allow_browser=True, allow_search=True, allow_media=False):
+        self.sites = sites
+        self.target, self.redact, self.duration = sites.target, sites.redact, sites.duration
+        self.cache_identity = (sites.version, allow_browser, allow_media)
         self.allow_media = allow_media
-        self.http = PublicHTTP(transport=transport, resolve=resolve)
-        self.render = render or partial(render_public_share, active_python=True)
+        self.http = PublicHTTP(transport=transport, resolve=resolve, referer=sites.referer)
+        self.render = render or sites.render
         self.allow_browser, self.allow_search = allow_browser, allow_search
 
-    def read(self, url, *, browser=False, timeout_s=15.0):
+    def read(self, url, *, browser=False, media=None, timeout_s=15.0):
         end = time.monotonic() + min(timeout_s, 20)
-        initial = target(url)
+        initial = self.target(url)
         try:
             address, status, kind, raw = self.http.get(initial, end=end)
+            site = self.sites.find(urlsplit(address).hostname)
+            if site and site.login:
+                return Page("login_required", address)
             page = _resolve(address, status, kind, raw)
-            page = social_sources.enrich(page, status, raw, self.http, end, self.allow_media)
+            if status == 200:
+                page = self.sites.enrich(page, raw, self.http, end, self.allow_media and media in (None, True))
         except Unsafe:
             raise
         except (TimeoutError, httpx.TimeoutException):
             raise TimeoutError() from None
         except (ValueError, OSError, httpx.HTTPError, httpx.InvalidURL):
             page = Page("unreadable", initial)
-        if browser and self.allow_browser and page.status in ("partial", "unreadable") and (known := public_target(page.url)):
+        if (browser and self.allow_browser and page.status in ("partial", "unreadable")
+                and (known := self.sites.browser(page.url))):
             left = end - time.monotonic()
             if left > 1:
                 try:
@@ -239,9 +205,7 @@ class PublicReader:
         if not self.allow_search:
             return []
         end = time.monotonic() + min(15, timeout_s)
-        endpoints = (("duckduckgo", "https://html.duckduckgo.com/html/?" + urlencode({"q": query})),
-                     ("bing", "https://www.bing.com/search?" + urlencode({"format": "rss", "q": query})))
-        for channel, link in endpoints:
+        for channel, link in endpoints(query):
             try:
                 _, status, _, raw = self.http.get(link, end=end)
                 if status != 200:
@@ -251,7 +215,7 @@ class PublicReader:
                     if not row["title"] or not row["description"]:
                         continue
                     try:
-                        url = target(row["link"])
+                        url = self.target(row["link"])
                         self.http.pin(url, end)
                     except (ValueError, OSError):
                         continue
@@ -263,6 +227,6 @@ class PublicReader:
                 if hits:
                     return hits
                 remaining(end)
-            except (OSError, httpx.HTTPError, httpx.InvalidURL, ValueError, ElementTree.ParseError):
+            except (OSError, httpx.HTTPError, httpx.InvalidURL, ValueError):
                 continue
         return []

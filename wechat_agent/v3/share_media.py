@@ -117,8 +117,10 @@ def _clip(turn, run, page, folder, cfg, end, inspect):
     cap = cfg.source_limit(inspect)
     if not cap:
         raise Rejected("media_disabled")
+    duration = getattr(turn.web, "duration", None)
+    seconds = cfg.seconds(inspect, duration(page.url) if duration else None)
     if page.duration:
-        video.check_duration(page, cfg, page.url, inspect)
+        video.check_duration(page, seconds)
     if page.video_bytes > cap:
         raise Rejected("media_limit")
     if shutil.disk_usage(folder).free < cap + (cfg.send_mb+512)*video.MiB:
@@ -129,7 +131,7 @@ def _clip(turn, run, page, folder, cfg, end, inspect):
     if source.stat().st_size > cap:
         raise Rejected("media_limit")
     info = video.probe(source, end)
-    video.check_duration(info, cfg, page.url, inspect)
+    video.check_duration(info, seconds)
     sheet = video.frames(source, info, end)
     media.inspect_bytes(sheet)
     mark(turn, run, "video", "frames")

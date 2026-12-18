@@ -1,16 +1,16 @@
 """Per-scope transfer policy and bounded local MP4 operations. Never pass a URL to a codec."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import time
-from urllib.parse import urlsplit
 
 from .contracts import Rejected, encode, identity
 from .storage import policy
@@ -19,7 +19,7 @@ MiB = 1024 * 1024
 MAX_SIZE = 200 * MiB
 CHUNK = 2 * MiB
 RANGES = {"download_mb": (0, 200), "target_mb": (0, 100), "send_mb": (1, 200),
-          "duration_s": (0, 3600), "bilibili_s": (0, 1800), "analysis_mb": (0, 100),
+          "duration_s": (0, 3600), "analysis_mb": (0, 100),
           "analysis_s": (1, 1800), "analysis_timeout_s": (0, 120), "max_images": (0, 4)}
 
 
@@ -30,7 +30,7 @@ class Limits:
     target_mb: int = 14
     send_mb: int = 24
     duration_s: int = 480
-    bilibili_s: int = 300
+    site_duration_s: dict[str, int] = field(default_factory=dict)
     analysis_mb: int = 30
     analysis_s: int = 180
     analysis_timeout_s: int = 30
@@ -38,6 +38,10 @@ class Limits:
 
     def __post_init__(self):
         if type(self.enabled) is not bool or self.target_mb > self.send_mb:
+            raise Rejected("invalid_video_settings")
+        if (not isinstance(self.site_duration_s, dict) or len(self.site_duration_s) > 32
+                or any(not isinstance(k, str) or not re.fullmatch("[a-z][a-z0-9_]{0,31}", k)
+                       or type(v) is not int or not 0 <= v <= 1800 for k, v in self.site_duration_s.items())):
             raise Rejected("invalid_video_settings")
         for field, (low, high) in RANGES.items():
             n = getattr(self, field)
@@ -47,12 +51,12 @@ class Limits:
     def source_limit(self, analysis):
         return (self.analysis_mb if analysis else self.download_mb)*MiB
 
-    def seconds(self, url, analysis):
+    def seconds(self, analysis, profile=None):
         if analysis:
             return self.analysis_s
-        host = urlsplit(url).hostname or ""
-        if host in ("bilibili.com", "b23.tv") or host.endswith(".bilibili.com"):
-            return self.bilibili_s or self.duration_s
+        if profile:
+            name, default = profile
+            return self.site_duration_s.get(name, default) or self.duration_s
         return self.duration_s
 
 
@@ -136,8 +140,7 @@ def probe(path, end):
         raise Rejected("video_invalid") from None
 
 
-def check_duration(info, cfg, url, analysis):
-    seconds = cfg.seconds(url, analysis)
+def check_duration(info, seconds):
     if seconds and info.duration > seconds + 0.05:
         raise Rejected("video_duration")
 

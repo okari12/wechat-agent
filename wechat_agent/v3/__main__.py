@@ -15,6 +15,7 @@ from .gateway import LocalGateway
 from .providers import provider_for, speech_for
 from .public_reader import PublicReader
 from .service import workers
+from .sites import NAMES, configured
 
 
 def main():
@@ -33,6 +34,8 @@ def main():
     parser.add_argument("--vision", action="store_true", help="opt in to multimodal inputs on a vision-capable model")
     parser.add_argument("--share-media", action="store_true", help="allow reviewed public share images and videos")
     parser.add_argument("--web", action="store_true", help="explicitly enable public URL reads")
+    parser.add_argument("--site", choices=NAMES, action="append", default=[],
+                        help="opt in to one registered site adapter (repeat for multiple sites)")
     parser.add_argument("--public-browser", action="store_true", help="allow isolated public rendering for supported sites")
     parser.add_argument("--search", action="store_true", help="allow public search using explicit query text")
     parser.add_argument("--auto-share", action="store_true", help="initial group only, process single shares automatically")
@@ -40,8 +43,14 @@ def main():
     group.add_argument("--base-url", help="Chat Completions API base URL")
     group.add_argument("--codex-auth", type=Path, help="explicit provider auth path")
     args = parser.parse_args()
-    if not args.web and (args.public_browser or args.search or args.auto_share):
-        parser.error("--public-browser, --search and --auto-share require --web")
+    if not args.web and (args.site or args.public_browser or args.search or args.auto_share):
+        parser.error("--site, --public-browser, --search and --auto-share require --web")
+    try:
+        sites = configured(args.site)
+    except ValueError:
+        parser.error("specify each --site only once")
+    if args.public_browser and not sites.supports_browser:
+        parser.error("--public-browser requires a browser-capable --site")
     if args.share_media and not (args.web and args.vision):
         parser.error("--share-media requires --web and --vision")
     if args.kind != "group" and args.auto_share:
@@ -66,7 +75,7 @@ def main():
             provider.supports_vision = args.vision
             if args.web:
                 app.web = PublicReader(allow_browser=args.public_browser, allow_search=args.search,
-                                       allow_media=args.share_media)
+                                       allow_media=args.share_media, sites=sites)
             with LocalGateway(app, scope, args.device, token, port=args.port) as server:
                 bind_local(app.store, scope, args.member, vision=args.vision, web=args.web,
                            auto=args.auto_share, browser=args.public_browser, search=args.search,
