@@ -30,7 +30,7 @@ def evaluate(provider):
 
     model = Observer()
     with TemporaryDirectory() as directory, closing(
-        Application(Path(directory), provider=model, clock=lambda: now)
+        Application(Path(directory), provider=model, merge_ms=0, clock=lambda: now)
     ) as app:
         for scope in (first, second):
             app.configure(scope, enabled=True)

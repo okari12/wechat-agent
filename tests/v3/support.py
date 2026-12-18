@@ -34,7 +34,7 @@ def build(tmp_path):
     apps = []
 
     def open_app():
-        a = Application(tmp_path, provider=model, clock=lambda: time[0])
+        a = Application(tmp_path, provider=model, merge_ms=0, clock=lambda: time[0])
         apps.append(a)
         return a
 

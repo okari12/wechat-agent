@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from . import memory, sharing
+from . import burst, memory, sharing
 from .agent import parse
 from .contracts import Rejected, encode, identifier
 from .reports import clean
@@ -93,7 +93,7 @@ def _quote(db, run, ref):
 
 def _turns(db, run):
     return db.execute(
-        "SELECT e.body AS question,o.text AS answer FROM runs r "
+        "SELECT e.body,e.key,e.seq,r.id,r.revision,o.text AS answer FROM runs r "
         "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 "
         "JOIN events e ON e.s=r.s AND e.key=coalesce((SELECT a.event FROM amendments a "
         "WHERE a.s=r.s AND a.run=r.id AND a.revision=r.revision),r.event) "
@@ -123,7 +123,8 @@ def context(db, run):
         for item in memory.candidates(db, run, shared=shared)[:6]:
             data[key].append((item["member"] + " · " if item["member"] else "") + item["text"])
     for row in _turns(db, run):
-        pair = {"question": clean(row["question"], 2000), "answer": row["answer"]}
+        origin = burst.attach(db, run["s"], row["id"], row) if row["revision"] == 1 else row
+        pair = {"question": clean(origin["body"], 2000), "answer": row["answer"]}
         data["turns"].insert(0, pair)
         if len(encode(data)) > MAX_CONTEXT:
             data["turns"].pop(0)

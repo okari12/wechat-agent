@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 import time
 
-from . import access, clues, conversation, devices, evidence, image_index, jobs, media, memory, share_sources, sharing
+from . import access, burst, clues, conversation, devices, evidence, image_index, jobs, media, memory, share_sources, sharing
 from .actions import Registry
 from .agent import Kernel
 from .budget import Budget
@@ -56,10 +56,10 @@ def clock_ms():
 
 class Application(Intake):
     def __init__(self, root: Path, *, provider, clock=clock_ms, renderer=image_bytes,
-                 context_hooks=DEFAULT_HOOKS, budget=Budget(), web=None):
+                 context_hooks=DEFAULT_HOOKS, budget=Budget(), web=None, merge_ms=burst.QUIET_MS):
         self.budget = budget
         self.hooks = ContextHooks(context_hooks)
-        super().__init__(Store(root), clock)
+        super().__init__(Store(root), clock, merge_ms=merge_ms)
         self.provider = provider
         self.renderer = renderer
         self.web = web

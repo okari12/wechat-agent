@@ -77,7 +77,7 @@ def test_hook_failure_cannot_mutate_permissions_or_change_outcome(rig):
         rig.app.grant(ROOM, ALICE, set())
 
     rig.app.close()
-    rig.app = Application(rig.apps[0].store.root, provider=rig.model, clock=lambda: rig.now[0],
+    rig.app = Application(rig.apps[0].store.root, provider=rig.model, merge_ms=0, clock=lambda: rig.now[0],
                           context_hooks=(Hook("revoke", revoke),))
     rig.apps.append(rig.app)
     result = ask(rig, "r2", "再做一次", REPORT)

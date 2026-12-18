@@ -23,7 +23,7 @@ from wechat_agent.v3.runtime import claim_run
 
 path, clock, step = sys.argv[1:]
 model = Script()
-app = module.Application(Path(path), provider=model, clock=lambda: int(clock))
+app = module.Application(Path(path), provider=model, merge_ms=0, clock=lambda: int(clock))
 if step == "claimed":
     with app.store.write() as db:
         assert claim_run(db, int(clock))

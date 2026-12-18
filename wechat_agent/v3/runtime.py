@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from itertools import islice
 
-from . import media, share_sources
+from . import burst, media, share_sources
 from .contracts import Message, Rejected, Scope, digest, encode, identity
 from .history import classify
 from .storage import grant_version, policy, trace, valid
@@ -19,20 +19,22 @@ class Deferred(Exception):
     """The run has released its lease and recorded a durable wakeup."""
 
 
-def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_auto=False):
+def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_auto=False, quiet=0):
     checksum = digest(asdict(message))
     prior = db.execute("SELECT digest FROM events WHERE s=? AND key=?", (s, message.key)).fetchone()
     if prior:
         if prior["digest"] != checksum:
             raise Rejected("source_conflict")
         row = db.execute("SELECT id FROM runs WHERE s=? AND event=? "
-                         "UNION ALL SELECT run FROM amendments WHERE s=? AND event=?",
-                         (s, message.key, s, message.key)).fetchone()
+                         "UNION ALL SELECT run FROM amendments WHERE s=? AND event=? "
+                         "UNION ALL SELECT run FROM fragments WHERE s=? AND event=?",
+                         (s, message.key, s, message.key, s, message.key)).fetchone()
         return row["id"] if row else None
     scope = policy(db, s)
+    fresh = not backfill and now - TURN_MS < message.at <= now + 60_000 and message.actor != scope["account"]
     request = (message.kind == "text" and bool(message.text.strip())
                and (message.addressed or scope["kind"] == "dm"))
-    accepted = request and not backfill and now - TURN_MS < message.at <= now + 60_000
+    accepted = request and fresh
     # Unreviewed native captions must not enter the ordinary quote, report or memory path.
     body = "[分享卡片]" if message.link else message.text
     cursor = db.execute(
@@ -41,22 +43,31 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
         (s, message.key, checksum, message.actor, message.author, body, message.at, now, message.kind,
          "history" if backfill else "live", message.reply_to, int(request), *classify(message.kind, body)),
     )
+    if fresh and not amendment:
+        if burst.take_address(db, scope, message, now):
+            request = accepted = True
+            db.execute("UPDATE events SET request=1 WHERE s=? AND key=?", (s, message.key))
+        if merged := burst.merge(db, scope, message, cursor.lastrowid, now, quiet):
+            return merged
     can_auto = share_sources.register(db, s, message)
     auto = (allow_auto and can_auto and not backfill and not request and not amendment and not message.reply_to
             and now - TURN_MS < message.at <= now + 60_000)
-    if not backfill:
+    if fresh:
         media.register(db, s, message, now)
     if amendment and not accepted:
         raise Rejected("invalid_amendment")
     if amendment or not (accepted or auto):
         return None
     run = identity()
+    wait = quiet if accepted and burst.short(message) else 0
     db.execute(
         "INSERT INTO runs(s,id,request_key,actor,event,anchor,through_seq,policy,memory,access,state,ready,deadline)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?)",
         (s, run, ("auto-share:" if auto else "event:") + message.key, message.actor, message.key, now, cursor.lastrowid - 1,
-         scope["policy"], scope["memory"], grant_version(db, s, message.actor), now, now + TURN_MS),
+         scope["policy"], scope["memory"], grant_version(db, s, message.actor), now + wait, now + TURN_MS),
     )
+    if wait:
+        db.execute("UPDATE runs SET reason='collecting' WHERE s=? AND id=?", (s, run))
     if auto:
         db.execute("UPDATE runs SET decision=? WHERE s=? AND id=?", (encode({"action": "read_share"}), s, run))
     trace(db, s, run, "input", "auto_share" if auto else "received", now)
@@ -64,14 +75,17 @@ def _accept(db, s, message: Message, now, backfill, *, amendment=False, allow_au
 
 
 class Intake:
-    def __init__(self, store, clock):
+    def __init__(self, store, clock, *, merge_ms=burst.QUIET_MS):
+        if type(merge_ms) is not int or not 0 <= merge_ms <= burst.HARD_MS:
+            raise ValueError("invalid_merge_ms")
+        self.merge_ms = merge_ms
         self.store = store
         self.clock = clock
 
     def receive(self, scope: Scope, message: Message):
         with self.store.write() as db:
             return _accept(db, scope.key, message, self.clock(), False,
-                           allow_auto=getattr(self, "web", None) is not None)
+                           allow_auto=getattr(self, "web", None) is not None, quiet=self.merge_ms)
 
     def amend(self, scope, run_id, revision, message: Message):
         """Bind an explicit same-author correction without resetting the deadline or call budget."""
@@ -162,7 +176,7 @@ def inputs(db, run):
     ).fetchall()
     if len(rows) != run["revision"] or any(r["excluded"] for r in rows):
         raise Rejected("access_changed")
-    return rows
+    return [burst.attach(db, run["s"], run["id"], rows[0]), *(dict(row) for row in rows[1:])]
 
 
 def finish_run(db, row, state, reason, now):

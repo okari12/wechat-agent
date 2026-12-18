@@ -23,7 +23,7 @@ def evaluate(provider):
     usage = {"input": 0, "output": 0}
     actor = "alice"
     with TemporaryDirectory() as directory, closing(
-        Application(Path(directory), provider=provider, clock=lambda: now)
+        Application(Path(directory), provider=provider, merge_ms=0, clock=lambda: now)
     ) as app:
 
         def scenario(name):

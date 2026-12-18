@@ -244,3 +244,11 @@ def test_wait_ends_on_declared_failure_and_cancel(photos):
     assert rig.app.work_one() is None
     with rig.app.store.read() as db:
         assert not db.execute("SELECT 1 FROM media_wait").fetchone()
+
+
+def test_reconnect_does_not_export_stale_or_self_images(photos):
+    rig = photos
+    for key, sender, offset in (("stale", ALICE, 301_000), ("self", ROOM.account, 0)):
+        rig.app.receive(ROOM, Message(key, sender, "[图片]", rig.now[0]-offset, kind="image"))
+        assert not rig.app.media.tickets(ROOM, key)
+    assert rig.app.work_one() is None

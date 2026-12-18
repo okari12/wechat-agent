@@ -7,6 +7,7 @@ from .archive import authorize
 from .calendar import display
 from .contracts import Rejected
 from .reports import clean
+from .burst import evidence
 from .runtime import inputs
 from .storage import capabilities, invalidate
 
@@ -20,7 +21,7 @@ def _collect(db, run, args, event):
         value = args["text"]
         if not isinstance(value, str) or value not in event["body"]:
             raise Rejected("invalid_quote")
-        key = event["key"]
+        key = evidence(event, value)
     else:
         # A missing explicit quote must not accidentally collect a different person's sentence.
         row = db.execute(

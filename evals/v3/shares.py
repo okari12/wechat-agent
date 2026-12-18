@@ -35,7 +35,7 @@ def evaluate(provider):
     reader = Materials()
     now = stamp(FRIDAY)
     with TemporaryDirectory() as tmp, closing(
-        Application(Path(tmp), provider=provider, clock=lambda: now, web=reader)
+        Application(Path(tmp), provider=provider, merge_ms=0, clock=lambda: now, web=reader)
     ) as app:
         app.configure(ROOM, enabled=True)
         app.grant(ROOM, "alice", {"links.read", "history.read", "schedule.repeat"})

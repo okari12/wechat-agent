@@ -66,7 +66,7 @@ def profile(n=20):
                 results["v2_retrieval"] = _measure(lambda: old.report(monday), n, chars)
         model = Script()
         now = stamp(FRIDAY)
-        with closing(Application(root, provider=model, clock=lambda: now)) as app:
+        with closing(Application(root, provider=model, merge_ms=0, clock=lambda: now)) as app:
             app.configure(SCOPE, enabled=True)
             app.grant(SCOPE, ACTOR, {"history.read"})
             app.backfill(SCOPE, (Message(key, actor, body, at) for key, actor, _, at in source))

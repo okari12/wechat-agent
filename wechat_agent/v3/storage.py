@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS event_names ON events(s,author,seq);
 CREATE INDEX IF NOT EXISTS event_member ON events(s,actor,at,seq);
 CREATE INDEX IF NOT EXISTS replies ON events(s,reply_to,seq) WHERE reply_to!='';
+CREATE INDEX IF NOT EXISTS live_sequence ON events(s,seq) WHERE origin='live';
+CREATE TABLE IF NOT EXISTS open_mentions(
+ s TEXT NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL, at INTEGER NOT NULL,
+ expires INTEGER NOT NULL, policy INTEGER NOT NULL, access INTEGER NOT NULL,
+ PRIMARY KEY(s,actor), FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
 CREATE TABLE IF NOT EXISTS share_settings(
  s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL, auto INTEGER NOT NULL,
  browser INTEGER NOT NULL, search INTEGER NOT NULL
@@ -122,6 +128,11 @@ CREATE INDEX IF NOT EXISTS expiring ON runs(until_ms) WHERE state='running';
 CREATE INDEX IF NOT EXISTS by_actor ON runs(s,actor,state);
 CREATE INDEX IF NOT EXISTS by_dialogue ON runs(s,actor,policy,access,memory,anchor)
  WHERE state='committed' AND reason='answer';
+CREATE TABLE IF NOT EXISTS fragments(
+ s TEXT NOT NULL, run TEXT NOT NULL, event TEXT NOT NULL, position INTEGER NOT NULL,
+ PRIMARY KEY(s,event), UNIQUE(s,run,position),
+ FOREIGN KEY(s,run) REFERENCES runs(s,id), FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
 CREATE TABLE IF NOT EXISTS recall_policy(
  s TEXT PRIMARY KEY REFERENCES scopes, mode TEXT NOT NULL, max_daily INTEGER NOT NULL, timeout_ms INTEGER NOT NULL
 );
@@ -306,6 +317,8 @@ def invalidate(db, s):
     db.execute(
         "UPDATE runs SET memory=(SELECT memory FROM scopes WHERE s=?) WHERE s=? AND state='queued' "
         "AND attempts=0 AND model_calls=0 AND decision IS NULL AND job IS NULL AND NOT EXISTS "
+        "(SELECT 1 FROM fragments f JOIN events p ON f.s=p.s AND f.event=p.key "
+        "WHERE f.s=runs.s AND f.run=runs.id AND p.excluded) AND NOT EXISTS "
         "(SELECT 1 FROM events e WHERE e.s=runs.s AND e.key=runs.event AND e.excluded)",
         (s, s),
     )

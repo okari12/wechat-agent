@@ -125,8 +125,10 @@ def test_reference_finds_prior_discussion_without_sending_the_picture(photos):
 
     rig = photos
     rig.app.set_media(ROOM, enabled=True, indexing="new")
-    old = offer(rig, "old", actor="bob", ago=24*60*60*1000)
+    rig.now[0] -= 24*60*60*1000
+    old = offer(rig, "old", actor="bob")
     put(rig, old, picture())
+    rig.now[0] += 24*60*60*1000
     rig.app.receive(ROOM, Message("outcome", "bob", "调整导出路径就好了", rig.now[0]-2000, reply_to="old"))
     put(rig, offer(rig, "current"), picture())
     ask(rig, "query", "这图以前发过吗？后来怎么解决的", {"action": "image_history"})

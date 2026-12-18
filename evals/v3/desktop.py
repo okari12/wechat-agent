@@ -55,7 +55,7 @@ def evaluate(provider, *, png=None):
 
     window.on_sent = append
     with TemporaryDirectory() as folder, closing(
-        Application(Path(folder), provider=provider, clock=lambda: now)
+        Application(Path(folder), provider=provider, merge_ms=0, clock=lambda: now)
     ) as app:
         app.configure(ROOM, enabled=True)
         app.grant(ROOM, "alice", {"history.read"})

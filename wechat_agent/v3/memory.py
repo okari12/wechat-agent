@@ -5,6 +5,7 @@ from . import sharing
 from .archive import latest_member
 from .contracts import Rejected, identity, identifier
 from .reports import clean
+from .burst import evidence
 from .runtime import inputs
 from .storage import capabilities, invalidate, policy
 
@@ -121,7 +122,7 @@ def change(db, run, args, now):
         db.execute("INSERT INTO facts(s,id,revision,ref,shared,subject,member,text,created,active) "
                    "VALUES(?,?,?,?,?,?,?,?,?,1)",
                    (s, fact, revision, identity()[:10], int(shared), subject, member, value, now))
-    db.execute("INSERT INTO fact_evidence VALUES(?,?,?,?)", (s, fact, revision, event["key"]))
+    db.execute("INSERT INTO fact_evidence VALUES(?,?,?,?)", (s, fact, revision, evidence(event, value)))
     where = "本群" + (f"中{member}的" if member else "的") if shared else "你在这里的"
     return ("已更新" if previous else "已记住") + where + ("记录。" if shared else "偏好。")
 

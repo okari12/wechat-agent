@@ -46,7 +46,7 @@ def rehearsal(root, png=None):
     result = {}
 
     def create():
-        return Application(root, provider=model, clock=lambda: now[0])
+        return Application(root, provider=model, merge_ms=0, clock=lambda: now[0])
 
     def send():
         pkt = app.delivery.claim(SCOPE, "mock")
