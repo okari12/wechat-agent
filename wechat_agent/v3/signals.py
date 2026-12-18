@@ -56,7 +56,7 @@ def execute(app, run, args):
         pictures.append(picture)
     context = {"topic": args["topic"],
                "sources": [[i, "[图片]" if image else clean(row["body"], 260)] for i, row in enumerate(rows, 1)]}
-    result = parse(app._infer(run, "watch", PROMPT, context, timeout_s=10, images=pictures))
+    result = parse(app.infer(run, "watch", PROMPT, context, timeout_s=10, images=pictures))
     refs = result.get("matches")
     if (set(result) != {"matches"} or type(refs) is not list or len(refs) > 3
             or any(type(i) is not int or not 1 <= i <= len(rows) for i in refs) or len(refs) != len(set(refs))):

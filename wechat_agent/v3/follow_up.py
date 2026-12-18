@@ -114,7 +114,7 @@ def _classify(app, run, page, known, versions):
     rows = [*known, *page]
     lines = [[i, display(row.at), aliases.setdefault(row.actor, len(aliases) + 1), clean(row.text, 96)]
              for i, row in enumerate(rows, 1)]
-    raw = parse(app._infer(run, "follow_up", PROMPT, {"pending": lines[:len(known)], "new": lines[len(known):]}))
+    raw = parse(app.infer(run, "follow_up", PROMPT, {"pending": lines[:len(known)], "new": lines[len(known):]}))
     if set(raw) != {"issues"} or not isinstance(raw["issues"], list) or len(raw["issues"]) > 8:
         raise Rejected("invalid_progress")
     changes, seen = [], set()

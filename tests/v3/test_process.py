@@ -17,13 +17,13 @@ import os
 from pathlib import Path
 import sys
 from evals.v3.replay import Script
-from wechat_agent.v3 import app as module
+from wechat_agent.v3.app import Application
 from wechat_agent.v3.contracts import Scope
 from wechat_agent.v3.runtime import claim_run
 
 path, clock, step = sys.argv[1:]
 model = Script()
-app = module.Application(Path(path), provider=model, merge_ms=0, clock=lambda: int(clock))
+app = Application(Path(path), provider=model, merge_ms=0, clock=lambda: int(clock))
 if step == "claimed":
     with app.store.write() as db:
         assert claim_run(db, int(clock))
@@ -31,7 +31,9 @@ elif step == "image":
     def disconnect(*args, **kwargs):
         assert list(app.store.root.glob("v3-report-*.png"))
         os._exit(13)
-    module.enqueue = disconnect
+    with app.store.write() as db:
+        db.create_function("disconnect", 0, disconnect)
+        db.execute("CREATE TEMP TRIGGER crash_at_enqueue BEFORE INSERT ON outbox BEGIN SELECT disconnect(); END")
     model.responses.extend([{"action":"report", "period":"previous_week", "format":"image"}, {}])
     app.work_one()
     raise RuntimeError("failed to reach image checkpoint")

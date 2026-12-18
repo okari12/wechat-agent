@@ -50,7 +50,7 @@ def review(app, run, material, *, images=(), visual_sources=()):
         + output_contract(TOPICS, tuple(visual_sources))
     )
     try:
-        result = app._infer(run, "review", instructions, {"materials": material, "visual_sources": visual_sources},
+        result = app.infer(run, "review", instructions, {"materials": material, "visual_sources": visual_sources},
                             images=images, timeout_s=15)
         decision = ReviewDecision.parse(result, topics=TOPICS, visuals=tuple(visual_sources))
     except InvalidDecision:

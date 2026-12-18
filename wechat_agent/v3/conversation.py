@@ -43,37 +43,6 @@ def reset(db, run):
     return "已开始新对话。这里记下的偏好和日程仍保留。"
 
 
-def help_text(db, run):
-    scope = policy(db, run["s"])
-    caps = capabilities(db, run["s"], run["actor"])
-    switches = features.flags(db, run["s"])
-    lines = ["可以直接和我聊，也可以这样说", "· 我们重新聊吧"]
-    if switches.get("memory", True):
-        lines.append("· 记住我喜欢短回复")
-    if switches.get("fortune"):
-        lines.append("· 今天运气怎么样")
-    if "media.read" in caps and switches.get("vision", True):
-        from .media import enabled
-        if enabled(db, run["s"]):
-            lines.append("· 看看我刚才发的图，或者转发记录第十张")
-    if caps & {"links.read", "web.search"}:
-        from .share_sources import settings
-        web = settings(db, run["s"])
-        if web and "links.read" in caps and switches.get("shares", True):
-            lines.append("· 帮我读一下刚才的分享卡片")
-        if web and web["search"] and "web.search" in caps and switches.get("search", True):
-            lines.append("· 公开搜索这个项目的最新发布")
-    if switches.get("schedules", True):
-        lines.extend(["· 半小时后提醒我发月报", "· 看看我的日程"])
-        if "schedule.repeat" in caps:
-            lines.append("· 每个月4号提醒发月报")
-    if scope["kind"] == "group" and "history.read" in caps and switches.get("group_insights", True):
-        lines.append("· 总结上周，最后列待办，再做成长图")
-        if "schedule.report" in caps and switches.get("schedules", True):
-            lines.append("· 每周五晚上九点发本群周报")
-    return "\n".join(lines)
-
-
 def _quote(db, run, ref):
     if not ref:
         return None
@@ -171,7 +140,7 @@ def answer(app, run):
         '不要宣称进行过发送、存储、浏览、日程修改等操作。没有资料时不要捏造记忆。'
         '当前会话使用以下角色与表达方式。\n' + encode({"name": style["name"], "style": style["style"]})
     )
-    reply = parse(app._infer(run, "answer", instructions, data))
+    reply = parse(app.infer(run, "answer", instructions, data))
     if set(reply) != {"text"}:
         raise Rejected("invalid_output")
     return wechat_text(reply["text"])

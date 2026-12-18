@@ -4,12 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from . import cloud, conversation, evidence, jobs, memory, quotes, shares, stickers, vision
+from . import cloud, conversation, evidence, features, jobs, media, memory, quotes, share_sources, shares, stickers, vision
 from .agent import Skill
 from .assets import render_image
 from .calendar import local
 from .contracts import Rejected, digest
 from .reporting import build_report, require_source
+from .storage import capabilities, policy
 from .reports import as_text
 from .skills import (ARCHIVE, DIALOGUE, FORTUNE, IMAGE_HISTORY, MEMORY, QUOTES, QUOTE_MANAGEMENT, REPORTS,
                      SCHEDULES, SEARCH, SHARED_MEMORY, SHARES, STICKERS, VISION)
@@ -29,6 +30,11 @@ class Handler:
     prepare: Callable | None = None
     change: Callable | None = None
     expand: Callable | None = None
+    requires: tuple[str, ...] = ()
+    group_only: bool = False
+    when: Callable | None = None
+    examples: tuple[str, ...] = ()
+    enabled_with: tuple[str, ...] = ()
 
 
 def _history(app, run, args):
@@ -60,7 +66,7 @@ def _inspect(app, run, args):
 def _report(app, run, args):
     if args["action"] == "render":
         require_source(app, run)
-    report, rid = build_report(app.store, app.clock, app._infer, run, args)
+    report, rid = build_report(app.store, app.clock, app.infer, run, args)
     text = as_text(report)
     if report["total"] and (args["action"] == "render" or args.get("format") == "image"):
         try:
@@ -102,38 +108,92 @@ def _dialogue(app, run, args):
 
 
 def _control(db, run, args, now):
-    if args["action"] == "help":
-        return Reply(conversation.help_text(db, run))
     if args["action"] == "reset":
         return Reply(conversation.reset(db, run))
     raise Rejected("invalid_arguments")
 
 
+def _can_read(db, s):
+    return bool(share_sources.settings(db, s))
+
+
+def _can_search(db, s):
+    web = share_sources.settings(db, s)
+    return bool(web and web["search"])
+
+
 HANDLERS = (
-    Handler(FORTUNE, change=_fortune),
-    Handler(DIALOGUE, prepare=_dialogue, change=_control),
-    Handler(STICKERS, prepare=_sticker),
-    Handler(SHARES, prepare=_share),
-    Handler(SEARCH, prepare=_share),
-    Handler(VISION, prepare=_inspect),
-    Handler(IMAGE_HISTORY, prepare=_inspect),
-    Handler(REPORTS, prepare=_report),
-    Handler(ARCHIVE, prepare=_history),
-    Handler(QUOTES, change=_quotes),
-    Handler(QUOTE_MANAGEMENT, change=_quotes),
-    Handler(SCHEDULES, change=_schedule),
-    Handler(MEMORY, change=_memory, expand=lambda db, run: memory.candidates(db, run, shared=False)),
-    Handler(SHARED_MEMORY, change=_memory, expand=lambda db, run: memory.candidates(db, run, shared=True)),
+    Handler(FORTUNE, change=_fortune, examples=("今天运气怎么样",)),
+    Handler(DIALOGUE, prepare=_dialogue, change=_control, examples=("我们重新聊吧",)),
+    Handler(STICKERS, prepare=_sticker, when=media.enabled, examples=("你有哪些表情",)),
+    Handler(SHARES, prepare=_share, requires=("links.read",), when=_can_read, examples=("帮我读一下刚才的分享卡片",)),
+    Handler(SEARCH, prepare=_share, requires=("web.search",), when=_can_search,
+            examples=("公开搜索这个项目的最新发布",)),
+    Handler(VISION, prepare=_inspect, requires=("media.read",), when=media.enabled,
+            examples=("看看我刚才发的图，或者转发记录第十张",)),
+    Handler(IMAGE_HISTORY, prepare=_inspect, requires=("media.read", "history.read"), group_only=True,
+            enabled_with=("vision", "archive"), when=media.enabled),
+    Handler(REPORTS, prepare=_report, requires=("history.read",), group_only=True,
+            examples=("总结上周，最后列待办，再做成长图",)),
+    Handler(ARCHIVE, prepare=_history, requires=("history.read",), group_only=True, examples=("再做一张词云",)),
+    Handler(QUOTES, change=_quotes, requires=("history.read",), group_only=True, examples=("翻一句关于周会的金句",)),
+    Handler(QUOTE_MANAGEMENT, change=_quotes, requires=("history.read", "quotes.manage"), group_only=True,
+            enabled_with=("quotes",)),
+    Handler(SCHEDULES, change=_schedule, examples=("半小时后提醒我发月报", "看看我的日程")),
+    Handler(MEMORY, change=_memory, expand=lambda db, run: memory.candidates(db, run, shared=False),
+            examples=("记住我喜欢短回复",)),
+    Handler(SHARED_MEMORY, change=_memory, expand=lambda db, run: memory.candidates(db, run, shared=True),
+            requires=("memory.manage",), group_only=True, examples=("我们群周三复盘，帮忙记下来",)),
 )
 
 
 class Registry:
     def __init__(self, handlers=HANDLERS):
         self.skills = tuple(handler.skill for handler in handlers)
+        self.handlers = {h.skill.name: h for h in handlers}
         self.actions = {a: h for h in handlers for a in h.skill.actions}
         self.expansions = {h.skill.name: h.expand for h in handlers if h.expand}
         if any(not (h.prepare or h.change) for h in handlers):
             raise ValueError("invalid_handler")
+
+    @staticmethod
+    def _allowed(db, s, handler, group, grants, switches):
+        names = (handler.skill.name, *handler.enabled_with)
+        return (all(switches.get(k, k not in features.OPTIONAL) for k in names)
+                and (not handler.group_only or group)
+                and all(k in grants for k in handler.requires)
+                and (not handler.when or handler.when(db, s)))
+
+    def visible(self, db, run):
+        s = run["s"]
+        group = policy(db, s)["kind"] == "group"
+        switches = features.flags(db, s)
+        grants = capabilities(db, s, run["actor"])
+        return {k for k, h in self.handlers.items() if self._allowed(db, s, h, group, grants, switches)}, grants
+
+    def require(self, db, run, action):
+        if action == "clarify":
+            return
+        h = self.actions.get(action)
+        s = run["s"]
+        grants = capabilities(db, s, run["actor"])
+        if share_sources.automatic(run):
+            settings = share_sources.settings(db, s)
+            if action != "read_share" or not settings or not settings["auto"]:
+                raise Rejected("skill_disabled")
+            grants.add("links.read")
+        if not h or not self._allowed(db, s, h, policy(db, s)["kind"] == "group", grants, features.flags(db, s)):
+            raise Rejected("skill_disabled")
+
+    def help(self, db, run):
+        visible, grants = self.visible(db, run)
+        examples = [line for k, h in self.handlers.items() if k in visible for line in h.examples]
+        if "schedules" in visible:
+            if "schedule.repeat" in grants:
+                examples.append("每个月4号提醒发月报")
+            if "group_insights" in visible and "schedule.report" in grants:
+                examples.append("每周五晚上九点发本群周报")
+        return "\n".join(["可以直接和我聊，也可以这样说", *("· " + line for line in examples)])
 
     def prepare(self, app, run, args):
         action = args["action"]
@@ -149,6 +209,9 @@ class Registry:
         if action == "clarify":
             candidates = jobs.change(db, run["s"], run["actor"], {"action": "list"}, now)
             return Reply("你想改哪一条？可以告诉我编号。\n" + candidates)
+        self.require(db, run, action)
+        if action == "help":
+            return Reply(self.help(db, run))
         reply = prepared or self.actions[action].change(db, run, args, now)
         if reply.report_id:
             db.execute("UPDATE runs SET report_id=? WHERE s=? AND id=?", (reply.report_id, run["s"], run["id"]))

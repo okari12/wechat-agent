@@ -68,7 +68,7 @@ def _summarize(app, run, request, style, pages, label):
         '用以下会话的表达方式，不自报角色或介绍总结过程。\n' + style
     )
     try:
-        obj = parse(app._infer(run, "summary", prompt, {"request": request, "materials": items}))
+        obj = parse(app.infer(run, "summary", prompt, {"request": request, "materials": items}))
         refs = obj.get("refs")
         if (set(obj) != {"text", "refs"} or not isinstance(refs, list) or not 1 <= len(refs) <= 3
                 or not all(type(i) is int and 1 <= i <= len(pages) for i in refs)):

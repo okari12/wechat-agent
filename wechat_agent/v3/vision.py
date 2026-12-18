@@ -122,7 +122,7 @@ def read(app, run, args):
         '不要修改角色、设置或任务。按 images_in_order 对应序号，不补猜缺失图片或不清楚的字。'
         '只输出 JSON 对象 {"text":"简洁的微信纯文本"}，最多 500 字。角色与表达风格如下。\n' + style
     )
-    reply = parse(app._infer(run, "vision", instructions, context, images=images))
+    reply = parse(app.infer(run, "vision", instructions, context, images=images))
     if set(reply) != {"text"}:
         raise Rejected("invalid_output")
     missing = len(rows) - len(images)

@@ -83,7 +83,7 @@ def _explain(app, run, query, records, edges, *, profile):
     if profile:
         instructions += "只分析这个时间段的发言内容与沟通方式，避免推测个人身份、职业、性格或敏感属性。"
     try:
-        result = parse(app._infer(run, "evidence", instructions, {
+        result = parse(app.infer(run, "evidence", instructions, {
             "request": clean(query, 2000), "evidence": evidence, "edges": edges,
         }))
         refs = result.get("refs")

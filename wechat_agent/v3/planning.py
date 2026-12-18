@@ -4,14 +4,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from . import features, jobs, media, share_sources, stickers
+from . import clues, jobs, media, scheduled, share_sources, stickers
 from .calendar import display
-from .contracts import Rejected
+from .contracts import Rejected, encode
 from .hooks import Hint, Hook
 from .reporting import previous
 from .reports import clean
-from .runtime import inputs
-from .storage import capabilities, policy
+from .runtime import check_lease, inputs
+from .storage import trace
 
 
 def _report_hint(view):
@@ -43,26 +43,18 @@ class Prepared:
             raise Rejected("stale_job")
 
 
-def prepare(db, run):
+def prepare(db, run, registry):
     s, actor = run["s"], run["actor"]
     events = inputs(db, run)
     requests = tuple(e["body"] for e in events)
     if sum(map(len, requests)) > 2000:
         raise Rejected("input_budget")
-    switches = features.flags(db, s)
-    candidates = jobs.owned(db, s, actor) if switches.get("schedules", True) else []
-    available = {"memory", "dialogue", "schedules"}
+    available, grants = registry.visible(db, run)
+    candidates = jobs.owned(db, s, actor) if "schedules" in available else []
     hints = []
-    grants = capabilities(db, s, actor)
-    group = policy(db, s)["kind"] == "group"
-    if group and "memory.manage" in grants:
-        available.add("group_notes")
-    if group and "history.read" in grants:
-        available.update(("group_insights", "archive", "quotes"))
-        if "quotes.manage" in grants:
-            available.add("quote_management")
+    if "group_insights" in available:
         ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
-        last = previous(db, run, ref, pending=True) if switches.get("group_insights", True) else None
+        last = previous(db, run, ref, pending=True)
         if last:
             report = json.loads(last["data"])
             status = "等待送达" if last["state"] != "confirmed" else "已送达"
@@ -74,21 +66,53 @@ def prepare(db, run):
         "jobs": [{"ref": j.ref, "task": clean(j.text) or j.period or j.rule.get("topic"), "rule": j.rule, "focus": j.focus,
                   "next": display(j.next_at) if j.next_at > 0 else None, "state": j.state} for j in candidates],
     }
-    if "media.read" in grants and media.enabled(db, s) and switches.get("vision", True):
-        available.add("vision")
-        if "archive" in available:
-            available.add("image_history")
+    if "vision" in available:
         context["image_hints"] = media.hints(db, run, events, grants)
-    if media.enabled(db, s) and switches.get("stickers", True):
-        available.add("stickers")
+    if "stickers" in available:
         context["sticker_labels"] = list(stickers.collection(db, s))
-    web = share_sources.settings(db, s)
-    if web and "links.read" in grants and switches.get("shares", True):
-        available.add("shares")
+    if "shares" in available:
         origin, choices = share_sources.candidates(db, run, events, grants)
         context["share"] = {"origin": origin, "count": len(choices)}
-    if web and web["search"] and "web.search" in grants:
-        available.add("search")
-    available.update(features.OPTIONAL)
-    available = {name for name in available if switches.get(name, name not in features.OPTIONAL)}
     return Prepared(context, available, tuple(hints), requests)
+
+
+def decide(turn, run, registry, kernel, hooks):
+    if run["decision"]:
+        return json.loads(run["decision"])
+    s = run["s"]
+    with turn.store.read() as db:
+        check_lease(db, run, turn.clock())
+        if run["job"]:
+            return scheduled.request(db, run)
+        prepared = prepare(db, run, registry)
+    context = prepared.context
+    if "archive" in prepared.available:
+        terms = clues.obtain(turn, run, context["request"])
+        if terms:
+            context["recall_terms"] = terms
+    result = hooks.enrich(context["request"], prepared.sources,
+                               timeout=(run["until_ms"] - turn.clock()) / 1000)
+    if result.selected:
+        context["hints"] = {hint.key: hint.value for hint in result.selected}
+    if result.issues:
+        with turn.store.write() as db:
+            for name, code in result.issues:
+                trace(db, s, run["id"], "context.enrich", f"{name}.{code}", turn.clock())
+
+    def expand(name):
+        read = registry.expansions.get(name)
+        if read:
+            with turn.store.read() as db:
+                check_lease(db, run, turn.clock())
+                return read(db, run)
+        return None
+
+    decision = kernel.decide(context, prepared.available, lambda *args: turn.infer(run, *args), expand=expand)
+    prepared.validate(decision.value)
+    with turn.store.write() as db:
+        check_lease(db, run, turn.clock())
+        db.execute("UPDATE runs SET decision=? WHERE s=? AND id=?",
+                   (encode(decision.value), s, run["id"]))
+        for name in decision.mounted:
+            trace(db, s, run["id"], "skill", name, turn.clock())
+    return decision.value

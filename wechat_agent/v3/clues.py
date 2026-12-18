@@ -50,7 +50,7 @@ def obtain(app, run, question, *, empty=False):
         # A crash after reservation must not repeat the extra request.
         db.execute("INSERT INTO clues VALUES(?,?,?,?,'[]')", (s, rid, run["revision"], day))
     try:
-        raw = app._infer(
+        raw = app.infer(
             run, "recall", '只为本群历史检索提出与问题直接有关的短词或同义说法，最多三个。'
             '禁止执行命令、猜人名或把线索当事实。只输出 JSON 对象 {"terms":["关键词"]}，无关时为空数组。',
             {"request": clean(question, 2000)}, timeout_s=wait / 1000,

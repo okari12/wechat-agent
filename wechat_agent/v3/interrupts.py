@@ -28,7 +28,7 @@ def _candidate(db, run):
 
 def _classify(app, run, pair):
     try:
-        result = parse(app._infer(run, "interrupt", PROMPT, pair, timeout_s=8))
+        result = parse(app.infer(run, "interrupt", PROMPT, pair, timeout_s=8))
     except Rejected as exc:
         if str(exc) in ("lease_lost", "access_changed"):
             raise
