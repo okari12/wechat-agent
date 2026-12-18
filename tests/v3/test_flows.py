@@ -92,3 +92,15 @@ def test_claim_churn_stops_after_three(rig):
             attempts += 1
             rig.now[0] += 65_000
     assert attempts == 3
+
+
+def test_monthly_confirmation_fits_on_a_phone_and_separates_the_reference(rig):
+    ask(rig, "monthly", "每个月4号提醒发月报", MONTH)
+    lines = deliver(rig).text.splitlines()
+    job, = rig.app.jobs(ROOM, ALICE)
+    assert any("本群" in line for line in lines) and any("北京时间" in line for line in lines)
+    assert "发月报" in lines[0] and "已设置" in lines[0]
+    assert any("每月4号 09:00" in line for line in lines)
+    assert any("2027-01-04 09:00" in line for line in lines)
+    assert lines[-1] == "编号 " + job.id[:6]
+    assert all(len(line) <= 24 for line in lines)

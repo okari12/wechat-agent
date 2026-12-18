@@ -121,6 +121,11 @@ def propose(db, s, actor, args, now, *, anchor=None):
         return None, None, result
     if action == "create":
         job = _create(db, s, actor, args, now, scope["kind"], anchor)
+        if job.text and job.next_at > 0:
+            when = triggers.stored(job.rule).label()
+            answer = (f"已设置「{job.text}」提醒\n{when} 发到{place}（北京时间）\n"
+                      f"下次 {display(job.next_at)}\n编号 {job.id[:6]}")
+            return None, job, answer
         return None, job, f"已设置，发送到{place}（北京时间）\n{_describe(job)}"
     if action not in ("edit", "skip", "pause", "resume", "cancel"):
         raise Rejected("unsupported_action")
