@@ -4,7 +4,7 @@ from __future__ import annotations
 from base64 import b64encode
 from io import BytesIO
 
-from . import conversation, evidence, image_index, image_notes, media
+from . import conversation, evidence, image_notes, media
 from .archive import Archive, line, name
 from .calendar import display
 from .agent import parse
@@ -115,7 +115,7 @@ def read(app, run, args):
         if row["state"] != "ready":
             continue
         try:
-            part, size = png_part(media.load(app.store.root, run["s"], row["sha"]))
+            part, size = png_part(media.load_for_run(app.store, run, row["sha"]))
         except Rejected:
             continue
         total += size
@@ -152,10 +152,11 @@ def history(app, run, args):
     ref, s = rows[0], run["s"]
     if ref["state"] != "ready":
         raise Rejected("media_unavailable")
+    readable, found, partial = media.lookup(app.store, s, run["actor"], ref["event"], ref["ordinal"],
+                                            through=run["through_seq"])
     with app.store.read() as db:
         check_lease(db, run, app.clock())
         view = Archive.open(db, run, {})
-        found = image_index.similar(db, s, run["actor"], ref["event"], ref["ordinal"], through=run["through_seq"])
         output = []
         for hit in found:
             row = db.execute("SELECT * FROM events WHERE " + view.where + " AND key=?",
@@ -170,4 +171,9 @@ def history(app, run, args):
             output.extend(replies[-2:])
             if len(output) >= 6:
                 break
-    return "\n".join(output) if output else "没有找到其它同图或相似图的记录。"
+    status = "原图可读，已核对文件摘要。" if readable else "原图当前不可读，只能核对历史同图记录。"
+    if partial:
+        status += "部分候选超出本次核验范围。"
+    if not output:
+        output.append("没有找到其它同图或相似图的记录。" if readable else "没有找到其他同图记录。")
+    return status + "\n" + "\n".join(output)

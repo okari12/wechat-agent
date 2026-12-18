@@ -14,6 +14,7 @@ MAX_SQUARED = 22**2 * 8 * 8 * 3
 
 _OCCURRENCES = (
     " FROM media m JOIN events e ON e.s=m.s AND e.key=m.event "
+    "LEFT JOIN media_files f ON f.s=m.s AND f.sha=m.sha "
     "LEFT JOIN media_vectors v ON v.s=m.s AND v.sha=m.sha AND v.version=? "
     "LEFT JOIN media_gaps g ON g.s=m.s AND g.sha=m.sha AND g.version=? "
     "WHERE m.s=? AND NOT e.excluded "
@@ -93,20 +94,20 @@ def reindex(library, s, batch, load, inspect):
     return {"state": "batch" if todo else "idle", "processed": count}
 
 
-def similar(db, s, actor, event, ordinal, *, limit=5, through=None):
+def candidates(db, s, actor, event, ordinal, *, limit=5, through=None):
     grants = capabilities(db, s, identifier(actor))
     if "media.read" not in grants or not _config(db, s):
         raise Rejected("media_forbidden")
     if (type(limit) is not int or not 1 <= limit <= 20 or type(ordinal) is not int or not 1 <= ordinal <= 24):
         raise Rejected("invalid_arguments")
-    visible = _OCCURRENCES + "AND m.state='ready' AND e.seq<=? AND (e.actor=? OR ?) "
+    visible = _OCCURRENCES + "AND m.state='ready' AND f.sha IS NOT NULL AND e.seq<=? AND (e.actor=? OR ?) "
     bound = (VECTOR, VECTOR, s, through if through is not None else 2**63-1, actor, int("history.read" in grants))
-    ref = db.execute("SELECT m.sha,v.descriptor" + visible + "AND m.event=? AND m.ordinal=?",
+    ref = db.execute("SELECT m.sha,f.size,v.descriptor" + visible + "AND m.event=? AND m.ordinal=?",
                      (*bound, identifier(event), ordinal)).fetchone()
     if not ref:
         raise Rejected("image_not_found")
     rows = db.execute(
-        "SELECT e.seq,e.at,m.event,m.ordinal,m.sha,v.descriptor" + visible +
+        "SELECT e.seq,e.at,m.event,m.ordinal,m.sha,f.size,v.descriptor" + visible +
         "AND NOT (m.event=? AND m.ordinal=?) AND (m.sha=? OR (? AND v.sha IS NOT NULL))",
         (*bound, event, ordinal, ref["sha"], int(ref["descriptor"] is not None)),
     )
@@ -117,7 +118,8 @@ def similar(db, s, actor, event, ordinal, *, limit=5, through=None):
             distance = 0 if exact else sum((a-b)**2 for a, b in zip(ref["descriptor"], row["descriptor"], strict=True))
             if distance <= MAX_SQUARED:
                 yield ((not exact, distance, -row["at"], -row["seq"], row["ordinal"]),
-                       {"event": row["event"], "ordinal": row["ordinal"], "at": row["at"],
+                       {"sha": row["sha"], "size": row["size"], "event": row["event"],
+                        "ordinal": row["ordinal"], "at": row["at"],
                         "match": "exact" if exact else "visual"})
 
-    return [hit for _, hit in nsmallest(limit, ranked(), key=lambda pair: pair[0])]
+    return ref, [hit for _, hit in nsmallest(limit, ranked(), key=lambda pair: pair[0])]

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import features, image_index
 from .contracts import Rejected, digest, identifier, identity
-from .storage import invalidate, policy
+from .storage import grant_version, invalidate, policy
 
 MAX_BYTES = 8 << 20
 MAX_BATCH = 24 << 20
@@ -148,6 +148,85 @@ def configure(db, s, *, enabled, indexing="off"):
         db.execute("DELETE FROM media_gaps WHERE s=?", (s,))
 
 
+def _stamp(path):
+    try:
+        stat = path.lstat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_mode
+    except OSError:
+        return None
+
+
+def _access(db, s, actor):
+    row = policy(db, s)
+    return row["policy"], row["memory"], grant_version(db, s, actor)
+
+
+def _record_missing(store, s, actor, version, missing):
+    with store.write(background=True) as db:
+        if db is None or _access(db, s, actor) != version:
+            return
+        if not db.execute("SELECT 1 FROM media_policy WHERE s=? AND enabled AND indexing!='off'", (s,)).fetchone():
+            return
+        for sha, stamp in missing.items():
+            # A concurrent verified upload atomically replaces the file. Never discard its new vector.
+            if _stamp(_path(store.root, s, sha)) != stamp:
+                continue
+            db.execute("DELETE FROM media_vectors WHERE s=? AND sha=?", (s, sha))
+            db.execute("INSERT OR IGNORE INTO media_gaps VALUES(?,?,?)", (s, sha, VECTOR))
+
+
+def load_for_run(store, run, sha):
+    s = run["s"]
+    stamp = _stamp(_path(store.root, s, sha))
+    try:
+        return load(store.root, s, sha)
+    except Rejected:
+        version = run["policy"], run["memory"], run["access"]
+        _record_missing(store, s, run["actor"], version, {sha: stamp})
+        raise
+
+
+def lookup(store, s, actor, event, ordinal, *, limit=5, through=None):
+    """Check only authorized candidates. Never return paths, digests or unverified visual guesses."""
+    with store.read() as db:
+        ref, items = image_index.candidates(db, s, actor, event, ordinal, limit=limit, through=through)
+        version = _access(db, s, actor)
+    available, missing = set(), {}
+    remaining = MAX_BATCH
+    partial = False
+    for source in (ref, *items):
+        sha = source["sha"]
+        if sha in available or sha in missing:
+            continue
+        if source["size"] > remaining:
+            partial = True
+            continue
+        remaining -= source["size"]
+        stamp = _stamp(_path(store.root, s, sha))
+        try:
+            if stamp and stamp[2] != source["size"]:
+                raise Rejected("media_unavailable")
+            load(store.root, s, sha)
+        except Rejected:
+            missing[sha] = stamp
+        else:
+            available.add(sha)
+        if sha == ref["sha"] and sha in missing:
+            break
+    if missing:
+        _record_missing(store, s, actor, version, missing)
+    with store.read() as db:
+        if _access(db, s, actor) != version:
+            raise Rejected("access_changed")
+    hits = []
+    for hit in items:
+        readable = hit.pop("sha") in available
+        del hit["size"]
+        if readable or hit["match"] == "exact":
+            hits.append(dict(hit, readable=readable))
+    return ref["sha"] in available, hits, partial
+
+
 class Library:
     def __init__(self, store, clock):
         self.store, self.clock = store, clock
@@ -164,8 +243,7 @@ class Library:
         return image_index.reindex(self, scope.key, batch, load, inspect_bytes)
 
     def similar(self, scope, actor, event, ordinal=1, *, limit=5):
-        with self.store.read() as db:
-            return image_index.similar(db, scope.key, actor, event, ordinal, limit=limit)
+        return lookup(self.store, scope.key, actor, event, ordinal, limit=limit)[1]
 
     def tickets(self, scope, event):
         with self.store.read() as db:
