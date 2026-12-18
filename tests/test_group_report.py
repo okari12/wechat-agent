@@ -88,27 +88,50 @@ def test_empty_group_never_pays_for_model_or_renders(ctx, fake_png):
 
 
 @pytest.mark.parametrize("disabled_at_end", [False, True])
-def test_daily_image_not_buried_in_a_forward_or_sent_after_disable(rt, monkeypatch, fake_png, disabled_at_end):
+def test_daily_digest_sends_single_report_image_and_respects_disable(rt, monkeypatch, fake_png, disabled_at_end):
     add_rows(rt, DAILY_ROOM)
     rt.config = replace(rt.config, link_merge_forward=True, image_batch_enabled=True)
-    rt.provider.chat = Mock(return_value=LLMResponse(content=json.dumps(PLAN)))
 
-    def cloud(ctx, args):
+    def reply(**kwargs):
         if disabled_at_end:
-            with ctx.db.transaction() as c:
+            with rt.db.transaction() as c:
                 c.execute("UPDATE group_settings SET disabled_tools_json='[\"总结\"]'")
-        return ToolResult(ok=True, outbound_media=(OutboundItem(kind="image", media_file="wc_1234567890ab.png",
-                                                              media_url="/wechat/agent/media/wc_1234567890ab.png"),))
-    spec = rt.registry.get("group_wordcloud")
-    monkeypatch.setitem(rt.registry._by_name, spec.name, replace(spec, handler=cloud))
+        return LLMResponse(content=json.dumps(PLAN))
+
+    rt.provider.chat = Mock(side_effect=reply)
     args = claim_due_digests(rt.db)[0]
     rt.run_daily_digest(*args)
     rt.run_daily_digest(*args)
     output = deliveries(rt)
-    assert [r["kind"] for r in output] == ["image"] * (1 if disabled_at_end else 2)
+    assert [r["kind"] for r in output] == ([] if disabled_at_end else ["image"])
     assert fake_png.call_count == 1
     assert (rt.config.media_dir / FILE).exists() is not disabled_at_end
     assert (FILE in {row["media_file"] for row in output}) is not disabled_at_end
+
+
+def test_multi_image_digest_packs_into_single_forward_bundle(rt, monkeypatch, fake_png):
+    import wechat_agent.core.digest as digest_mod
+
+    add_rows(rt, DAILY_ROOM)
+    rt.config = replace(rt.config, link_merge_forward=True, image_batch_enabled=True)
+    rt.provider.chat = Mock(return_value=LLMResponse(content=json.dumps(PLAN)))
+    monkeypatch.setattr(digest_mod, "_PARTS", ("group_summary", "group_wordcloud"))
+
+    def cloud(ctx, args):
+        return ToolResult(
+            ok=True,
+            outbound_media=(
+                OutboundItem(kind="image", media_file="wc_1234567890ab.png",
+                             media_url="/wechat/agent/media/wc_1234567890ab.png"),
+            ),
+        )
+
+    spec = rt.registry.get("group_wordcloud")
+    monkeypatch.setitem(rt.registry._by_name, spec.name, replace(spec, handler=cloud))
+    args = claim_due_digests(rt.db)[0]
+    rt.run_daily_digest(*args)
+    output = deliveries(rt)
+    assert [r["kind"] for r in output] == ["forward_bundle"]
 
 
 def test_optional_png_is_a_tall_verifiable_image(tmp_path):

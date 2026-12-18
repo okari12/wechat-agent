@@ -28,9 +28,17 @@ def setup_tools(rt, monkeypatch, before_cloud=None, before_summary=None):
     def summary(ctx, args):
         assert not ctx.actor.is_admin and ctx.actor.kind == "system"
         assert not ctx.db._conn.in_transaction
+        ctx.config.media_dir.mkdir(exist_ok=True)
+        (ctx.config.media_dir / "gr_1234567890abcdef1234567890abcdef.png").write_bytes(b"png")
         if before_summary:
             before_summary()
-        return ToolResult(ok=True, display_text="摘要")
+        return ToolResult(
+            ok=True,
+            display_text="摘要",
+            outbound_media=(
+                OutboundItem(kind="image", media_file="gr_1234567890abcdef1234567890abcdef.png"),
+            ),
+        )
 
     def cloud(ctx, args):
         ctx.config.media_dir.mkdir(exist_ok=True)
@@ -74,7 +82,7 @@ def test_invalid_claim_does_not_begin(rt, monkeypatch, change):
     b.assert_not_called()
 
 
-@pytest.mark.parametrize("change", ["group", "peers", "schedule", "summary", "cloud", "all", "version", "none"])
+@pytest.mark.parametrize("change", ["group", "peers", "schedule", "summary", "all", "version", "none"])
 def test_daily_output_filtered_again_in_commit(rt, monkeypatch, change):
     def change_during_generation():
         if change == "group":
@@ -86,26 +94,28 @@ def test_daily_output_filtered_again_in_commit(rt, monkeypatch, change):
                 c.execute("UPDATE group_settings SET digest_time=''")
             if change == "version":
                 c.execute("UPDATE scopes SET context_version=context_version+1")
-            if change in ("summary", "cloud", "all"):
-                value = {"summary": '["group_summary"]', "cloud": '["词云"]',
-                         "all": '["词云","总结"]'}[change]
+            if change in ("summary", "all"):
+                value = {"summary": '["group_summary"]', "all": '["词云","总结"]'}[change]
                 c.execute("UPDATE group_settings SET disabled_tools_json=?", (value,))
 
-    a, b = setup_tools(rt, monkeypatch, before_cloud=change_during_generation)
+    a, b = setup_tools(rt, monkeypatch, before_summary=change_during_generation)
     args = claim_due_digests(rt.db)[0]
     rt.run_daily_digest(*args)
     rt.run_daily_digest(*args)
     output = deliveries(rt)
     text = "".join(r["text"] for r in output)
-    assert a.call_count == b.call_count == 1
-    assert ("摘要" in text) == (change in ("none", "cloud"))
-    assert ("词云" in text) == (change in ("none", "summary"))
-    assert (rt.config.media_dir / "wc_1234567890ab.png").exists() == (change in ("none", "summary"))
-    if change not in ("none", "summary", "cloud"):
+    assert a.call_count == 1
+    assert b.call_count == 0
+    assert ("摘要" in text) == (change == "none")
+    assert (rt.config.media_dir / "gr_1234567890abcdef1234567890abcdef.png").exists() == (change == "none")
+    if change != "none":
         assert not output
 
 
 def test_failure_of_one_part_allows_other_part_and_cannot_repeat(rt, monkeypatch):
+    import wechat_agent.core.digest as digest_mod
+    monkeypatch.setattr(digest_mod, "_PARTS", ("group_summary", "group_wordcloud"))
+
     def provider_down():
         raise RuntimeError("synthetic failure")
     a, b = setup_tools(rt, monkeypatch, before_summary=provider_down)
@@ -148,10 +158,10 @@ def test_two_callbacks_cannot_start_two_generations(rt, monkeypatch):
         finally:
             finish.set()
         future.result()
-    assert a.call_count == b.call_count == 1 and deliveries(rt)
+    assert a.call_count == 1 and b.call_count == 0 and deliveries(rt)
 
 
-def test_failed_publication_rolls_back_and_cleans_generated_cloud(rt, monkeypatch):
+def test_failed_publication_rolls_back_and_cleans_generated_report(rt, monkeypatch):
     setup_tools(rt, monkeypatch)
     original = rt._enqueue_outbound_in_tx
 
@@ -164,4 +174,4 @@ def test_failed_publication_rolls_back_and_cleans_generated_cloud(rt, monkeypatc
     with pytest.raises(RuntimeError, match="simulated"):
         rt.run_daily_digest(*args)
     assert not deliveries(rt)
-    assert not (rt.config.media_dir / "wc_1234567890ab.png").exists()
+    assert not (rt.config.media_dir / "gr_1234567890abcdef1234567890abcdef.png").exists()

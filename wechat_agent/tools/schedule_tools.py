@@ -304,7 +304,7 @@ def _h_digest_config(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
         if not m or not (0 <= int(m.group(1)) <= 23 and 0 <= int(m.group(2)) <= 59):
             return ToolResult(ok=False, display_text="时间格式应为 HH:MM（如 `/日报 22:30`）或 `/日报 off`。", error="bad_time")
         new_val = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
-        msg = f"已开启本群每日日报：每天 {new_val} 自动发送群报长图与词云，按本群功能开关执行。"
+        msg = f"已开启本群每日日报：每天 {new_val} 自动发送群报长图，按本群功能开关执行。"
 
     with ctx.db.transaction() as conn:
         conn.execute(
@@ -420,7 +420,7 @@ def register_schedule_tools(registry: ToolRegistry) -> None:
             allow_llm_for_admin=False,
             help_group="管理",
             help_usage="/日报 HH:MM|off",
-            help_desc="配置本群每日群报长图与词云",
+            help_desc="配置本群每日群报长图",
             description="超级管理员专用：设置本群每天自动发总结+词云的时刻（HH:MM）或传 off 关闭。",
             parameters_schema={
                 "type": "object",

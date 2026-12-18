@@ -16,7 +16,7 @@ from wechat_agent.types import Actor, OutboundItem, Scope
 
 _LOG = logging.getLogger(__name__)
 _SYSTEM = Actor(kind="system", user_id="system", display_name="系统日报", is_admin=False)
-_PARTS = ("group_summary", "group_wordcloud")
+_PARTS = ("group_summary",)
 
 
 @dataclass(frozen=True)
@@ -115,13 +115,12 @@ def run_daily_digest(runtime, scope_id, conversation_id, biz_date):
             current, active = _current(runtime, conn, *args)
             if current != digest:
                 return
-            # Publish each image as its own chat item, in the same transaction.
-            # Otherwise the link packer hides both pictures in a forwarded conversation.
-            parts = [part for name, part in generated.items() if name in active and part]
-            if not parts:
+            # Enqueue all digest items in one call so multi-image digests auto-pack
+            # into a single forwarded chat record card instead of spamming the group.
+            all_items = tuple(item for name, part in generated.items() if name in active for item in part)
+            if not all_items:
                 return
-            for part in parts:
-                runtime._enqueue_outbound_in_tx(conn, conversation_id=conversation_id, items=part)
+            runtime._enqueue_outbound_in_tx(conn, conversation_id=conversation_id, items=all_items)
             runtime._wake_on_commit()
         kept = active
     finally:
