@@ -141,6 +141,6 @@
 | 编号 | 状态 | 核查内容与缺口 | 本地用例 |
 |---|---|---|---|
 | O01 | 待实机 | 桌面和窄屏浏览器同一控制台已测，真实手机私网接入待验 | [operator_browser](../tests/v3/test_operator_browser.py)、[operator_records](../tests/v3/test_operator_records.py)、[operator_http](../tests/v3/test_operator_http.py) |
-| O02 | 待实机 | 合成旧库往返已测，切换期设备增量、实际回执和单一发送者待验 | [handoff](../tests/v3/test_handoff.py)、[handoff_return](../tests/v3/test_handoff_return.py)、[handoff_jobs](../tests/v3/test_handoff_jobs.py) |
+| O02 | 待实机 | 旧库往返、设备增量、迟到回执与独占租约已回放，真实微信及切换仍待验 | [handoff](../tests/v3/test_handoff.py)、[handoff_return](../tests/v3/test_handoff_return.py)、[handoff_jobs](../tests/v3/test_handoff_jobs.py)、[handoff_device](../tests/v3/test_handoff_device.py)、[handoff_receipts](../tests/v3/test_handoff_receipts.py) |
 | O03 | 有隔离验证 | 低空间与并发补建测试已记录写等待、前台耗时和日志峰值 | [storage_load](../tests/v3/test_storage_load.py)、[media_index](../tests/v3/test_media_index.py) |
 | O04 | 有隔离验证 | 一致快照、附件摘要、恢复和不启动服务约束已验 | [backup](../tests/v3/test_backup.py)、[handoff_media](../tests/v3/test_handoff_media.py) |

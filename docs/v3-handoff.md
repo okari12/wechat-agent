@@ -19,6 +19,7 @@ python -m pytest -q tests/v3/test_handoff*.py tests/v3/test_backup.py
 | 旧版六条周期任务已推进到下一期 | 上期确认 1 条、未开始 2 条、不明 3 条。副本仅保留 1 条可继续的下期计划，无新增发送 | [日程与投递](../tests/v3/test_handoff_jobs.py) |
 | 新消息重复到达、改动权限及记忆，未知回执晚到 | 按原始尝试核对，新增消息只回填一次。旧端不能表示的任务单列，所有发送保持停止 | [回退](../tests/v3/test_handoff_return.py) |
 | 两条同秒消息、后补服务端编号、上传响应丢失、再次引用 | 重启后新消息各入库一次，按受控设备日志还原旧端去重键和引用。编号不全或别名冲突时停止 | [设备核对](../tests/v3/test_handoff_device.py) |
+| 实例接管、发送后断线、回执响应丢失或无微信证据 | 同一提醒触发模拟窗口一次。过期租约禁止新领取，迟到确认只记一次，无法确认时单列 | [回执核对](../tests/v3/test_handoff_receipts.py) |
 | 换错封存摘要或目标已存在 | 停止发布，保留原目录 | [命令](../tests/v3/test_handoff_cli.py) |
 
 ## 正向核对
@@ -67,6 +68,12 @@ python -m wechat_agent.v3.handoff verify-return "$RETURN" --expected "$RETURN_SE
 1. 用 `handoff.device_log.requested(frozen, scope, expected=seal)` 取出该会话新增的稳定键。对每个绑定的范围分别操作。
 2. 在设备停止上传和发送、完成待查回执核对后，调用 `handoff.device_log.capture(device, chat, keys)`。`device` 指向该会话原先的 V3 设备日志，`chat` 是同一账号的只读接口。先后核对账号、日志版本、游标、同序号消息和本地与服务端编号。默认最多查最近 2048 条，最大 8192 条。结果仅在内存中传递，不保留消息正文。
 3. 合并各会话结果，将其传给 `handoff.rollback.reconcile(old, frozen, target, expected=seal, origins=records)`。在封存快照内复核范围、作者、时间、来源键和完整性，按旧版适配器使用的会话、创建时间原值和本地编号生成事件 ID。任意缺号、冲突或不一致都会取消此次输出。原始数据不变。
+
+## 核对切换期间的发送
+
+在每个绑定过的设备上调用 `handoff.device_receipts.audit(frozen, device, chat, expected=seal)`。同一设备的已开始尝试要和设备日志、回执逐项一致。已确认项还需有本群、本人、相同微信编号的唯一源消息，文字逐字核对，附件核对封存文件摘要和微信消息类型。语音有时长时另按实际录音容差核对。设备上显示的图片或视频类型无法证明接收方拿到相同字节。
+
+返回该设备的确认数、未确认数和快照摘要。按每个账号、会话和设备汇总，确认总数须与快照对应。没有足够原始证据、设备停用后未完成回执、发送日志不符均不能作为放行依据。该核对只读，不会补发、修改回执或变更日程。
 
 ## 切换前还要做什么
 
