@@ -44,10 +44,17 @@ class Turn:
                 trace(db, s, rid, stage, failure_code(exc), self.clock())
             raise Rejected("model_unavailable") from None
         done = getattr(response, "finish_reason", "stop") == "stop"
+        lost = None
         with self.store.write() as db:
             trace(db, s, rid, stage, "model_finished" if done else "model_incomplete", self.clock(),
                   getattr(response, "input_tokens", 0), getattr(response, "output_tokens", 0))
-            check_lease(db, run, self.clock())
+            try:
+                check_lease(db, run, self.clock())
+            except Rejected as exc:
+                # Commit usage even when cancellation, a revision or lease loss invalidated the answer.
+                lost = exc
+        if lost:
+            raise lost
         if not done:
             raise Rejected("model_unavailable")
         if getattr(response, "tool_calls", ()):
