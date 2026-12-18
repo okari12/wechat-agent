@@ -224,3 +224,33 @@ def test_only_grounded_and_authorized_group_notes_survive(legacy):
         db.execute("DELETE FROM member_grants WHERE capability='group_mod'")
     with imported(legacy, name="revoked") as (db, _):
         assert not rows(db, "SELECT * FROM facts WHERE shared")
+
+
+def test_paused_evolution_and_removed_games_stay_only_in_the_old_archive(legacy):
+    from wechat_agent.v3.actions import Registry
+
+    old, source = legacy
+    with source.transaction() as db:
+        db.execute(
+            "INSERT INTO soup_games(scope_id,title,surface,truth,hint,started_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            (OLD, "旧题名", "旧题面", "旧题底", "旧提示", SEC, SEC),
+        )
+        db.execute(
+            "INSERT INTO evolution_drafts(draft_id,fingerprint,scope_id,classification,title,summary,"
+            "created_at,updated_at) VALUES('draft','hash',?,'feature','历史草稿','不应注入',?,?)",
+            (OLD, SEC, SEC),
+        )
+    with imported(legacy) as (db, _):
+        assert set(rows(db, "SELECT source_table FROM migration_sources WHERE outcome='archived'")) == {
+            ("soup_games",),
+            ("evolution_drafts",),
+        }
+        assert not any("旧题底" in line or "不应注入" in line for line in db.iterdump())
+        assert not rows(db, "SELECT * FROM jobs") and not rows(db, "SELECT * FROM outbox")
+    registry = Registry()
+    assert not {"rsi", "turtle_soup", "evolution", "diagnosis", "feedback"}.intersection(
+        set(registry.handlers) | set(registry.actions)
+    )
+    with source.transaction() as db:
+        assert rows(db, "SELECT truth FROM soup_games") == [("旧题底",)]
+        assert rows(db, "SELECT title,github_issue_number FROM evolution_drafts") == [("历史草稿", 0)]

@@ -1,6 +1,6 @@
 # 微信 Agent V3 用户场景与验收清单
 
-[系统概要](v3-design.md) · [详细设计](v3-detail.md) · [测试方案](v3-testing.md) · [现有测试审查](v3-test-audit.md) · [日程设计](v3-scheduling.md) · [记忆设计](v3-memory.md) · 设计稿 · 旧版基线 `c0af6fb`。这里列出的是待验证的要求。是否放行取决于实际结果。
+[验收进度](v3-progress.md) · [系统概要](v3-design.md) · [详细设计](v3-detail.md) · [测试方案](v3-testing.md) · [现有测试审查](v3-test-audit.md) · [日程设计](v3-scheduling.md) · [记忆设计](v3-memory.md) · 设计稿 · 旧版基线 `c0af6fb`。这里列出的是待验证的要求。是否放行取决于实际结果。
 
 ## 先定验收方式
 
