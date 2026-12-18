@@ -103,7 +103,7 @@ class Session(ExitStack):
             )
         return InboundEvent("q-" + case.id, case.room, True, "alice", "甲", case.prompt, True, timestamp=NOW / 1000)
 
-    def turn(self, request):
+    def turn(self, request, *, capture=None):
         self.outcome = self.app.handle_event(request)
         parts = []
         for _ in range(8):
@@ -113,11 +113,13 @@ class Session(ExitStack):
             if cmd["conversationId"] != request.conversation_id:
                 raise AssertionError("cross-scope send")
             cid, aid = cmd["id"], cmd["attemptId"]
-            valid = (
-                bool(cmd["text"])
-                if cmd["kind"] == "text"
-                else (self.app.config.media_dir / cmd["mediaFile"]).read_bytes().startswith(b"\x89PNG")
-            )
+            if cmd["kind"] == "text":
+                valid = bool(cmd["text"])
+            else:
+                payload = (self.app.config.media_dir / cmd["mediaFile"]).read_bytes()
+                valid = payload.startswith(b"\x89PNG")
+                if valid and capture:
+                    capture(payload)
             sent = (
                 valid
                 and self.app.begin_outbound(cid, aid, "desk")

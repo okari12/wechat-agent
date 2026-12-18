@@ -71,7 +71,7 @@ class Session(ExitStack):
             self.app.media.upload(s, token["ticket"], self.png, sha256(self.png).hexdigest())
         return Message("q-" + case.id, "alice", case.prompt, NOW, True, author="甲")
 
-    def turn(self, request):
+    def turn(self, request, *, capture=None):
         self.run = self.app.receive(self.scope, request)
         executed = self.app.work_one()
         if not self.run or self.run != executed:
@@ -82,11 +82,13 @@ class Session(ExitStack):
             p = delivery.claim(self.scope, "desk")
             if p is None:
                 break
-            valid = (
-                bool(p.text)
-                if p.kind == "text"
-                else assets.load_image(self.app.store.root, p.asset).startswith(b"\x89PNG")
-            )
+            if p.kind == "text":
+                valid = bool(p.text)
+            else:
+                payload = assets.load_image(self.app.store.root, p.asset)
+                valid = payload.startswith(b"\x89PNG")
+                if valid and capture:
+                    capture(payload)
             sent = (
                 valid
                 and delivery.begin(self.scope, "desk", p.attempt)

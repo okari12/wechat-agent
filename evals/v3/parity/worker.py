@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -66,7 +67,8 @@ def blocked(*args, **kwargs):
     raise OSError("offline")
 
 
-def main(variant, count, source, folder):
+@contextmanager
+def isolated(variant, source, folder):
     real_connect = sqlite3.connect
 
     def connect(*a, **kw):
@@ -92,15 +94,20 @@ def main(variant, count, source, folder):
         if Path(wechat_agent.__file__).resolve().parent != source / "wechat_agent":
             raise RuntimeError("wrong_source")
         with Session(folder, source) as session:
-            groups = {kind: [] for kind in KINDS}
-            for index in range(-1, count):
-                for offset in range(len(KINDS)):
-                    kind = KINDS[(offset + index) % len(KINDS)]
-                    row = run_turn(session, Case(kind, index))
-                    if index >= 0:
-                        groups[kind].append(row)
-                if index < 0:
-                    gc.collect()
-                    warm = rss()
-            gc.collect()
-            print(json.dumps({"groups": groups, "warm_kib": warm, "idle_kib": rss()}))
+            yield session
+
+
+def main(variant, count, source, folder):
+    with isolated(variant, source, folder) as session:
+        groups = {kind: [] for kind in KINDS}
+        for index in range(-1, count):
+            for offset in range(len(KINDS)):
+                kind = KINDS[(offset + index) % len(KINDS)]
+                row = run_turn(session, Case(kind, index))
+                if index >= 0:
+                    groups[kind].append(row)
+            if index < 0:
+                gc.collect()
+                warm = rss()
+        gc.collect()
+        print(json.dumps({"groups": groups, "warm_kib": warm, "idle_kib": rss()}))

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,8 +36,9 @@ def export(folder):
                 code.extract(member, folder)
 
 
-def execute(variant, count):
-    if variant not in ("baseline", "candidate") or type(count) is not int or not 1 <= count <= 200:
+@contextmanager
+def workspace(variant):
+    if variant not in ("baseline", "candidate"):
         raise ValueError("invalid_comparison")
     with TemporaryDirectory(prefix="wechat-parity-") as path:
         folder = Path(path).resolve()
@@ -53,6 +55,13 @@ def execute(variant, count):
             {k: str(folder) for k in ("TMP", "TEMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
         )
         env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONHASHSEED="12", PYTHONUTF8="1")
+        yield folder, source, env
+
+
+def execute(variant, count):
+    if type(count) is not int or not 1 <= count <= 200:
+        raise ValueError("invalid_comparison")
+    with workspace(variant) as (folder, source, env):
         result = subprocess.run(
             [sys.executable, "-B", "-c", BOOT, str(source), str(ROOT), variant, str(count)],
             cwd=folder,
