@@ -73,9 +73,79 @@ def _cancel_disabled_output(conn, row, now, db, speech):
     return False
 
 
+_UNDELIVERED_PREFIX = "[系统记录：本条回复因微信端发送失败未能送达群内，群友未看到] "
+
+
+def _reconcile_failed_bot_reply(conn, row):
+    if conn.execute("SELECT 1 FROM sticker_deliveries WHERE command_id=? LIMIT 1", (row["command_id"],)).fetchone():
+        return
+    trace_id = str(row["trace_id"] or "")
+    if trace_id:
+        if conn.execute(
+            "SELECT 1 FROM outbound_commands WHERE trace_id=? AND status != 'failed' LIMIT 1",
+            (trace_id,),
+        ).fetchone():
+            return
+        nm = conn.execute(
+            """
+            SELECT n.id, n.scope_id, n.event_id
+            FROM normalized_messages n
+            JOIN outbound_commands o ON n.outbound_command_id = o.command_id
+            WHERE (n.outbound_command_id = ? OR o.trace_id = ?) AND n.is_bot = 1
+            LIMIT 1
+            """,
+            (row["command_id"], trace_id),
+        ).fetchone()
+    else:
+        nm = conn.execute(
+            "SELECT id, scope_id, event_id FROM normalized_messages WHERE outbound_command_id=? AND is_bot=1 LIMIT 1",
+            (row["command_id"],),
+        ).fetchone()
+    if not nm:
+        return
+    scope_id, bot_event_id = str(nm["scope_id"]), str(nm["event_id"])
+    conn.execute("DELETE FROM normalized_messages WHERE id=?", (nm["id"],))
+    conn.execute(
+        "DELETE FROM group_messages WHERE scope_id=? AND event_id=? AND is_bot=1",
+        (scope_id, bot_event_id),
+    )
+    if bot_event_id.startswith("bot:"):
+        orig_event = bot_event_id[4:]
+        turn = conn.execute(
+            "SELECT id, messages_json FROM turns WHERE scope_id=? AND turn_id=?",
+            (scope_id, "turn-" + orig_event),
+        ).fetchone()
+        if turn:
+            try:
+                msgs = json.loads(turn["messages_json"])
+            except (TypeError, ValueError):
+                msgs = None
+            if isinstance(msgs, list):
+                changed = False
+                for m in reversed(msgs):
+                    if (
+                        isinstance(m, dict)
+                        and m.get("role") == "assistant"
+                        and isinstance(m.get("content"), str)
+                        and m["content"]
+                    ):
+                        if not m["content"].startswith(_UNDELIVERED_PREFIX):
+                            m["content"] = _UNDELIVERED_PREFIX + m["content"]
+                            changed = True
+                        break
+                if changed:
+                    conn.execute(
+                        "UPDATE turns SET messages_json=? WHERE id=?",
+                        (json.dumps(msgs, ensure_ascii=False), turn["id"]),
+                    )
+
+
 def _reconcile(conn, row, status, now, db, telemetry, *, converted=False):
     if row["kind"] != "voice":
-        return sticker_delivery.reconcile(conn, row, status, now)
+        queued = sticker_delivery.reconcile(conn, row, status, now)
+        if not queued and status == "failed":
+            _reconcile_failed_bot_reply(conn, row)
+        return queued
     queued = voice_delivery.reconcile(conn, row, status, now, converted=converted)
     if queued:
         notice = dict(trace_id=row["trace_id"], kind="text", command_id="voice-note-" + row["command_id"])

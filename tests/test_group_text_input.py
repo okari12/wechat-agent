@@ -78,3 +78,31 @@ def test_possible_submit_never_reenters_the_driver():
     assert submit(ui)=="group_msg_unverified"
     editor.SendKeys.assert_called_once()
     ui._paste_into.assert_called_once()
+
+
+def test_bot_own_aborted_draft_does_not_self_lock_next_send():
+    import adapters.windows_wechat.delivery as drv
+
+    drv._OWN_UNSENT_DRAFTS.clear()
+    ui, editor, value = controls()
+    first = "第一条没按回车就失焦的消息"
+    second = "下一条正常回复"
+
+    def paste_and_lose_focus(field, txt, clear=False):
+        value.text = txt
+        ui.current_chat.return_value = "other window"
+
+    ui._paste_into.side_effect = paste_and_lose_focus
+    code1 = submit_group_text(ui, first, lambda t: t == "test group", lambda: True, lambda: True, settle=lambda: None)
+    assert code1 == "text_input_changed"
+    assert first in drv._OWN_UNSENT_DRAFTS
+    editor.SendKeys.assert_not_called()
+
+    # Window comes back to test group, still holding the bot's own leftover draft `first`.
+    ui.current_chat.return_value = "test group"
+    ui._paste_into.side_effect = lambda field, txt, clear=False: setattr(value, "text", txt if clear else value.text + txt)
+    code2 = submit_group_text(ui, second, lambda t: t == "test group", lambda: True, lambda: True, settle=lambda: None)
+    assert code2 == "submitted"
+    assert value.text == second
+    assert first not in drv._OWN_UNSENT_DRAFTS
+    editor.SendKeys.assert_called_once_with("{Enter}", waitTime=0.05)

@@ -354,3 +354,55 @@ def test_recovery_after_long_window_block_does_not_burst_old_group_replies(rt):
     assert row(rt, "wechat-old")["status"] == "failed" and row(rt, "wechat-old")["attempts"] == 0
     assert rt.poll_next_outbound(0)["id"] == "wechat-dm"
     assert rt.poll_next_outbound(0)["id"] == "wechat-new"
+
+
+def test_failed_outbound_removes_phantom_bot_group_message_and_annotates_turn(rt):
+    import json
+
+    scope_id = "group:g1@chatroom"
+    orig_evt = "evt-unanswered"
+    bot_evt = "bot:" + orig_evt
+    with rt.db.transaction() as c:
+        c.execute(
+            "INSERT INTO outbound_commands(command_id,conversation_id,kind,text,status,created_at,updated_at,trace_id) "
+            "VALUES('cmd-fail','g1@chatroom','text','假装已回过的话','pending',100,100,'tr-1')"
+        )
+        c.execute(
+            "INSERT INTO normalized_messages(event_id,account_id,scope_id,server_msg_id,sender_id,sender_name,"
+            "is_bot,msg_type,content,refer_svrid,refer_event_id,refer_summary,mentioned_user_ids_json,"
+            "media_id,media_path,media_mime,media_summary,outbound_command_id,source_time,created_at,parser_version) "
+            "VALUES(?, '', ?, '', 'bot', 'Bot', 1, 'text', '假装已回过的话', '', '', '', '[]', '', '', '', '', 'cmd-fail', 100, 100, 2)",
+            (bot_evt, scope_id),
+        )
+        c.execute(
+            "INSERT INTO group_messages(scope_id,event_id,sender_id,sender_name,content,is_bot,created_at) "
+            "VALUES(?, ?, 'bot', 'Bot', '假装已回过的话', 1, 100)",
+            (scope_id, bot_evt),
+        )
+        c.execute(
+            "INSERT INTO turns(turn_id,scope_id,context_version,actor_id,actor_name,messages_json,created_at) "
+            "VALUES(?, ?, 1, 'u1', 'User1', ?, 100)",
+            (
+                "turn-" + orig_evt,
+                scope_id,
+                json.dumps(
+                    [
+                        {"role": "user", "content": "[User1] 我是谁"},
+                        {"role": "assistant", "content": "假装已回过的话"},
+                    ],
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+
+    cmd = rt.poll_next_outbound(0)
+    assert cmd["id"] == "cmd-fail"
+    rt.ack_outbound("cmd-fail", ok=False, error="text_input_draft")
+
+    with rt.db.read() as c:
+        assert row(rt, "cmd-fail")["status"] == "failed"
+        assert c.execute("SELECT 1 FROM group_messages WHERE scope_id=? AND event_id=?", (scope_id, bot_evt)).fetchone() is None
+        assert c.execute("SELECT 1 FROM normalized_messages WHERE scope_id=? AND event_id=?", (scope_id, bot_evt)).fetchone() is None
+        t_row = c.execute("SELECT messages_json FROM turns WHERE scope_id=? AND turn_id=?", (scope_id, "turn-" + orig_evt)).fetchone()
+        msgs = json.loads(t_row["messages_json"])
+        assert "微信端发送失败未能送达群内" in msgs[-1]["content"]

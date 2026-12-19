@@ -180,6 +180,9 @@ def submit_direct_text(gui, text, name, is_enabled):
     return gui.send_msg(text, name, verify=True)
 
 
+_OWN_UNSENT_DRAFTS: set[str] = set()
+
+
 def submit_group_text(ui, text, matches, active, allowed, *, settle=lambda:time.sleep(0.25), gate=lambda:None):
     """One verified group input. No OCR fallback, no typing into a different window."""
     def normalize(value):
@@ -191,6 +194,8 @@ def submit_group_text(ui, text, matches, active, allowed, *, settle=lambda:time.
     def focused():
         return current() and field.IsEnabled and not field.IsOffscreen and field.HasKeyboardFocus
 
+    norm_text = normalize(text)
+    wrote_own = False
     submitted = False
     try:
         if not ui or not allowed() or not ui.ensure_window(wake=False):
@@ -198,7 +203,7 @@ def submit_group_text(ui, text, matches, active, allowed, *, settle=lambda:time.
         if not current():
             return "text_input_changed"
         field = ui._chat_input()
-        if field is None or not field.IsEnabled or field.IsOffscreen or not normalize(text):
+        if field is None or not field.IsEnabled or field.IsOffscreen or not norm_text:
             return "text_input_missing"
         if not field.HasKeyboardFocus:
             field.SetFocus()
@@ -208,39 +213,52 @@ def submit_group_text(ui, text, matches, active, allowed, *, settle=lambda:time.
         prior = normalize(ui._read_edit_value(field))
         if prior is None:
             return "text_input_missing"
+        overwrite_own = False
         if prior:
-            return "text_input_draft"
+            if prior not in _OWN_UNSENT_DRAFTS:
+                return "text_input_draft"
+            overwrite_own = True
         if not focused():
             return "text_input_changed"
-        ui._paste_into(field, text, clear=False)
+        ui._paste_into(field, text, clear=overwrite_own)
+        wrote_own = True
+        if overwrite_own:
+            _OWN_UNSENT_DRAFTS.discard(prior)
         settle()
         if not focused():
             return "text_input_changed"
         seen = normalize(ui._read_edit_value(field))
-        if seen == "":
+        if seen == "" or (overwrite_own and seen == prior):
             # Clipboard delivery can fail even after the driver found the right edit.
-            # Use the edit's own API only when the field is still verified and empty.
+            # Use the edit's own API only when the field is still verified and empty (or holds our own stale draft).
             if not focused():
                 return "text_input_changed"
             try:
                 field.GetValuePattern().SetValue(text)
+                wrote_own = True
             except Exception:
                 return "text_input_empty"
             settle()
             seen = normalize(ui._read_edit_value(field))
         if not seen:
             return "text_input_empty"
-        if seen != normalize(text):
+        if seen != norm_text:
             return "text_input_changed"
         gate()
-        if (not focused() or normalize(ui._read_edit_value(field)) != normalize(text)
+        if (not focused() or normalize(ui._read_edit_value(field)) != norm_text
                 or not active() or not allowed()):
             return "text_input_changed"
         submitted = True
+        _OWN_UNSENT_DRAFTS.discard(norm_text)
         field.SendKeys("{Enter}", waitTime=0.05)
         return "submitted"
     except Exception:
         return "group_msg_unverified" if submitted else "text_input_missing"
+    finally:
+        if wrote_own and not submitted and norm_text:
+            if len(_OWN_UNSENT_DRAFTS) >= 32:
+                _OWN_UNSENT_DRAFTS.clear()
+            _OWN_UNSENT_DRAFTS.add(norm_text)
 
 
 def allow_direct_fallback(response):
