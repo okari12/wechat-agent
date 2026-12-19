@@ -48,6 +48,8 @@ def test_group_recurring_reminders_obey_limits_and_recheck_before_firing(make):
     access(rt, "repeat_reminder")
     assert "超级管理员" in ask(rt, "separate", "/人设").reply_text
     assert "权限" in ask(rt, "other", "/提醒 每天 09:00 签到", room="other@chatroom").reply_text
+    # Never tell the model to unconditionally reject a supported group request.
+    assert "仅可设一次性提醒" not in rt.registry.get("reminder").description
     args = dict(action="add", when="每个月4号", content="发月报")
     request = member_call(rt, "reminder", args, prompt="每个月4号提醒发月报", key="create")
     assert request.tool_traces[0].ok

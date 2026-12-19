@@ -179,7 +179,7 @@ def _create_reminder(ctx, trigger_ts, repeat_spec, content):
 
     if (ctx.scope.scope_type == "group" and repeat_spec and not can_repeat
             and not member_access(ctx.db, ctx.scope, ctx.actor, "repeat_reminder")):
-        msg = "普通群友只能设一次性提醒哦，按天、周、月循环需要「重复提醒」权限或管理员身份。"
+        msg = "本群还没向全员开放重复提醒。你可以设一次性提醒，或请管理员为你开通「重复提醒」权限。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="repeat_forbidden")
 
     if ctx.scope.scope_type == "group" and not can_repeat:
@@ -357,7 +357,8 @@ def register_schedule_tools(registry: ToolRegistry) -> None:
             description=(
                 "管理当前会话的定时提醒。明确要求提醒时用 add，保留用户说的每天、每周、每月周期，勿自行换算成一次性日期。"
                 "如「每个月4号提醒发月报」传 when=每月4号、content=发月报，周期未指定时刻默认为北京时间09:00。"
-                "按工具结果告知下次日期、时刻与周期。list=查看待触发提醒；delete=按编号取消提醒（群内普通成员仅可设一次性提醒且仅可删自己的）。"
+                "群内重复提醒由工具校验权限和名额。成功后按结果告知下次日期、时刻与周期，失败时说明原因。"
+                "list=查看待触发提醒。delete=按编号取消提醒，群内普通成员仅可删自己的。"
             ),
             parameters_schema={
                 "type": "object",
