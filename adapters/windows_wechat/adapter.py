@@ -1418,7 +1418,8 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                 return unavailable("ambiguous_room")
         if not current() or (not probe and not photos.wait_for_idle()):
             return unavailable("desktop_busy")
-        source = PhotoSource.resolve(db, body, msg, _decompress_db_content)
+        anchors = {}
+        source = PhotoSource.resolve(db, body, msg, _decompress_db_content, anchors=anchors)
         if not source:
             return unavailable("source_unavailable")
         if worker.is_set() or not current():
@@ -1434,7 +1435,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         return unavailable("interrupted")
                     # Leave time for a short viewport search and native Save dialog,
                     # within the worker's 30s and the gateway's 35s wait.
-                    viewer = RecordViewer(get_gui(), downloader, title, True, worker, timeout=22)
+                    viewer = RecordViewer(get_gui(), downloader, title, True, worker, anchors=anchors, timeout=22)
                     path = viewer.photo(source, Path(folder).resolve())
                     if probe or not path:
                         print(tag, json.dumps(viewer.stats, sort_keys=True), flush=True)

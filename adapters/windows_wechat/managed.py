@@ -690,21 +690,39 @@ def message_anchors(recent, target):
     return {name: offset for name, offset in offsets.items() if offset is not None}
 
 
-def locate_record(rows, record, anchors, *, last=1):
-    """Infer where the card should be relative to the current WeChat viewport."""
+def _aligned_row(rows, anchors):
     votes = {}
-    hits = []
     for i, (kind, name) in enumerate(rows):
         if kind == "mmui::ChatTextItemView":
             key = _compact(name)
             if key in anchors:
                 votes.setdefault(i - anchors[key], set()).add(key)
-        elif record_matches(kind, name, record.title, record.preview):
-            hits.append(i)
     best = max(map(len, votes.values()), default=0)
     indices = [i for i, keys in votes.items() if len(keys) == best]
-    if best >= 2 and len(indices) == 1:
-        index = indices[0]
+    return (indices[0] if best >= 2 and len(indices) == 1 else None), votes
+
+
+def locate_photo(rows, pictures, rank, anchors):
+    """Return a candidate row or a signed wheel distance. Export verification remains mandatory."""
+    index, _ = _aligned_row(rows, anchors)
+    if index is not None:
+        if index in pictures:
+            return index, 0
+        if index < 0:
+            return None, 7 if index <= -6 else 4 if index <= -3 else 2
+        if index >= len(rows):
+            return None, -2
+    if 0 <= rank < len(pictures):
+        return pictures[-1-rank], 0
+    return None, 3
+
+
+def locate_record(rows, record, anchors, *, last=1):
+    """Infer where the card should be relative to the current WeChat viewport."""
+    index, votes = _aligned_row(rows, anchors)
+    hits = [i for i, (kind, name) in enumerate(rows)
+            if record_matches(kind, name, record.title, record.preview)]
+    if index is not None:
         if index < 0 or index >= len(rows):
             return None, 1 if index < 0 else -1
         if index in hits or record_matches(*rows[index], record.title, record.preview, aligned=True):
@@ -848,7 +866,7 @@ class PhotoSource:
         return cls._metadata(raw)[0]
 
     @classmethod
-    def resolve(cls, db, body, msg, decode):
+    def resolve(cls, db, body, msg, decode, *, anchors=None):
         room = body["conversationId"]
         local, shard = msg.get("local_id"), msg.get("shard")
         if not local or not body.get("serverMsgId"):
@@ -859,9 +877,9 @@ class PhotoSource:
         checks, thumb = cls._metadata(decode(row.get("content")))
         if not checks:
             return None
-        recent = sorted((r for r in db.get_messages(room, limit=120) if r.get("type") == "图片"),
-                        key=lambda r: int(r.get("sort_seq") or 0), reverse=True)
-        for index, current in enumerate(recent):
+        recent = sorted(db.get_messages(room, limit=120), key=lambda r: int(r.get("sort_seq") or 0), reverse=True)
+        photos = ((i, r) for i, r in enumerate(recent) if r.get("type") == "图片")
+        for index, (position, current) in enumerate(photos):
             if current.get("local_id") != local or current.get("shard") != shard:
                 continue
             if (str(current.get("server_id") or body["serverMsgId"]) != body["serverMsgId"]
@@ -872,6 +890,8 @@ class PhotoSource:
             if (isinstance(created, int) and 0 < created < 1 << 32
                     and re.fullmatch(r"[1-9]\d{0,18}", str(local))):
                 export_id = time.strftime("%Y%m%d%H%M%S", time.localtime(created)) + "_" + str(local)
+            if anchors is not None and export_id:
+                anchors.update(message_anchors(recent, position))
             return cls(index, checks, export_id, thumb)
         return None
 
@@ -1647,12 +1667,17 @@ class RecordViewer:
                 if not self._owns(hwnd) or title() != self.title:
                     self._note("wrong_chat")
                     return None
-                photos = [r for r in self._visible(panel) if self._is_image(r)]
+                visible = [r for r in self._visible(panel) if r.ClassName != "mmui::ChatItemView"]
+                rows = [(r.ClassName, r.Name if r.ClassName == "mmui::ChatTextItemView" else "") for r in visible]
+                photos = [i for i, row in enumerate(visible) if self._is_image(row)]
                 self.stats["visible_max"] = max(len(photos), self.stats.get("visible_max", 0))
+                index, wheel = locate_photo(rows, photos, source.index, self.anchors)
                 if not self._owns(hwnd) or title() != self.title:
                     self._note("wrong_chat")
                     return None
-                if len(photos) > source.index:
+                if index is not None:
+                    if len(photos) <= source.index:
+                        self._note("anchored_photo")
                     # Resolve the current input from the live tree before opening a preview,
                     # even if the original edit control still reports the expected name.
                     if self.ui.current_chat() != self.title or not self._owns(hwnd):
@@ -1664,14 +1689,16 @@ class RecordViewer:
                     self._note("not_visible")
                     return None
                 scrolled = True
-                if not self._page(hwnd, panel, 1, 3):
+                if wheel != 3:
+                    self._note("aligned_pages")
+                if not self._page(hwnd, panel, 1 if wheel > 0 else -1, abs(wheel)):
                     self._note("scroll_blocked")
                     return None
                 self._note("pages")
             self.details.add(hwnd)
             self.expected_files = source.checks
             self.photo_source, self.photo_receipt = source, None
-            saved = self._image(hwnd, photos[-1-source.index], folder)
+            saved = self._image(hwnd, visible[index], folder)
             if saved and saved.parent == folder and source.matches(saved, receipt=self.photo_receipt):
                 self._note("verified_jpeg" if self.photo_receipt else "verified_original")
                 return saved

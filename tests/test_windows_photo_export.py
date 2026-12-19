@@ -175,3 +175,33 @@ def test_exact_photo_can_be_just_above_view_and_restores_bottom(monkeypatch, tmp
     assert state["lookups"] <= 3
     if case == "ok":
         assert state["lookups"] >= 1  # always fully resolve the target before clicking
+
+
+def test_photo_burst_uses_two_scoped_neighbours_when_only_one_picture_fits():
+    from adapters.windows_wechat.managed import locate_photo
+
+    def text(i):
+        return dict(type="文本", content="demo-" + str(i), sort_seq=200-i)
+
+    target = dict(type="图片", local_id=26, shard="demo", sort_seq=178)
+    newer = dict(target, local_id=27, sort_seq=179)
+    history = [text(i) for i in range(32)]
+    history[21:23] = [newer, target]
+    raw = '<msg><img length="123" md5="' + '5' * 32 + '"/></msg>'
+    db = SimpleNamespace(get_messages=lambda *a, **kw: list(reversed(history)),
+                         get_message_row=lambda *a, **kw: dict(content=raw, server_id=123, create_time=1700000000))
+    anchors = {}
+    source = PhotoSource.resolve(db, dict(conversationId="demo", serverMsgId="123"),
+                                 target, str, anchors=anchors)
+    assert source.index == 1 and anchors["demo-23"] == -1
+    image = ("mmui::ChatImageItemView", "图片")
+    lines = lambda *ids: [("mmui::ChatTextItemView", "demo-" + str(i)) for i in ids]
+    # The newer image alone is not the target, regardless of how much space it occupies.
+    assert locate_photo([image] + lines(20, 19, 18), [0], source.index, anchors)[0] is None
+    # Two texts before the older image identify its row even after the newer one leaves.
+    assert locate_photo(lines(24, 23) + [image], [2], source.index, anchors)[0] == 2
+    assert locate_photo(lines(23) + [image], [1], source.index, anchors)[0] is None
+    assert locate_photo(lines(24, 23) + [("mmui::ChatTextItemView", "图片")], [], 1, anchors)[0] is None
+    assert locate_photo(lines(5, 4, 3), [], 1, anchors)[1] > 3
+    assert locate_photo(lines(26, 25, 24), [], 1, anchors)[1] < 0
+    assert locate_photo([image, image], [0, 1], 1, {})[0] == 0
