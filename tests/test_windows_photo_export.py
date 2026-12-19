@@ -114,12 +114,24 @@ def test_local_photo_check_needs_a_fresh_enabled_unique_room(tmp_path):
     assert record_check(tmp_path, {room}, names, photo=True) is None
 
 
-@pytest.mark.parametrize("case", ["ok", "changed", "too-far", "busy"])
+@pytest.mark.parametrize("case", ["ok", "changed", "too-far", "busy", "stale", "detached"])
 def test_exact_photo_can_be_just_above_view_and_restores_bottom(monkeypatch, tmp_path, case):
     import sys
     from adapters.windows_wechat import managed
     source, data, _, _ = example(tmp_path, original=True)
-    state = dict(room="Demo", pages=0, bottom=0, clicks=0)
+    state = dict(room="Demo", pages=0, bottom=0, clicks=0, lookups=0)
+    monkeypatch.setitem(sys.modules, "wechatauto.uia_driver", SimpleNamespace(_clean_chat_name=str.strip))
+
+    class ChatInput:
+        @property
+        def Name(self):
+            if case == "detached" and state["pages"]:
+                raise OSError("control disappeared")
+            return "Demo" if case == "stale" else state["room"]
+
+    def full_lookup():
+        state["lookups"] += 1
+        return state["room"]
     stop = threading.Event()
     photo = SimpleNamespace(ClassName="mmui::ChatImageItemView", Name="图片")
     text = SimpleNamespace(ClassName="mmui::ChatTextItemView", Name="图片")
@@ -133,7 +145,7 @@ def test_exact_photo_can_be_just_above_view_and_restores_bottom(monkeypatch, tmp
     def scroll(hwnd, panel, direction, steps):
         assert direction == 1 and steps <= 3
         state["pages"] += 1
-        if case == "changed":
+        if case in ("changed", "stale", "detached"):
             state["room"] = "elsewhere"
         if case == "busy":
             stop.set()
@@ -146,7 +158,7 @@ def test_exact_photo_can_be_just_above_view_and_restores_bottom(monkeypatch, tmp
         path.write_bytes(data)
         return path
 
-    ui = SimpleNamespace(current_chat=lambda: state["room"], ensure_window=lambda **kw: True,
+    ui = SimpleNamespace(current_chat=full_lookup, _chat_input=ChatInput, ensure_window=lambda **kw: True,
                          scroll_message_list_to_bottom=bottom, _message_list=lambda: True)
     view = RecordViewer(SimpleNamespace(main_hwnd=1, _get_uia=lambda: ui), None, "Demo", True, stop)
     monkeypatch.setattr(view, "_owns", lambda h: h == 1 and not stop.is_set())
@@ -160,3 +172,6 @@ def test_exact_photo_can_be_just_above_view_and_restores_bottom(monkeypatch, tmp
     assert state["bottom"] == (2 if case in ("ok", "too-far") else 1)
     assert state["clicks"] == (case == "ok")
     assert bool(result) == (case == "ok")
+    assert state["lookups"] <= 3
+    if case == "ok":
+        assert state["lookups"] >= 1  # always fully resolve the target before clicking

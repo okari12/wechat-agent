@@ -1432,7 +1432,9 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                 with auto.UIAutomationInitializerInThread():
                     if worker.is_set() or not current():
                         return unavailable("interrupted")
-                    viewer = RecordViewer(get_gui(), downloader, title, True, worker, timeout=12)
+                    # Leave time for a short viewport search and native Save dialog,
+                    # within the worker's 30s and the gateway's 35s wait.
+                    viewer = RecordViewer(get_gui(), downloader, title, True, worker, timeout=22)
                     path = viewer.photo(source, Path(folder).resolve())
                     if probe or not path:
                         print(tag, json.dumps(viewer.stats, sort_keys=True), flush=True)

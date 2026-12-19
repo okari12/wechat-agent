@@ -1591,6 +1591,26 @@ class RecordViewer:
                 time.sleep(.25)
                 self._close(hwnd)
 
+    def _photo_title(self):
+        """Retain one live control for this scan. Do not cache its name or share it across jobs."""
+        try:
+            from wechatauto.uia_driver import _clean_chat_name
+            edit = self.ui._chat_input()
+        except (ImportError, AttributeError):
+            return self.ui.current_chat
+        if edit is None:
+            return self.ui.current_chat
+
+        def read():
+            try:
+                return _clean_chat_name(edit.Name)
+            except Exception:
+                # A detached UIA element no longer authorizes another scroll.
+                self._note("input_detached")
+                return None
+
+        return read
+
     def photo(self, source, folder):
         """Use the verified chat and picture control, never a screenshot of the latest sticker."""
         import win32api
@@ -1604,10 +1624,13 @@ class RecordViewer:
         if not self.ui.ensure_window(wake=False):
             self._note("window_unavailable")
             return None
-        if self.ui.current_chat() != self.title and not self.ui.open_chat(self.title, section="群聊", retries=1):
-            self._note("chat_unavailable")
-            return None
-        if not self._owns(hwnd) or self.ui.current_chat() != self.title:
+        title = self._photo_title()
+        if title() != self.title:
+            if not self.ui.open_chat(self.title, section="群聊", retries=1):
+                self._note("chat_unavailable")
+                return None
+            title = self._photo_title()
+        if not self._owns(hwnd) or title() != self.title:
             self._note("wrong_chat")
             return None
         cursor = win32gui.GetCursorPos()
@@ -1621,14 +1644,21 @@ class RecordViewer:
             # A short burst can push a queued photo above the viewport. Never scroll
             # without an exact message binding, or keep paging after losing focus.
             for page in range(9):
-                if not self._owns(hwnd) or self.ui.current_chat() != self.title:
+                if not self._owns(hwnd) or title() != self.title:
                     self._note("wrong_chat")
                     return None
                 photos = [r for r in self._visible(panel) if self._is_image(r)]
-                if not self._owns(hwnd) or self.ui.current_chat() != self.title:
+                self.stats["visible_max"] = max(len(photos), self.stats.get("visible_max", 0))
+                if not self._owns(hwnd) or title() != self.title:
                     self._note("wrong_chat")
                     return None
                 if len(photos) > source.index:
+                    # Resolve the current input from the live tree before opening a preview,
+                    # even if the original edit control still reports the expected name.
+                    if self.ui.current_chat() != self.title or not self._owns(hwnd):
+                        self._note("wrong_chat")
+                        return None
+                    self.stats["preview_budget_ms"] = round((self.deadline - time.monotonic()) * 1000)
                     break
                 if not source.export_id or page == 8:
                     self._note("not_visible")
@@ -1650,10 +1680,10 @@ class RecordViewer:
         finally:
             self.photo_source = self.photo_receipt = None
             self.details.discard(hwnd)
-            if self._owns(hwnd) and self.ui.current_chat() == self.title:
-                if scrolled:
+            if self._owns(hwnd) and title() == self.title and self.ui.current_chat() == self.title:
+                if scrolled and self._owns(hwnd):
                     self.ui.scroll_message_list_to_bottom(max_rounds=8)
-                if self._owns(hwnd) and self.ui.current_chat() == self.title:
+                if self._owns(hwnd) and title() == self.title:
                     win32api.SetCursorPos(cursor)
 
     def export(self, record, folder):
