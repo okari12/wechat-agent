@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from wechat_agent.core.reminder_time import TZ_CN, next_monthly, repeat_label
-from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
+from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec, member_access
 from wechat_agent.types import ToolResult
 
 _NUMBER = r"(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})"
@@ -177,7 +177,8 @@ def _h_add_reminder(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 def _create_reminder(ctx, trigger_ts, repeat_spec, content):
     can_repeat = ctx.actor.has_capability("repeat_reminder")
 
-    if ctx.scope.scope_type == "group" and repeat_spec and not can_repeat:
+    if (ctx.scope.scope_type == "group" and repeat_spec and not can_repeat
+            and not member_access(ctx.db, ctx.scope, ctx.actor, "repeat_reminder")):
         msg = "普通群友只能设一次性提醒哦，按天、周、月循环需要「重复提醒」权限或管理员身份。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="repeat_forbidden")
 

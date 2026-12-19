@@ -266,6 +266,13 @@ CREATE TABLE IF NOT EXISTS group_settings (
     updated_at              REAL NOT NULL
 );
 
+-- Group-wide opt-ins never confer individual moderator or delegation powers.
+CREATE TABLE IF NOT EXISTS group_member_access (
+    scope_id    TEXT NOT NULL REFERENCES scopes(scope_id) ON DELETE CASCADE,
+    permission  TEXT NOT NULL CHECK(permission IN ('persona','repeat_reminder')),
+    PRIMARY KEY (scope_id, permission)
+);
+
 CREATE TABLE IF NOT EXISTS member_grants (
     scope_id        TEXT NOT NULL,
     user_id         TEXT NOT NULL,

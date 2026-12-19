@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
-from wechat_agent.memory.context import list_available_personas
+from wechat_agent.memory.context import list_available_personas, load_persona_meta
 from wechat_agent.storage.group_history import GroupHistory, TZ_CN, period_since
 from wechat_agent.types import ToolResult
 
@@ -312,7 +312,11 @@ def register_builtin_tools(
                     ok=True,
                     display_text=f"当前人设：{current}\n可选人设：{', '.join(available) or default_persona}",
                 )
-            if available and target not in available:
+            if target not in available:
+                matches = [key for key in available if target in load_persona_meta(personas_dir, key)[0]]
+                if len(matches) == 1:
+                    target = matches[0]
+            if target not in available:
                 return ToolResult(
                     ok=False,
                     display_text=f"未找到人设「{target}」，可选：{', '.join(available)}",
@@ -521,7 +525,7 @@ def register_builtin_tools(
         ToolSpec(
             name="persona",
             commands=("/人设", "/persona"),
-            admin_only=True,
+            group_opt_in=True,
             help_group="管理",
             help_usage="/人设 [名称]",
             help_desc="查看或切换当前会话人设",

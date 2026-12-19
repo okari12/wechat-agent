@@ -85,6 +85,20 @@ class ToolSpec:
     arg_parser: ArgParser | None = None
     # Optional, read-only continuity for a stateful skill in the current conversation.
     active_context: Callable[[Database, str], ContextSection | None] | None = None
+    # Manual commands restricted to the admin unless this room opted in.
+    group_opt_in: bool = False
+
+
+def member_access(db: Database | None, scope: Scope, actor: Actor, permission: str) -> bool:
+    if db is None or scope.scope_type != "group" or actor.kind != "user" or not actor.user_id:
+        return False
+    with db.read() as conn:
+        return conn.execute(
+            "SELECT 1 FROM group_member_access a JOIN scopes s USING(scope_id) "
+            "WHERE a.scope_id=? AND a.permission=? AND s.scope_type='group' "
+            "AND s.conversation_id=? AND s.enabled=1",
+            (scope.scope_id, permission, scope.conversation_id),
+        ).fetchone() is not None
 
 
 def get_disabled_tools(db: Database | None, scope: Scope) -> set[str]:
@@ -102,7 +116,7 @@ def get_disabled_tools(db: Database | None, scope: Scope) -> set[str]:
 # reauthorization and mutation, never across a provider, download or subprocess.
 _ATOMIC_TOOLS = frozenset({
     "add_reminder", "delete_reminder", "reminder", "memory", "save_self_preference", "remember",
-    "remember_group", "remember_member", "forget", "save_quote", "delete_quote", "toggle_group_feature",
+    "remember_group", "remember_member", "forget", "save_quote", "delete_quote", "toggle_group_feature", "persona",
 })
 
 
@@ -192,6 +206,12 @@ class ToolRegistry:
             if source == "llm" and not (spec.expose_to_llm and spec.allow_llm_for_admin):
                 return False, f"管理员功能 {spec.name} 不允许模型自主调用，请使用显式指令。"
             return True, ""
+
+        if spec.group_opt_in:
+            if source != "command":
+                return False, "请使用显式指令。"
+            if not actor.is_admin and not member_access(db, scope, actor, spec.name):
+                return False, "本群未开放该功能，仅超级管理员可用。" if scope.scope_type == "group" else "该功能仅超级管理员可用。"
 
         if spec.required_capability and not actor.has_capability(spec.required_capability):
             return False, f"该功能需要「{spec.required_capability}」权限或管理员身份。"

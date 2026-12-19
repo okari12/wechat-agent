@@ -34,7 +34,11 @@ def fire_due_reminders(db: Database, *, now: float | None = None, allowed_peers=
               AND (r.scope_id='dm:' || r.conversation_id OR (
                 EXISTS(SELECT 1 FROM scopes s WHERE s.scope_id=r.scope_id AND s.scope_type='group'
                   AND s.conversation_id=r.conversation_id AND s.enabled=1)
-                AND (r.repeat_spec='' OR (r.creator_id!='' AND r.creator_id=?) OR EXISTS(
+                AND (r.repeat_spec='' OR (r.creator_id!='' AND r.creator_id=?)
+                  OR (r.creator_id!='' AND EXISTS(
+                    SELECT 1 FROM group_member_access a WHERE a.scope_id=r.scope_id
+                    AND a.permission='repeat_reminder'))
+                  OR EXISTS(
                     SELECT 1 FROM member_grants g WHERE g.scope_id=r.scope_id AND g.user_id=r.creator_id
                     AND g.capability IN ('repeat_reminder','group_mod')))))
             ORDER BY r.trigger_at,r.id
