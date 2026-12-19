@@ -1388,8 +1388,14 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
 
         return "[用户发送了一个动画表情，但未能截到画面]", "sticker", "", ""
 
-    def read_photo(body, msg):
+    def read_photo(body, msg, *, probe=False):
         room, title = body["conversationId"], body.get("groupName", "")
+        worker = records if probe else photos
+        tag = "[photo-check]" if probe else "[photo]"
+
+        def unavailable(reason):
+            print(tag, reason, flush=True)
+            return "", ""
 
         def current():
             with groups_lock:
@@ -1397,9 +1403,9 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         and not offline.is_set() and not stop.is_set())
 
         if not current():
-            return "", ""
-        # Download by local id/shard only if an image decoder is already provisioned.
-        if saved_img_key:
+            return unavailable("inactive")
+        # Local probes exercise only WeChat's own export, with no upload.
+        if saved_img_key and not probe:
             photo, _ = _download_image_bounded(room, msg["local_id"], msg.get("shard"), timeout_s=2.0)
             if photo:
                 try:
@@ -1409,23 +1415,27 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
         with groups_lock:
             if (not title or group_names.get(room) != title
                     or sum(name == title for name in group_names.values()) != 1):
-                return "", ""
-        if not current() or not photos.wait_for_idle():
-            return "", ""
+                return unavailable("ambiguous_room")
+        if not current() or (not probe and not photos.wait_for_idle()):
+            return unavailable("desktop_busy")
         source = PhotoSource.resolve(db, body, msg, _decompress_db_content)
-        if not source or photos.is_set() or not current():
-            return "", ""
+        if not source:
+            return unavailable("source_unavailable")
+        if worker.is_set() or not current():
+            return unavailable("interrupted")
         INBOUND_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="record-", dir=INBOUND_MEDIA_DIR) as folder:
-            if not gui_lock.acquire(timeout=4.0):
-                return "", ""
+            if not gui_lock.acquire(timeout=.5 if probe else 4.0):
+                return unavailable("desktop_busy")
             try:
                 import uiautomation as auto
                 with auto.UIAutomationInitializerInThread():
-                    if photos.is_set() or not current():
-                        return "", ""
-                    viewer = RecordViewer(get_gui(), downloader, title, True, photos, timeout=12)
+                    if worker.is_set() or not current():
+                        return unavailable("interrupted")
+                    viewer = RecordViewer(get_gui(), downloader, title, True, worker, timeout=12)
                     path = viewer.photo(source, Path(folder).resolve())
+                    if probe or not path:
+                        print(tag, json.dumps(viewer.stats, sort_keys=True), flush=True)
             finally:
                 gui_lock.release()
             return prepare_upload_image(path) if path and current() else ("", "")
@@ -1476,6 +1486,18 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             if room not in enabled_groups or group_names.get(room) != title:
                 return
         # Local diagnostics never post an event, send a message or call the model.
+        if item.get("_photo_check"):
+            for msg in db.get_messages(room, limit=120):
+                if msg.get("type") != "图片" or not msg.get("local_id"):
+                    continue
+                row = db.get_message_row(room, msg["local_id"], shard=msg.get("shard"))
+                if row and str(row.get("server_id") or "") == sid:
+                    body = dict(accountId=self_username, conversationId=room, groupName=title, serverMsgId=sid)
+                    data, mime = read_photo(body, msg, probe=True)
+                    print("[photo-check] encoded", bool(data and mime), flush=True)
+                    return
+            print("[photo-check] not_found", flush=True)
+            return
         anchors, locations = {}, []
         raw = lookup_forward(db, room, sid, _decompress_db_content, anchors=anchors, locations=locations)
         stats = {"found": bool(raw), "anchors": len(anchors)}
@@ -2702,8 +2724,9 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
             if not TEST_TARGET and not stop.is_set() and not offline.is_set() and inbound_queue.empty():
                 with groups_lock:
                     check = record_check(LOCAL_DIR, enabled_groups, group_names)
-                if check:
-                    inbound_queue.put({"_record_check": check})
+                    photo_check = not check and record_check(LOCAL_DIR, enabled_groups, group_names, photo=True)
+                if check or photo_check:
+                    inbound_queue.put({"_record_check": check or photo_check, "_photo_check": bool(photo_check)})
             # Watchdog 1: listener poll thread died unexpectedly
             l_th = getattr(listener, "_thread", None)
             if l_th is not None and not l_th.is_alive():
