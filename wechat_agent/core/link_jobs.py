@@ -242,7 +242,8 @@ class LinkJobs:
             cfg.media_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=cfg.media_dir, prefix=".link-") as folder:
                 work = Path(folder)
-                extra_kw = {"twitterapi_io_key": cfg.twitterapi_io_key} if cfg.twitterapi_io_key else {}
+                x_key = cfg.x_read_key
+                extra_kw = {"twitterapi_io_key": x_key} if x_key else {}
                 reply = parser(
                     provider=rt.provider, url=job.url, fallback_text=job.text,
                     card=job.card, review_topics=cfg.link_review_topics,

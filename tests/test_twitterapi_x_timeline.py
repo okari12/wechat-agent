@@ -480,3 +480,48 @@ def test_x_search_attaches_tweet_screenshots_directly_without_inner_llm(tmp_path
     assert len(res_ws.outbound_media) == 2
     assert "已获取 2 张相关推文原图" in res_ws.display_text
     db.close()
+
+
+def test_opt_in_x_search_keeps_explicit_keys_on_their_original_host(tmp_path: Path, monkeypatch: Any) -> None:
+    import httpx
+
+    calls = []
+
+    def respond(req: httpx.Request) -> httpx.Response:
+        calls.append((req.url.host, req.url.path, req.headers["X-API-Key"], req.url.params["queryType"]))
+        if req.url.host == "api.twitterapi.io":
+            return httpx.Response(410, json={"code": "service_discontinued"})
+        return httpx.Response(200, json={"tweets": [
+            {"id": "42", "text": "离线测试内容", "author": {"userName": "alice"}},
+        ]})
+
+    def client(**kwargs: Any) -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(web_mod, "_make_http_client", client)
+    monkeypatch.setenv("TWITTERAPI_IO_KEY", "legacy")
+    monkeypatch.setenv("BLIPBIRD_API_KEY", "another-instance")
+    cfg = AgentConfig.from_mapping({
+        "AGENT_X_PROVIDER": "blipbird", "BLIPBIRD_API_KEY": "separate", "TWITTERAPI_IO_KEY": "old",
+    })
+    assert "separate" not in repr(cfg) + repr(cfg.public_settings()) + repr(cfg.x_read_key)
+    url = "https://x.com/search?q=example&f=live"
+    result = web_mod.parse_twitter_rich(url, tmp_path, twitterapi_io_key=cfg.x_read_key)
+    assert result is not None and "离线测试内容" in result[0]
+    web_mod.parse_twitter_rich(url, tmp_path, twitterapi_io_key="explicit")
+    missing = AgentConfig.from_mapping({"AGENT_X_PROVIDER": "blipbird", "TWITTERAPI_IO_KEY": "old"})
+    assert web_mod.parse_twitter_rich(url, tmp_path, twitterapi_io_key=missing.x_read_key) is None
+    assert calls == [
+        ("api.blipbird.com", "/twitter/tweet/advanced_search", "separate", "Latest"),
+        ("api.twitterapi.io", "/twitter/tweet/advanced_search", "explicit", "Latest"),
+    ]
+
+
+def test_site_x_search_reports_selected_provider(monkeypatch: Any) -> None:
+    cfg = AgentConfig.from_mapping({"AGENT_X_PROVIDER": "blipbird", "BLIPBIRD_API_KEY": "local"})
+    monkeypatch.setattr(web_mod, "_fetch_twitterapi_io_json", lambda *args: {
+        "tweets": [{"id": "42", "text": "示例内容", "author": {"userName": "alice"}}],
+    })
+    result = web_mod._search_web_with_fallback("site:x.com example", twitterapi_io_key=cfg.x_read_key)
+    assert result["provider"] == "blipbird"
+    assert result["providers_tried"] == ["blipbird"]

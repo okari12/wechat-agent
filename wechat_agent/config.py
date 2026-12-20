@@ -11,6 +11,12 @@ from pathlib import Path
 DEFAULT_VIDEO_SEND_MAX_MB = 24
 
 
+@dataclass(frozen=True)
+class BlipbirdKey:
+    """A selected Blipbird credential, kept distinct from legacy plain strings."""
+    value: str = field(repr=False)
+
+
 def _dotenv_values(env_path: Path) -> dict[str, str]:
     values = {}
     if env_path.is_file():
@@ -57,6 +63,7 @@ _ENV_NAMES = {
     "deepseek_api_key": "DEEPSEEK_API_KEY",
     "tavily_api_key": "TAVILY_API_KEY",
     "twitterapi_io_key": "TWITTERAPI_IO_KEY",
+    "blipbird_api_key": "BLIPBIRD_API_KEY",
     "wordcloud_font_path": "WORDCLOUD_FONT_PATH",
 }
 _RUNTIME_ONLY = frozenset(("voice_profiles", "voice_chances", "managed_console", "voice_bindings_dir"))
@@ -214,9 +221,18 @@ class AgentConfig:
     deepseek_api_key: str | None = field(default=None, repr=False, compare=False)
     tavily_api_key: str | None = field(default=None, repr=False, compare=False)
     twitterapi_io_key: str | None = field(default=None, repr=False, compare=False)
+    x_provider: str = "twitterapi_io"
+    blipbird_api_key: str = field(default="", repr=False, compare=False)
     wordcloud_font_path: str | None = field(default=None, repr=False, compare=False)
     voice_bindings_dir: Path | None = field(default=None, repr=False)
     _sources: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
+
+    @property
+    def x_read_key(self) -> str | BlipbirdKey | None:
+        # Keep even a missing selected key distinct from a process-level fallback.
+        if self.x_provider == "blipbird":
+            return BlipbirdKey(self.blipbird_api_key.strip())
+        return self.twitterapi_io_key
 
     @property
     def db_path(self) -> Path:

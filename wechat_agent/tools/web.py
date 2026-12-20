@@ -27,7 +27,7 @@ from typing import Any, NamedTuple
 
 import httpx
 
-from wechat_agent.config import DEFAULT_VIDEO_SEND_MAX_MB
+from wechat_agent.config import DEFAULT_VIDEO_SEND_MAX_MB, BlipbirdKey
 from wechat_agent.core.links import ShareCard, extract_urls
 from wechat_agent.core.share_review import ReviewDecision
 from wechat_agent.observability import point, span, timed
@@ -1750,22 +1750,28 @@ _X_RESERVED_HANDLES = frozenset({
 })
 
 
-def _resolve_twitterapi_io_key(explicit: str | None = None) -> str:
+def _resolve_twitterapi_io_key(explicit: str | BlipbirdKey | None = None) -> str | BlipbirdKey:
+    if isinstance(explicit, BlipbirdKey):
+        return explicit if explicit.value else ""
     if explicit is not None:
         return str(explicit).strip()
     return os.environ.get("TWITTERAPI_IO_KEY", "").strip()
 
 
-def _fetch_twitterapi_io_json(path: str, params: dict[str, str], api_key: str) -> dict[str, Any] | None:
+def _fetch_twitterapi_io_json(path: str, params: dict[str, str], api_key: str | BlipbirdKey) -> dict[str, Any] | None:
     if not api_key:
         return None
+    if isinstance(api_key, BlipbirdKey):
+        base, key = "https://api.blipbird.com", api_key.value
+    else:
+        base, key = _TWITTERAPI_IO_BASE, api_key
     for attempt in range(2):
         try:
             with _make_http_client(timeout=budget.timeout(15.0), follow_redirects=False) as client:
                 resp = client.get(
-                    f"{_TWITTERAPI_IO_BASE}{path}",
+                    f"{base}{path}",
                     params=params,
-                    headers={"X-API-Key": api_key, "Accept": "application/json", "User-Agent": _UA},
+                    headers={"X-API-Key": key, "Accept": "application/json", "User-Agent": _UA},
                 )
             if resp.status_code == 429 and attempt == 0:
                 retry_after = 5.2
@@ -1849,7 +1855,7 @@ def _extract_twitterapi_media(tweet: dict[str, Any]) -> tuple[list[str], list[di
 
 
 def _parse_twitter_article_via_api(
-    article_id: str, url: str, *, api_key: str
+    article_id: str, url: str, *, api_key: str | BlipbirdKey
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     data = _fetch_twitterapi_io_json("/twitter/article", {"tweet_id": article_id}, api_key)
     if not data:
@@ -1893,7 +1899,7 @@ def _parse_twitter_user_media_via_api(
     url: str,
     media_dir: Path,
     *,
-    api_key: str,
+    api_key: str | BlipbirdKey,
     max_images: int = 9,
     max_videos: int = 3,
     max_pages: int = 3,
@@ -2175,7 +2181,7 @@ def _extract_x_site_search_query(query: str) -> str:
 def _twitterapi_search_tweets(
     query_text: str,
     *,
-    api_key: str,
+    api_key: str | BlipbirdKey,
     query_type: str = "Latest",
     max_tweets: int = 10,
 ) -> list[dict[str, Any]]:
@@ -2242,7 +2248,7 @@ def _parse_twitter_search_via_api(
     query_text: str,
     url: str,
     *,
-    api_key: str,
+    api_key: str | BlipbirdKey,
     media_dir: Path | None = None,
     query_type: str = "Latest",
     max_tweets: int = 10,
@@ -2278,7 +2284,7 @@ def _parse_twitter_search_via_api(
 
 
 def _twitterapi_search_once(
-    query: str, *, max_results: int, api_key: str
+    query: str, *, max_results: int, api_key: str | BlipbirdKey
 ) -> tuple[list[dict[str, Any]], str]:
     clean_q = _extract_x_site_search_query(query)
     if not clean_q:
@@ -2307,7 +2313,7 @@ def parse_twitter_rich(
     video_target_bytes: int = 14 * 1024 * 1024,
     video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
     max_video_duration_s: int = 480,
-    twitterapi_io_key: str | None = None,
+    twitterapi_io_key: str | BlipbirdKey | None = None,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse X/Twitter status via FxTwitter, and X user media / articles via TwitterAPI.io when configured."""
     parsed = urllib.parse.urlparse(url)
@@ -2584,7 +2590,7 @@ def _parse_rich(address: Target, media_dir: Path, **kwargs):
 
 
 def _fetch_rich(address: Target, media_dir: Path, *, max_video_bytes: int, max_video_duration_s: int,
-                bilibili_max_duration_s: int, twitterapi_io_key: str | None = None, **transfer_options):
+                bilibili_max_duration_s: int, twitterapi_io_key: str | BlipbirdKey | None = None, **transfer_options):
     kwargs = dict(transfer_options, max_video_bytes=max_video_bytes)
     if address.platform == "bilibili":
         return parse_bilibili_rich(address.url, media_dir, max_duration_s=bilibili_max_duration_s, **kwargs)
@@ -2640,7 +2646,7 @@ def _build_auto_url_reply(
     cache_ttl_s: float = 3600.0,
     db: Database | None = None,
     scope_id: str = "",
-    twitterapi_io_key: str | None = None,
+    twitterapi_io_key: str | BlipbirdKey | None = None,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any] | None]:
     """Mode A for rich social links (Xiaohongshu/Bilibili/X: original text + HD images + compressed MP4 videos);
     multimodal `summarize_url` for general web pages & GitHub repos; silent skip on anti-crawl walls.
@@ -2819,15 +2825,16 @@ def _bing_search_once(client: httpx.Client, *, query: str, max_results: int) -> 
 
 def _search_web_with_fallback(
     query: str, *, max_results: int = 5, deadline_monotonic: float | None = None,
-    tavily_key: str | None = None, twitterapi_io_key: str | None = None,
+    tavily_key: str | None = None, twitterapi_io_key: str | BlipbirdKey | None = None,
 ) -> dict[str, Any]:
     """Keep the keyless path to two requests, using independent sources."""
     if tavily_key is None:
         tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
     x_api_key = _resolve_twitterapi_io_key(twitterapi_io_key)
     providers = ["tavily", "duckduckgo"] if tavily_key else ["duckduckgo", "bing"]
+    x_provider = "blipbird" if isinstance(x_api_key, BlipbirdKey) else "twitterapi_io"
     if x_api_key and _extract_x_site_search_query(query):
-        providers = ["twitterapi_io", *providers]
+        providers = [x_provider, *providers]
     per_source = WEB_SEARCH_MAX_ATTEMPTS if tavily_key else 1
     deadline = (
         deadline_monotonic
@@ -2842,7 +2849,7 @@ def _search_web_with_fallback(
         if deadline - _now() <= 0.05:
             break
         tried.append(name)
-        source_attempts = 1 if name == "twitterapi_io" else per_source
+        source_attempts = 1 if name == x_provider else per_source
         for idx in range(source_attempts):
             remaining = deadline - _now()
             if remaining <= 0.05:
@@ -2850,7 +2857,7 @@ def _search_web_with_fallback(
                 break
             attempts += 1
             try:
-                if name == "twitterapi_io":
+                if name == x_provider:
                     snippets, err = _twitterapi_search_once(
                         query, max_results=max_results, api_key=x_api_key
                     )
@@ -3036,7 +3043,7 @@ def _read_source(ctx, address, ttl_s):
             limits = budget.active().limits
             result = budget.bounded(_parse_rich, address, media_dir, max_video_bytes=limits.download_mb * 1024 * 1024,
                                     max_video_duration_s=limits.duration_s, bilibili_max_duration_s=limits.duration_s,
-                                    twitterapi_io_key=getattr(ctx.config, "twitterapi_io_key", None))
+                                    twitterapi_io_key=getattr(ctx.config, "x_read_key", getattr(ctx.config, "twitterapi_io_key", None)))
         if result is None:
             text = budget.bounded(summarize_url, ctx.provider, url, media_dir=media_dir, deadline=ctx.deadline_monotonic)
             if text == _NSFW_BLOCK_MESSAGE:
@@ -3151,7 +3158,7 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         "deadline_monotonic": now_m + budget,
         "tavily_key": getattr(ctx.config, "tavily_api_key", None),
     }
-    x_key = getattr(ctx.config, "twitterapi_io_key", None)
+    x_key = getattr(ctx.config, "x_read_key", getattr(ctx.config, "twitterapi_io_key", None))
     if x_key:
         fb_kwargs["twitterapi_io_key"] = x_key
     result = _search_web_with_fallback(query, **fb_kwargs)
@@ -3184,7 +3191,7 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     if not result["ok"]:
         return _degraded(str(result["error"] or "web_search_unavailable"))
-    if provider_name == "twitterapi_io":
+    if provider_name in ("twitterapi_io", "blipbird"):
         media_dir = ctx.config.media_dir if ctx.config is not None else None
         outbound_media: tuple[OutboundItem, ...] = ()
         if media_dir is not None and _X_IMAGE_SEARCH_INTENT_RE.search(query):
