@@ -607,3 +607,37 @@ def test_sticker_revoked_after_selection_keeps_other_content_and_corrects_histor
             assert "sticker_delivery_disabled" in history and "表情正在发送" not in history
     finally:
         rt.db.close()
+
+
+def test_sticker_only_degrades_to_text_when_persona_has_no_stickers(tmp_path: Path) -> None:
+    rt, reply_prov, planner_prov = _make_runtime(
+        tmp_path,
+        planner_responses=[
+            LLMResponse(content='{"action":"sticker_only","reason":"冒泡","mood":"无语"}')
+        ],
+        reply_responses=[LLMResponse(content="确实有点离谱")],
+        proactive_cooldown_s=0.0,
+        ambient_probe_every_n=1,
+    )
+    # Intentionally do NOT add any sticker for active persona "assistant" (only another pack).
+    _make_sticker(rt.config.stickers_dir, "other_role", "无语.png")
+    rt.set_group_enabled("g6@chatroom", True, display_name="测试群")
+    rt.handle_event(InboundEvent("am-on", "g6@chatroom", True, "wxid_admin", "admin", "/冒泡 on", True))
+
+    try:
+        res = rt.handle_event(
+            InboundEvent("am-empty", "g6@chatroom", True, "u1", "Alice", "今天打游戏到天亮", False)
+        )
+        assert res.reason == "ambient_bubble"
+        assert len(res.outbound_ids) == 1
+        assert len(planner_prov.calls) == 1
+        assert "暂无可用表情包" in planner_prov.calls[0]["messages"][0]["content"]
+        assert len(reply_prov.calls) == 1
+        with rt.db.read() as conn:
+            kinds = [
+                str(r["kind"])
+                for r in conn.execute("SELECT kind FROM outbound_commands ORDER BY rowid").fetchall()
+            ]
+            assert kinds[-1] == "text"
+    finally:
+        rt.db.close()

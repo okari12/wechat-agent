@@ -10,7 +10,12 @@ from wechat_agent.core.preprocess import fold_ambient_messages_for_view
 from wechat_agent.core.turn import TurnWork
 from wechat_agent.features import disabled_features
 from wechat_agent.memory.context import format_member_roster
-from wechat_agent.tools.stickers import STICKER_ANTI_REPEAT_WINDOW_S, resolve_sticker_selection, sticker_item
+from wechat_agent.tools.stickers import (
+    STICKER_ANTI_REPEAT_WINDOW_S,
+    has_persona_stickers,
+    resolve_sticker_selection,
+    sticker_item,
+)
 
 _SWITCH = {"group_repeater": "chime_enabled", "ambient_bubble": "proactive_enabled", "free_reply": "free_reply"}
 
@@ -80,13 +85,15 @@ def plan_reply(
     if rt.heartflow.mode == "soft":
         facts = rt.heartflow.snapshot(scope.scope_id, batch_size=batch_size, batch_span_s=batch_span_s,
                                       sender_id=actor.user_id)
+    persona_has_stickers = has_persona_stickers(rt.db, rt.config.stickers_dir, persona.name)
+    allow_sticker = persona_has_stickers and not revoked(rt, scope.scope_id, trigger, sticker=True)
     recent = history.load_recent_ambient(exclude_event_id=event.event_id, limit=40)
     decision = rt.reply_planner.decide(
         scope_id=scope.scope_id, group_name=scope.display_name or scope.conversation_id,
         bot_names=tuple(n for n in (rt._self_nick, *persona.aliases) if n and n.strip()),
         member_roster=format_member_roster(memory), ambient_lines=fold_ambient_messages_for_view(recent, max_output=25),
         speaker_name=actor.display_name, message_text=work.text, trigger=trigger,
-        timeout_s=min(15.0, float(rt.config.turn_timeout_s)), facts=facts,
+        timeout_s=min(15.0, float(rt.config.turn_timeout_s)), facts=facts, allow_sticker=allow_sticker,
     )
     if decision.action == "skip":
         rt._record_connection(decision.connection_failed, event.conversation_id if alert else "")
@@ -97,7 +104,7 @@ def plan_reply(
     if reason := revoked(rt, scope.scope_id, trigger, sticker=sticker):
         return _stop(work, reason, decision)
     selection = None
-    if sticker:
+    if sticker and persona_has_stickers:
         selection = resolve_sticker_selection(
             db=rt.db, stickers_root=rt.config.stickers_dir, persona=persona.name, scope_id=scope.scope_id,
             query=decision.mood or decision.hint or work.text, now=time.time(), window_s=STICKER_ANTI_REPEAT_WINDOW_S,
@@ -111,5 +118,6 @@ def plan_reply(
     if selection is not None:
         return _publish_sticker(work, event, trigger, persona, selection, decision)
     # Avoid forwarding a planner hint derived from other members to an elevated actor.
-    hint = "" if actor.is_admin or actor.capabilities else decision.hint
+    raw_hint = decision.hint or (decision.mood if decision.action == "sticker_only" else "")
+    hint = "" if actor.is_admin or actor.capabilities else raw_hint
     return Plan(hint, decision.input_tokens, decision.output_tokens)

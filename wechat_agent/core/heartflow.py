@@ -400,6 +400,14 @@ class HeartflowEngine:
                 return True
             return False
 
+        # Preserve an active multi-char repeat wave across brief 1-char interjections (e.g. "唉").
+        if (
+            len(state.repeater_key) >= 2
+            and len(key) == 1
+            and (now_mono - state.repeater_last_mono) <= gap
+        ):
+            return False
+
         state.repeater_key = key
         state.repeater_raw = text
         state.repeater_senders = {arrival.sender_id}
