@@ -142,3 +142,59 @@ def test_session_heartbeat_syncs_per_group_bot_nick_for_mentions_and_quotes(tmp_
     assert len(reply_prov.calls) == 1
     assert len(planner_prov.calls) == 1  # Planner NOT called for direct bot quote
     db.close()
+
+
+def test_parse_at_user_ids_handles_plain_cdata_multi_and_notify_all() -> None:
+    from adapters.windows_wechat.managed import parse_at_user_ids
+
+    assert parse_at_user_ids("<msgsource><atuserlist>wxid_bot</atuserlist></msgsource>") == ("wxid_bot",)
+    assert parse_at_user_ids(
+        "<msgsource><atuserlist><![CDATA[,wxid_bot, wxid_alice,]]></atuserlist></msgsource>"
+    ) == ("wxid_bot", "wxid_alice")
+    assert parse_at_user_ids("<msgsource><atuserlist>notify@all</atuserlist></msgsource>") == ()
+    assert parse_at_user_ids("<msgsource><atuserlist>notify@all,wxid_bot</atuserlist></msgsource>") == ("wxid_bot",)
+    assert parse_at_user_ids("<!DOCTYPE foo><msgsource><atuserlist>wxid_bot</atuserlist></msgsource>") == ()
+    assert parse_at_user_ids("") == ()
+
+
+def test_strip_bot_mentions_strips_leading_remark_mention_when_protocol_confirmed() -> None:
+    # Friend remark `@自定义备注\u2005` not in bot_names, but WeChat `<atuserlist>` confirmed mentioned=True
+    # and no other member was mentioned.
+    assert (
+        strip_bot_mentions(
+            "@自定义备注\u2005你自己查",
+            bot_names=("合成助手",),
+            mentioned=True,
+            mentioned_other_ids=(),
+        )
+        == "你自己查"
+    )
+    assert (
+        strip_bot_mentions(
+            "@自定义备注\u2005/帮助",
+            bot_names=("合成助手",),
+            mentioned=True,
+            mentioned_other_ids=(),
+        )
+        == "/帮助"
+    )
+    # When another member IS in mentioned_other_ids, do NOT strip unknown leading `@`
+    assert (
+        strip_bot_mentions(
+            "@小张\u2005看看这个",
+            bot_names=("合成助手",),
+            mentioned=True,
+            mentioned_other_ids=("wxid_zhang",),
+        )
+        == "@小张\u2005看看这个"
+    )
+    # Hand-typed `@` without U+2005 and with text after is not blindly stripped
+    assert (
+        strip_bot_mentions(
+            "@自定义备注 你自己查",
+            bot_names=("合成助手",),
+            mentioned=False,
+            mentioned_other_ids=(),
+        )
+        == "@自定义备注 你自己查"
+    )

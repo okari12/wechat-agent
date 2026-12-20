@@ -378,6 +378,38 @@ def _record_xml(node):
     return None
 
 
+def parse_at_user_ids(raw_source: str) -> tuple[str, ...]:
+    """Extract real wxids from WeChat `<msgsource><atuserlist>` XML (excluding `notify@all`)."""
+    text = (raw_source or "").strip()
+    if not text or "<!DOCTYPE" in text or len(text) > 65536:
+        return ()
+    raw_list = ""
+    start = text.find("<msgsource")
+    if start >= 0:
+        try:
+            root = ET.fromstring(re.sub(r"<\?xml[^?]*\?>", "", text[start:]))
+            node = root.find("atuserlist")
+            if node is not None and node.text:
+                raw_list = html.unescape(node.text).strip()
+        except (ET.ParseError, ValueError):
+            raw_list = ""
+    if not raw_list:
+        match = re.search(r"<atuserlist>(.*?)</atuserlist>", text, re.S)
+        if match:
+            inner = re.sub(r"^<!\[CDATA\[(.*)\]\]>$", r"\1", match.group(1).strip(), flags=re.S)
+            raw_list = html.unescape(inner).strip()
+    if not raw_list:
+        return ()
+    out: list[str] = []
+    for part in raw_list.split(","):
+        uid = part.strip()
+        if not uid or uid.lower() == "notify@all":
+            continue
+        if uid not in out:
+            out.append(uid)
+    return tuple(out)
+
+
 def _app_message(raw):
     if not raw or len(raw) > 120_000 or "<!DOCTYPE" in raw:
         return None
