@@ -5,7 +5,7 @@
  const focus={tasks:'待办清单',unresolved:'未解决问题',track:'持续跟进'};
  const triggers={daily:'每天',weekly:'每周',monthly:'每月',at:'指定日期',every:'固定间隔',condition:'消息量达标',event:'发现相关话题'};
  const formats={image:'群报长图',text:'文字群报',wordcloud:'词云',tasks:'待办清单',unresolved:'未解决问题',track:'持续跟进',reminder:'文字提醒'};
- const planName=p=>p.rule.kind==='event'?'话题监听':!p.period?'文字提醒':
+ const planName=p=>p.format==='agent'?'定时委托':p.rule.kind==='event'?'话题监听':!p.period?'文字提醒':
   periods[p.period]+(focus[p.focus]||({wordcloud:'词云',image:'群报长图',text:'群报'})[p.format]);
  const button=(i,a,label)=>'<button type="button" data-act="changePlan-'+i+'" data-change="'+a+'">'+esc(label)+'</button>';
  const input=(id,label,value,params)=>'<label>'+esc(label)+'<input id="'+id+'" value="'+esc(value)+'" '+params+'></label>';
@@ -19,11 +19,11 @@
    commands+=active?button(i,'pause','暂停'):button(i,'resume','恢复');
    if(active&&p.next_at>0){
     if(p.rule.kind!=='at')commands+=button(i,'skip','跳过一次');
-    commands+=button(i,'run_now','立即运行');
+    commands+=button(i,'run_now',p.format==='agent'?'立即执行委托':'立即运行');
    }
   }
   commands+=button(i,'cancel','取消日程');
-  const time=waiting?'投递中':p.next_at>0?'下次 '+stamp(p.next_at,true):'等待触发';
+  const time=waiting?(p.format==='agent'?'本期处理中':'投递中'):p.next_at>0?'下次 '+stamp(p.next_at,true):'等待触发';
   return '<article class="plan-item">'+between('<h3>'+esc(planName(p))+'</h3>',flag(active?time:'已暂停',active))+
    '<p>'+esc(p.label)+' · '+esc(p.owner)+' · '+p.id.slice(0,6)+'</p>'+row(commands)+'</article>';
  }
@@ -34,7 +34,7 @@
   v3.plans=reply.data.items;v3.ownerActor=reply.data.actor;
   return '<section id="plans" class="card stack">'+title('日程',btn('newPlan','新建日程','primary'))+
    '<div id="planEditor"></div>'+(v3.plans.map(item).join('')||empty('当前没有日程'))+
-   '<small>定时群报和提醒在本会话发送。列表仅展示任务类型、成员与触发条件。</small></section>';
+   '<small>定时委托请在本会话中创建。到点执行会消耗模型预算。列表不展示任务正文。</small></section>';
  }
  views[1]=async s=>{
   const toggle=s.available===false&&!s.enabled?'<small>群目录暂不可用，刷新后再试</small>':
@@ -142,6 +142,7 @@
   const p=v3.plans[i],action=b.dataset.change;
   if(v3.edits.has('plan'))throw Error('请先提交或收起日程草稿。');
   const prompt={run_now:'现在发到当前会话？',cancel:'取消这条日程？',skip:'跳过下一次执行？',resume:'恢复日程？'};
+  if(p.format==='agent'&&action==='run_now')prompt.run_now='立即执行委托并将结果发到当前会话？本次会调用模型并消耗预算。';
   if(prompt[action]&&!await ask(prompt[action],v3.scope.peer+' · '+planName(p)+' · '+p.label+' · '+p.id.slice(0,6)))return;
   await update(p.owner,{action,ref:p.ref});
  };

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import secrets
 from contextlib import closing, contextmanager
 from datetime import timedelta
-import json
 from pathlib import Path
-import secrets
 from tempfile import TemporaryDirectory
 from threading import Thread
 
@@ -18,7 +18,8 @@ from wechat_agent.v3.device import Device
 from wechat_agent.v3.gateway import LocalGateway
 from wechat_agent.v3.providers import provider_for
 
-from .desktop_fixture import Chat, ROOM, Window, row
+from .desktop_fixture import ROOM, Chat, Window, row
+from .replay import profile
 from .scenarios import DATA, FRIDAY, MONDAY
 
 
@@ -54,9 +55,14 @@ def evaluate(provider, *, png=None):
         chat.rows.append({**record, "local_id": i, "server_id": str(10000 + i), "sort_seq": i})
 
     window.on_sent = append
-    with TemporaryDirectory() as folder, closing(
-        Application(Path(folder), provider=provider, merge_ms=0, clock=lambda: now)
-    ) as app:
+    with (
+        TemporaryDirectory() as folder,
+        closing(
+            Application(
+                Path(folder), provider=provider, native_read=profile(provider), merge_ms=0, clock=lambda: now
+            )
+        ) as app,
+    ):
         app.configure(ROOM, enabled=True)
         app.grant(ROOM, "alice", {"history.read"})
         stats, checks = [], {}

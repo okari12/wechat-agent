@@ -3,8 +3,9 @@ from datetime import timedelta
 
 from evals.v3.scenarios import FRIDAY, MONDAY, MONTHLY, WEEKLY, history
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.calendar import stamp, display
-from .support import ALICE, ANALYSIS, MONTH, ROOM, WEEK, ask, deliver
+from wechat_agent.v3.calendar import display, stamp
+
+from .support import ALICE, ANALYSIS, MONTH, ROOM, WEEK, ask, bind, deliver
 
 
 def test_create_edit_skip_and_restart_no_inference_on_due(rig):
@@ -53,7 +54,8 @@ def test_weekly_report_recovers_due_but_uses_scheduled_cutoff(rig):
 
 def test_report_and_render_reuse_frozen_snapshot(rig):
     rig.app.backfill(ROOM, (Message(*m) for m in history(True)))
-    rig.model.replies.extend([{"action": "report", "period": "previous_week", "format": "text"}, ANALYSIS])
+    bind(rig.app, ROOM, ALICE, "report", {"action": "report", "period": "previous_week", "format": "text"})
+    rig.model.replies.extend([ANALYSIS])
     run = rig.app.receive(ROOM, Message("report", ALICE, "总结上周", rig.now[0], addressed=True))
     assert rig.app.work_one() == run
     assert "4200" in deliver(rig).text
@@ -62,7 +64,7 @@ def test_report_and_render_reuse_frozen_snapshot(rig):
     rig.app.backfill(ROOM, [Message("late", "bob", "补录", stamp(MONDAY))])
     second = ask(rig, "render", "把刚才总结做成长图", {"action": "render", "theme": "paper"})
     assert first == rig.app.report(ROOM, second)
-    assert len(rig.model.calls) == 3
+    assert len(rig.model.calls) == 1
     deliver(rig)
 
 

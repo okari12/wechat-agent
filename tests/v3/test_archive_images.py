@@ -2,15 +2,16 @@
 
 from wechat_agent.v3.contracts import Message
 
-from .support import ALICE, ROOM, deliver
+from .support import ALICE, ROOM, bind, deliver
 from .test_media import OTHER, offer, picture, put
-from .test_media import photos as photos
+from .test_media import photos as photos  # noqa: PLC0414 - shared pytest fixture
 
 
 def describe(rig, key, *, reply=None, caption="白板上写着月报截止日期", scope=ROOM):
     ticket = offer(rig, key, scope=scope)
     put(rig, ticket, picture(), scope=scope)
-    rig.model.replies.extend([{"action": "inspect"}, reply or {"text": "一块白板。", "caption": caption}])
+    bind(rig.app, scope, ALICE, "ask-" + key, {"action": "inspect"})
+    rig.model.replies.extend([reply or {"text": "一块白板。", "caption": caption}])
     rid = rig.app.receive(scope, Message("ask-" + key, ALICE, "看下我刚发的图", rig.now[0], True, reply_to=key))
     assert rig.app.work_one() == rid
     return rid
@@ -19,7 +20,7 @@ def describe(rig, key, *, reply=None, caption="白板上写着月报截止日期
 def find(rig, key, *, ref="", keyword="月报", actor=ALICE):
     args = {"action": "history", "keyword": keyword}
     rid = rig.app.receive(ROOM, Message(key, actor, "谁发过" + keyword + "相关的图？", rig.now[0], True, reply_to=ref))
-    rig.model.replies.append(args)
+    bind(rig.app, ROOM, actor, key, args)
     assert rig.app.work_one() == rid
     return deliver(rig).text
 
@@ -35,14 +36,14 @@ def test_only_indexed_single_image_observations_are_searchable_without_reopening
     describe(rig, "first")
     assert deliver(rig).text == "一块白板。"
     assert notes(rig) == [("first", 1, "白板上写着月报截止日期")]
-    assert len(rig.model.calls) == 2
+    assert len(rig.model.calls) == 1
     rig.app.set_media(OTHER, enabled=True, indexing="new")
     describe(rig, "foreign", scope=OTHER, caption="其他群的月报")
     deliver(rig, scope=OTHER)
     reply = find(rig, "search", ref="first")
     assert "命中 1 条" in reply and "图片描述" in reply and "白板上写着月报截止日期" in reply
     assert "未重新查看原图" in reply and "其他群" not in reply and "一块白板" not in reply
-    assert len(rig.model.calls) == 5
+    assert len(rig.model.calls) == 2
     assert "命中 0 条" in find(rig, "no", ref="missing")
 
 

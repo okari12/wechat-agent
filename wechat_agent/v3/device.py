@@ -1,13 +1,13 @@
 """Single-threaded adapter port. Native WeChat access stays in the platform callback."""
 from __future__ import annotations
 
+import json
+import sqlite3
 from base64 import b64decode
 from contextlib import AbstractContextManager, ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from hashlib import sha256
-import json
 from pathlib import Path
-import sqlite3
 from tempfile import TemporaryDirectory
 
 import httpx
@@ -25,30 +25,63 @@ class Payload:
     png: bytes
     wav: bytes = b""
     video: Path | None = None
+    originals: tuple[bytes, ...] = ()
+    video_sha256: str = ""
 
 
 @dataclass(frozen=True)
 class Confirmation:
     source: str
+    digests: tuple[str, ...] = ()
 
     def __post_init__(self):
         identifier(self.source)
 
 
+def _image_bytes(part, *, original=False):
+    raw = b64decode(part["image"], validate=True)
+    if part["kind"] != "image" or not 0 < len(raw) <= MAX_IMAGE or sha256(raw).hexdigest() != part["sha256"]:
+        raise Rejected("invalid_packet")
+    try:
+        from .media import inspect_bytes
+        mime, _ = inspect_bytes(raw)
+    except ImportError:
+        raise Rejected("invalid_packet") from None
+    if mime != "image/png" and not (original and mime in ("image/jpeg", "image/webp")):
+        raise Rejected("invalid_packet")
+    return raw
+
+
 def _payload(scope, packet):
     item = identifier(packet["item"])
+    if "originals" in packet:
+        parts=packet["originals"]
+        if (not isinstance(parts,list) or not 1<=len(parts)<=4 or
+                packet["kind"]!=("image" if len(parts)==1 else "forward_bundle")):
+            raise Rejected("invalid_packet")
+        return Payload(scope, item, "", b"", originals=tuple(_image_bytes(part, original=True) for part in parts))
     if packet["kind"] == "text" and isinstance(packet["text"], str) and packet["text"]:
         return Payload(scope, item, packet["text"], b"")
     if packet["kind"] == "image":
-        png = b64decode(packet["image"], validate=True)
-        if (len(png) <= MAX_IMAGE and png.startswith(b"\x89PNG\r\n\x1a\n")
-                and sha256(png).hexdigest() == packet["sha256"]):
-            return Payload(scope, item, "", png)
+        return Payload(scope, item, "", _image_bytes(packet))
     if packet["kind"] == "voice":
         wav = b64decode(packet["wav"], validate=True)
         if sha256(wav).hexdigest() == packet["sha256"] and audio.normalize(wav) == wav:
             return Payload(scope, item, "", b"", wav)
     raise Rejected("invalid_packet")
+
+
+def receipt_body(db, binding, attempt, result):
+    """Replay the journaled proof even after the group has been disabled."""
+    body = {"attempt": attempt, "result": result}
+    # A closed room may still have a journal from before original receipts.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='original_receipts'").fetchone():
+        proof = db.execute(
+            "SELECT digests FROM original_receipts WHERE b=? AND attempt=?", (binding, attempt)
+        ).fetchone()
+        if proof:
+            body["digests"] = json.loads(proof[0])
+    return body
 
 
 def acknowledge(db, binding, attempt, result, state):
@@ -84,6 +117,12 @@ class Device(AbstractContextManager):
             );
             CREATE TABLE IF NOT EXISTS media_uploads(
                 b TEXT, source TEXT, part TEXT, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(b,source,part)
+            );
+            CREATE TABLE IF NOT EXISTS photo_origins(
+                b TEXT, fingerprint TEXT, at INTEGER NOT NULL, PRIMARY KEY(b,fingerprint)
+            );
+            CREATE TABLE IF NOT EXISTS original_receipts(
+                b TEXT, attempt TEXT, digests TEXT NOT NULL, PRIMARY KEY(b,attempt)
             );
             CREATE TABLE IF NOT EXISTS voice_exports(
                 b TEXT, fingerprint TEXT, attempts INTEGER NOT NULL, PRIMARY KEY(b,fingerprint)
@@ -138,7 +177,7 @@ class Device(AbstractContextManager):
 
     def stage(self, message: Message, *, history=False):
         """Call before advancing the native input cursor. Retain raw data only until acceptance."""
-        body = encode(asdict(message))
+        body = encode(message.payload())
         old = self.db.execute("SELECT payload FROM uploads WHERE b=? AND source=?",
                               (self.binding, message.key)).fetchone()
         if old:
@@ -193,7 +232,8 @@ class Device(AbstractContextManager):
         return transfer.voice_step(self, export)
 
     def _ack(self, attempt, result):
-        state = self.post("outbox/receipt", {"attempt": attempt, "result": result})["state"]
+        body = receipt_body(self.db, self.binding, attempt, result)
+        state = self.post("outbox/receipt", body)["state"]
         return acknowledge(self.db, self.binding, attempt, result, state)
 
     def resolve(self, source):
@@ -208,12 +248,15 @@ class Device(AbstractContextManager):
     def _record(self, payload, attempt, result):
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            confirmed = result is True
-            if isinstance(result, Confirmation):
+            confirmed = result is True and not payload.originals
+            expected=tuple(sha256(raw).hexdigest() for raw in payload.originals)
+            if isinstance(result, Confirmation) and result.digests==expected:
                 confirmed = self.db.execute(
                     "INSERT OR IGNORE INTO reply_links(b,source,item) VALUES(?,?,?)",
                     (self.binding, result.source, payload.item),
                 ).rowcount == 1
+            if confirmed and expected:
+                self.db.execute("INSERT INTO original_receipts VALUES(?,?,?)",(self.binding,attempt,encode(expected)))
             outcome = "confirmed" if confirmed else "uncertain"
             self.db.execute("UPDATE submissions SET result=?,acknowledged=0 WHERE b=? AND attempt=?",
                             (outcome, self.binding, attempt))
@@ -238,6 +281,8 @@ class Device(AbstractContextManager):
         request = {"ready": ready() is True}
         if formats:
             request["formats"] = list(formats)
+            if {"original_image", "forward_bundle"}.intersection(formats):
+                request["original_proof"] = True
         packet = self.post("outbox/claim", request)["packet"]
         if not packet:
             return None
@@ -249,9 +294,12 @@ class Device(AbstractContextManager):
                         raise Rejected("unsupported_video")
                     directory = pending.enter_context(TemporaryDirectory(prefix="v3-submit-", dir=self.path.parent))
                     path = transfer.receive_video(self, packet, Path(directory))
-                    payload = Payload(self.scope, identifier(packet["item"]), "", b"", video=path)
+                    payload = Payload(self.scope, identifier(packet["item"]), "", b"", video=path,
+                                      video_sha256=packet["sha256"])
                 else:
                     payload = _payload(self.scope, packet)
+                    if payload.originals and ("original_image" if len(payload.originals)==1 else "forward_bundle") not in formats:
+                        raise Rejected("unsupported_originals")
                     if payload.wav and "voice" not in formats:
                         raise Rejected("unsupported_voice")
             except (ValueError, TypeError, KeyError):
@@ -263,7 +311,14 @@ class Device(AbstractContextManager):
     def _submit(self, payload, attempt, ready, submit):
         if ready() is not True:
             return self.post("outbox/receipt", {"attempt": attempt, "result": "before_submit"})["state"]
-        if self.post("outbox/begin", {"attempt": attempt})["permit"] is not True:
+        request = {"attempt": attempt}
+        if payload.originals:
+            request["originals"] = {
+                "item": payload.item,
+                "kind": "image" if len(payload.originals) == 1 else "forward_bundle",
+                "digests": [sha256(data).hexdigest() for data in payload.originals],
+            }
+        if self.post("outbox/begin", request)["permit"] is not True:
             return None
         # Record possible submission durably before invoking the non-transactional desktop.
         if not self.db.execute(
@@ -273,6 +328,6 @@ class Device(AbstractContextManager):
             return self.post("outbox/receipt", {"attempt": attempt, "result": "uncertain"})["state"]
         try:
             result = submit(payload) if ready() is True else None
-        except Exception:
+        except Exception:  # noqa: BLE001 - After begin, a driver exception means unknown delivery.
             result = None
         return self._ack(attempt, self._record(payload, attempt, result))

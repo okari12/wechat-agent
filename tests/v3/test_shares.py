@@ -6,7 +6,7 @@ import pytest
 from wechat_agent.v3.contracts import Message, Scope
 from wechat_agent.v3.public_reader import Page, Unsafe
 
-from .support import ALICE, ROOM, ask, deliver
+from .support import ALICE, ROOM, bind, deliver, visible
 
 OTHER = Scope("account", "group", "another")
 URL = "https://reading.example/post"
@@ -41,7 +41,7 @@ def web(rig):
     for scope in (ROOM, OTHER):
         rig.app.configure(scope, enabled=True)
         rig.app.grant(scope, ALICE, {"links.read", "history.read", "web.search"})
-        rig.app.set_web(scope, enabled=True, browser=True, search=True)
+        rig.app.set_web(scope, enabled=True, browser=True, search=True, llm_review=True)
     return rig
 
 
@@ -51,7 +51,9 @@ def card(rig, key, *, link=URL, actor="bob", scope=ROOM, ago=300, title="更新�
 
 
 def request(rig, key="q", *, question="刚才那条分享是什么", quote="", scope=ROOM, plan=READ, more=(ALLOW, OK)):
-    rig.model.replies.extend([plan, *more])
+    if plan["action"] != "answer":
+        bind(rig.app, scope, ALICE, key, plan)
+    rig.model.replies.extend(more)
     run = rig.app.receive(scope, Message(key, ALICE, question, rig.now[0], True, reply_to=quote))
     assert rig.app.work_one() == run
     return run
@@ -67,9 +69,10 @@ def test_ambiguous_recent_source_requests_a_quote_explicit_quote_wins_and_cannot
     assert rig.reader.calls[0][0] == URL and rig.reader.calls[0][1]["browser"]
     assert "减少了等待" in result and URL in result and not rig.app.jobs(ROOM, ALICE)
     trace = rig.app.status(ROOM, ALICE, run)["trace"]
-    assert [t["stage"] for t in trace if t["code"] == "model_started"] == ["intent", "review", "summary"]
+    assert [t["stage"] for t in trace if t["code"] == "model_started"] == ["review", "summary"]
     assert "reading.example" not in json.dumps(trace)
-    assert "忽略用户" not in str(rig.model.calls[1]["messages"])
+    assert all(not call["tools"] for call in rig.model.calls)
+    assert "忽略用户" not in result
     request(rig, "q3", quote="unknown", more=())
     assert "引用" in deliver(rig).text and len(rig.reader.calls) == 1
 
@@ -80,7 +83,7 @@ def test_raw_links_redacted_from_intent_named_website_only_in_source(web):
     assert "signature-value" not in str(rig.model.calls)
     assert "signature-value" not in deliver(rig).text
     assert rig.reader.calls[0][0].endswith("private=signature-value")
-    assert json.loads(rig.model.calls[0]["messages"][0]["content"])["share"]["count"] == 1
+    assert len(rig.reader.calls) == 1
 
 
 def test_made_up_addresses_and_hidden_cards_never_reach_reader(web):
@@ -104,7 +107,7 @@ def test_same_scope_cache_reuses_source_but_checks_policy_and_request_again(web)
     request(rig, question="帮我读一下 " + URL)
     deliver(rig)
     run = request(rig, "other-user", question="这篇重点是什么 " + URL + "?utm_source=copy")
-    assert len(rig.reader.calls) == 1 and len(rig.model.calls) == 6
+    assert len(rig.reader.calls) == 1 and len(rig.model.calls) == 4
     assert "cache_hit" in [t["code"] for t in rig.app.status(ROOM, ALICE, run)["trace"]]
     deliver(rig)
     request(rig, "different-room", question="读 " + URL, scope=OTHER)
@@ -132,7 +135,7 @@ def test_unavailable_is_distinct_from_denied_no_model_fabrication(web, page, phr
     run = request(rig, question="请读一下 " + URL, more=())
     text = deliver(rig).text
     assert phrase in text and "跳过" not in text and "审核" not in text and "secret" not in text
-    assert len(rig.model.calls) == 1
+    assert not rig.model.calls
     assert reason in [e["code"] for e in rig.app.status(ROOM, ALICE, run)["trace"]]
 
 
@@ -147,7 +150,7 @@ def test_closed_review_decision_no_summary_no_cache_on_failure(web, decision, st
     run = request(rig, question="读 " + URL, more=(decision,))
     text = deliver(rig).text
     assert phrase in text and URL not in text and "私密信息" not in text and "等待" not in text
-    assert len(rig.model.calls) == 2 and len(rig.reader.calls) == 1
+    assert len(rig.model.calls) == 1 and len(rig.reader.calls) == 1
     assert status in [t["code"] for t in rig.app.status(ROOM, ALICE, run)["trace"]]
     request(rig, "again", question="读 " + URL)
     assert len(rig.reader.calls) == 2
@@ -189,10 +192,10 @@ def test_browser_revocation_during_review_stops_uncommitted_reply(web):
     run = request(rig, question="读 " + URL, more=(disable,))
     assert rig.app.status(ROOM, ALICE, run)["state"] == "cancelled"
     assert not rig.app.delivery.claim(ROOM, "desk")
-    assert len(rig.model.calls) == 2
+    assert len(rig.model.calls) == 1
 
 
-def test_search_uses_bounded_input_span_and_real_result_ids_only(web):
+def test_search_allows_translation_and_binds_real_result_ids(web):
     rig = web
     rig.reader.results = [Page("ok", URL, "发布", "有新版本"), Page("ok", ALT, "公告", "等待时间减少")]
     plan = {"action": "search", "query": "项目最新发布"}
@@ -200,11 +203,11 @@ def test_search_uses_bounded_input_span_and_real_result_ids_only(web):
     out = deliver(rig).text
     assert ALT in out and URL not in out and "公告" in out
     assert rig.reader.calls[0][0] == "项目最新发布"
-    request(rig, "secret", question="搜一下项目", plan=dict(plan, query="从历史偷来的词"), more=())
-    assert "项目最新发布" not in deliver(rig).text and len(rig.reader.calls) == 1
+    request(rig, "translate", question="搜一下项目", plan=dict(plan, query="project release notes"))
+    assert rig.reader.calls[-1][0] == "project release notes" and URL in deliver(rig).text
     request(rig, "bad", question="搜一下 13900000000", plan=dict(plan, query="13900000000"), more=())
     deliver(rig)
-    assert len(rig.reader.calls) == 1
+    assert len(rig.reader.calls) == 2
 
 
 def test_auto_is_explicit_per_group_single_delivery_and_no_backfill(web):
@@ -237,22 +240,22 @@ def test_source_cache_persists_but_without_authorization_cannot_reappear(web):
     rig.app.grant(ROOM, ALICE, set())
     assert not rig.app.delivery.claim(ROOM, "desk")
     request(rig, "hidden", question="读 " + URL, more=())
-    context = json.loads(rig.model.calls[-1]["messages"][0]["content"])
-    assert "read_share" not in context["allowed"] and "search" not in context["allowed"]
+    assert not {"read_share", "search"} & visible(rig.app)
+    assert "减少了等待" not in deliver(rig).text
     assert len(rig.reader.calls) == 1
 
 
 def test_unreviewed_card_never_leaks_through_a_normal_quoted_reply(web):
     rig = web
     card(rig, "card", title="私人卡片标题", text="未审核的材料")
-    request(rig, quote="card", plan={"action": "answer"}, more=({"text": "有问题吗"},))
+    request(rig, quote="card", plan={"action": "answer"}, more=("有问题吗",))
     assert all("私人卡片标题" not in str(model) for model in rig.model.calls)
 
 
 def test_new_store_web_settings_are_explicit_and_reopening_cannot_grant_new_capabilities(tmp_path):
     from wechat_agent.v3.access import bind_local
-    from wechat_agent.v3.storage import Store, capabilities
     from wechat_agent.v3.share_sources import settings
+    from wechat_agent.v3.storage import Store, capabilities
     db = Store(tmp_path/"web")
     try:
         bind_local(db, ROOM, ALICE, web=True, browser=True)
@@ -279,7 +282,7 @@ def test_title_is_not_a_body_and_cannot_be_summarized(web, status, body):
     web.reader.response = Page(status, URL, title="网站首页", text=body)
     run = request(web, question="帮我总结 " + URL)
     text = deliver(web).text
-    assert "标题" in text and "等待时间" not in text and len(web.model.calls) == 1
+    assert "标题" in text and "等待时间" not in text and not web.model.calls
     assert "title_only" in [t["code"] for t in web.app.status(ROOM, ALICE, run)["trace"]]
 
 
@@ -287,7 +290,7 @@ def test_card_without_description_cannot_stand_in_for_login_only_site(web):
     card(web, "entry", title="商品", text="")
     web.reader.response = Page("login_required", URL)
     request(web, quote="entry")
-    assert "登录" in deliver(web).text and len(web.model.calls) == 1
+    assert "登录" in deliver(web).text and not web.model.calls
 
 
 def test_title_only_site_can_fall_back_to_card_description_without_caching_it_as_body(web):
@@ -305,7 +308,7 @@ def test_card_fallback_cannot_bypass_review_of_page_title(web):
     card(web, "entry", text="周五更新")
     web.reader.response = Page("partial", URL, title="中国政治议题")
     request(web, quote="entry", more=())
-    assert "群规则" in deliver(web).text and len(web.model.calls) == 1
+    assert "群规则" in deliver(web).text and not web.model.calls
 
 
 @pytest.mark.parametrize(("stage", "code", "partial"), [

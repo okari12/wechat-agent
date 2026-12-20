@@ -1,14 +1,16 @@
 """One foreground group. Native UI and message history have separate responsibilities."""
 from __future__ import annotations
 
-from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
 import time
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from wechat_agent.v3 import audio, video
 from wechat_agent.v3.contracts import Rejected, identifier
 from wechat_agent.v3.device import Confirmation, Payload
+
 from ..delivery import submit_group_text
 from ..voice import RecordingUnresolved
 from .inbound import check_account, sequence
@@ -46,6 +48,19 @@ def _matches_payload(row, payload):
     text = row["content"].replace("\r\n", "\n")
     wanted = payload.text.replace("\r\n", "\n")
     return text == wanted or text == payload.scope.account + ":\n" + wanted
+
+
+def _checksum(path, limit):
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise Rejected("invalid_file")
+    value = sha256()
+    with path.open("rb") as file:
+        while chunk := file.read(1 << 20):
+            limit -= len(chunk)
+            if limit < 0:
+                raise Rejected("invalid_file")
+            value.update(chunk)
+    return value.hexdigest()
 
 
 class Desktop:
@@ -106,7 +121,7 @@ class Desktop:
             return "ready"
         except Rejected as exc:
             return str(exc)
-        except Exception:
+        except Exception:  # noqa: BLE001 - Normalize errors from desktop integrations.
             return "desktop_unavailable"
 
     def ready(self):
@@ -141,10 +156,15 @@ class Desktop:
                 return None
             time.sleep(0.15)
 
-    def _file(self, payload, path, send):
+    def _file(self, payload, path, send, expected, limit):
         self.gate()
         before = self._before()
-        if not self.ready():
+        def version():
+            info = path.lstat()
+            return info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        snapshot = version()
+        if _checksum(path, limit) != expected or not self.ready() or version() != snapshot:
             return None
         reply = send(str(path), who=None, verify=False)
         if isinstance(reply, dict) and str(reply.get("status")).lower() in ("success", "ok", "成功"):
@@ -156,13 +176,14 @@ class Desktop:
         if (not self.video_enabled or payload.wav or payload.text or payload.png or path.name != "clip.mp4"
                 or path.is_symlink() or not path.is_file() or not 16 <= path.stat().st_size <= video.MAX_SIZE):
             return None
-        return self._file(payload, path, self.gui.send_file)
+        expected = payload.video_sha256 or _checksum(path, video.MAX_SIZE)
+        return self._file(payload, path, self.gui.send_file, expected, video.MAX_SIZE)
 
     def _image(self, payload):
         with TemporaryDirectory(prefix="wechat-v3-") as folder:
             path = Path(folder) / "report.png"
             path.write_bytes(payload.png)
-            return self._file(payload, path, self.gui.send_image)
+            return self._file(payload, path, self.gui.send_image, sha256(payload.png).hexdigest(), len(payload.png))
 
     def _voice(self, payload):
         if not self.play_voice or payload.text or payload.png:
@@ -182,7 +203,7 @@ class Desktop:
         return None
 
     def submit(self, payload: Payload):
-        if payload.scope != self.scope or not self.ready():
+        if payload.scope != self.scope or payload.originals or not self.ready():
             return None
         try:
             if payload.video:
@@ -207,7 +228,6 @@ class Desktop:
             )
             if result == "submitted" and before is not None:
                 return self._confirm(payload, before)
-        except Exception:
-            # The gateway already granted permission. Only positive evidence can settle this item.
+        except Exception:  # noqa: BLE001 - Submission may already have reached the client.
             return None
         return None

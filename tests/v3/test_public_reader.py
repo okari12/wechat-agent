@@ -4,7 +4,13 @@ import socket
 import httpx
 import pytest
 
-from wechat_agent.v3.public_reader import PublicReader, Unsafe, public_url, redact, target
+from wechat_agent.v3.public_reader import (
+    PublicReader,
+    Unsafe,
+    public_url,
+    redact,
+    target,
+)
 from wechat_agent.v3.sites import configured
 
 BROWSER_SITES = configured(('weibo', 'xiaohongshu'))
@@ -106,7 +112,7 @@ def test_browser_only_for_exact_public_targets_and_only_after_incomplete_origina
 
 def test_too_large_response_or_unknown_encoding_does_not_reach_parser():
     for headers in ({"content-length": "99999999"}, {"content-encoding": "unknown"}):
-        page = reader(lambda req: httpx.Response(200, headers=headers, content=b"text"))
+        page = reader(lambda req, headers=headers: httpx.Response(200, headers=headers, content=b"text"))
         assert page.read(HOST).status == "unreadable"
 
 
@@ -142,8 +148,9 @@ def test_direct_browser_rejects_a_verification_screen_even_if_it_is_long():
 
 
 def test_browser_worker_uses_active_venv_when_dedicated_environment_is_absent(monkeypatch):
-    from types import SimpleNamespace
     import sys
+    from types import SimpleNamespace
+
     from wechat_agent.tools import public_share
 
     calls = []
@@ -151,16 +158,19 @@ def test_browser_worker_uses_active_venv_when_dedicated_environment_is_absent(mo
     monkeypatch.setattr(public_share.subprocess, "run",
                         lambda cmd, **kw: calls.append((cmd, kw)) or SimpleNamespace(returncode=0, stdout=BODY))
     monkeypatch.setenv("WECHAT_V3_MODEL_KEY", "not-for-renderer")
-    assert public_share.render_public_share(PRODUCT+"?token=private", active_python=True) == BODY
+    sentinel = "fixture-query-value-must-never-reach-renderer"
+    assert public_share.render_public_share(PRODUCT+"?token="+sentinel, active_python=True) == BODY
     cmd, kw = calls[0]
     assert cmd[0] == sys.executable and "-I" in cmd and kw["input"] == PRODUCT
-    assert "WECHAT_V3_MODEL_KEY" not in kw["env"] and "private" not in str(calls)
+    assert "WECHAT_V3_MODEL_KEY" not in kw["env"] and sentinel not in str(calls)
+    assert "not-for-renderer" not in str(calls)
 
 
 @pytest.mark.parametrize("budget", [1.5, 12])
 def test_one_slow_search_transport_cannot_spend_the_fallback_deadline(monkeypatch, budget):
     from types import SimpleNamespace
-    from wechat_agent.v3 import public_reader, public_http
+
+    from wechat_agent.v3 import public_http, public_reader
 
     now = [100.0]
     clock = SimpleNamespace(monotonic=lambda: now[0])
@@ -210,3 +220,43 @@ def test_article_with_only_a_public_picture_is_partial_material():
     page = reader(lambda req: httpx.Response(200, text=raw, headers={"content-type": "text/html"})).read(HOST)
     assert page.status == "partial" and not page.title and not page.text
     assert page.images == ("https://reading.example/fig.png",)
+
+
+@pytest.mark.parametrize("suffix", ["?q=Acme+Labs", "?q=35.00", "?q=%2533%2535"])
+def test_private_table_fields_are_checked_again_before_each_hop(suffix):
+    from wechat_agent.v3.egress import Egress
+
+    requests = []
+
+    def respond(request):
+        requests.append(request.url.path)
+        if request.url.path == "/post":
+            return httpx.Response(302, headers={"location": "/results" + suffix})
+        return httpx.Response(200, text=BODY)
+
+    source = reader(respond)
+    bound = source.for_task(Egress.bind("查型号", rows=[["客户", "采购价"], ["Acme Labs", 35]]))
+    with pytest.raises(Unsafe):
+        bound.read(HOST)
+    assert requests == ["/post"]
+    # The unrelated request has a separate policy even when using this very same HTTP transport.
+    assert source.for_task(Egress.bind("读这条链接")).read(HOST).status == "ok"
+    assert requests == ["/post", "/post", "/results"]
+
+
+def test_quantity_and_row_numbers_do_not_veto_product_queries_or_pagination():
+    from wechat_agent.v3.contracts import Rejected
+    from wechat_agent.v3.egress import Egress
+
+    bound = Egress.bind("核价", handles=["fedcba9876543210abcd"], rows=[["型号", "数量", "序号", "供应商", "客户", "内价", "备注"],
+                                     ["RTX 5090", 2.0, 1, "甲工厂", "乙客户", 35, "特供批次"]])
+    assert bound.release("RTX 5090 2 fan price") == "RTX 5090 2 fan price"
+    assert bound.open(HOST + "?page=1") == HOST + "?page=1"
+    assert bound.open(HOST + "?page=2") == HOST + "?page=2"
+    for private in ("甲工厂", "乙客户", "特供批次", "35.00", "fedcba9876543210abcd"):
+        with pytest.raises(Rejected):
+            bound.release("RTX 5090 " + private)
+        with pytest.raises(Unsafe):
+            bound.open(HOST + "?q=" + private)
+    with pytest.raises(Rejected):
+        Egress.bind("比价", rows=[["采购价", "数量"], [2, 2]]).release("内部成本 2")

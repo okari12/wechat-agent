@@ -2,7 +2,8 @@
 import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected, Scope
-from .support import ALICE, ROOM, ask, deliver
+
+from .support import ALICE, ROOM, ask
 from .test_conversation import chat
 from .test_memory import OTHER, remember
 
@@ -39,7 +40,7 @@ def test_denied_by_default_and_no_model_access_to_source_metadata(rig):
     assert all(x not in str(data) for x in (ref, "喝茶", ROOM.key, ALICE))
     assert not rig.app.shared_profile(OTHER, "bob") and not rig.app.shared_profile(ROOM, ALICE)
     assert not rig.app.memories(OTHER, ALICE)
-    assert "小周" not in str(rig.model.calls[-2]["messages"])
+    assert len(rig.model.calls) == 1 and not rig.model.calls[0]["tools"]
 
 
 @pytest.mark.parametrize("change", [

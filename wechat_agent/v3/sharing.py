@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from . import features
 from .contracts import Rejected, identifier
 from .storage import invalidate, policy
 
@@ -16,6 +17,8 @@ _FIELD = {
 
 
 def _enabled(db, s):
+    if features.allowed(db, s, "grounded_memory"):
+        return False
     return bool(db.execute("SELECT 1 FROM profile_policy WHERE s=? AND enabled", (s,)).fetchone())
 
 
@@ -98,6 +101,7 @@ def profile(db, s, actor):
         "ON p.origin=f.s AND f.id=p.fact AND f.revision=p.version AND p.actor=f.subject "
         "JOIN scopes c ON c.s=f.s JOIN profile_policy pp ON pp.s=c.s "
         "WHERE p.s=? AND p.actor=? AND p.active AND c.enabled AND pp.enabled AND f.active AND NOT f.shared "
+        "AND NOT EXISTS (SELECT 1 FROM features z WHERE z.s=f.s AND z.name='grounded_memory' AND z.enabled) "
         "AND EXISTS (SELECT 1 FROM fact_evidence v JOIN events e ON v.s=e.s AND v.source=e.key "
         "WHERE v.s=f.s AND v.fact=f.id AND v.revision=f.revision AND NOT e.excluded)",
         (s, identifier(actor)),

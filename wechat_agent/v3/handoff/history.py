@@ -1,11 +1,9 @@
 """Join on legacy identity within a verified binding. Never join on names or text."""
 
-from dataclasses import asdict
-
 from adapters.windows_wechat.v3.messages import numeric, source_key, timestamp
 
-from ..contracts import Message, Rejected, digest
-from ..runtime import _accept
+from ..contracts import Message, Rejected
+from ..intake import _accept
 
 
 def millis(value):
@@ -85,7 +83,7 @@ def _references(t):
             reply_to=ref,
         )
         t.db.execute(
-            "UPDATE events SET reply_to=?,digest=? WHERE s=? AND key=?", (ref, digest(asdict(msg)), t.s, event["key"])
+            "UPDATE events SET reply_to=?,digest=? WHERE s=? AND key=?", (ref, msg.checksum(), t.s, event["key"])
         )
         t.note("references", row["event_id"], row, ref)
 

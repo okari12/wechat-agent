@@ -183,3 +183,45 @@ def test_acknowledge_already_sent_after_disable_and_restart_without_reopening(ca
             assert win.count == 1
         finally:
             groups.close()
+
+
+@pytest.mark.parametrize("mode", ["bundle", "legacy", "uncertain", "conflict", "unavailable"])
+def test_closed_group_replays_the_same_receipt_without_resubmission(tmp_path, mode):
+    from hashlib import sha256
+
+    from wechat_agent.v3.device import Confirmation, Device, Payload
+
+    sent = []
+
+    def gateway(request):
+        assert request.url.path == "/v3/outbox/receipt"
+        sent.append((request.headers["X-V3-Binding"], json.loads(request.content)))
+        if len(sent) == 1 or mode == "unavailable":
+            raise httpx.ReadTimeout("lost receipt")
+        state = "uncertain" if mode in ("uncertain", "conflict") else "confirmed"
+        return httpx.Response(200, json={"state": state})
+
+    with httpx.Client(transport=httpx.MockTransport(gateway), base_url="http://localhost/v3/") as client:
+        groups = Groups(tmp_path, client, ROOM.account, "desk", Chat())
+        with Device(tmp_path, client, ROOM, "desk") as device:
+            db = device.db
+            db.execute("CREATE TABLE wx_generation(b TEXT PRIMARY KEY, owner TEXT, generation TEXT)")
+            db.execute("INSERT INTO wx_generation VALUES(?,?,?)", (device.binding, groups.headers["X-V3-Binding"], "gen"))
+            db.execute("INSERT INTO submissions(b,item,attempt,result) VALUES(?,?,?,?)",
+                       (device.binding, "item", "attempt", "uncertain"))
+            originals = () if mode == "legacy" else (b"second", b"first")
+            hashes = tuple(sha256(raw).hexdigest() for raw in originals)
+            payload = Payload(ROOM, "item", "", b"", originals=originals)
+            outcome = None if mode == "uncertain" else Confirmation("source", hashes)
+            result = device._record(payload, "attempt", outcome)
+            with pytest.raises(httpx.ReadTimeout):
+                device.reconcile()
+            if mode == "legacy":
+                db.execute("DROP TABLE original_receipts")
+            failed = mode in ("conflict", "unavailable")
+            assert groups._closed_receipts() == int(failed)
+            assert device.counters()["receipts"] == int(failed)
+            expected = {"attempt": "attempt", "result": result}
+            if hashes and result == "confirmed":
+                expected["digests"] = list(hashes)
+            assert sent == [(device.binding, expected)] * 2

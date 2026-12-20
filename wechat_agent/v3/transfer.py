@@ -22,7 +22,19 @@ def accepted(device, message, result):
     db, binding = device.db, device.binding
     db.execute("BEGIN IMMEDIATE")
     try:
+        retry = result.get("retry_photo")
+        if (message["kind"] == "text" and message.get("addressed") and not message["text"].strip()
+                and retry and isinstance(retry, str)):
+            # The gateway cannot ask a device for a new source, another sender or a different part.
+            mark = digest(device.generation, message["actor"], retry)
+            if db.execute("DELETE FROM photo_origins WHERE b=? AND fingerprint=? AND at BETWEEN ? AND ?",
+                          (binding, mark, message["at"] - 180_000, message["at"])).rowcount:
+                db.execute("INSERT OR IGNORE INTO media_uploads(b,source,part) VALUES(?,?,'1')", (binding, retry))
         if rows:
+            if message["kind"] == "image":
+                db.execute("DELETE FROM photo_origins WHERE b=? AND at<?", (binding, message["at"]-180_000))
+                db.execute("INSERT OR IGNORE INTO photo_origins VALUES(?,?,?)",
+                           (binding, digest(device.generation, message["actor"], source), message["at"]))
             # Only retain the positions that the native source actually contained.
             db.executemany("INSERT OR IGNORE INTO media_uploads(b,source,part) VALUES(?,?,?)",
                            ((binding, source, r["part"]) for r in rows))

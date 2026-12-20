@@ -1,11 +1,11 @@
 """No quote can borrow a speaker, a privileged author or an identifier from another group."""
 from wechat_agent.v3.contracts import Message, Scope
 
-from .support import ALICE, ROOM, ask, deliver
+from .support import ALICE, ROOM, ask, bind, deliver
 
 
 def save(rig, key, reply="", actor=ALICE, args=None, body="收藏我引用的这句", scope=ROOM):
-    rig.model.replies.append(args or {"action": "collect"})
+    bind(rig.app, scope, actor, key, args or {"action": "collect"})
     run = rig.app.receive(scope, Message(key, actor, body, rig.now[0], True, reply_to=reply))
     assert rig.app.work_one() == run
     return run

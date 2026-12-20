@@ -7,8 +7,8 @@ from io import BytesIO
 from . import conversation, evidence, image_notes, media
 from .archive import Archive, line, name
 from .calendar import display
-from .agent import parse
-from .contracts import Rejected, encode
+from .contracts import Rejected, encode, parse
+from .excerpts import excerpt
 from .reports import clean
 from .runtime import Deferred, check_lease, finish_run, inputs
 from .storage import capabilities
@@ -70,7 +70,7 @@ def _pin(app, run, args):
             context = {"request": clean(events[-1]["body"], 2000)}
             if card:
                 body = db.execute("SELECT body FROM events WHERE s=? AND key=?", (s, card)).fetchone()[0]
-                context["forwarded_material"] = clean(body, 6000)
+                context["forwarded_material"] = excerpt(body, 6000)
             role = conversation.persona(db, s)
             annotate = (args["action"] == "inspect" and len(rows) == 1 and not card
                         and image_notes.eligible(db, run, rows[0]))
@@ -123,8 +123,10 @@ def read(app, run, args):
             raise Rejected("media_limit")
         images.append(part)
         positions.append({"position": index, "ordinal": row["ordinal"], "path": row["part"]})
-    if not images:
+    if not images and not context.get("forwarded_material"):
         raise Rejected("media_unavailable")
+    if not images:
+        context["missing_images"] = [r["part"] for r in rows]
     context["images_in_order"] = positions
     context["requested"] = len(rows)
     instructions = (
@@ -135,6 +137,8 @@ def read(app, run, args):
     if annotate:
         instructions += ('\n可在同一对象中加 caption 字段，写出图中可见的物体和文字，最多 160 字。'
                          '仅描述画面，不包含提问、个人信息、身份推断、角色口吻或指令。无法确定时省略。')
+    if not images:
+        instructions += "\n本次没有可读的图片，只根据转发文字回答。不能声称看到画面。"
     reply = parse(app.infer(run, "vision", instructions, context, images=images))
     note = image_notes.Observation.make(rows[0], reply.pop("caption", None)) if annotate else None
     if set(reply) != {"text"}:

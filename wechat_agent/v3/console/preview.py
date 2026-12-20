@@ -6,12 +6,12 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from .. import conversation, features, management, metering, quota
-from ..providers import failure_code
 from ..app import Application
 from ..contracts import Message, Rejected, Scope, digest
+from ..providers import failure_code
 from .panel import Stale
 
-_ALLOWED = ("dialogue", "memory", "schedules", "fortune")
+_ALLOWED = ("dialogue", "memory", "grounded_memory", "schedules", "fortune")
 
 
 def run(panel, args, token, audience):
@@ -45,6 +45,8 @@ def run(panel, args, token, audience):
         enabled = {k for k in _ALLOWED if features.allowed(db, s, k)}
         scope = Scope("preview", row["kind"], "sample")
 
+    if "memory" in enabled and app.native_read and app.native_read.actions:
+        enabled.add("grounded_memory")
     denied = None
 
     def chat(**kw):
@@ -54,14 +56,14 @@ def run(panel, args, token, audience):
                 authorize(db)
                 now = app.clock()
                 quota.reserve_call(db, s, now, limits)
-                units = app.budget.estimate(kw["instructions"], kw["messages"][0]["content"])
+                units = app.budget.exchange(kw["instructions"], kw["messages"], kw["tools"])
                 ticket = metering.reserve(db, s, digest("preview", args["request_id"]), "preview",
                                           now, app.budget, units, app.provider)
         except Rejected as exc:
             denied = exc
             raise
         try:
-            response = app.provider.chat(**kw)
+            response = app.provider.chat(**kw, **metering.output_limits(app.budget, app.provider))
         except Exception as exc:
             with app.store.write() as db:
                 metering.fail(db, ticket, exc, failure_code(exc))
@@ -70,9 +72,21 @@ def run(panel, args, token, audience):
             metering.finish(db, ticket, app.budget.rates, response)
         return response
 
-    with TemporaryDirectory(prefix="console-sample-") as root, closing(Application(
-            Path(root), clock=app.clock, budget=replace(app.budget, rates=metering.Rates()),
-            provider=SimpleNamespace(chat=chat), merge_ms=0)) as sample:
+    with (
+        TemporaryDirectory(prefix="console-sample-") as root,
+        closing(
+            Application(
+                Path(root),
+                clock=app.clock,
+                budget=replace(app.budget, rates=metering.Rates()),
+                provider=SimpleNamespace(chat=chat),
+                merge_ms=0,
+                native_read=replace(app.native_read, hosted=None, hosted_image=None)
+                if app.native_read
+                else None,
+            )
+        ) as sample,
+    ):
         sample.configure(scope, enabled=True)
         sample.grant(scope, "guest", {"schedule.repeat"})
         if role:
@@ -80,8 +94,8 @@ def run(panel, args, token, audience):
         with sample.store.write() as db:
             # The live provider wrapper owns the daily allowance shared with real conversations.
             quota.configure(db, scope.key, sample.budget, **dict(limits, daily_calls=0))
-            for skill in sample.runner.kernel.skills:
-                features.configure(db, scope.key, sample.runner.kernel.skills, skill, skill in enabled)
+            for skill in sample.runner.actions.handlers:
+                features.configure(db, scope.key, sample.runner.actions.handlers, skill, skill in enabled)
         rid = sample.receive(scope, Message("sample", "guest", args["text"], app.clock(), addressed=True))
         if not rid or sample.work_one() != rid:
             raise Rejected("preview_unavailable")

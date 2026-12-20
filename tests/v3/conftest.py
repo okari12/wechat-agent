@@ -1,6 +1,7 @@
 import pytest
 
 from .support import build
+from .native_support import build_trial
 
 
 @pytest.fixture
@@ -9,3 +10,8 @@ def rig(tmp_path):
     yield setup
     for app in setup.apps:
         app.close()
+
+
+@pytest.fixture
+def trial(tmp_path):
+    yield from build_trial(tmp_path)

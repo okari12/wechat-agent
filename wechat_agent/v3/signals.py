@@ -2,9 +2,8 @@
 from __future__ import annotations
 
 from . import media, vision, watches
-from .agent import parse
 from .calendar import display
-from .contracts import Rejected
+from .contracts import Rejected, parse
 from .delivery import enqueue
 from .excerpts import clean, clip
 from .runtime import check_lease, finish_run

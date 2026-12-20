@@ -1,27 +1,95 @@
 """D7–D9. A lease is never evidence of submission or receipt."""
 from __future__ import annotations
 
-from . import devices
-from .contracts import Packet, Rejected, identity, identifier
+from . import devices, participation, scene
+from .contracts import Packet, Rejected, encode, identifier, identity, parse
 from .storage import trace, valid
+from .submission import Route
 
 LEASE = 60_000
 TTL = 900_000
 MAX_ATTEMPTS = 3
+DEFAULT_ROUTE = Route()
+AUTO_REPLY_MS = 12_000
 
 
-def enqueue(db, s, run_id, now, text, asset="", part=0, *, deadline=None, kind=None):
+def _resolve_route(db, run, now, route):
+    """Auto-quote only the trigger, never another participant's interruption."""
+    if route.reply_to == "none" and not route.mentions:
+        return route
+    auto = not route.reply_to and (now - run["anchor"] >= AUTO_REPLY_MS or db.execute(
+        "SELECT 1 FROM events e JOIN scopes r ON e.s=r.s WHERE e.s=? AND e.seq>? "
+        "AND e.origin='live' AND NOT e.excluded AND e.actor NOT IN (?,r.account) LIMIT 1",
+        (run["s"], run["through_seq"], run["actor"]),
+    ).fetchone())
+    if not (route.reply_to or route.mentions or auto):
+        return route
+    rows = scene.reply_targets(db, run)
+    route.check(rows)
+    if auto:
+        anchor = next((r["reply_to"] for r in rows if r.get("trigger")), "")
+        return Route(route.layout, anchor, route.mentions)
+    return route
+
+
+def _prefix(rows, route):
+    """Plain display fallback only. No fabricated native quote or notification."""
+    members = list(route.mentions)
+    target = next((r for r in rows if r["reply_to"] == route.reply_to), {})
+    if target.get("member") and target["member"] not in members and len(members) < 3:
+        members.append(target["member"])
+    names = {row["member"]: row.get("speaker", "") for row in reversed(rows) if "member" in row}
+    return " ".join("@" + names[m] for m in members if names.get(m) and not any(
+        r.get("speaker", "").casefold() == names[m].casefold() and r.get("member") != m for r in rows
+    ))
+
+
+def _put(db, s, rid, now, part, kind, text, asset, *, route, handles=(), deadline=None):
+    """Persist the requested form separately from the device-safe rendering."""
+    requested = {**route.declaration(), "asset_ids": list(handles)}
+    reasons = []
+    layout = "bundle" if kind == "forward_bundle" else "direct"
+    if route.layout not in ("auto", layout):
+        reasons.append("layout_unsupported")
+    if route.reply_to not in ("", "none"):
+        reasons.append("reply_unsupported")
+    if route.mentions:
+        reasons.append("mention_unsupported")
+    actual = {"kind": kind, "layout": layout, "asset_ids": list(handles),
+              "mention_user_ids": [], "reply_to": "none"}
+    if kind == "text" and ("reply_unsupported" in reasons or route.mentions):
+        run = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (s, rid)).fetchone()
+        prefix = _prefix(scene.reply_targets(db, run), route)
+        if prefix and len(text) + len(prefix) < 2000:
+            text = prefix + " " + text
+            actual["text_prefix"] = True
+    item = identity()
+    expires = now + TTL if deadline is None else min(now + TTL, deadline)
+    values = (kind, text, asset, encode(requested), encode(actual), ",".join(reasons))
+    if not db.execute(
+        "INSERT INTO outbox(s,id,run,part,kind,text,asset,requested,actual,fallback_reason,state,ready,expires) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?) ON CONFLICT(s,run,part) DO NOTHING",
+        (s, item, rid, part, *values, now, expires),
+    ).rowcount:
+        existing = db.execute(
+            "SELECT id,kind,text,asset,requested,actual,fallback_reason FROM outbox WHERE s=? AND run=? AND part=?",
+            (s, rid, part),
+        ).fetchone()
+        if tuple(existing)[1:] != values:
+            raise Rejected("invalid_packet")
+        return existing["id"]
+    for reason in reasons:
+        trace(db, s, rid, "delivery", reason, now)
+    return item
+
+
+def enqueue(db, s, run_id, now, text, asset="", part=0, *, deadline=None, kind=None, route=DEFAULT_ROUTE):
     kind = kind or ("image" if asset else "text")
     if kind not in ("text", "image", "voice", "video") or bool(asset) != (kind != "text"):
         raise Rejected("invalid_packet")
     if not text and not asset:
         raise Rejected("empty_reply")
-    expires = now + TTL if deadline is None else min(now + TTL, deadline)
-    db.execute(
-        "INSERT INTO outbox(s,id,run,part,kind,text,asset,state,ready,expires) "
-        "VALUES(?,?,?,?,?,?,?,'pending',?,?)",
-        (s, identity(), run_id, part, kind, text, asset, now, expires),
-    )
+    return _put(db, s, run_id, now, part, kind, text, asset, route=route, deadline=deadline)
 
 
 def _get(db, s, device, attempt):
@@ -34,9 +102,69 @@ def _get(db, s, device, attempt):
     return row
 
 
-def _can_send(db, item):
+def submit(db, run, now, plan, reply, rows):
+    """Only the first packet may address anyone. The transaction covers all parts."""
+    selection = plan.selection if plan else None
+    route = _resolve_route(db, run, now, selection.route if selection else Route())
+    media_only = bool(rows and selection.only and not plan.change)
+    part = 0
+    if not media_only and not reply.shared:
+        text = plan.with_receipt(reply) if plan else reply.text
+        enqueue(db, run["s"], run["id"], now, text, reply.asset, kind=reply.kind, route=route,
+                deadline=run["deadline"] if run["job"] else None)
+        part += 1
+    for extra in reply.attachments:
+        enqueue(db, run["s"], run["id"], now, extra.text, extra.asset, part=part, kind=extra.kind)
+        part += 1
+    if rows:
+        groups = [(row,) for row in rows] if route.layout == "direct" and len(rows) <= 3 else [rows]
+        for index, group in enumerate(groups, start=part):
+            present(db, run, group, now, part=index, route=Route(route.layout) if index else route)
+
+
+def present(db, run, rows, now, *, part, route=DEFAULT_ROUTE):
+    """Only verified, selected originals form the packet. Never import a history item."""
+    generated = [row for row in rows if row["source"] == "derived"]
+    if generated:
+        from . import derived
+
+        derived.submitted(db, run, generated)
+    kind = "image" if len(rows) == 1 else "forward_bundle"
+    fallback = "当前微信设备还不能核验原图发送。" if kind == "image" else "当前微信设备未支持原图合并转发，这次没有拆开发。"
+    if generated and len(rows) == 1:
+        fallback = "生成的图片未能发送。"
+    if any(row["mime"] == "video/mp4" for row in rows):
+        if len(rows) != 1:
+            raise Rejected("invalid_asset")
+        kind, fallback = "video", "设备暂时无法发送这段视频。"
+    item = _put(db, run["s"], run["id"], now, part, kind, fallback,
+                rows[0]["original"] if len(rows) == 1 else "", route=route,
+                handles=[row["handle"] for row in rows])
+    if kind != "video" and not (generated and len(rows) == 1):
+        db.executemany("INSERT OR IGNORE INTO presentations VALUES(?,?,?,?,?)",
+                       ((run["s"],item,i,row["id"],row["sha"]) for i,row in enumerate(rows,1)))
+
+
+def _parts(db, row):
+    if row["kind"] not in ("image","forward_bundle"):
+        return ()
+    return tuple((item["original"],item["sha"]) for item in db.execute(
+        "SELECT a.original,p.sha FROM presentations p JOIN artifacts a ON a.s=p.s AND a.id=p.asset "
+        "WHERE p.s=? AND p.item=? ORDER BY p.position",(row["s"],row["id"])))
+
+
+def _can_send(db, item, now):
     run = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (item["s"], item["run"])).fetchone()
-    return run["state"] == "committed" and valid(db, run)
+    if (run["state"] != "committed" or not valid(db, run, now=now)
+            or participation.candidate(run) and scene.overtaken(db, run)):
+        return False
+    try:
+        request = parse(item["requested"]) if item["requested"] else {}
+        if request.get("reply_to") not in (None, "none") or request.get("mention_user_ids"):
+            Route.parse(request, scene.reply_targets(db, run))
+    except Rejected:
+        return False
+    return True
 
 
 def _transition(db, item, state, now, *, ready=None):
@@ -52,7 +180,8 @@ class Delivery:
     def __init__(self, store, clock):
         self.store, self.clock = store, clock
 
-    def recover(self, db, s, now):
+    @staticmethod
+    def recover(db, s, now):
         rows = db.execute(
             "SELECT * FROM outbox WHERE s=? AND ((state IN ('leased','submitting') AND until_ms<=?)"
             " OR (state='pending' AND expires<=?))", (s, now, now),
@@ -90,7 +219,7 @@ class Delivery:
                 ).fetchone()
                 if not row:
                     return None
-                if _can_send(db, row):
+                if _can_send(db, row, now):
                     break
                 _transition(db, row, "cancelled", now)
             attempt = identity()
@@ -105,16 +234,16 @@ class Delivery:
             if lease is not None:
                 db.execute("INSERT INTO attempt_leases VALUES(?,?,?)", (s, attempt, lease))
             trace(db, s, row["run"], "delivery", "leased", now)
-            return Packet(attempt, row["id"], row["kind"], row["text"], row["asset"], number)
+            return Packet(attempt, row["id"], row["kind"], row["text"], row["asset"], number, _parts(db,row))
 
-    def downgrade(self, scope, device, attempt, render_text):
+    def downgrade(self, scope, device, attempt, render_text, *, reason=""):
         """Replace a missing or unsupported artifact in the same unsubmitted attempt."""
         s = scope.key
         with self.store.write() as db:
             now = self.clock()
             row = _get(db, s, device, attempt)
-            if (row["state"] != "leased" or row["kind"] not in ("image", "voice", "video") or row["current"] != attempt
-                    or row["until_ms"] <= now or not _can_send(db, row)):
+            if (row["state"] != "leased" or row["kind"] not in ("image", "voice", "video","forward_bundle") or row["current"] != attempt
+                    or row["until_ms"] <= now or not _can_send(db, row, now)):
                 return None
             source = db.execute(
                 "SELECT p.data FROM reports p JOIN runs r ON p.s=r.s AND p.id=r.report_id "
@@ -124,10 +253,20 @@ class Delivery:
                 _transition(db, row, "failed", now)
                 return None
             text = render_text(source["data"]) if source else row["text"]
+            if reason == "proof_unsupported":
+                text = "当前设备无法核验原图内容和顺序，本次未发送原图。"
+            elif reason == "asset_unavailable" and _parts(db, row):
+                text = "原图文件缺失或校验失败，本次未发送原图。"
             if row["kind"] == "voice":
                 text = "语音通道暂不可用，先发文字。\n" + text
-            db.execute("UPDATE outbox SET kind='text',asset='',text=? WHERE s=? AND id=?",
-                       (text, s, row["id"]))
+            reason = reason if reason in ("proof_unsupported", "format_unsupported", "device_unverified",
+                                         "asset_unavailable") else "device_fallback"
+            actual = encode({"kind": "text", "layout": "direct", "asset_ids": [],
+                             "reply_to": "none", "mention_user_ids": []})
+            db.execute("UPDATE outbox SET kind='text',asset='',text=?,actual=?,fallback_reason=? WHERE s=? AND id=?",
+                       (text, actual, ",".join(filter(None, [row["fallback_reason"], reason])), s, row["id"]))
+            if reason in ("proof_unsupported", "format_unsupported", "device_unverified", "asset_unavailable"):
+                trace(db, s, row["run"], "delivery", reason, now)
             trace(db, s, row["run"], "delivery", row["kind"]+"_fallback", now)
             return Packet(attempt, row["id"], "text", text, "", row["attempts"])
 
@@ -138,11 +277,11 @@ class Delivery:
             if (not devices.require(db, s, device, lease, now) or row["state"] != "leased" or
                     row["kind"] != "video" or row["current"] != attempt or row["until_ms"] <= now or
                     not db.execute("SELECT 1 FROM attempt_leases WHERE s=? AND attempt=? AND lease=?",
-                                   (s, attempt, lease)).fetchone() or not _can_send(db, row)):
+                                   (s, attempt, lease)).fetchone() or not _can_send(db, row, now)):
                 raise Rejected("invalid_chunk")
             return row["asset"]
 
-    def begin(self, scope, device, attempt, *, lease=None):
+    def begin(self, scope, device, attempt, *, lease=None, originals=None, verified=()):
         s = scope.key
         with self.store.write() as db:
             now = self.clock()
@@ -157,14 +296,23 @@ class Delivery:
                 return False
             owner = db.execute("SELECT 1 FROM senders WHERE account=? AND device=? AND until_ms>?",
                                (scope.account, device, now)).fetchone()
-            if not owner or not _can_send(db, row):
+            if not owner or not _can_send(db, row, now):
                 _transition(db, row, "cancelled", now)
                 return False
+            if lease is not None:
+                parts = _parts(db, row)
+                if parts or originals is not None or row["kind"] == "forward_bundle":
+                    fmt = "original_image" if row["kind"] == "image" else "forward_bundle"
+                    expected = {"item": row["id"], "kind": row["kind"], "digests": [sha for _, sha in parts]}
+                    if not parts or originals != expected or (s, device, fmt) not in verified:
+                        trace(db, s, row["run"], "delivery", "original_proof_mismatch", now)
+                        _transition(db, row, "failed", now)
+                        return False
             db.execute("UPDATE attempts SET begun=? WHERE s=? AND id=?", (now, s, attempt))
             _transition(db, row, "submitting", now)
             return True
 
-    def receipt(self, scope, device, attempt, result):
+    def receipt(self, scope, device, attempt, result, *, digests=()):
         if result not in ("confirmed", "uncertain", "before_submit", "failed"):
             raise Rejected("invalid_receipt")
         s = scope.key
@@ -173,6 +321,10 @@ class Delivery:
             row = _get(db, s, device, attempt)
             if row["begun"] is None and result in ("confirmed", "uncertain"):
                 raise Rejected("missing_begin")
+            expected = _parts(db,row)
+            if expected and result=="confirmed" and (not isinstance(digests,(list,tuple))
+                    or tuple(digests)!=tuple(sha for _,sha in expected)):
+                result="uncertain"
             written = db.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,?)",
                                  (s, attempt, result, now)).rowcount
             if not written or row["current"] != attempt or row["state"] not in ("leased", "submitting", "uncertain"):
@@ -184,5 +336,7 @@ class Delivery:
                 state = "uncertain"
             elif result == "before_submit":
                 state = "pending" if row["attempts"] < MAX_ATTEMPTS and now < row["expires"] else "failed"
+            db.execute("UPDATE outbox SET receipt=? WHERE s=? AND id=?",
+                       (encode({"attempt": attempt, "result": result, "state": state, "at": now}), s, row["id"]))
             _transition(db, row, state, now, ready=now + 1000 * row["attempts"] if state == "pending" else None)
             return state

@@ -3,12 +3,12 @@ import json
 
 import pytest
 
-from evals.v3.scenarios import MONTHLY, MONDAY
+from evals.v3.scenarios import MONDAY, MONTHLY
 from wechat_agent.v3.app import Message
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Rejected
 
-from .support import ALICE, MONTH, ROOM, ask, deliver
+from .support import ALICE, MONTH, ROOM, ask, bind, deliver
 
 
 def test_do_not_drop_trailing_negation_and_write(rig):
@@ -80,7 +80,8 @@ def test_analysis_error_keeps_verified_totals(rig):
         raise TimeoutError("provider detail")
 
     rig.app.backfill(ROOM, [Message("source", ALICE, "先看项目", stamp(MONDAY))])
-    rig.model.replies.extend([{"action": "report", "period": "previous_week"}, fail])
+    bind(rig.app, ROOM, ALICE, "r", {"action": "report", "period": "previous_week"})
+    rig.model.replies.extend([fail])
     run = rig.app.receive(ROOM, Message("r", ALICE, "总结上周", rig.now[0], True))
     assert rig.app.work_one() == run
     report = rig.app.report(ROOM, run)
@@ -91,11 +92,12 @@ def test_analysis_error_keeps_verified_totals(rig):
 def test_escaped_chinese_material_has_a_bounded_wire_format(rig):
     text = '\\"' * 1600 + "周五校对"
     rig.app.backfill(ROOM, [Message(str(i), ALICE, text, stamp(MONDAY) + i) for i in range(100)])
-    rig.model.replies.extend([{"action": "report", "period": "previous_week"}, {}])
+    bind(rig.app, ROOM, ALICE, "r", {"action": "report", "period": "previous_week"})
+    rig.model.replies.extend([{}])
     run = rig.app.receive(ROOM, Message("r", ALICE, "总结上周", rig.now[0], True))
     rig.app.work_one()
     report = rig.app.report(ROOM, run)
     assert report["characters"] == len(text) * 100
-    assert len(rig.model.calls) == 2
+    assert len(rig.model.calls) == 1
     wire = rig.model.calls[-1]["messages"][0]["content"]
     assert len(wire) < 19500 and len(json.loads(wire)) == 100

@@ -10,7 +10,7 @@ from contextlib import closing
 import httpx
 
 from wechat_agent.v3.contracts import Rejected, Scope, digest, identifier, identity
-from wechat_agent.v3.device import Device, acknowledge
+from wechat_agent.v3.device import Device, acknowledge, receipt_body
 from wechat_agent.v3.directory import snapshot
 
 from .bridge import Bridge, Loop
@@ -121,7 +121,9 @@ class Groups(Loop):
                     continue
                 try:
                     response = self.http.post(
-                        "outbox/receipt", headers={"X-V3-Binding": binding}, json={"attempt": attempt, "result": result}
+                        "outbox/receipt",
+                        headers={"X-V3-Binding": binding},
+                        json=receipt_body(db, binding, attempt, result),
                     )
                     response.raise_for_status()
                     acknowledge(db, binding, attempt, result, response.json()["state"])

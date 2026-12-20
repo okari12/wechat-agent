@@ -1,25 +1,27 @@
 """Translate desktop rows into isolated messages. No database, GUI, or model access."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 import re
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from xml.etree import ElementTree
 
 from wechat_agent.core.links import ShareCard
 from wechat_agent.v3.contracts import Message, Rejected, Scope, digest
+
 from . import records
 
 _TYPES = {"图片": ("image", "[图片]"), "语音": ("voice", "[语音]"), "视频": ("video", "[视频]"),
           "动画表情": ("sticker", "[动画表情]"), "表情包": ("sticker", "[表情包]"),
           "表情": ("sticker", "[表情]")}
 _CARDS = ("文件/链接/卡片", "聊天记录", "引用", "卡片")
-_PREFIX = re.compile(r"^([^:\r\n\s]{1,256}):\r?\n(.*)$", re.S)
+_PREFIX = re.compile(r"^([^:\r\n\s]{1,256}):\r?\n(.*)$", re.DOTALL)
 
 
 @dataclass(frozen=True)
 class Directory:
     aliases: dict[str, tuple[str, ...]]
+    public_names: dict[str, tuple[str,str]] = field(default_factory=dict)
 
     def unique(self, account: str):
         others = {name.casefold() for user, names in self.aliases.items() if user != account for name in names}
@@ -88,12 +90,67 @@ def _card(text):
     return "card", title[:256] or "[卡片]", "", "", ""
 
 
-def _address(text, aliases):
+def _trim(text):
+    # A pasted spreadsheet can end with empty tab-separated cells.
+    return text.strip(" \r\n\u2005\u3000") if "\n" in text and "\t" in text else text.strip()
+
+
+def _address(text, aliases, others=None):
+    """Match standalone mentions at either edge. A second addressee makes the request ambiguous."""
     for name in sorted(aliases, key=len, reverse=True):
         token = "@" + name
         if text.startswith(token) and (len(text) == len(token) or text[len(token)].isspace()):
-            return True, text[len(token):].lstrip()
+            body = text[len(token):].lstrip()
+        elif text.endswith(token) and len(text) > len(token) and text[-len(token)-1].isspace():
+            body = _trim(text[:-len(token)])
+        else:
+            continue
+        if others is None:
+            ambiguous = re.search(r"(?:^|\s)[@＠]\S", body)
+        else:
+            ambiguous = any(re.search(r"(?:^|\s)[@＠]" + re.escape(n) + r"(?=\s|$)", body)
+                            for n in others if n) if "@" in body or "＠" in body else False
+        if not ambiguous:
+            return True, body
+        break
     return False, text
+
+
+def _mentioned(row, account):
+    """Only the native row's own metadata can bind an unknown display name."""
+    raw = row.get("source") or row.get("msgsource")
+    if not raw:
+        return None
+    text = records.content(raw).strip()
+    if not text or len(text) > 65536 or "<!" in text.replace("<![CDATA[", ""):
+        return False
+    try:
+        root = ElementTree.fromstring(text)
+    except (ElementTree.ParseError, ValueError):
+        return False
+    nodes = root.findall("atuserlist")
+    if root.tag != "msgsource" or len(nodes) > 1:
+        return False
+    if not nodes:
+        return None
+    return account in {uid.strip() for uid in (nodes[0].text or "").split(",")} - {"notify@all"}
+
+
+def _group_address(scope, row, directory, text):
+    known = _mentioned(row, scope.account)
+    if known is False:
+        return False, text
+    if known:
+        # Never strip someone else's name when the native list includes multiple addressees.
+        if text.count("@") > 1:
+            return True, text
+        # A remark can contain spaces. The native delimiter ends it unambiguously.
+        body = re.sub(r"^@[^@\r\n\u2005]{1,256}\u2005|^@\S+(?=\s|$)", "", text, count=1)
+        if body == text:
+            body = re.sub(r"\s@\S+$", "", text, count=1)
+        return True, _trim(body)
+    return _address(text, directory.unique(scope.account),
+                    (n for user, names in directory.aliases.items() if user != scope.account for n in names))
 
 
 def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -> Message | None:
@@ -107,7 +164,7 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
             return None
         sender = ""
     content = row.get("content")
-    text = content.strip() if isinstance(content, str) else ""
+    text = _trim(content) if isinstance(content, str) else ""
     if scope.kind == "dm":
         if sender and sender != scope.peer:
             return None
@@ -119,7 +176,7 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
             if has_group_header and candidate in directory.aliases:
                 sender = candidate
             if candidate == sender:
-                text = rest.strip()
+                text = _trim(rest)
         if not sender or sender == scope.account or sender == scope.peer:
             return None
     kind = row.get("type")
@@ -132,7 +189,7 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
     elif kind in _CARDS:
         item = records.record(text)
         if item and item.entries:
-            kind, text = "card", item.summary()
+            kind, text = "card", records.material(item)
             images, incomplete = item.paths, records.incomplete(item)
         else:
             kind, text, reply, link, description = _card(text)
@@ -145,11 +202,13 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
         if scope.kind == "dm":
             addressed = True
         else:
-            addressed, text = _address(text, directory.unique(scope.account))
+            addressed, text = _group_address(scope, row, directory, text)
         if reply:
             verified = resolve(reply)
             if verified:
                 addressed, reply = True, verified
+    card,nickname = directory.public_names.get(sender, ("",""))
     return Message(row_key(row), sender, text, timestamp(row), addressed=addressed, kind=kind,
                    reply_to=reply, author=directory.display(sender)[:256],
+                   group_card=card, nickname=nickname,
                    images=images, images_incomplete=incomplete, link=link, description=description)

@@ -13,9 +13,9 @@ from wechat_agent.v3.contracts import Message
 
 from .support import ALICE, MONTH, ROOM, ask, deliver
 from .test_operator_commands import OTHER
-from .test_operator_commands import panel as panel
+from .test_operator_commands import panel as panel  # noqa: PLC0414 - shared pytest fixture
 from .test_operator_preview import preview
-from .test_provider_parity import codec as codec
+from .test_provider_parity import codec as codec  # noqa: PLC0414 - shared pytest fixture
 from .test_provider_parity import start
 
 
@@ -31,8 +31,8 @@ def totals(r, scope=ROOM, run=None):
 def test_both_codecs_charge_actual_uncached_and_cached_usage_once(codec):
     r = codec
     r.app.budget = Budget(rates=prices())
-    r.model.replies = [httpx.ConnectError("temporary"), MONTH]
-    rid = start(r)
+    r.model.replies = [httpx.ConnectError("temporary"), "收到。"]
+    rid = start(r, text="看得到吗")
     assert r.app.work_one() == rid
     m = totals(r, run=rid)
     assert m["settled"] == m["calls"] == 1
@@ -40,8 +40,8 @@ def test_both_codecs_charge_actual_uncached_and_cached_usage_once(codec):
     assert m["nano"] == 48 * 2000 + 12 * 400 + 8 * 8000
     assert not m["uncertain"] and not m["held"]
     assert [0.3] == r.delays
-    assert start(r) == rid and not r.app.work_one()
-    assert len(r.app.jobs(ROOM, ALICE)) == 1
+    assert start(r, text="看得到吗") == rid and not r.app.work_one()
+    assert deliver(r).text == "收到。" and not r.app.delivery.claim(ROOM, "desk")
     assert totals(r) == m
 
 
@@ -91,14 +91,16 @@ def test_default_no_price_and_cancelled_result_accounted_without_private_payload
 
 def priced(panel, **kw):
     panel.model.meter_model = "sample"
+    panel.model.verified_output_limit = True
     panel.app.budget = Budget(rates=prices(**kw), estimate=lambda *args: 100, reserve=100)
 
 
 def test_preview_shares_counters_and_group_money_ceiling_with_chat(panel):
     r = panel
     priced(r, scope_daily_nano=1_100_000)
-    r.model.replies = [{"action": "answer"}, {"text": "收到"}]
-    assert preview(r.mac, "你好")["data"]["calls"] == 2
+    r.model.replies = ["收到", "第二次"]
+    assert preview(r.mac, "你好")["data"]["calls"] == 1
+    assert preview(r.mac, "再问一次", "second")["data"]["calls"] == 1
     assert totals(r)["nano"] == 2 * (10 * 2000 + 4 * 8000)
     assert not totals(r, OTHER)["calls"]
     assert r.mac.show()["data"]["monitor"]["metering"] == totals(r)
@@ -110,7 +112,7 @@ def test_preview_shares_counters_and_group_money_ceiling_with_chat(panel):
     assert totals(r)["calls"] == 2
     r.now[0] += 86400000
     assert not totals(r)["calls"]
-    ask(r, "next", "你好", {"action": "list"})
+    ask(r, "next", "你好", "你好呀")
     assert totals(r)["calls"] == 1
 
 
@@ -154,7 +156,7 @@ def test_missing_invalid_or_unexpected_model_usage_keeps_reservation_and_survive
     ]
     for i, attrs in enumerate(replies):
         r.app.provider = SimpleNamespace(
-            meter_model="sample", chat=lambda **kw: SimpleNamespace(content='{"action":"list"}', **attrs)
+            meter_model="sample", chat=lambda fields=attrs, **kw: SimpleNamespace(content='{"action":"list"}', **fields)
         )
         rid = r.app.receive(ROOM, Message(str(i), ALICE, "看看日程", r.now[0], True))
         assert r.app.work_one() == rid
@@ -250,13 +252,31 @@ def test_process_exit_after_dispatch_keeps_the_reservation(panel):
         raise SystemExit()
 
     r.model.replies = [interrupted]
-    r.app.receive(ROOM, Message("first", ALICE, "问问", r.now[0], True))
+    first = r.app.receive(ROOM, Message("first", ALICE, "问问", r.now[0], True))
     with pytest.raises(SystemExit):
         r.app.work_one()
     r.app = r.reopen()
     priced(r, scope_daily_nano=1_100_000)
     assert totals(r)["held"] == 1000000
     rid = r.app.receive(ROOM, Message("other", "bob", "问问别的", r.now[0], True))
+    assert r.app.work_one() is None  # The previous generation lease still owns this room.
+    assert r.app.cancel(ROOM, ALICE, first)
+    assert totals(r)["held"] == 1000000
     assert r.app.work_one() == rid
     assert r.app.status(ROOM, "bob", rid)["reason"] == "cost_limit"
     assert len(r.model.calls) == 1
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_hard_budget_requires_verified_output_limit_before_any_call(panel, verified):
+    r = panel
+    priced(r, scope_daily_nano=1_100_000)
+    r.model.verified_output_limit = verified
+    r.model.replies = [{"action":"list"}]
+    rid = r.app.receive(ROOM, Message("ceiling", ALICE, "看日程", r.now[0], True))
+    assert r.app.work_one() == rid
+    if verified:
+        assert r.model.calls[0]["max_output_tokens"] == 100
+    else:
+        assert r.app.status(ROOM, ALICE, rid)["reason"] == "unverified_limit"
+        assert not r.model.calls and not totals(r)["calls"]

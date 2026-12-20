@@ -76,6 +76,11 @@ def export_factory(mode, title):
 
     @contextmanager
     def factory(device, stop):
+        from .inbound import origin
+
+        def verify(source, row):
+            return origin(device, source, row)
+
         def alias(key):
             match = device.db.execute("SELECT source FROM wx_seen WHERE b=? AND alias=?",
                                       (device.binding, key)).fetchone()
@@ -84,7 +89,7 @@ def export_factory(mode, title):
         scope, root = device.scope, device.path.parent / "preview"
         with _reader(scope) as chat:
             if mode == "files":
-                yield Capture(chat, scope, root, alias=alias)
+                yield Capture(chat, scope, root, alias=alias, verify=verify)
                 return
             import uiautomation as auto
             from wechatauto import MediaDownloader
@@ -98,9 +103,9 @@ def export_factory(mode, title):
                         return None
                     # Only the SDK's static window, button and save-dialog helpers are used.
                     return RecordViewer(BoundPreview(desktop.gui, title), MediaDownloader, title, True, stop,
-                                        anchors=anchors, timeout=12)
+                                        anchors=anchors, timeout=22)
 
-                yield Capture(chat, scope, root, viewer=viewer, alias=alias)
+                yield Capture(chat, scope, root, viewer=viewer, alias=alias, verify=verify)
 
     factory.needs_ui = mode == "preview"
     return factory

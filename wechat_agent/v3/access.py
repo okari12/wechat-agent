@@ -15,11 +15,13 @@ def configure(db, scope: Scope, *, enabled: bool):
                (scope.key, scope.account, scope.kind, scope.peer, int(enabled)))
     if not enabled:
         sharing.disable(db, scope.key)
+        db.execute("DELETE FROM group_options WHERE s=?", (scope.key,))
         db.execute("DELETE FROM voice_sources WHERE s=?", (scope.key,))
         db.execute("DELETE FROM voice_settings WHERE s=?", (scope.key,))
         db.execute("DELETE FROM video_settings WHERE s=?", (scope.key,))
         db.execute("DELETE FROM participation WHERE s=?", (scope.key,))
         db.execute("DELETE FROM open_mentions WHERE s=?", (scope.key,))
+        db.execute("DELETE FROM mention_candidates WHERE s=?", (scope.key,))
         db.execute("UPDATE share_settings SET enabled=0,auto=0,browser=0,search=0 WHERE s=?", (scope.key,))
         db.execute("DELETE FROM share_cache WHERE s=?", (scope.key,))
         db.execute("UPDATE media_policy SET enabled=0,generation=generation+1,indexing='off' WHERE s=?", (scope.key,))
@@ -37,8 +39,8 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 
 CAPABILITIES = frozenset({
-    "schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch", "history.read", "memory.manage",
-    "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.media", "web.search",
+    "chat.mention", "schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch", "history.read", "memory.manage",
+    "sandbox.run", "images.create", "hosted.image", "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.media", "web.search",
 })
 
 
@@ -58,7 +60,8 @@ def grant(db, scope, actor, caps):
 
 
 def bind_local(store, scope, member, *, vision=False, web=False, auto=False, search=False, browser=False,
-               voice_input=False, voice_output=False, charts=False, share_media=False):
+               voice_input=False, voice_output=False, charts=False, share_media=False, llm_review=None, sandbox=False,
+               illustrations=False, grounded_memory=False):
     """Only a new single-scope rehearsal store receives the initial grant."""
     identifier(member)
     with store.write() as db:
@@ -77,6 +80,14 @@ def bind_local(store, scope, member, *, vision=False, web=False, auto=False, sea
             grants.update(("history.read", "schedule.report"))
         if charts:
             grants.add("charts.draw")
+        if grounded_memory:
+            db.execute("INSERT INTO features VALUES(?, 'grounded_memory', 1)", (scope.key,))
+        if illustrations:
+            grants.add("images.create")
+            db.execute("INSERT INTO features VALUES(?, 'illustrations', 1)", (scope.key,))
+        if sandbox:
+            grants.add("sandbox.run")
+            db.execute("INSERT INTO features VALUES(?, 'sandbox', 1)", (scope.key,))
         if voice_input or voice_output:
             voice.configure(db, scope.key, input_enabled=voice_input, output_enabled=voice_output)
             if voice_input and scope.kind == "group":
@@ -90,7 +101,8 @@ def bind_local(store, scope, member, *, vision=False, web=False, auto=False, sea
             video.configure(db, scope.key, enabled=True)
             grants.add("links.media")
         if web or auto or search or browser:
-            share_sources.configure(db, scope.key, enabled=web, auto=auto, search=search, browser=browser)
+            share_sources.configure(db, scope.key, enabled=web, auto=auto, search=search, browser=browser,
+                                    llm_review=llm_review)
             grants.add("links.read")
             if search:
                 grants.add("web.search")

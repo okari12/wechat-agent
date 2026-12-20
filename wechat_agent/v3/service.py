@@ -1,28 +1,68 @@
 """V3 foreground worker lifecycle. Timers and receipt recovery never wait on a model."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 import logging
 import sqlite3
-from threading import Event, Thread
+from contextlib import contextmanager
+from threading import Condition, Event, Thread
 
-from . import voice
-from .assets import sweep
+from . import dispatch, voice
 from .calendar import DAY
 from .contracts import Rejected, Scope
+from .workspace import Workspace
 
 _LOG = logging.getLogger(__name__)
 
 
+class _Permits:
+    """FIFO admission before claiming any run, lease or billable request."""
+
+    def __init__(self, capacity):
+        self.changed = Condition()
+        self.available = capacity
+        self.queue = []
+
+    @contextmanager
+    def acquire(self, clock):
+        ticket = object()
+        with self.changed:
+            start = clock() if self.queue or not self.available else None
+            self.queue.append(ticket)
+            self.changed.notify_all()
+            self.changed.wait_for(lambda: self.available and self.queue[0] is ticket)
+            self.queue.pop(0)
+            self.available -= 1
+            self.changed.notify_all()
+        try:
+            wait = (start, clock()) if start is not None else None
+            token = dispatch.connection_wait.set(wait)
+            try:
+                yield
+            finally:
+                dispatch.connection_wait.reset(token)
+        finally:
+            with self.changed:
+                self.available += 1
+                self.changed.notify_all()
+
+
 @contextmanager
-def workers(app, scope, *, interval=0.5):
+def workers(app, scope, chat_workers=2, connection_limit=None, *, interval=0.5):
+    if type(chat_workers) is not int or chat_workers < 1:
+        raise ValueError("invalid_chat_workers")
+    if connection_limit is not None and (type(connection_limit) is not int or connection_limit < 1):
+        raise ValueError("invalid_connection_limit")
+    permits = _Permits(connection_limit or chat_workers + 1)
     stop = Event()
 
     def generate(lane):
         while not stop.is_set():
             try:
-                if app.work_one(lane=lane) is not None:
-                    continue
+                with permits.acquire(app.clock):
+                    if stop.is_set():
+                        return
+                    if app.work_one(lane=lane) is not None:
+                        continue
             except sqlite3.Error:
                 _LOG.warning("v3_worker_storage_busy")
             stop.wait(interval)
@@ -78,13 +118,16 @@ def workers(app, scope, *, interval=0.5):
 
     # Housekeeping is deliberately outside the scheduler and the write transaction.
     try:
-        sweep(app.store, before_ms=app.clock() - 30 * DAY)
+        Workspace.collect(app.store, before_ms=app.clock() - 30 * DAY)
     except (OSError, sqlite3.Error):
         _LOG.warning("v3_cache_sweep_failed")
-    threads = [Thread(target=generate, args=("chat",), name="v3-worker"),
-               Thread(target=generate, args=("share",), name="v3-shares"),
-               Thread(target=timers, name="v3-timer"),
-               Thread(target=media_index, name="v3-image-index")]
+    threads = [Thread(target=generate, args=("chat",), name=f"v3-worker-{i}")
+               for i in range(chat_workers)]
+    threads += [Thread(target=generate, args=("share",), name="v3-shares"),
+                Thread(target=timers, name="v3-timer"),
+                Thread(target=media_index, name="v3-image-index")]
+    from .recollection import indexing
+    threads.append(Thread(target=indexing.worker, args=(app, scope, stop), name="v3-text-index"))
     try:
         for thread in threads:
             thread.start()

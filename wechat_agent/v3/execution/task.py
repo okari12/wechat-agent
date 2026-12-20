@@ -1,0 +1,186 @@
+"""Revision-bound working memory. No model transcript or provider continuation is checkpointed."""
+
+from __future__ import annotations
+
+import json
+
+from .. import diagnostics
+from ..contracts import Rejected, digest, encode
+from ..runtime import (
+    Deferred,
+    check_lease,
+    finish_run,
+    read_deadline,
+    renew_step,
+    trace,
+)
+from .tools import LOCAL_CHANGE, STAGE, State, Tool, Toolset
+
+MAX_TOOLS = 10
+MAX_CHECKPOINT_BYTES = 512 * 1024
+
+
+class Task:
+    def __init__(self, turn, run, tools: Toolset, lane):
+        self.turn, self.run, self.tools = turn, run, tools
+        self.turn_lane = lane
+        self.lane = lane or run["read"].get("lane", "chat")
+        self.started = run["read"]["started"]
+        self.deadline = read_deadline(run)
+        self.used = run["read"]["tools"]
+        key = digest("steps-v2", run["s"], run["id"], run["revision"], run["actor"], run["read"]["connection"], tools.authority)
+        raw = run["read"]["checkpoint"]
+        if raw:
+            self.state = json.loads(raw)
+            if self.state.get("key") != key:
+                raise Rejected("service_unavailable")
+            tools.restore(self.state.pop("extensions"))
+            tools.synchronize(self.observed)
+        else:
+            self.state = {
+                "key": key,
+                "seen": [],
+                "coverage": [],
+                "stall": 0,
+                "observed": [],
+                "pending": [],
+            }
+
+    @property
+    def observed(self):
+        return self.state["observed"]
+
+    def gain(self, changes):
+        st = self.state
+        for change in changes:
+            key = digest(change)
+            if key not in st["coverage"]:
+                st["coverage"].append(key)
+                st["gained"] = True
+
+    def note(self, name, reply):
+        """Count distinct material, not a new call ID, a changed error string or another attempt."""
+        st = self.state
+        self.gain((x.get("text", ""), x.get("coverage", "")) for x in reply.get("items", ()))
+        self.gain((k, reply[k]) for k in ("cursor", "preview", "value", "proposal") if k in reply)
+        if "value" not in reply:
+            self.gain(("asset", key) for key in reply.get("asset_ids", ()))
+        if "staged" in reply and st.get("staged", []) != reply["staged"]:
+            st["staged"] = reply["staged"]
+            st["gained"] = True
+        self.observed.append({"tool": name, "result": reply})
+        if not st["pending"]:
+            st["stall"] = 0 if st["gained"] else st["stall"] + 1
+
+    def save(self, count=0, *, wake=None, recorded=False, split=False):
+        self.tools.synchronize(self.observed)
+        raw = encode(dict(self.state, extensions=self.tools.snapshot()))
+        if len(raw.encode()) > MAX_CHECKPOINT_BYTES:
+            raise Rejected("turn_budget")
+        with self.turn.store.write() as db:
+            now = self.turn.clock()
+            renew_step(db, self.run, now)
+            if now >= self.deadline:
+                raise Rejected("budget_exhausted")
+            key = self.run["s"], self.run["id"]
+            if not db.execute(
+                "UPDATE read_runs SET tools=tools+?,checkpoint=?,lane=? WHERE s=? AND run=? AND tools=?",
+                (count, raw, self.lane, *key, self.used),
+            ).rowcount:
+                raise Rejected("lease_lost")
+            db.execute(
+                "DELETE FROM pending_exchanges WHERE s=? AND run=? AND revision=?",
+                (*key, self.run["revision"]),
+            )
+            if recorded:
+                last = self.observed[-1]
+                diagnostics.record(db, self.run, len(self.observed), last["tool"], last["result"])
+            if stop := self.state.get("stopped"):
+                for offset, field in enumerate(("gap", "missing", "transfer_gap"), 1):
+                    if (reason := stop[field]) and not any(o["result"]["safe_code"] == reason for o in self.observed):
+                        diagnostics.record(db, self.run, len(self.observed) + offset, "runner", {"safe_code": reason})
+            if split:
+                trace(db, *key, "exchange", "split_required", now)
+            if wake is not None:
+                finish_run(db, self.run, "queued", "waiting_read", now)
+                db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?", (wake, *key))
+        self.used += count
+        if wake is not None:
+            raise Deferred()
+
+
+class Batch:
+    """Ordered local changes. Checkpoints store the bound previews, never a commit permission."""
+
+    def __init__(self, turn, run, actions):
+        self.turn, self.run, self.actions = turn, run, actions
+        self.items, self.error, self.plugins = [], "", {}
+
+    def register(self, spec, compute, *, local=False, guide=None):
+        self.plugins[spec["function"]["name"]] = spec, compute, local, guide
+
+    @property
+    def closing(self):
+        return bool(self.items and not self.plugins[self.items[0]["tool"]][2])
+
+    def offer(self, observations):
+        for name, (spec, _, local, _) in self.plugins.items():
+            if not self.items or local:
+                yield Tool(spec, lambda a, t, n=name: self.stage(n, a), LOCAL_CHANGE if local else STAGE,
+                           progress=lambda r: (("count", r["count"]),) if "count" in r else ())
+
+    def tracking(self):
+        def restore(data):
+            if any(i["tool"] not in self.plugins for i in data["items"]):
+                raise Rejected("missing_authorization")
+            self.items[:], self.error = data["items"], data["error"]
+        return State("batch", lambda: {"items": self.items, "error": self.error}, restore)
+
+    def pending(self):
+        return [a for entry in self.items for a in entry["effects"]]
+
+    def _validate(self, db, now, name, args, prior):
+        effects = self.plugins[name][1](db, now, args, prior)
+        count = sum(len(effect.get("plan", [effect])) for effect in prior + effects)
+        if not effects or count > 8:
+            raise Rejected("batch_limit")
+        for effect in effects:
+            self.actions.require(db, self.run, effect["action"])
+            if effect in prior or effect.get("ref") and any(p.get("ref") == effect["ref"] for p in prior):
+                raise Rejected("duplicate_change")
+        return effects, count
+
+    def stage(self, name, args):
+        try:
+            with self.turn.store.read() as db:
+                now = self.turn.clock()
+                check_lease(db, self.run, now)
+                effects, count = self._validate(db, now, name, args, self.pending())
+        except Rejected as exc:
+            if str(exc) == "invalid_skill":
+                raise
+            self.items.clear()
+            self.error = str(exc)
+            return {"safe_code": self.error, "proposal": "discarded", "hint": "整批未执行，请修正后重新提交全部变更。"}
+        guide = self.plugins[name][3]
+        extra = {"guide": guide(effects[0]["action"])} if guide else {}
+        self.error = ""
+        self.items.append({"tool": name, "args": args, "effects": effects})
+        return {"safe_code": "ok", "proposal": "pending_commit", "operation": effects[0]["action"], "count": count, **extra}
+
+    def checked(self, db, now):
+        verified = []
+        for item in self.items:
+            effects, _ = self._validate(db, now, item["tool"], item["args"], verified)
+            if effects != item["effects"]:
+                raise Rejected("stale_fact")
+            verified.extend(effects)
+        if not verified or self.error:
+            raise Rejected(self.error or "invalid_arguments")
+        return verified[0] if len(verified) == 1 else verified
+
+    def prepare(self):
+        if self.closing:
+            with self.turn.store.read() as db:
+                verified = self.checked(db, self.turn.clock())
+            return self.actions.prepare(self.turn, self.run, verified)

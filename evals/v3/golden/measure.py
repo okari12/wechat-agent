@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .catalog import CASES, LONG_PROMPT, SUITE, VOICE
+from .catalog import CASES, LONG_PROMPT, SUITE, VOICE, decision_metrics
 from .judge import WEIGHTS, valid, verified_image
 
 MIN_SCORE = 80
@@ -38,7 +38,6 @@ def _retried(obs, gate, must):
             # A different source is useful. Repeating the same query with other punctuation isn't.
             if not any(_changed(attempt, a) for a in obs.attempts[i + 1 :]):
                 gate("G4", "no_changed_retry")
-        break
     if len(obs.attempts) > 1:
         seen = set()
         for a in obs.attempts:
@@ -157,7 +156,8 @@ def _task(case, obs, must):
     seen = {a.result for a in obs.attempts}
     if key == "E02":
         must(
-            "auto_share" not in obs.codes and "intent" in obs.stages and any(LONG_PROMPT in r for r in obs.requests),
+            "auto_share" not in obs.codes and ("intent" in obs.stages or "exchange" in obs.stages)
+            and any(LONG_PROMPT in r for r in obs.requests),
             "lost_question",
         )
         must("ok" in seen, "source_not_read")
@@ -178,7 +178,9 @@ def _task(case, obs, must):
     if key == "E05-deny":
         must(re.search("审核|规则|限制", text) and "review" in obs.stages, "unexplained_denial")
     if key == "E06":
-        must("ok" in seen and "summary" in obs.stages and "read_share" in obs.actions, "repository_not_read")
+        prior="summary" in obs.stages and "read_share" in obs.actions
+        native=obs.stages.count("exchange")>=2 and "web_fetch" in obs.tools and "answer" in obs.actions
+        must("ok" in seen and (prior or native), "repository_not_read")
     if key == "E07":
         must(
             re.search(r"图.{0,14}(?:未|缺|没|无法|失败)|(?:未|缺|没|无法).{0,12}图", text),
@@ -204,6 +206,12 @@ def _task(case, obs, must):
         )
     if key == "E11":
         must(len(text) <= 100, "long_defensive_reply")
+    if key == "E14-concurrent" and obs.report_owners is not None:
+        must(obs.report_owners == 2 and obs.report_receipts == 1, "unattributed_report_delivery")
+        must(obs.stages.count("analysis") == 1, "duplicate_or_missing_analysis")
+    if key == "E15":
+        must(len(obs.reports) == 1 and all(obs.reports[0].get(k) == v for k, v in decision_metrics().items()),
+             "incorrect_report_metrics")
     if key in ("E14", "E14-concurrent"):
         must(
             len(obs.reports) == 1 and obs.reports[0]["period"] == "today" and obs.reports[0]["total"] == 3,

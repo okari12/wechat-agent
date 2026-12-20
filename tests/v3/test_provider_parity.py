@@ -9,10 +9,11 @@ import pytest
 from evals.v3.scenarios import MONTHLY
 from wechat_agent.providers import base
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.providers import provider_for
+from wechat_agent.v3.providers import NativeRead, provider_for
 
-from .support import ALICE, ANALYSIS, MONTH, ROOM, deliver
-from .test_media import photos as photos
+from .support import ALICE, ANALYSIS, MONTH, NATIVE_MONTH, ROOM, deliver
+from .test_media import photos as photos  # noqa: PLC0414 - shared pytest fixture
+from .test_native_protocol import compat, sse
 
 
 @pytest.fixture(params=["compat", "responses"])
@@ -39,23 +40,37 @@ def codec(request, tmp_path, rig, monkeypatch):
             raise result
         if isinstance(result, httpx.Response):
             return result
-        text = json.dumps(result, ensure_ascii=False)
+        if isinstance(result, tuple):
+            name, args = result
+            item = {
+                "type": "function_call",
+                "id": "fc_sample",
+                "call_id": "call1",
+                "name": name,
+                "arguments": json.dumps(args),
+            }
+            return sse(item, output=[item]) if kind == "responses" else compat(item)
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         if kind == "responses":
             rows = [
-                dict(type="response.output_text.delta", delta=text),
-                dict(
-                    type="response.completed",
-                    response={
-                        "usage": {"input_tokens": 60, "output_tokens": 8, "input_tokens_details": {"cached_tokens": 12}}
+                {"type": "response.output_text.delta", "delta": text},
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "usage": {
+                            "input_tokens": 60,
+                            "output_tokens": 8,
+                            "input_tokens_details": {"cached_tokens": 12},
+                        }
                     },
-                ),
+                },
             ]
             return httpx.Response(200, text="".join("data: " + json.dumps(item) + "\n\n" for item in rows))
         return httpx.Response(
             200,
             json={
-                "choices": [dict(finish_reason="stop", message={"content": text})],
-                "usage": dict(prompt_tokens=60, completion_tokens=8, prompt_cache_hit_tokens=12),
+                "choices": [{"finish_reason": "stop", "message": {"content": text}}],
+                "usage": {"prompt_tokens": 60, "completion_tokens": 8, "prompt_cache_hit_tokens": 12},
             },
         )
 
@@ -75,6 +90,10 @@ def codec(request, tmp_path, rig, monkeypatch):
         yield rig
     finally:
         provider.close()
+
+
+def connect(r, *, vision=False):
+    r.app.native_read = NativeRead(r.app.provider.protocol, "sample", image_in=vision, actions=True)
 
 
 def start(r, key="ask", text=MONTHLY):
@@ -100,21 +119,21 @@ def test_late_paid_response_is_traced_even_when_cancelled(codec):
 
 def test_same_deadline_and_one_logical_call_after_preconnect_failures(codec):
     r = codec
-    r.model.replies = [httpx.ConnectError("hidden"), httpx.ConnectTimeout("private"), MONTH]
-    rid = start(r)
+    r.model.replies = [httpx.ConnectError("hidden"), httpx.ConnectTimeout("private"), "北京。"]
+    rid = start(r, text="故宫在哪座城市？")
     assert r.app.work_one() == rid
     assert r.delays == [0.3, 0.9]
-    assert [timeout for _, timeout in r.requests] == pytest.approx([30, 29.7, 28.8])
+    assert [timeout for _, timeout in r.requests] == pytest.approx([20, 19.7, 18.8])
     assert all("tools" not in q and q == r.requests[0][0] for q, t in r.requests)
-    assert len(r.app.jobs(ROOM, ALICE)) == 1
     assert r.app.status(ROOM, ALICE, rid)["model_calls"] == 1
-    assert start(r) == rid and r.app.work_one() is None
-    assert "2027-01-04" in deliver(r).text
+    assert start(r, text="故宫在哪座城市？") == rid and r.app.work_one() is None
+    assert deliver(r).text == "北京。" and not r.app.delivery.claim(ROOM, "desk")
 
 
 def test_read_timeout_after_committed_schedule_never_repeats_write(codec):
     r = codec
-    r.model.replies = [MONTH, {"action": "answer"}, httpx.ReadTimeout("confidential")]
+    connect(r)
+    r.model.replies = [("schedule", NATIVE_MONTH), "好的", httpx.ReadTimeout("confidential")]
     first = start(r)
     assert r.app.work_one() == first
     deliver(r)
@@ -133,7 +152,8 @@ def test_no_duplicate_model_call_after_tool_commit_is_rolled_back(codec):
     r = codec
     with r.app.store.write() as db:
         db.execute("CREATE TRIGGER halt BEFORE INSERT ON outbox BEGIN SELECT raise(ABORT,'stop'); END")
-    r.model.replies = [MONTH]
+    connect(r)
+    r.model.replies = [("schedule", NATIVE_MONTH), "好的"]
     rid = start(r)
     assert r.app.work_one() == rid and not r.app.jobs(ROOM, ALICE)
     with r.app.store.write() as db:
@@ -141,23 +161,31 @@ def test_no_duplicate_model_call_after_tool_commit_is_rolled_back(codec):
     r.now[0] += 2000
     r.app.provider = SimpleNamespace(chat=lambda **kw: pytest.fail("already planned"))
     assert r.app.work_one() == rid
-    assert len(r.requests) == 1 and len(r.app.jobs(ROOM, ALICE)) == 1
+    assert len(r.requests) == 2 and len(r.app.jobs(ROOM, ALICE)) == 1
     assert "2027-01-04" in deliver(r).text
 
 
 def test_text_only_codec_never_receives_images_and_vision_uses_its_own_shape(codec, photos):
-    from .test_media import inspect, offer, picture, put
+    from .test_media import offer, picture, put
 
     r = codec
     put(r, offer(r, "mine"), picture())
     r.app.provider.supports_vision = False
-    inspect(r, "ask", "mine", done=False)
-    assert len(r.requests) == 1 and "看图" in deliver(r).text
-    r.app.provider.supports_vision = True
-    inspect(r, "again", "mine")
-    assert "看到图片了" in deliver(r).text
+
+    def view(key, vision):
+        connect(r, vision=vision)
+        r.app.provider.supports_vision = vision
+        rid = r.app.receive(ROOM, Message(key, ALICE, "看看图", r.at, True, reply_to="mine"))
+        assert r.app.work_one() == rid
+        return deliver(r).text
+
+    r.model.replies = ["当前连接不能看图。"]
+    assert "看图" in view("ask", False) and len(r.requests) <= 1
+    before = len(r.requests)
+    r.model.replies = ["看到图片了。"]
+    assert "看到图片了" in view("again", True)
     bodies = [json.dumps(q) for q, t in r.requests]
-    assert len(bodies) == 3 and all("data:image" not in b for b in bodies[:-1])
+    assert len(bodies) == before + 1 and all("data:image" not in b for b in bodies[:-1])
     assert "data:image" in bodies[-1]
     image_kind = "input_image" if r.codec == "responses" else "image_url"
     assert '"type": "' + image_kind + '"' in bodies[-1]
@@ -166,8 +194,10 @@ def test_text_only_codec_never_receives_images_and_vision_uses_its_own_shape(cod
 def test_created_group_report_survives_later_timeout(codec):
     r = codec
     r.app.backfill(ROOM, [Message("past", ALICE, "资料校对完成", r.at - 7 * 86400000)])
+    connect(r)
     r.model.replies = [
-        {"action": "report", "period": "previous_week", "format": "image"},
+        ("group_report", {"period": "previous_week", "format": "image"}),
+        "好。",
         ANALYSIS,
         httpx.ReadTimeout("private"),
     ]
@@ -182,4 +212,4 @@ def test_created_group_report_survives_later_timeout(codec):
     assert r.app.work_one() == another
     assert r.app.status(ROOM, ALICE, another)["reason"] == "model_unavailable"
     assert file.read_bytes() == image and r.app.report(ROOM, rid)
-    assert len(r.requests) == 3 and not r.delays
+    assert len(r.requests) == 4 and not r.delays

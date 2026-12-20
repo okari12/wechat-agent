@@ -8,7 +8,7 @@ from wechat_agent.v3.assets import load_image, render_image, sweep
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.render import FONTS
 
-from .support import ALICE, ROOM, deliver
+from .support import ALICE, ROOM, bind, deliver
 
 
 @pytest.fixture
@@ -48,7 +48,8 @@ def test_sweep_preserves_uncertain_files_and_unrelated_user_files(rig, png):
     untouched = root / "chat-attachment.png"
     untouched.write_bytes(png)
     rig.app.backfill(ROOM, [Message("a", ALICE, "校对", stamp(MONDAY))])
-    rig.model.replies.extend([{"action": "report", "period": "previous_week", "format": "image"}, {}])
+    bind(rig.app, ROOM, ALICE, "m", {"action": "report", "period": "previous_week", "format": "image"})
+    rig.model.replies.extend([{}])
     rig.app.receive(ROOM, Message("m", ALICE, "总结", rig.now[0], True))
     rig.app.work_one()
     packet = deliver(rig, "uncertain")

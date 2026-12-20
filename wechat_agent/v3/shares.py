@@ -4,12 +4,11 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import re
 from urllib.parse import urlsplit
 
 from . import conversation, share_media, share_sources
-from .agent import parse
-from .contracts import Rejected, digest, encode
+from .contracts import Rejected, digest, encode, parse
+from .excerpts import ARTICLE_CHARS, article
 from .public_reader import Page, Unsafe, redact, target
 from .reports import clean, plain
 from .runtime import check_lease, inputs
@@ -50,7 +49,10 @@ def _source(app, run, row, cfg, mode):
     if page.channel == "browser":
         entries.append(("share", "browser"))
     mark_all(app, run, entries)
-    return replace(page, url=getattr(app.web, "redact", redact)(page.url), title=page.title[:180], text=page.text[:6000]), key, None
+    body, clipped = article(page.text)
+    status = "partial" if clipped and page.status == "ok" else page.status
+    return replace(page, url=getattr(app.web, "redact", redact)(page.url), title=page.title[:180],
+                   text=body, status=status), key, None
 
 
 def _has_body(title, text):
@@ -59,10 +61,9 @@ def _has_body(title, text):
 
 
 def _query(value, request):
-    if (not isinstance(value, str) or not value or len(value) > 100 or value not in request
-            or clean(value, 100) != value or re.search(r"[@＠/:\\=]|\d{8,}|[\w-]{32,}", value)):
-        raise Rejected("invalid_query")
-    return value
+    from .egress import Egress
+
+    return Egress.bind(request).release(value)
 
 
 def _summarize(app, run, request, style, pages, label, items, visuals):
@@ -104,6 +105,7 @@ def read(app, run, args):
     with app.store.read() as db:
         check_lease(db, run, app.clock())
         cfg, grants = share_sources.access(db, run, search=search)
+        review_text = share_sources.llm_review_enabled(db, run["s"])
         mode, limits = share_media.policy(db, app, run, args["action"])
         role = conversation.persona(db, run["s"])
         style = encode({"name": role["name"], "style": role["style"]})
@@ -147,7 +149,7 @@ def read(app, run, args):
                 if not _has_body(source["title"], source["description"]):
                     return WHY[missing]
                 label = "仅根据分享卡片。" + WHY[missing]
-                page = Page("partial", page.url, source["title"], source["description"], "card")
+                page = Page("partial", source["url"], source["title"], source["description"], "card")
             elif page.status == "partial" and page.channel != "video":
                 label = "只读到页面片段，以下根据片段整理。"
             if share_sources.automatic(run):
@@ -163,10 +165,11 @@ def read(app, run, args):
         if blocked := screen(app, run, title=page.title, text=page.text, url=page.url):
             return blocked
     items = [{"id": i, "site": urlsplit(p.url).hostname, "title": clean(p.title, 180),
-              "text": clean(p.text, 6000), "coverage": p.status} for i, p in enumerate(pages, 1)]
-    if any(p.text or p.title for p in pages):
-        if blocked := review(app, run, items):
-            return blocked
+              "text": clean(p.text, ARTICLE_CHARS), "coverage": p.status} for i, p in enumerate(pages, 1)]
+    if not review_text:
+        mark(app, run, "review", "text_review_disabled")
+    elif any(p.text or p.title for p in pages) and (blocked := review(app, run, items)):
+        return blocked
     with TemporaryDirectory(dir=app.store.root, prefix="v3-fetch-") as folder:
         material = cached or share_media.gather(app, run, pages[0], Path(folder), limits, mode)
         visuals = material.images()

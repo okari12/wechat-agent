@@ -1,0 +1,157 @@
+"""Bound a page before review. A passage is a revision-local read, never a new network target."""
+
+from __future__ import annotations
+
+from functools import partial
+
+from . import share_review
+from .contracts import Rejected, digest, encode
+from .excerpts import focused
+from .execution.tools import READ, REMOTE_READ, Policy, Tool, schema
+
+# A single public reader can return ten long texts. Allow for the
+# title, protocols, citations and the reviewer's instructions even on a full page.
+PAGE_CHARS = 8_000
+PASSAGE_BYTES = 192 * 1024
+
+
+def project(public, items, *, search):
+    """Apportion spare space from short posts to longer ones. Preserve the source order."""
+    available = PAGE_CHARS
+    byte_limit = PASSAGE_BYTES - len(encode(public.passages).encode())
+    pending = {}
+    for remaining, item in zip(range(len(items), 0, -1), sorted(items, key=lambda i: len(i["text"]))):
+        size = min(len(item["text"]), available // remaining)
+        available -= size
+        if len(item["text"]) <= size:
+            continue
+        entry = {"search": search, "item": dict(item)}
+        item.update(text=focused(item["text"], size, public.routes.request), coverage="excerpt")
+        cost = len(encode(entry).encode()) + 32
+        if cost > byte_limit:
+            continue
+        byte_limit -= cost
+        public.passage_seq += 1
+        handle = f"body{public.passage_seq}"
+        pending[handle] = entry
+        item["expand_ref"] = handle
+    return pending
+
+
+def expand(public, actions, revisits, args, _timeout):
+    handle = args.get("ref")
+    if set(args) != {"ref"} or not isinstance(handle, str):
+        return {"safe_code": "invalid_arguments"}
+    entry = public.passages.get(handle) or revisits.get(handle)
+    if not entry:
+        return {"safe_code": "invalid_arguments"}
+    review = handle in public.passages and public.review_text
+    if public._check(actions, entry["search"], review=review) is None:
+        return {"safe_code": "budget_exhausted"}
+    material = [entry["item"]]
+    if review and share_review.review(public.turn, public.run, material):
+        return public.deny()
+    public.passages.pop(handle, None)
+    return {"safe_code": "ok", "expanded_from": handle, "items": material}
+
+
+MIN_REOPEN = 720
+
+
+def reference(item):
+    """Identify the observed text, not the current location behind its URL."""
+    return "part" + digest(item)[:12]
+
+
+def revisits(observations):
+    """Open an already reviewed article from the original observation, without another copy on disk."""
+    used = {o["result"].get("expanded_from") for o in observations}
+    refs = {}
+    for op in observations:
+        if op["tool"] not in ("web_search", "web_fetch") or op["result"].get("expanded_from"):
+            continue
+        for item in op["result"].get("items", ()):
+            if "expand_ref" in item or item["coverage"] != "article" or len(item["text"]) <= MIN_REOPEN:
+                continue
+            key = reference(item)
+            if key not in used:
+                refs[key] = {"search": op["tool"] == "web_search", "item": item}
+    return refs
+
+
+def bounds(value):
+    if value is None:
+        return None
+    if not (isinstance(value, list) and len(value) == 2 and all(type(n) is int for n in value)
+            and 0 <= value[0] < value[1] <= 12000):
+        raise Rejected("invalid_arguments")
+    return slice(*value)
+
+
+def slice_reply(reply, limits, focus):
+    items = reply.get("items", ())
+    if not items or not limits and focus in ("", "images", "video", "text", "public_permalink", "public_index"):
+        return reply
+    def section(item):
+        text = item["text"]
+        part = text[limits] if limits else focused(text, 2000, focus)
+        return item if text == part else dict(item, text=part, coverage="excerpt")
+    return dict(reply, items=list(map(section, items)))
+
+
+def local(public, actions, spec, revisits, handles, args):
+    handle = args.get("target")
+    if not isinstance(handle, str):
+        return None
+    workspace = public.workspace
+    opaque = len(handle) == 32 and set(handle) <= set("0123456789abcdef")
+    if not opaque and handle not in public.passages and handle not in revisits:
+        return None
+
+    def read(a, timeout):
+        if set(a) - {"target", "range", "focus"} or not isinstance(a.get("focus", ""), str):
+            raise Rejected("invalid_arguments")
+        limits = bounds(a.get("range"))
+        if not opaque:
+            reply = expand(public, actions, revisits, {"ref": handle}, timeout)
+            return slice_reply(reply, limits, a.get("focus", ""))
+        if handle not in handles and handle not in workspace.data_ids():
+            return {"safe_code": "invalid_asset", "local": True}
+        kind, value = ("preview", handle) if handle in handles else workspace.read(handle)
+        if limits and (kind in ("preview", "original") or not isinstance(value, (list, str))):
+            raise Rejected("invalid_arguments")
+        if kind == "preview":
+            return {"safe_code": "ok", "preview": handle}
+        if kind == "original":
+            with workspace.turn.store.write() as db:
+                issued = workspace.reissue(db, workspace.turn.clock(), value)
+            return {"safe_code": "ok", "asset_ids": [issued], "preview": issued, "verified_original": True}
+        return {"safe_code": "ok", "kind": kind, "data": value[limits] if limits else value, "asset_id": handle}
+
+    policy = Policy(external=True) if handle in public.passages and public.review_text else READ
+    return Tool(spec, read, policy, bind_choices=True, version=2)
+
+
+def offer(public, actions, observations):
+    reviewed = revisits(observations)
+    handles = public.workspace.handles()
+    if not (public.sources or handles or public.workspace.data_ids() or reviewed):
+        return
+    fields = {"target": {"type": "string", "minLength": 1, "maxLength": 2048}, "cursor": {"type": "string", "maxLength": 32},
+                  "range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
+                  "focus": {"type": "string", "maxLength": 120}, "include_media": {"type": "boolean"}}
+    spec = schema("web_fetch", "读公开 URL、来源 ref、expand_ref 或本轮 asset_id。cursor 翻页。"
+                  "range 为 [开始,结束)，focus 可填重点或 text、images、video，视频用 include_media=true。",
+                  fields, optional=fields.keys() - {"target"})
+    yield Tool(spec, partial(public.run_one, actions, "web_fetch"), REMOTE_READ, bind_choices=True,
+               specialize=partial(local, public, actions, spec, reviewed, handles), canonical=public.identify,
+               progress=lambda r: ("access_wall",) if r["safe_code"] == "access_wall" else (),
+               read_group=partial(_read_group, public))
+
+
+def _read_group(public, args):
+    ref = args.get("target")
+    if (public.profile or public.review_text or public.permalinks or public.blocked or public.access.asked
+            or set(args) != {"target"} or ref not in ("link1", "link2") or ref not in public.sources):
+        return ""
+    return public.routes.parallel_key(public.sources[ref]["url"])

@@ -1,13 +1,14 @@
 """Authorized direct speech, passive voice evidence and native replies are distinct flows."""
-from hashlib import sha256
-from io import BytesIO
 import json
 import wave
+from hashlib import sha256
+from io import BytesIO
 
 import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected, Scope
-from .support import ALICE, ROOM, ask, deliver
+
+from .support import ALICE, ROOM, ask, bind, deliver
 
 SAY = {"action": "speak"}
 TEXT = {"action": "transcribe"}
@@ -63,7 +64,7 @@ def upload(rig, data=None, *, scope=ROOM):
 
 def quoted(rig, ref="v", key="q", actor=ALICE):
     rid = rig.app.receive(ROOM, Message(key, actor, "把我引用的这条语音转成文字", rig.now[0], True, reply_to=ref))
-    rig.model.replies.append(TEXT)
+    bind(rig.app, ROOM, actor, key, TEXT)
     assert rig.app.work_one() == rid
     return rid
 
@@ -90,7 +91,7 @@ def test_voice_request_waits_and_uses_asr_only_for_its_bound_actor(audio):
     ticket, = r.app.voice.pending(ROOM)
     assert ticket["event"] == "v" and ticket["actor"] == ALICE
     assert upload(r) == "ready"
-    r.model.replies = [{"action": "answer"}, {"text": "休息一下吧。"}]
+    r.model.replies = ["休息一下吧。"]
     assert r.app.work_one() == rid
     assert r.speech.text in str(r.model.calls[0]) and "[语音]" not in str(r.model.calls[0])
     assert "approved_voice" not in str(r.model.calls)
@@ -110,7 +111,7 @@ def test_dm_voice_is_direct_and_text_output_is_allowed(audio):
     rid = record(audio, actor="bob", scope=dm)
     assert rid
     upload(audio, scope=dm)
-    audio.model.replies = [{"action": "answer"}, {"text": "可以。"}]
+    audio.model.replies = ["可以。"]
     assert audio.app.work_one() == rid
     assert deliver(audio, scope=dm).kind == "text" and not audio.speech.tts
 
@@ -124,7 +125,7 @@ def test_u27_quote_is_never_an_instruction_and_reuses_authorized_transcript_afte
     assert upload(r) == "ready"
     assert r.app.work_one() == rid
     assert r.speech.text in deliver(r).text
-    assert not r.app.jobs(ROOM, ALICE) and len(r.model.calls) == 1
+    assert not r.app.jobs(ROOM, ALICE) and not r.model.calls
     r.app = r.reopen()
     r.app.speech = r.speech
     quoted(r, key="next")
@@ -190,7 +191,8 @@ def test_failure_and_late_attachment_can_never_generate_two_replies(audio):
 
 
 def test_explicit_speech_uses_role_audio_and_no_fake_confirmation(audio):
-    audio.model.replies = [SAY, {"text": "下午好。"}]
+    bind(audio.app, ROOM, ALICE, "req", SAY)
+    audio.model.replies = ["下午好。"]
     run = audio.app.receive(ROOM, Message("req", ALICE, "用语音和我打个招呼", audio.now[0], True))
     assert audio.app.work_one() == run and audio.speech.tts == [("下午好。", "approved_voice")]
     row = audio.app.delivery.claim(ROOM, "desk")
@@ -206,9 +208,10 @@ def test_missing_or_oversize_synthesis_returns_text_and_never_releases_stale_voi
     for key in ["long", "switched"]:
         if key == "switched":
             audio.speech.on_call = lambda: audio.app.set_persona(ROOM, name="其他", style="轻快")
-        audio.model.replies = [SAY, {"text": "晚上好。"}]
+        bind(audio.app, ROOM, ALICE, key, SAY)
+        audio.model.replies = ["晚上好。"]
         run = audio.app.receive(ROOM, Message(key, ALICE, "用语音说晚安", audio.now[0], True))
-        audio.app.work_one()
+        assert audio.app.work_one() == run
         if key == "long":
             row = deliver(audio)
             assert row.kind == "text" and "晚上好" in row.text and "语音" in row.text
@@ -224,7 +227,8 @@ def test_tts_daily_limit_is_durable_and_model_cannot_select_a_voice(audio):
     for key, kind in [("first", "voice"), ("second", "text")]:
         audio.app = audio.reopen()
         audio.app.speech = audio.speech
-        audio.model.replies = [SAY, {"text": "你好"}]
+        bind(audio.app, ROOM, ALICE, key, SAY)
+        audio.model.replies = ["你好"]
         audio.app.receive(ROOM, Message(key, ALICE, "语音打招呼", audio.now[0], True))
         audio.app.work_one()
         assert deliver(audio).kind == kind
@@ -284,7 +288,8 @@ def test_failed_asr_and_unavailable_private_voice_never_retry_with_another_id(au
     r.app.work_one()
     assert len(r.speech.asr) == 1 and not r.model.calls
     assert "语音" in deliver(r).text
-    r.model.replies = [SAY, {"text": "午安"}]
+    bind(r.app, ROOM, ALICE, "say", SAY)
+    r.model.replies = ["午安"]
     r.app.receive(ROOM, Message("say", ALICE, "用语音说午安", r.now[0], True))
     r.app.work_one()
     assert r.speech.tts == [("午安", "approved_voice")]
@@ -302,10 +307,10 @@ def test_confirmed_voice_dialogue_survives_one_followup_without_ambient_material
     r.speech.text = "郁金香怎么养？"
     record(r, direct=True)
     upload(r)
-    r.model.replies = [SAY, {"text": "先选排水好的土。"}]
+    r.model.replies = ["先选排水好的土。"]
     r.app.work_one()
     assert deliver(r).kind == "voice"
-    r.model.replies = [{"action": "answer"}, {"text": "保持微湿。"}]
+    r.model.replies = ["保持微湿。"]
     r.app.receive(ROOM, Message("next", ALICE, "怎么浇水？", r.now[0], True))
     r.app.work_one()
     data = json.loads(r.model.calls[-1]["messages"][0]["content"])
@@ -320,7 +325,7 @@ def test_revised_quote_cannot_deliver_the_first_clips_text(audio):
     run = quoted(r, "old")
     token, = r.app.voice.pending(ROOM)
     r.app.amend(ROOM, run, 1, Message("amend", ALICE, "换这条转文字", r.now[0], True, reply_to="new"))
-    r.model.replies.append(TEXT)
+    bind(r.app, ROOM, ALICE, "amend", TEXT)
     assert r.app.work_one() == run
     row, = r.app.voice.pending(ROOM)
     assert row["event"] == "new" and row["ticket"] != token["ticket"]

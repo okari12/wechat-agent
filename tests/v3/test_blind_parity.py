@@ -9,16 +9,16 @@ import pytest
 
 def sample(variant, kind="chat", **overrides):
     return dict(
-        dict(
-            case_id=kind + "-000",
-            confirmed=True,
-            checks={"job": kind == "tools"},
-            messages=[{"kind": "text", "text": "麻烦你在14点前核对，谢谢！"}],
-            calls=2,
-            inputs=5100,
-            outputs=19,
-            elapsed_ms=56,
-        ),
+        {
+            "case_id": kind + "-000",
+            "confirmed": True,
+            "checks": {"job": kind == "tools"},
+            "messages": [{"kind": "text", "text": "麻烦你在14点前核对，谢谢！"}],
+            "calls": 2,
+            "inputs": 5100,
+            "outputs": 19,
+            "elapsed_ms": 56,
+        },
         **overrides,
     )
 
@@ -100,7 +100,9 @@ def can_run(variant):
         pytest.skip("report replay needs a CJK font")
     if variant == "baseline" and (
         not shutil.which("git")
-        or subprocess.run(["git", "cat-file", "-e", BASELINE], cwd=ROOT, capture_output=True).returncode
+        or subprocess.run(
+            ["git", "cat-file", "-e", BASELINE], check=False, cwd=ROOT, capture_output=True
+        ).returncode
     ):
         pytest.skip("archived V2 commit unavailable")
 
@@ -117,7 +119,11 @@ def test_worker_exports_only_observed_result_and_rendered_report(variant, tmp_pa
     class Model:
         replies = iter(
             [
-                LLMResponse(content=encode(dict(action="report", period="today", format="image"))),
+                LLMResponse(
+                    tool_calls=(ToolCall("c", "group_report", {"period": "today", "format": "image"}),),
+                    finish_reason="tool_calls",
+                ),
+                LLMResponse(content="请看群报。"),
                 LLMResponse(content=encode(SUMMARY)),
             ]
             if variant == "candidate"
@@ -142,7 +148,7 @@ def test_worker_exports_only_observed_result_and_rendered_report(variant, tmp_pa
     payload = (tmp_path / (image["sha256"] + ".png")).read_bytes()
     assert payload.startswith(b"\x89PNG") and hashlib.sha256(payload).hexdigest() == image["sha256"]
     assert "校对进度第" not in str(result) and "secret_marker" not in str(result)
-    assert result["calls"] == (2 if variant == "candidate" else 3)
+    assert result["calls"] == 3
     assert result["tokens_in"] is None and result["tokens_out"] is None
 
 
@@ -175,7 +181,7 @@ def test_package_separates_key_from_review_checks_images_and_alternates_order(tm
         calls.append(variant)
         row = sample(variant, case.kind, case_id=case.id)
         if case.kind == "reports":
-            row.update(messages=[dict(kind="image", sha256=sha)], checks=dict(history=True))
+            row.update(messages=[{"kind": "image", "sha256": sha}], checks={"history": True})
             (folder / (sha + ".png")).write_bytes(data)
         return row
 
@@ -184,7 +190,7 @@ def test_package_separates_key_from_review_checks_images_and_alternates_order(tm
     output = tmp_path / "trial"
     quality.generate(None, output, "test", kinds=("chat", "reports"))
     assert calls == ["baseline", "candidate", "candidate", "baseline"]
-    assert set(p.name for p in (output / "review").iterdir()) == {"cases.json", "ratings.json", sha + ".png"}
+    assert {p.name for p in (output / "review").iterdir()} == {"cases.json", "ratings.json", sha + ".png"}
     assert "candidate-hash" not in (output / "review" / "cases.json").read_text(encoding="utf8")
     with pytest.raises(ValueError):
         quality.review(output)
@@ -206,7 +212,7 @@ def test_excess_provider_requests_stop_the_trial_without_sending_an_extra_reques
     from evals.v3.parity.observed import LIMIT, _relay
     from wechat_agent.types import LLMResponse
 
-    prompts = {"model": dict(messages=[], instructions="简答", tools=[])}
+    prompts = {"model": {"messages": [], "instructions": "简答", "tools": []}}
     worker = SimpleNamespace(stdout=StringIO((json.dumps(prompts) + "\n") * (LIMIT + 1)), stdin=StringIO())
     calls = []
 

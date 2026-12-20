@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
 import json
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wechat_agent.v3.app import Application, Message, Scope
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.providers import provider_for
+
+from .replay import profile
 from .scenarios import FRIDAY
 
 
@@ -30,9 +32,14 @@ def evaluate(provider):
             return reply
 
     model = Observer()
-    with TemporaryDirectory() as directory, closing(
-        Application(Path(directory), provider=model, merge_ms=0, clock=lambda: now)
-    ) as app:
+    with (
+        TemporaryDirectory() as directory,
+        closing(
+            Application(
+                Path(directory), provider=model, native_read=profile(provider), merge_ms=0, clock=lambda: now
+            )
+        ) as app,
+    ):
         for scope in (first, second):
             app.configure(scope, enabled=True)
 

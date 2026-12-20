@@ -15,6 +15,7 @@ MAX_IMAGE = 4 * 1024 * 1024
 _NAME = re.compile(r"v3-(?:report|sticker|chart|share)-[0-9a-f]{32}-([0-9a-f]{64})\.png")
 _VIDEO = re.compile(r"v3-video-[0-9a-f]{32}-([0-9a-f]{64})\.mp4")
 _VOICE = re.compile(r"v3-voice-[0-9a-f]{32}-([0-9a-f]{64})\.wav")
+_ORIGINAL = re.compile(r"v3-original-[0-9a-f]{32}-([0-9a-f]{64})\.(?:jpg|png|webp)")
 
 
 def render_image(root: Path, payload: bytes, *, sticker=False, chart=False) -> str:
@@ -41,6 +42,13 @@ def render_share(root: Path, payload: bytes):
         raise ValueError("invalid_image")
     inspect_bytes(payload)
     return _publish(root, "share", "png", payload)
+
+
+def original(root, payload, mime):
+    suffix = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(mime)
+    if not suffix or len(payload)>MAX_IMAGE:
+        raise ValueError("invalid_image")
+    return _publish(root, "original", suffix, payload)
 
 
 def publish_video(root: Path, source: Path):
@@ -104,6 +112,8 @@ def _publish(root, kind, suffix, payload):
 
 
 def load_image(root: Path, name: str) -> bytes:
+    if _ORIGINAL.fullmatch(name):
+        return _load(root, name, _ORIGINAL, MAX_IMAGE, "invalid_image")
     return _load(root, name, _NAME, MAX_IMAGE, "invalid_image")
 
 
@@ -130,9 +140,16 @@ def sweep(store, *, before_ms: int) -> int:
         keep = {row[0] for row in db.execute(
             "SELECT asset FROM outbox WHERE asset!='' AND state IN ('pending','leased','submitting','uncertain')"
         )}
+        for row in db.execute(
+            "SELECT original,preview FROM artifacts a WHERE expires>=? OR EXISTS "
+            "(SELECT 1 FROM presentations p JOIN outbox o ON p.s=o.s AND p.item=o.id "
+            "WHERE p.s=a.s AND p.asset=a.id AND o.state IN ('pending','leased','submitting','uncertain'))",
+            (before_ms,),
+        ):
+            keep.update(row)
     for file in store.root.glob("v3-*"):
         name = file.name.removesuffix(".part")
-        if not (_NAME.fullmatch(name) or _VOICE.fullmatch(name) or _VIDEO.fullmatch(name)) or file.name in keep:
+        if not any(p.fullmatch(name) for p in (_NAME, _VOICE, _VIDEO, _ORIGINAL)) or file.name in keep:
             continue
         try:
             info = file.lstat()

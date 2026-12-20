@@ -5,7 +5,8 @@ import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected, Scope
 from wechat_agent.v3.runtime import inputs
-from .support import ALICE, ROOM, deliver
+
+from .support import ALICE, ROOM, bind, deliver
 
 
 @pytest.fixture
@@ -34,7 +35,7 @@ def test_empty_mention_waits_only_for_the_same_person_in_the_same_room_and_only_
     rig.now[0] += 799
     assert not rig.app.work_one()
     rig.now[0] += 1
-    rig.model.replies = [{"action": "help"}]
+    rig.model.replies = ["可以帮你记住偏好。"]
     assert rig.app.work_one() == run and "记住" in deliver(rig).text
     assert not say(rig, "new", "其他消息")
     assert "隔壁" not in str(rig.model.calls) and "我有事" not in str(rig.model.calls)
@@ -65,11 +66,10 @@ def test_quiet_deadline_original_evidence_and_duplicate_recovery(joined):
     with pytest.raises(Rejected, match="source_conflict"):
         say(rig, "value", "篡改")
     rig.now[0] += 200
-    rig.model.replies = [{"action": "remember", "text": "我喜欢短句"}]
+    bind(rig.app, ROOM, ALICE, "intro", {"action": "remember", "text": "我喜欢短句"})
     assert rig.app.work_one() == run
-    assert len(rig.model.calls) == 1 and "记" in deliver(rig).text
-    text = json.loads(rig.model.calls[0]["messages"][0]["content"])["request"]
-    assert text == "帮我记一下 我喜欢短句"
+    assert not rig.model.calls and "记" in deliver(rig).text
+    assert rig.app.memories(ROOM, ALICE)[0]["text"] == "我喜欢短句"
     with rig.app.store.read() as db:
         assert db.execute("SELECT source FROM fact_evidence").fetchone()[0] == "value"
         assert db.execute("SELECT count(*) FROM events WHERE request").fetchone()[0] == 2
@@ -100,12 +100,12 @@ def test_hard_three_second_bound_replay_and_quoted_context(joined):
     rig.now[0] += 199
     assert not rig.app.work_one()
     rig.now[0] += 1
-    rig.model.replies = [{"action": "answer"}, {"text": "收到。"}]
+    rig.model.replies = ["收到。"]
     assert rig.app.work_one() == run
     deliver(rig)
     say(rig, "ask", "刚才我说什么", direct=True)
     rig.now[0] += 800
-    rig.model.replies = [{"action": "answer"}, {"text": "答复。"}]
+    rig.model.replies = ["答复。"]
     rig.app.work_one()
     data = json.loads(rig.model.calls[-1]["messages"][0]["content"])
     assert "补充3" in data["turns"][-1]["question"]

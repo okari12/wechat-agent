@@ -2,17 +2,19 @@
 from __future__ import annotations
 
 import argparse
+import json
 from contextlib import closing, contextmanager
 from io import BytesIO
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.providers import provider_for
+
 from .desktop import simulate
-from .desktop_fixture import Chat, ROOM, Window, row
+from .desktop_fixture import ROOM, Chat, Window, row
+from .replay import profile
 from .scenarios import FRIDAY
 
 
@@ -35,7 +37,22 @@ def evaluate(provider):
     chat = Chat()
     window = Window(chat)
     checks, runs = {}, []
-    provider.supports_vision = True
+
+    class Watch:
+        supports_vision = True
+        images = 0
+
+        def chat(self, **kwargs):
+            reply = provider.chat(**kwargs)
+            self.images += sum(
+                part.get("type") == "image_url"
+                for row in kwargs["messages"]
+                if isinstance(row["content"], list)
+                for part in row["content"]
+            )
+            return reply
+
+    observed = Watch()
 
     def append(record):
         i = len(chat.rows) + 1
@@ -46,9 +63,18 @@ def evaluate(provider):
         yield lambda key, paths: {path: _sample(key != source_key("101") and path in ("1", "11")) for path in paths}
 
     window.on_sent = append
-    with TemporaryDirectory() as folder, closing(
-        Application(Path(folder), provider=provider, merge_ms=0, clock=lambda: now)
-    ) as app:
+    with (
+        TemporaryDirectory() as folder,
+        closing(
+            Application(
+                Path(folder),
+                provider=observed,
+                native_read=profile(provider, images=True),
+                merge_ms=0,
+                clock=lambda: now,
+            )
+        ) as app,
+    ):
         app.configure(ROOM, enabled=True)
         app.grant(ROOM, "alice", {"history.read", "media.read"})
         app.set_media(ROOM, enabled=True)
@@ -89,8 +115,10 @@ def evaluate(provider):
             checks["tenth"] = "红" in second and "圆" in second and "蓝" not in second
             checks["no_effect"] = not app.jobs(ROOM, "alice")
             checks["received"] = window.count == len(runs) == 2 and all(r["delivery"] == ["confirmed"] for r in runs)
-            checks["vision"] = sum(t["stage"] == "vision" and t["code"] == "model_finished"
-                                   for r in runs for t in r["trace"]) == 2
+            checks["vision"] = observed.images == 2 and all(
+                any(t["stage"] == "exchange" and t["code"] == "model_finished" for t in r["trace"])
+                for r in runs
+            )
     return {"checks": checks, "passed": sum(checks.values()), "calls": sum(r["model_calls"] for r in runs),
             "usage": {k: sum(t[k] for r in runs for t in r["trace"]) for k in ("tokens_in", "tokens_out")}}
 

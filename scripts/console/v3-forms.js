@@ -2,14 +2,15 @@
 (() => {
  const {views,actions,changes,flag,title,empty,option,stamp,patch,get,post,allowed}=v3;
  const skills={
-  archive:'历史检索与词云',charts:'按数据绘图',dialogue:'对话',fortune:'今日运势',group_insights:'群报与总结',
+  archive:'历史检索与词云',charts:'按数据绘图',sandbox:'隔离计算',illustrations:'本地插画',grounded_memory:'分层记忆',dialogue:'对话',fortune:'今日运势',group_insights:'群报与总结',
   group_notes:'群共享记忆',image_history:'历史找图',memory:'个人记忆',quote_management:'管理金句',quotes:'查询金句',
+  hosted_image:'模型生图（会消耗额度或计费）',hosted_search:'模型内置搜索',
   schedules:'定时任务',search:'公开搜索',share_media:'分享中的图片和视频',shares:'分享解读',stickers:'发送表情',
   vision:'识图',voice_input:'语音输入',voice_output:'语音回复'
  };
  const rights={
-  'charts.draw':'绘图','history.read':'读取历史','links.media':'提取分享媒体','links.read':'读取链接',
-  'media.read':'查看图片','memory.manage':'管理群记忆','quotes.manage':'管理金句','schedule.agent':'委托跟进',
+  'charts.draw':'绘图','images.create':'创建插画','hosted.image':'使用模型生图额度','sandbox.run':'使用隔离计算','history.read':'读取历史','links.media':'提取分享媒体','links.read':'读取链接',
+  'media.read':'查看图片','memory.manage':'管理群记忆','quotes.manage':'管理金句','schedule.agent':'定时委托与问题跟进',
   'schedule.repeat':'循环提醒','schedule.report':'定时群报','schedule.watch':'事件监听','voice.transcribe':'转写他人语音','web.search':'网页搜索'
  };
  const fields=body=>'<div class="fields">'+body+'</div>';
@@ -66,7 +67,7 @@
   const used=s.services.used,m=s.services.model;
   return editor('limits','记忆与模型用量','调低记忆上限只限制新增。每日调用上限填 0 表示不额外限制，模拟聊天也会使用额度。',[
    ['personal_facts','每人记忆条数',0,16],[s.kind==='group'?'shared_facts':'','群共享记忆条数',0,16],
-   ['max_calls','每轮模型调用次数',1,6],['daily_calls','每日模型调用次数',0,100000],
+   ['max_calls','每轮模型调用次数',1,m.max_calls],['daily_calls','每日模型调用次数',0,100000],
    ['per_turn','单轮用量上限',m.reserve+1,m.per_turn]
   ],'<small>每次请求按输入字节估算，另预留 '+m.reserve+' 单位。服务端单轮最多 '+m.per_turn+' 单位。</small>',chip('今日已用 '+used.calls+' 次'))+
   editor('schedule_policy','日程配额','暂停中的日程仍占用名额。',[
@@ -75,7 +76,11 @@
   editor('watch_policy','事件监听','每天的检查和通知分别计数。',[
    ['daily_checks','每日检查次数',1,2000],['max_daily','每日通知次数',1,100],['cooldown_s','通知冷却（秒）',30,86400]
   ],'',chip('今日检查 '+used.checks+' 次 · 通知 '+used.notices+' 次'))+
-  editor('recall','回忆线索','开启后，每轮至多额外调用一次模型，消耗本轮预算。',[
+  editor('history_index','本群语义检索','本地处理获准的普通文字。切换范围会清除旧索引并按新范围重建，关闭后保留聊天原文。',[
+   ['mode','本地索引',{off:'关闭',new:'仅新消息',all:'新消息和历史消息'}]
+  ],'',chip(s.services.history_index?.available?'已索引 '+s.services.history_index.count+' 条'+
+   (s.services.history_index.reranker?' · 本地精排可用':''):'编码服务未接入'))+
+  editor('recall','回忆线索','旧版规划器开启后，每轮至多额外调用一次模型。原生工具对话由模型按需查找。',[
    ['mode','生成方式',{off:'关闭',on_demand:'检索无结果时',always:'每轮尝试'}],
    ['max_daily','每日次数',0,10000],['timeout_ms','等待时间（毫秒）',250,10000]
   ]);
@@ -138,8 +143,9 @@
    ['browser','允许扩展使用隔离浏览器'],['search','允许公开搜索']
   ],row(flag('网页读取'+(w.available?'可用':'未接入'),w.available)+flag('浏览器'+(w.browser?'可用':'未开启'),w.browser)+
    flag('搜索'+(w.search?'可用':'未开启'),w.search)))+
-  editor('video','视频设置','体积单位为 MiB，时长单位为秒。转码目标不能超过发送上限。',[
-   ['enabled','允许处理分享媒体'],['max_images','每次最多图片数',0,4],['download_mb','转发下载上限',0,200],
+  editor('video','视频设置','体积用 MiB，时长用秒。转码目标不能超过发送上限。搜图候选数为 0 时沿用发送上限，增加候选会多用图片审核额度。',[
+   ['enabled','允许处理分享媒体'],['max_images','每次最多发送图片数',0,4],
+   ['search_candidates','搜图候选上限',0,5],['download_mb','转发下载上限',0,200],
    ['target_mb','转码目标大小',0,100],['send_mb','发送体积上限',1,200],['duration_s','通用转发时长',0,3600],
    ['analysis_mb','主动解读体积',0,100],['analysis_s','主动解读时长',1,1800],['analysis_timeout_s','主动解读超时',0,120]
   ],profiles(s.settings.video),flag(w.media?'媒体服务可用':'媒体服务未开启',w.media))+
@@ -158,8 +164,14 @@
      (d.current?chip('当前设备'):btn('revoke-'+i,'撤销登录','danger'))+'</div>').join(''));
   }
   const switches=s.settings.skills;
+  const image=s.services?.image_service;
+  const generation=image?line('模型生图',
+   ({responses:'原生工具',images:'独立图片接口',single_png:'已验证服务'}[image.route]||'已配置')+' · '+
+   ({fixed:'固定费用',included:'使用套餐额度',metered:'按用量计费'}[image.billing]||'计费待核实')+
+   ' · 本群今日请求 '+image.used+(image.limit?' / '+image.limit:'')+' 次'):
+   (s.services?.model?line('模型生图','尚未配置生图连接'):'');
   return (s.enabled?web(s):'')+(switches?editor('skills','能力开关','会话能力还需满足成员授权和服务端配置。',
-   Object.keys(switches).sort().map(k=>[k,skills[k]||k])):'')+devices+
+   Object.keys(switches).sort().map(k=>[k,skills[k]||k]),generation):'')+devices+
    card(between('<h2>外观</h2>',btn('theme',document.body.classList.contains('dark')?'使用浅色':'使用深色')));
  };
  actions.revoke=async i=>{

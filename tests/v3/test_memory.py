@@ -5,7 +5,7 @@ import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected, Scope
 
-from .support import ALICE, MONTH, ROOM, ask, deliver
+from .support import ALICE, MONTH, ROOM, ask, bind, deliver
 
 OTHER = Scope(ROOM.account, "group", "other")
 PREFERENCE = "我喜欢短回复"
@@ -136,7 +136,8 @@ def test_forgetting_does_not_cancel_an_independent_schedule(rig):
 def test_following_unprocessed_question_is_replanned_after_forget(rig):
     remember(rig)
     fact, = rig.app.memories(ROOM, ALICE)
-    rig.model.replies.extend([{"action": "forget", "ref": fact["ref"]}, {"action": "answer"}, {"text": "你好"}])
+    bind(rig.app, ROOM, ALICE, "d", {"action": "forget", "ref": fact["ref"]})
+    rig.model.replies.append("你好")
     erase, question = (rig.app.receive(ROOM, Message(k, ALICE, t, rig.now[0], True))
                        for k, t in (("d", "忘了我的偏好"), ("q", "我们重新认识一下好吗")))
     assert rig.app.work_one() == erase
@@ -154,4 +155,4 @@ def test_memory_addition_is_atomic_with_outbox_and_has_a_single_logical_version(
         db.execute("DROP TRIGGER fail_reply")
     rig.now[0] += 1100
     assert rig.app.work_one() == run and "记住" in deliver(rig).text
-    assert len(rig.app.memories(ROOM, ALICE)) == 1 and len(rig.model.calls) == 1
+    assert len(rig.app.memories(ROOM, ALICE)) == 1 and not rig.model.calls

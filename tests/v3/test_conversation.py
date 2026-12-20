@@ -15,7 +15,7 @@ def text_of(call):
 
 
 def chat(rig, key, question, response="可以", *, actor=ALICE, scope=ROOM, reply_to=""):
-    rig.model.replies.extend([{"action": "answer"}, {"text": response}])
+    rig.model.replies.append(response)
     run = rig.app.receive(scope, Message(key, actor, question, rig.now[0], addressed=True, reply_to=reply_to))
     assert rig.app.work_one() == run
     return text_of(rig.model.calls[-1])
@@ -31,8 +31,8 @@ def test_chat_plain_text_roles_do_not_absorb_private_or_cross_group_memories(rig
     answer = deliver(rig).text
     assert first["request"] == "这次详细讲吧" and "春茶" in str(first["preferences"])
     assert all(t not in answer for t in ("###", "**", "`")) and "先看正文" in answer
-    assert "春茶" not in str(text_of(rig.model.calls[-2]))
-    assert "小风" in rig.model.calls[-1]["instructions"] and "a-voice" not in str(rig.model.calls)
+    assert len(rig.model.calls) == 1 and not rig.model.calls[0]["tools"]
+    assert first["style"]["name"] == "小风" and "a-voice" not in str(rig.model.calls)
     own = chat(rig, "b", "然后呢")
     assert own["turns"] == [{"question": "这次详细讲吧", "answer": answer}]
     deliver(rig)
@@ -75,7 +75,7 @@ def test_reset_only_own_short_context_and_implicit_report_binding(rig):
     assert "新对话" in deliver(rig).text
     after = chat(rig, "after", "有什么建议")
     assert not after["turns"] and "散步" in str(after["preferences"])
-    assert not text_of(rig.model.calls[-2]).get("hints")
+    assert not after.get("hints")
     assert len(rig.app.jobs(ROOM, ALICE)) == 1
     deliver(rig)
     assert "乙的上文" in str(chat(rig, "next-b", "请继续", actor="bob")["turns"])
@@ -90,7 +90,7 @@ def test_role_switch_hides_old_dialogue_and_pending_reply(rig):
     assert rig.app.delivery.claim(ROOM, "desk") is None
     data = chat(rig, "new", "你好")
     assert not data["turns"] and "旧口头禅" not in str(rig.model.calls[-1])
-    assert "平静" in rig.model.calls[-1]["instructions"]
+    assert data["style"]["style"] == "平静"
 
 
 def test_user_quote_is_immutable_evidence_and_never_an_action(rig):
@@ -130,12 +130,10 @@ def test_memory_skill_opens_only_the_requesters_candidates(rig):
         ask(rig, "p" + actor, "记住" + value, {"action": "remember", "text": value}, actor)
         deliver(rig)
     fact = rig.app.memories(ROOM, ALICE)[0]
-    rig.model.replies.extend([{"action": "open_skill", "name": "memory"},
-                              {"action": "forget", "ref": fact["ref"]}])
-    rig.app.receive(ROOM, Message("forget", ALICE, "忘掉关于糖的事", rig.now[0], True))
-    rig.app.work_one()
-    planner, detail = map(text_of, rig.model.calls[-2:])
-    assert "少加糖" not in str(planner) and "少加糖" in str(detail) and "早睡" not in str(detail)
+    detail = chat(rig, "check", "我的偏好？")
+    assert "少加糖" in str(detail["preferences"]) and "早睡" not in str(detail)
+    deliver(rig)
+    ask(rig, "forget", "忘掉关于糖的事", {"action": "forget", "ref": fact["ref"]})
     assert not rig.app.memories(ROOM, ALICE) and rig.app.memories(ROOM, "bob")
 
 
@@ -147,15 +145,13 @@ def test_persona_requires_explicit_bounded_configuration(rig, data):
 
 
 def test_no_special_grants_still_advertise_personal_actions_and_empty_lookup(rig):
-    rig.model.replies.extend([{"action": "open_skill", "name": "memory"},
-                              {"action": "remember", "text": "喜欢雨天"}])
-    rig.app.receive(ROOM, Message("save", "bob", "记住我喜欢雨天", rig.now[0], True))
-    rig.app.work_one()
-    basic, opened = map(text_of, rig.model.calls)
-    assert {"answer", "remember", "memories", "reset"} <= set(basic["allowed"])
-    assert {"create", "list"} <= set(basic["allowed"]) and "schedule.repeat" not in basic["grants"]
-    assert not {"pin", "report"} & set(basic["allowed"])
-    assert opened["material"] == {"memory": []}
+    assert not chat(rig, "pref", "我的偏好？", actor="bob")["preferences"]
+    deliver(rig)
+    ask(rig, "help", "可以做什么", {"action": "help"}, actor="bob")
+    help_text = deliver(rig).text
+    assert "记住" in help_text and "半小时" in help_text
+    assert "每个月" not in help_text and "总结" not in help_text
+    ask(rig, "save", "记住我喜欢雨天", {"action": "remember", "text": "喜欢雨天"}, actor="bob")
     assert rig.app.memories(ROOM, "bob")[0]["text"] == "喜欢雨天"
 
 

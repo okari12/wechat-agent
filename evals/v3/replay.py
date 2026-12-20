@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import argparse
-from datetime import timedelta
 import json
+from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+from wechat_agent.v3 import egress, reminder_time
 from wechat_agent.v3.app import Application, Message, Scope
-from wechat_agent.v3.calendar import stamp, display
+from wechat_agent.v3.calendar import display, stamp
+from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.providers import NativeRead
 from wechat_agent.v3.reports import Evidence, select
+from wechat_agent.v3.runner import Runner
+from wechat_agent.v3.runtime import check_lease, inputs
 
 from .baseline import measure
 from .scenarios import DATA, FRIDAY, MONDAY, MONTHLY, WEEKLY, history
@@ -25,6 +31,72 @@ TOPICS = [
     {"title": "周一核对使用说明", "body": "大家希望补上导出步骤和同名文件的处理方法。有人认领了文档，"
      "周一还会有人照着说明再试一次。", "refs": [15, 16, 17, 18]},
 ]
+
+
+def profile(provider, *, images=False):
+    """Synthetic evaluators exercise actual local function calls, never hosted services."""
+    return NativeRead(
+        getattr(provider, "protocol", "responses"),
+        getattr(provider, "meter_model", "fixture"),
+        image_in=images,
+        actions=True,
+        chat_continuation=getattr(provider, "chat_continuation", False),
+    )
+
+
+def _check_order(run, event, order):
+    """Validate an offline service fixture against the same calendar and source spans."""
+    body = event["body"]
+    if not run["request_key"].startswith(("event:", "voice:")) or event.get("reply_to") or egress.indirect_order(body) or egress.unquoted(body) != body:
+        raise Rejected("missing_authorization")
+    rule = order.get("trigger", {})
+    if rule.get("kind") == "event":
+        if rule.get("topic") not in body or "提醒" not in body:
+            raise Rejected("invalid_topic")
+    elif rule.get("kind") == "condition":
+        if str(rule.get("messages_gt")) not in body or ("今天" in body) != bool(rule.get("today_only")):
+            raise Rejected("missing_authorization")
+    else:
+        reminder_time.verify(body, rule, run["anchor"])
+
+
+@dataclass(frozen=True)
+class ServiceRunner(Runner):
+    """Offline service fixtures only. No inference, model output or simulated tool choice."""
+
+    orders: dict = field(default_factory=dict)
+
+    def _command(self, turn, run):
+        bound = super()._command(turn, run)
+        if bound or run.get("read") or not run["request_key"].startswith(("event:", "voice:")):
+            return bound
+        with turn.store.read() as db:
+            now = turn.clock()
+            check_lease(db, run, now)
+            events = inputs(db, run)
+            args = self.orders.get((run["s"], run["actor"], events[-1]["key"]))
+            if not args:
+                return None
+            if sum(len(e["body"]) for e in events) > 2000:
+                raise Rejected("input_budget")
+            action = args["action"]
+            self.actions.require(db, run, action)
+            if events[0].get("binding") and action != "inspect":
+                raise Rejected("clarify")
+            if action == "create":
+                _check_order(run, events[-1], args)
+            handler = self.actions.actions.get(action)
+            if handler and handler.validate:
+                material = handler.expand(db, run) if handler.expand else None
+                handler.validate(args, tuple(e["body"] for e in events), material)
+            return dict(args)
+
+
+def bind(app, scope, actor, event, args):
+    """Pin the input to a single service, like a direct UI command. Never used in agent evaluation."""
+    if not isinstance(app.runner, ServiceRunner):
+        app.runner = ServiceRunner(**vars(app.runner))
+    app.runner.orders[scope.key, actor, event] = args
 
 
 class Script:
@@ -56,7 +128,8 @@ def rehearsal(root, png=None):
             raise AssertionError("invalid receipt")
         return pkt
 
-    def ask(key, body, *answers):
+    def ask(key, body, service, *answers):
+        bind(app, SCOPE, ACTOR, key, service)
         model.responses.extend(answers)
         run = app.receive(SCOPE, Message(key, ACTOR, body, now[0], addressed=True))
         if app.work_one() != run or model.responses:

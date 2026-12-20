@@ -1,9 +1,9 @@
 """Public values for the application boundary. Times are UTC milliseconds."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from hashlib import sha256
 import json
+from dataclasses import asdict, dataclass
+from hashlib import sha256
 from uuid import uuid4
 
 
@@ -11,8 +11,35 @@ class Rejected(ValueError):
     """A bounded public error code, never a user-provided value."""
 
 
+class MissingCapability(Rejected):
+    """Keep registry metadata separate from the fixed failure code."""
+    def __init__(self, code, feature):
+        super().__init__(code)
+        self.feature = feature
+
+
 def encode(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _fields(entries):
+    data = dict(entries)
+    if len(data) != len(entries):
+        raise Rejected("duplicate_field")
+    return data
+
+
+def parse(raw: str, *, max_chars: int = 8192) -> dict:
+    if not isinstance(raw, str) or len(raw) > max_chars:
+        raise Rejected("invalid_output")
+    try:
+        value = json.loads(raw, object_pairs_hook=_fields)
+        if not isinstance(value, dict):
+            raise Rejected("invalid_output")
+        encode(value).encode("utf-8")
+        return value
+    except (ValueError, RecursionError):
+        raise Rejected("invalid_output") from None
 
 
 def digest(*parts) -> str:
@@ -27,6 +54,13 @@ def identifier(value: str) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > 256 or not value.isprintable():
         raise Rejected("invalid_id")
     return value
+
+
+@dataclass(frozen=True)
+class Withdrawal:
+    """Stop one uncommitted request. Never grants an operation on a business object."""
+    parent: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -67,6 +101,23 @@ class Message:
     images_incomplete: bool = False
     link: str = ""
     description: str = ""
+    group_card: str = ""
+    nickname: str = ""
+
+    def payload(self):
+        """Keep old envelopes stable when public profile metadata isn't available."""
+        fields = asdict(self)
+        for key in ("group_card", "nickname"):
+            if not fields[key]:
+                fields.pop(key)
+        return fields
+
+    def checksum(self):
+        # A later address book refresh cannot replace the identity observed on first acceptance.
+        fields = self.payload()
+        fields.pop("group_card", None)
+        fields.pop("nickname", None)
+        return digest(fields)
 
     def __post_init__(self):
         identifier(self.key)
@@ -82,9 +133,12 @@ class Message:
             raise Rejected("invalid_images")
         if type(self.images_incomplete) is not bool or self.images_incomplete and self.kind != "card":
             raise Rejected("invalid_images")
-        if self.images:
-            if self.kind != "card" or any(not _part(p) for p in self.images) or len(set(self.images)) != len(self.images):
-                raise Rejected("invalid_images")
+        if self.images and (
+            self.kind != "card"
+            or any(not _part(p) for p in self.images)
+            or len(set(self.images)) != len(self.images)
+        ):
+            raise Rejected("invalid_images")
         object.__setattr__(self, "images", tuple(self.images))
         if self.kind not in ("text", "card", "bot", "system", "image", "sticker", "voice", "video"):
             raise Rejected("invalid_kind")
@@ -94,11 +148,17 @@ class Message:
             raise Rejected("invalid_body")
         if not isinstance(self.author, str) or len(self.author) > 256:
             raise Rejected("invalid_author")
+        for name in (self.group_card, self.nickname):
+            if not isinstance(name, str) or len(name)>256 or any(c in name for c in ("\x00", "\n", "\r")):
+                raise Rejected("invalid_author")
+        if (self.group_card or self.nickname) and self.author != (self.group_card or self.nickname):
+            raise Rejected("invalid_author")
         if "\x00" in self.text or "\x00" in self.author:
             raise Rejected("invalid_body")
         try:
             self.text.encode("utf-8")
             self.author.encode("utf-8")
+            self.nickname.encode("utf-8")
             self.link.encode("utf-8")
             self.description.encode("utf-8")
         except UnicodeError:
@@ -131,3 +191,4 @@ class Packet:
     text: str
     asset: str
     number: int
+    parts: tuple = ()

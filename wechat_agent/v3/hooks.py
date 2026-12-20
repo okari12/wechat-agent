@@ -1,12 +1,12 @@
 """Optional trusted projections. No plugin discovery, model calls or persistent side effects."""
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from queue import Empty, Queue
-import re
 from threading import BoundedSemaphore, Thread, local
 from time import monotonic
-from typing import Callable
 
 from .contracts import Rejected, encode
 
@@ -57,7 +57,7 @@ def _run(hook, view, slot, timeout):
         try:
             keys = hook.select(view)
             reply.put((keys, ""))
-        except Exception:
+        except Exception:  # noqa: BLE001 - Hook failures must not affect other hooks.
             reply.put(((), "error"))
         finally:
             slot.release()
@@ -115,3 +115,10 @@ class ContextHooks:
                 chosen.setdefault(key, known[key])
             allowance -= size
         return Projection(tuple(chosen.values()), tuple(issues))
+
+
+def _report_hint(view):
+    return tuple(h.key for h in view.sources if h.key == "last_report")
+
+
+DEFAULT_HOOKS = (Hook("recent_report", _report_hint),)

@@ -1,15 +1,15 @@
-from concurrent.futures import ThreadPoolExecutor
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 
 import pytest
 
-from evals.v3.scenarios import MONTHLY, MONDAY
+from evals.v3.scenarios import MONDAY, MONTHLY
 from wechat_agent.v3.app import Message, Scope
-from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.calendar import stamp
+from wechat_agent.v3.contracts import Rejected
 
-from .support import ALICE, ANALYSIS, MONTH, ROOM, ask, deliver
+from .support import ALICE, ANALYSIS, MONTH, ROOM, ask, bind, deliver
 
 
 def count(app, table):
@@ -30,7 +30,7 @@ def test_rollback_when_confirm_cannot_be_enqueued(rig):
     assert rig.app.work_one()
     assert len(rig.app.jobs(ROOM, ALICE)) == 1
     assert count(rig.app, "outbox") == 1
-    assert len(rig.model.calls) == 1
+    assert not rig.model.calls
 
 
 def test_same_key_duplicate_or_changed_content(rig):
@@ -71,7 +71,8 @@ def test_reclaimed_worker_cannot_commit_when_returning_late(rig):
         assert release.wait(5)
         return dict(MONTH, text="旧结果")
 
-    rig.model.replies.extend([slow, MONTH])
+    rig.model.replies.append(slow)
+    bind(second, ROOM, ALICE, "a", MONTH)
     first = app.receive(ROOM, Message("a", ALICE, MONTHLY, rig.now[0], True))
     with ThreadPoolExecutor(1) as pool:
         work = pool.submit(app.work_one)
@@ -143,7 +144,8 @@ def test_analysis_checkpoint_is_not_rebilled_after_render_crash(rig):
     rig.app.renderer = crash
     rig.app.backfill(ROOM, [Message("source", ALICE, "校对完成", stamp(MONDAY))])
     run = rig.app.receive(ROOM, Message("r", ALICE, "上周群报", rig.now[0], True))
-    rig.model.replies.extend([{"action": "report", "period": "previous_week", "format": "image"}, ANALYSIS])
+    bind(rig.app, ROOM, ALICE, "r", {"action": "report", "period": "previous_week", "format": "image"})
+    rig.model.replies.extend([ANALYSIS])
     with pytest.raises(Crash):
         rig.app.work_one()
     assert rig.app.report(ROOM, run) is None
@@ -153,7 +155,7 @@ def test_analysis_checkpoint_is_not_rebilled_after_render_crash(rig):
     rig.app = rig.reopen()
     rig.app.backfill(ROOM, [Message("late", ALICE, "迟到", stamp(MONDAY))])
     assert rig.app.work_one() == run
-    assert len(rig.model.calls) == 2
+    assert len(rig.model.calls) == 1
     assert rig.app.report(ROOM, run)["total"] == 1
     assert count(rig.app, "outbox") == 1
 
@@ -161,7 +163,8 @@ def test_analysis_checkpoint_is_not_rebilled_after_render_crash(rig):
 def test_exclusion_fences_queued_report_and_cached_render(rig):
     rig.app.backfill(ROOM, [Message("source", ALICE, "校对完成", stamp(MONDAY))])
     run = rig.app.receive(ROOM, Message("r", ALICE, "上周群报", rig.now[0], True))
-    rig.model.replies.extend([{"action": "report", "period": "previous_week"}, ANALYSIS])
+    bind(rig.app, ROOM, ALICE, "r", {"action": "report", "period": "previous_week"})
+    rig.model.replies.extend([ANALYSIS])
     assert rig.app.work_one() == run
     assert rig.app.report(ROOM, run)
     rig.app.exclude(ROOM, "source")

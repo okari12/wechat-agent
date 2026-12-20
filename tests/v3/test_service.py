@@ -6,7 +6,7 @@ from threading import Event
 
 import pytest
 
-from evals.v3.scenarios import MONTHLY, MONDAY
+from evals.v3.scenarios import MONDAY, MONTHLY
 from wechat_agent.v3.app import Message
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.gateway import LocalGateway
@@ -14,7 +14,7 @@ from wechat_agent.v3.render import FONTS
 from wechat_agent.v3.service import workers
 
 from .http_support import event, running_gateway
-from .support import ALICE, MONTH, ROOM, ask, deliver
+from .support import ALICE, MONTH, ROOM, ask, bind, deliver
 
 
 def test_large_events_always_receive_a_reason_even_on_windows(rig):
@@ -49,7 +49,7 @@ def test_requires_binding_and_well_formed_json(rig, capsys):
 
 
 def test_flow_receipt_and_scoped_trace(rig):
-    rig.model.replies.append(MONTH)
+    bind(rig.app, ROOM, ALICE, "msg", MONTH)
     with running_gateway(rig.app) as client:
         def post(path, body):
             result = client.post(path, json=body)
@@ -72,7 +72,7 @@ def test_flow_receipt_and_scoped_trace(rig):
             assert post("outbox/receipt", dict(args, result="confirmed"))["state"] == "confirmed"
         info = post("runs/status", {"run": run, "actor": ALICE})
         assert info["delivery"] == ["confirmed"] and info["state"] == "committed"
-        assert info["model_calls"] == 1 and info["trace"][-1]["code"] == "confirmed"
+        assert info["model_calls"] == 0 and info["trace"][-1]["code"] == "confirmed"
         assert ALICE not in str(info) and "发月报" not in str(info)
         assert client.post("runs/status", json={"run": run, "actor": "other"}).status_code == 404
         assert post("outbox/claim", {"ready": True})["packet"] is None
@@ -87,7 +87,8 @@ def test_history_never_runs_and_image_transfers_without_filesystem_path(rig, cor
         past = dict(event(rig), text="上周校对", key="old", addressed=False, at=stamp(MONDAY))
         assert client.post("history", json={"events": [past, event(rig)]}).status_code == 200
         assert rig.app.work_one() is None
-        rig.model.replies.extend([{"action": "report", "period": "previous_week", "format": "image"}, {}])
+        bind(rig.app, ROOM, ALICE, "ask", {"action": "report", "period": "previous_week", "format": "image"})
+        rig.model.replies.extend([{}])
         req = client.post("events", json=dict(event(rig), text="总结上周", key="ask"))
         assert req.json()["run"] == rig.app.work_one()
         if corrupt:

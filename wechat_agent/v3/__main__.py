@@ -2,23 +2,25 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
 import os
-from pathlib import Path
 import signal
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 from . import metering
 from .access import bind_local
-from .budget import Budget
 from .app import Application
+from .budget import Budget
 from .console import start as console
 from .contracts import Scope, encode, identifier
 from .gateway import LocalGateway
-from .providers import provider_for, speech_for
+from .providers import NativeRead, provider_for, speech_for
 from .public_reader import PublicReader
 from .service import workers
 from .sites import NAMES, configured
+from .sites.profiles import LocalRecognizer
+from .sites.services import Sources
 
 
 def main():
@@ -32,29 +34,121 @@ def main():
     parser.add_argument("--device", required=True)
     parser.add_argument("--member", help="initial test member with schedule and report rights")
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--connection-limit", type=int,
+                        help="shared per-process generation slots for chat and share workers")
+    parser.add_argument("--chat-workers", type=int, default=2, help="concurrent ordinary chat workers")
     parser.add_argument("--model", required=True)
     parser.add_argument("--model-pricing", type=Path, help="operator-supplied price and daily limits JSON")
+    parser.add_argument("--image-service", type=Path,
+                        help="verified image route and per-day quotas JSON, requires opt-in and member grants")
+    parser.add_argument("--verified-output-limit", action="store_true",
+                        help="the configured connection has been checked to enforce the response token limit")
     parser.add_argument("--charts", action="store_true", help="allow the initial member to plot their own figures")
     parser.add_argument("--voice-input", action="store_true", help="allow transcription of requested clips")
     parser.add_argument("--voice-output", action="store_true", help="allow speech synthesis")
     parser.add_argument("--vision", action="store_true", help="opt in to multimodal inputs on a vision-capable model")
+    parser.add_argument("--history-encoder", type=Path,
+                        help="local BGE model directory, requires v3-recall and per-group opt-in")
+    parser.add_argument("--history-reranker", type=Path,
+                        help="local BGE pair scorer for the best visible candidates, requires --history-encoder")
+    parser.add_argument("--grounded-memory", action="store_true",
+                        help="enable consent-based scoped memory on a new rehearsal store")
+    parser.add_argument("--illustrations", action="store_true",
+                        help="enable cartoon previews on a vision-capable connection without granting chat media access")
+    parser.add_argument("--sandbox", action="store_true",
+                        help="enable isolated Monty calculations for a new test member (requires v3-sandbox)")
+    parser.add_argument("--native-read", action="store_true",
+                        help="use native function calls for bounded reads and selection of reviewed attachments")
+    parser.add_argument("--native-effort", action="store_true",
+                        help="connection accepts low and medium reasoning effort for native reads")
+    parser.add_argument("--native-actions", action="store_true",
+                        help="add authorized schedule, preference, group report, chart, sticker and voice actions")
+    parser.add_argument("--chat-continuation",action="store_true",
+                        help="replay reasoning_content only within tool turns on the selected Chat connection")
+    parser.add_argument("--public-source", action="append", choices=("x","tavily"), default=[],
+                        help="opt in to a credentialed read source, with separate request quotas")
+    parser.add_argument("--source-daily", type=int, default=0)
+    parser.add_argument("--source-per-scope", type=int, default=0)
+    parser.add_argument("--account-ocr",type=Path,
+                        help="absolute path to the trusted local account recognizer, for explicitly requested X profiles")
     parser.add_argument("--share-media", action="store_true", help="allow reviewed public share images and videos")
     parser.add_argument("--web", action="store_true", help="explicitly enable public URL reads")
     parser.add_argument("--site", choices=NAMES, action="append", default=[],
                         help="opt in to one registered site adapter (repeat for multiple sites)")
     parser.add_argument("--public-browser", action="store_true", help="allow isolated public rendering for supported sites")
     parser.add_argument("--search", action="store_true", help="allow public search using explicit query text")
+    parser.add_argument("--public-recovery", action="store_true", help="allow same-article index lookup after an access wall")
     parser.add_argument("--auto-share", action="store_true", help="initial group only, process single shares automatically")
+    parser.add_argument("--review-link-text", action="store_true", help="enable optional text review for initial scope")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--base-url", help="Chat Completions API base URL")
     group.add_argument("--codex-auth", type=Path, help="explicit provider auth path")
     args = parser.parse_args()
+    if args.connection_limit is not None and args.connection_limit < 1:
+        parser.error("--connection-limit must be positive")
+    if args.chat_workers < 1:
+        parser.error("--chat-workers must be positive")
+    illustrator = None
+    if args.grounded_memory and not (args.native_read and args.native_actions):
+        parser.error("--grounded-memory requires --native-read --native-actions")
+    if args.illustrations:
+        if not (args.native_actions and args.native_read):
+            parser.error("--illustrations requires --native-read --native-actions")
+        from .illustration.render import Illustrator
+        from .render import typeface
+        try:
+            typeface()(20)
+        except (ImportError, ValueError, OSError):
+            parser.error("--illustrations requires Pillow and a CJK font")
+        illustrator = Illustrator()
+    history_encoder = None
+    if args.history_reranker and not args.history_encoder:
+        parser.error("--history-reranker requires --history-encoder")
+    if args.history_encoder:
+        if not args.native_read:
+            parser.error("--history-encoder requires --native-read")
+        from .recollection.encoder import LocalEncoder
+        from .recollection.reranker import LocalReranker
+        try:
+            scorer = LocalReranker(args.history_reranker) if args.history_reranker else None
+            history_encoder = LocalEncoder(args.history_encoder, reranker=scorer)
+        except (ValueError, ImportError, OSError, RuntimeError):
+            parser.error("Check the pinned local encoder and reranker files and the v3-recall extra")
+    sandbox = None
+    if args.sandbox:
+        if not args.native_read:
+            parser.error("--sandbox requires --native-read")
+        from .workbench.backend import MontyBackend
+        try:
+            sandbox = MontyBackend.installed()
+        except ValueError:
+            parser.error("Install the v3-sandbox extra under Python 3.11+ to enable isolated calculations")
+    if args.public_source and not (args.native_read and args.web and args.search):
+        parser.error("--public-source requires --native-read --web --search")
+    if args.public_recovery and not (args.native_read and args.web and args.search):
+        parser.error("--public-recovery requires --native-read --web --search")
+    if args.account_ocr and not ("x" in args.public_source and args.vision):
+        parser.error("--account-ocr requires --public-source x and --vision")
+    try:
+        ports = Sources.configured(args.public_source, args.source_daily, args.source_per_scope,
+                                   recognizer=LocalRecognizer(args.account_ocr) if args.account_ocr else None)
+    except ValueError:
+        parser.error("Check source credentials, local helper and positive --source-daily / --source-per-scope limits")
+    if args.native_effort and not args.native_read:
+        parser.error("--native-effort requires --native-read")
+    if args.native_actions and not args.native_read:
+        parser.error("--native-actions requires --native-read")
+    if args.chat_continuation and not (args.native_read and args.base_url):
+        parser.error("--chat-continuation requires --native-read --base-url")
+    native = (NativeRead("responses" if args.codex_auth else "chat", args.model, args.vision or args.illustrations,
+                         args.native_effort, args.base_url or "",actions=args.native_actions,
+                         chat_continuation=args.chat_continuation) if args.native_read else None)
     if args.group_directory:
         if args.kind != "group" or args.member is not None or args.auto_share or args.charts:
             parser.error("--group-directory cannot bootstrap a member, charts, auto-share or direct messages")
     elif not args.member:
         parser.error("--peer requires --member")
-    if not args.web and (args.site or args.public_browser or args.search or args.auto_share):
+    if not args.web and (args.site or args.public_browser or args.search or args.auto_share or args.review_link_text):
         parser.error("--site, --public-browser, --search and --auto-share require --web")
     try:
         sites = configured(args.site)
@@ -75,6 +169,14 @@ def main():
         budget = Budget(rates=metering.load(args.model_pricing, args.model))
     except (OSError, ValueError, ArithmeticError, RecursionError):
         parser.error("Check --model-pricing rates, limits and selected model")
+    if (budget.rates.global_daily_nano or budget.rates.scope_daily_nano) and not args.verified_output_limit:
+        parser.error("Daily monetary limits require --verified-output-limit")
+    if args.image_service:
+        from .hosted.image_setup import configured as configure_images
+        try:
+            native = configure_images(native, budget.rates, args.image_service)
+        except (ValueError, OSError, ArithmeticError, RecursionError):
+            parser.error("Check --image-service model, key, approval, quotas and vision / native actions")
     try:
         if args.vision:
             try:
@@ -88,19 +190,24 @@ def main():
         identifier(args.device)
         with (closing(provider_for(args)) as provider,
               speech_for(args.voice_input, args.voice_output) as speech,
-              closing(Application(args.data, provider=provider, budget=budget, speech_service=speech)) as app):
-            provider.supports_vision = args.vision
+              closing(Application(args.data, provider=provider, budget=budget, speech_service=speech,
+                                  native_read=native, sandbox=sandbox, illustrator=illustrator,
+                                  history_encoder=history_encoder)) as app):
+            provider.supports_vision = args.vision or args.illustrations
+            provider.verified_output_limit = args.verified_output_limit
             if args.web:
                 app.web = PublicReader(allow_browser=args.public_browser, allow_search=args.search,
-                                       allow_media=args.share_media, sites=sites)
+                                       allow_recovery=args.public_recovery,
+                                       allow_media=args.share_media, sites=sites, ports=ports)
             account = args.account if args.group_directory else None
             with LocalGateway(app, scope, args.device, token, port=args.port, account=account) as server:
                 if scope:
                     bind_local(app.store, scope, args.member, vision=args.vision, web=args.web,
                                auto=args.auto_share, browser=args.public_browser, search=args.search,
                                voice_input=args.voice_input, voice_output=args.voice_output, charts=args.charts,
-                               share_media=args.share_media)
-                with workers(app, scope), closing(console(app)):
+                               share_media=args.share_media, llm_review=args.review_link_text, sandbox=args.sandbox,
+                               illustrations=args.illustrations, grounded_memory=args.grounded_memory)
+                with workers(app, scope, args.chat_workers, args.connection_limit), closing(console(app)):
                     print(encode({"endpoint": f"http://127.0.0.1:{server.server_port}"}), flush=True)
                     server.serve_forever(poll_interval=0.2)
     except (ValueError, OSError, sqlite3.Error):

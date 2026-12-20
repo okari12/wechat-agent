@@ -98,26 +98,42 @@ def load(path, model):
     )
 
 
-def reserve(db, s, run, stage, now, budget, units, provider):
+def output_limits(budget, provider):
+    # An endpoint accepting a field is not proof it enforces it. Require an operator-verified
+    # connection whenever the operator advertises a monetary ceiling.
+    if getattr(provider, "verified_output_limit", False) is True:
+        return {"max_output_tokens": budget.reserve}
+    if budget.rates.global_daily_nano or budget.rates.scope_daily_nano:
+        raise Rejected("unverified_limit")
+    return {}
+
+
+def daily_cost(db, scope, day):
+    """Count unsettled requests and bounded estimates in both daily ceilings."""
+    return db.execute(
+        "SELECT coalesce(sum(cost),0),coalesce(sum(cost) FILTER (WHERE s=?),0) FROM "
+        "(SELECT s,CASE WHEN state IN ('pending','uncertain','bounded') THEN reserved ELSE nano END AS cost "
+        "FROM model_usage WHERE day=?)",
+        (scope, day),
+    ).fetchone()
+
+
+def reserve(db, s, run, stage, now, budget, units, provider, *, fixed_nano=0, headroom=0):
     """Caller owns the quota transaction. This call is already in daily_usage."""
     rates = budget.rates
     day = window("today", now)[0]
     if rates.model and rates.model != getattr(provider, "meter_model", None):
         raise Rejected("unpriced_model")
+    output_limits(budget, provider)
     if rates.global_daily_calls:
         calls = db.execute("SELECT coalesce(sum(calls),0) FROM daily_usage WHERE day=?", (day,)).fetchone()[0]
         if calls > rates.global_daily_calls:
             raise Rejected("daily_limit")
-    estimate = units * rates.input_nano + budget.reserve * rates.output_nano
+    estimate = units * rates.input_nano + budget.reserve * rates.output_nano + fixed_nano
     if rates.global_daily_nano or rates.scope_daily_nano:
-        total, group = db.execute(
-            "SELECT coalesce(sum(cost),0),coalesce(sum(cost) FILTER (WHERE s=?),0) FROM "
-            "(SELECT s,CASE WHEN state IN ('pending','uncertain') THEN reserved ELSE nano END AS cost "
-            "FROM model_usage WHERE day=?)",
-            (s, day),
-        ).fetchone()
-        if (rates.scope_daily_nano and group + estimate > rates.scope_daily_nano) or (
-            rates.global_daily_nano and total + estimate > rates.global_daily_nano
+        total, group = daily_cost(db, s, day)
+        if (rates.scope_daily_nano and group + estimate + headroom > rates.scope_daily_nano) or (
+            rates.global_daily_nano and total + estimate + headroom > rates.global_daily_nano
         ):
             raise Rejected("cost_limit")
     return db.execute(
@@ -138,7 +154,7 @@ def fail(db, ticket, exc, code):
     )
 
 
-def finish(db, ticket, rates, response):
+def finish(db, ticket, rates, response, *, fixed_nano=0):
     original = (
         getattr(response, "input_tokens", None),
         getattr(response, "output_tokens", None),
@@ -162,7 +178,8 @@ def finish(db, ticket, rates, response):
         state = "uncertain"
     elif rates.model:
         state = "settled"
-        amount = (inputs - cached) * rates.input_nano + cached * rates.cached_nano + outputs * rates.output_nano
+        amount = ((inputs - cached) * rates.input_nano + cached * rates.cached_nano
+                  + outputs * rates.output_nano + fixed_nano)
     else:
         state = "unpriced"
     db.execute(
@@ -177,7 +194,7 @@ def summary(db, s, now, *, run=None):
     row = db.execute(
         "SELECT count(*) calls,coalesce(sum(inputs),0) input,coalesce(sum(outputs),0) output,"
         "coalesce(sum(cached),0) cached,coalesce(sum(nano),0) nano,"
-        "coalesce(sum(reserved) FILTER (WHERE state IN ('pending','uncertain')),0) held,"
+        "coalesce(sum(reserved) FILTER (WHERE state IN ('pending','uncertain','bounded')),0) held,"
         "count(*) FILTER (WHERE state='settled') settled,count(*) FILTER (WHERE state='unpriced') unpriced,"
         "count(*) FILTER (WHERE state='rejected') rejected,"
         "count(*) FILTER (WHERE state IN ('pending','uncertain')) uncertain "

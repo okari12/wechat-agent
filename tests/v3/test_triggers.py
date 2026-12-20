@@ -3,7 +3,8 @@ import pytest
 
 from wechat_agent.v3.calendar import DAY, display
 from wechat_agent.v3.contracts import Message, Rejected
-from .support import ALICE, MONTH, ROOM, ask, deliver
+
+from .support import ALICE, MONTH, ROOM, bind, deliver
 
 MINUTE = 60_000
 ONCE = dict(MONTH, trigger={"kind": "at", "after_minutes": 30})
@@ -15,7 +16,7 @@ def test_relative_time_bound_to_reception_for_ordinary_member_across_restarts(ri
     request = Message("r", "bob", "半小时后提醒我发月报", start - 12_000, True)
     run = rig.app.receive(ROOM, request)
     rig.now[0] += 82_000
-    rig.model.replies = [ONCE]
+    bind(rig.app, ROOM, "bob", "r", ONCE)
     assert rig.app.work_one() == run
     due = start + 30 * MINUTE
     job, = rig.app.jobs(ROOM, "bob")
@@ -31,7 +32,7 @@ def test_relative_time_bound_to_reception_for_ordinary_member_across_restarts(ri
     assert not rig.app.register_due()
     assert "发月报" in deliver(rig).text
     assert not rig.app.jobs(ROOM, "bob") and not rig.app.delivery.claim(ROOM, "desk")
-    assert len(rig.model.calls) == 1
+    assert not rig.model.calls
 
 
 def test_at_absolute_edit_revalidates_and_cancel_can_stop_pending_once(rig):
@@ -77,7 +78,7 @@ def test_fixed_interval_never_shifts_phase_or_backfills_a_burst(rig):
     app, start = rig.app, rig.now[0]
     with pytest.raises(Rejected, match="repeat_forbidden"):
         app.manage(ROOM, "bob", "forged", INTERVAL)
-    rig.model.replies = [INTERVAL]
+    bind(app, ROOM, ALICE, "i", INTERVAL)
     app.receive(ROOM, Message("i", ALICE, "每两小时提醒我发月报", start, True))
     rig.now[0] += 12_500
     app.work_one()
@@ -94,7 +95,7 @@ def test_fixed_interval_never_shifts_phase_or_backfills_a_burst(rig):
     assert rig.reopen().register_due() == 1
     assert deliver(rig).text.endswith("发月报") and not app.register_due()
     assert app.jobs(ROOM, ALICE)[0].next_at == start + 1503 * step
-    assert len(rig.model.calls) == 1
+    assert not rig.model.calls
 
 
 @pytest.mark.parametrize("trigger", [
@@ -130,10 +131,11 @@ def test_canonical_cron_and_quotas_share_one_service(rig):
 
 
 def test_expired_relative_during_planning_has_an_explicit_result(rig):
-    def late():
-        rig.now[0] += MINUTE + 1
-        return dict(ONCE, trigger={"kind": "at", "after_minutes": 1})
-    ask(rig, "at", "一分钟后提醒发月报", late)
+    job = dict(ONCE, trigger={"kind": "at", "after_minutes": 1})
+    bind(rig.app, ROOM, ALICE, "at", job)
+    run = rig.app.receive(ROOM, Message("at", ALICE, "一分钟后提醒发月报", rig.now[0], True))
+    rig.now[0] += MINUTE + 1
+    assert rig.app.work_one() == run
     assert "已过" in deliver(rig).text and not rig.app.jobs(ROOM, ALICE)
 
 

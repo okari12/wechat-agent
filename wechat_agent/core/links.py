@@ -17,7 +17,7 @@ class ShareCard:
         return cls(url, title, description if description != title else "")
 
 
-URL_RE = re.compile(r"https?://[^\s<>'\"）)】，。！？]+", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s<>'\"）)】，。；！？]+", re.IGNORECASE)
 
 
 def extract_urls(text: str) -> list[str]:

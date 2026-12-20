@@ -4,10 +4,9 @@ import sqlite3
 import pytest
 
 from adapters.windows_wechat.v3.inbound import Inbox
+from evals.v3.desktop_fixture import ROOM, Chat, row
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.device import Device
-
-from evals.v3.desktop_fixture import Chat, ROOM, row
 
 
 def pending(device):
@@ -146,3 +145,18 @@ def test_quote_of_a_bootstrap_row_keeps_the_native_key_for_preloaded_history(tmp
         chat.rows.append(row(xml, type="引用", local_id=101, server_id=891, sort_seq=1235))
         assert inbox.scan() == 1
         assert pending(dev)[0]["reply_to"] == source_key("890")
+
+
+def test_remarked_mention_metadata_travels_through_inbox_without_forwarding_raw_xml(tmp_path):
+    chat = Chat()
+    xml = f"<msgsource><atuserlist>{ROOM.account}</atuserlist></msgsource>"
+    actual = row("@改过的备注\u2005在吗")
+    chat.get_message_row = lambda peer, local_id, shard: dict(actual, msgsource=xml)
+    with Device(tmp_path, None, ROOM, "desk") as dev:
+        receive = Inbox(dev, chat)
+        receive.scan()
+        chat.rows += [actual, row(xml, local_id=101, server_id=891, sort_seq=1235)]
+        assert receive.scan() == 2
+        first, second = pending(dev)
+        assert first["addressed"] and first["text"] == "在吗" and "msgsource" not in str(first)
+        assert not second["addressed"]

@@ -97,7 +97,7 @@ class Panel:
             row = management.get_scope(db, operator, match[1])
             if not row["enabled"]:
                 raise Rejected("unavailable")
-            return _reply(management.plans(db, operator, row["s"]), management.revision(db, row))
+            return _reply(management.plans(db, operator, row["s"], connection=self.app.schedule_connection), management.revision(db, row))
         if path == "/v3/devices":
             items = self.sessions.devices(db, operator)
             return _reply(items, digest(sorted(item["id"] for item in items)))
@@ -191,7 +191,7 @@ class Panel:
         elif operation == "stickers":
             library.change(db, operator, row, args)
         elif operation == "schedule":
-            management.schedule(db, operator, row, args, self.app.clock())
+            management.schedule(db, operator, row, args, self.app.clock(), connection=self.app.schedule_connection)
         elif operation == "cancel":
             management.stop(db, row, match[2], self.app.clock())
         else:

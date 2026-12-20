@@ -1,7 +1,7 @@
 """One console shell. Exercise functional parity on a desktop and a small touch screen."""
-from contextlib import closing, contextmanager
 import os
 import socket
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -13,9 +13,13 @@ from wechat_agent.v3.console import protocol
 from wechat_agent.v3.contracts import Message
 from wechat_agent.v3.public_reader import PublicReader
 from wechat_agent.v3.sites import Adapter, Registry
+
 from .support import ALICE, MONTH, ROOM, ask, deliver
-from .test_operator_commands import panel, PRIVATE
-from .test_directory import catalog, SECOND, GROUPS, ROOM as FIRST
+from .test_directory import GROUPS, SECOND
+from .test_directory import ROOM as FIRST
+from .test_directory import catalog as catalog  # noqa: PLC0414 - shared pytest fixture
+from .test_operator_commands import PRIVATE
+from .test_operator_commands import panel as panel  # noqa: PLC0414 - shared pytest fixture
 
 
 @contextmanager
@@ -71,8 +75,23 @@ def setup(r):
     r.app.receive(ROOM, Message("new","bob","<img src=x onerror=alert(1)>",r.now[0],author="群友"))
     ask(r,"make","每个月4号提醒发月报",MONTH)
     deliver(r)
-    devices.heartbeat(r.app,ROOM,"desk",dict(protocol=3,instance="1"*32,read="ok",desktop="ready",
-                                             pending=0, blocked=0, receipts=0, rejected=0))
+    ask(r, "question", "你好", "你好。")
+    deliver(r)
+    devices.heartbeat(
+        r.app,
+        ROOM,
+        "desk",
+        {
+            "protocol": 3,
+            "instance": "1" * 32,
+            "read": "ok",
+            "desktop": "ready",
+            "pending": 0,
+            "blocked": 0,
+            "receipts": 0,
+            "rejected": 0,
+        },
+    )
 
 
 @pytest.mark.parametrize("width",[1366,390,320])
@@ -99,7 +118,7 @@ def test_control_parity_on_real_browser(panel, width):
         p.get_by_text("已保存",exact=True).wait_for()
         assert r.app.persona(ROOM)["name"] == "茶茶"
         go(p,3,"#sampleText")
-        r.model.replies = [{"action":"answer"},{"text":"你好，今天想聊什么？"}]
+        r.model.replies = ["你好，今天想聊什么？"]
         p.locator("#sampleText").fill("你好呀")
         action(p,"preview")
         p.get_by_text("你好，今天想聊什么？",exact=True).wait_for()
@@ -116,12 +135,17 @@ def test_control_parity_on_real_browser(panel, width):
         assert not p.locator("#page img").count()
         go(p,6,'[data-path="video.duration_s"]')
         p.locator('[data-profile="sample"]').fill("310")
+        p.locator('[data-path="video.search_candidates"]').fill("5")
+        p.locator('[data-path="video.max_images"]').fill("1")
         with p.expect_response(lambda req: req.url.endswith("/api/control") and
                                req.request.post_data_json["method"]=="PATCH") as save:
             action(p,"save-video")
         assert save.value.status == 200
         p.get_by_text("已保存",exact=True).wait_for()
         assert r.app.video_settings(ROOM)["site_duration_s"] == {"sample":310}
+        assert r.app.video_settings(ROOM)["search_candidates"] == 5
+        assert r.app.video_settings(ROOM)["max_images"] == 1
+        assert p.locator('[data-path="video.search_candidates"]').input_value()=="5"
         go(p,7,"#memberActor")
         p.locator("#memberActor").select_option("bob")
         p.locator('[data-cap="media.read"]').check()

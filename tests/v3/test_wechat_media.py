@@ -3,8 +3,8 @@ from hashlib import md5
 import pytest
 
 from adapters.windows_wechat.v3.inbound import Inbox
-from adapters.windows_wechat.v3.messages import Directory, decode
-from evals.v3.desktop_fixture import Chat, ROOM, row
+from adapters.windows_wechat.v3.messages import Directory, decode, source_key
+from evals.v3.desktop_fixture import ROOM, Chat, row
 from wechat_agent.v3.device import Device
 
 from .test_inbound import pending
@@ -169,7 +169,9 @@ def test_foreground_preview_never_switches_chats_or_wakes_windows():
 def test_export_work_can_block_but_inbox_heartbeat_and_plain_messages_keep_running(rig, tmp_path):
     from contextlib import contextmanager
     from threading import Event
+
     from adapters.windows_wechat.v3.bridge import Bridge
+
     from .http_support import running_gateway
     from .support import ALICE
 
@@ -189,33 +191,38 @@ def test_export_work_can_block_but_inbox_heartbeat_and_plain_messages_keep_runni
             return {"1": red}
         yield save
 
-    with running_gateway(rig.app, scope=ROOM, register=False) as client:
-        with Device(tmp_path/"device", client, ROOM, "desk") as dev:
-            bridge = Bridge(dev, chat, export_factory=exporter)
-            try:
-                bridge.tick()
-                stamp = rig.now[0] // 1000
-                chat.rows.append(row(photo(red), type="图片", create_time=stamp))
-                assert bridge.tick()["uploaded"] == 1
-                assert running.wait(2)
-                chat.rows.append(row("@助手 你能做哪些事", server_id=891, local_id=101, sort_seq=1235, create_time=stamp))
-                assert bridge.tick()["uploaded"] == 1
-                rig.model.replies.append({"action": "help"})
-                assert rig.app.work_one()
-                assert rig.app.device_status(ROOM, "desk")["receiving"]
-                resume.set()
-                bridge.media.finish(timeout=4)
-                assert not dev.media_pending() and rig.app.media.status(ROOM)["ready"] == 1
-            finally:
-                resume.set()
-                bridge.close()
+    with (
+        running_gateway(rig.app, scope=ROOM, register=False) as client,
+        Device(tmp_path / "device", client, ROOM, "desk") as dev,
+    ):
+        bridge = Bridge(dev, chat, export_factory=exporter)
+        try:
+            bridge.tick()
+            stamp = rig.now[0] // 1000
+            chat.rows.append(row(photo(red), type="图片", create_time=stamp))
+            assert bridge.tick()["uploaded"] == 1
+            assert running.wait(2)
+            chat.rows.append(
+                row("@助手 你能做哪些事", server_id=891, local_id=101, sort_seq=1235, create_time=stamp)
+            )
+            assert bridge.tick()["uploaded"] == 1
+            rig.model.replies.append({"action": "help"})
+            assert rig.app.work_one()
+            assert rig.app.device_status(ROOM, "desk")["receiving"]
+            resume.set()
+            bridge.media.finish(timeout=4)
+            assert not dev.media_pending() and rig.app.media.status(ROOM)["ready"] == 1
+        finally:
+            resume.set()
+            bridge.close()
 
 
 def test_forwarded_nested_photo_end_to_end_after_delayed_delivery(rig, tmp_path):
     from adapters.windows_wechat.managed import RecordFiles
     from adapters.windows_wechat.v3.capture import Capture
+
     from .http_support import running_gateway
-    from .support import ALICE, deliver
+    from .support import ALICE, bind, deliver
     from .test_media import images
 
     rig.app.configure(ROOM, enabled=True)
@@ -237,7 +244,8 @@ def test_forwarded_nested_photo_end_to_end_after_delayed_delivery(rig, tmp_path)
         chat.rows.append(row(quote(890, "@助手 请看转发记录第10张图"), type=CARD, sort_seq=1235,
                              local_id=101, server_id=891, create_time=entry["create_time"]))
         assert inbox.scan() == dev.upload() == 2
-        rig.model.replies = [{"action": "inspect", "ordinal": 10}, {"text": "它是红色的。"}]
+        bind(rig.app, ROOM, ALICE, source_key("891"), {"action": "inspect", "ordinal": 10})
+        rig.model.replies = [{"text": "它是红色的。"}]
         run = rig.app.work_one()
         assert rig.app.status(ROOM, ALICE, run)["reason"] == "waiting_media"
         dev.upload_media(Capture(chat, ROOM, tmp_path/"own"))
@@ -250,9 +258,11 @@ def test_forwarded_nested_photo_end_to_end_after_delayed_delivery(rig, tmp_path)
 def test_delivery_has_priority_over_preview_and_does_not_consume_a_send_attempt(rig, tmp_path):
     from contextlib import contextmanager
     from threading import Event
+
     from adapters.windows_wechat.v3.bridge import Bridge
     from adapters.windows_wechat.v3.desktop import Desktop
     from evals.v3.desktop_fixture import Window
+
     from .http_support import running_gateway
     from .support import ALICE
 
@@ -271,28 +281,121 @@ def test_delivery_has_priority_over_preview_and_does_not_consume_a_send_attempt(
             running.set()
             if stop.wait(4):
                 stopped.set()
-            return None
         yield wait
 
     exporter.needs_ui = True
-    with running_gateway(rig.app, scope=ROOM, register=False) as client:
-        with Device(tmp_path/"device", client, ROOM, "desk") as dev:
-            bridge = Bridge(dev, chat, desktop, export_factory=exporter)
-            try:
-                bridge.tick()
-                chat.rows.append(row("test", type="图片", create_time=rig.now[0] // 1000))
-                bridge.tick()
-                assert running.wait(1)
-                rig.model.replies.append({"action": "help"})
-                from wechat_agent.v3.contracts import Message
-                run = rig.app.receive(ROOM, Message("q", ALICE, "帮助", rig.now[0], True))
-                assert rig.app.work_one() == run
-                bridge._next = 0
-                bridge.tick()
-                assert stopped.wait(1) and not window.count
-                bridge.media.finish(timeout=2)
-                assert bridge.tick()["delivery"] == "confirmed" and window.count == 1
-                with rig.app.store.read() as db:
-                    assert db.execute("SELECT attempts FROM outbox WHERE run=?", (run,)).fetchone()[0] == 1
-            finally:
-                bridge.close()
+    with (
+        running_gateway(rig.app, scope=ROOM, register=False) as client,
+        Device(tmp_path / "device", client, ROOM, "desk") as dev,
+    ):
+        bridge = Bridge(dev, chat, desktop, export_factory=exporter)
+        try:
+            bridge.tick()
+            chat.rows.append(row("test", type="图片", create_time=rig.now[0] // 1000))
+            bridge.tick()
+            assert running.wait(1)
+            rig.model.replies.append({"action": "help"})
+            from wechat_agent.v3.contracts import Message
+
+            run = rig.app.receive(ROOM, Message("q", ALICE, "帮助", rig.now[0], True))
+            assert rig.app.work_one() == run
+            bridge._next = 0
+            bridge.tick()
+            assert stopped.wait(1) and not window.count
+            bridge.media.finish(timeout=2)
+            assert bridge.tick()["delivery"] == "confirmed" and window.count == 1
+            with rig.app.store.read() as db:
+                assert db.execute("SELECT attempts FROM outbox WHERE run=?", (run,)).fetchone()[0] == 1
+        finally:
+            bridge.close()
+
+
+@pytest.mark.parametrize("fault", ["", "replaced", "wrong_time", "missing_local", "wrong_sender", "no_id"])
+def test_photo_details_can_supply_missing_list_id_only_for_same_slot(tmp_path, fault):
+    from adapters.windows_wechat.v3.capture import Capture
+    from adapters.windows_wechat.v3.messages import row_key
+    raw = picture()
+    chat, listed = source(tmp_path, photo(raw))
+    full = dict(listed)
+    listed.pop("server_id")
+    if fault == "replaced":
+        full["local_id"] += 1
+    if fault == "missing_local":
+        del full["local_id"]
+    if fault == "wrong_time":
+        full["create_time"] += 5
+    if fault == "wrong_sender":
+        full["sender_username"] = "other"
+    if fault == "no_id":
+        full["server_id"] = 0
+    chat.get_message_row = lambda *args, **kw: full
+    checks = []
+    class Viewer:
+        def photo(self, src, folder):
+            checks.append(src.index)
+            path = folder / "answer.png"
+            path.write_bytes(raw)
+            return path
+    result = Capture(chat, ROOM, tmp_path / "own", viewer=lambda _: Viewer())(row_key(listed), ("1",))
+    if fault:
+        assert not result and not checks
+    else:
+        assert result == {"1": raw} and checks == [0]
+
+
+@pytest.mark.parametrize("fault", ["", "no_receipt", "changed", "wrong_export", "same_length", "hd"])
+def test_exact_verified_reencoded_photo_with_capture_receipt(tmp_path, fault):
+    from hashlib import sha256
+    from io import BytesIO
+
+    from adapters.windows_wechat.v3.capture import Capture
+    from adapters.windows_wechat.v3.messages import row_key
+    image = pytest.importorskip("PIL.Image")
+    file = BytesIO()
+    image.new("RGB", (240, 320), "red").save(file, "JPEG")
+    data = file.getvalue()
+    original = data[:-1] + b"x" * (1 if fault == "same_length" else 14)
+    xml = photo(original).replace("/>", ' cdnthumbwidth="120" cdnthumbheight="160" hevc_mid_size="100" '
+                                  f'hdlength="{len(original) if fault == "hd" else 0}"/>')
+    chat, listed = source(tmp_path, xml)
+    class Viewer:
+        def photo(self, src, folder):
+            if fault != "no_receipt":
+                item = "another" if fault == "wrong_export" else src.export_id
+                self.verified_export = (item, sha256(data).digest())
+            path = folder / "export.jpg"
+            path.write_bytes(data + (b"X" if fault == "changed" else b""))
+            return path
+    result = Capture(chat, ROOM, tmp_path/"own", viewer=lambda _: Viewer())(row_key(listed), ("1",))
+    assert (not result) if fault else (result == {"1": data})
+
+
+def test_forward_preserves_late_correction_and_part_numbers():
+    text = forwarded(b"photo", count=1).replace("@助手 每个月4号提醒发月报", "提议周五" + "材料" * 180 + "改为周四东厅")
+    card = decode(ROOM, row(text, type=CARD), NAMES)
+    assert "改为周四东厅" in card.text and card.images == ("1.1.1.1.2",)
+
+
+def test_slot_alias_must_not_override_a_different_server_id(tmp_path):
+    from adapters.windows_wechat.v3.capture import Capture
+    from adapters.windows_wechat.v3.messages import source_key
+    red = picture()
+    chat, _listed = source(tmp_path, photo(red))
+    captured = []
+    exporter = Capture(chat, ROOM, tmp_path/"own", alias=lambda _: source_key("111"),
+                       viewer=lambda _: captured.append(True))
+    assert not exporter(source_key("111"), ("1",)) and not captured
+
+
+def test_new_sender_or_server_cannot_reuse_the_same_slot(tmp_path):
+    from adapters.windows_wechat.v3.messages import source_key
+    chat = Chat()
+    with Device(tmp_path, None, ROOM, "desk") as device:
+        inbox = Inbox(device, chat)
+        inbox.scan()
+        chat.rows.append(row(photo(b"first"), server_id=111, type="图片"))
+        assert inbox.scan() == 1
+        chat.rows[0].update(server_id=222, sender_username="bob", sort_seq=1235)
+        assert inbox.scan() == 0
+        assert not device.db.execute("SELECT 1 FROM wx_seen WHERE b=? AND alias=?",
+                                     (device.binding, source_key("222"))).fetchone()

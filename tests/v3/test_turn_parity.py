@@ -5,18 +5,18 @@ import pytest
 
 def record(i, **kw):
     return dict(
-        dict(
-            case_id=f"chat-{i:03d}",
-            confirmed=True,
-            ok=True,
-            ms=i,
-            begin_ms=0.1,
-            calls=1,
-            inputs=30,
-            outputs=10,
-            images=0,
-            failure="",
-        ),
+        {
+            "case_id": f"chat-{i:03d}",
+            "confirmed": True,
+            "ok": True,
+            "ms": i,
+            "begin_ms": 0.1,
+            "calls": 1,
+            "inputs": 30,
+            "outputs": 10,
+            "images": 0,
+            "failure": "",
+        },
         **kw,
     )
 
@@ -69,7 +69,9 @@ def test_both_runtimes_replay_the_same_requests_without_external_network(variant
         pytest.skip("report replay needs a CJK font")
     if variant == "baseline" and (
         not shutil.which("git")
-        or subprocess.run(["git", "cat-file", "-e", BASELINE], cwd=ROOT, capture_output=True).returncode
+        or subprocess.run(
+            ["git", "cat-file", "-e", BASELINE], check=False, cwd=ROOT, capture_output=True
+        ).returncode
     ):
         pytest.skip("archived V2 commit unavailable in this checkout")
     results = execute(variant, 1)
@@ -96,6 +98,6 @@ def test_first_chat_gets_a_one_call_reply_and_catalog_uses_less_text_than_origin
         chat = run_turn(session, Case("chat", 0))
         media = run_turn(session, Case("media", 0))
     assert chat["calls"] == 1 and chat["ok"]
-    assert media["calls"] == 2 and media["images"] == 1 and media["ok"]
+    assert media["calls"] == 1 and media["images"] == 1 and media["ok"]
     # Upper bounds from the original fixed provider requests. Count images separately.
     assert chat["inputs"] <= 5275 and media["inputs"] <= 5414

@@ -57,7 +57,8 @@ def test_independent_limits_are_scoped_dynamic_and_do_not_mutate_defaults(rig):
                                dict(site_duration_s={"example": 1801}), dict(site_duration_s={"": 30}),
                                dict(site_duration_s=0), dict(site_duration_s={"example": False}),
                                dict(duration_s=3601), dict(target_mb=51, send_mb=50), dict(send_mb=0),
-                               dict(analysis_timeout_s=-1), dict(max_images=5), dict(unknown=0)])
+                               dict(analysis_timeout_s=-1), dict(max_images=5), dict(search_candidates=6),
+                               dict(search_candidates=True), dict(unknown=0)])
 def test_invalid_limits_fail_as_a_single_change(rig, bad):
     with pytest.raises(Rejected):
         rig.app.set_video(ROOM, **bad)

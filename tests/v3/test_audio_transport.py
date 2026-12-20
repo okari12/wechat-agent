@@ -1,17 +1,19 @@
 """Authenticated inbound clips, capability negotiation and native uncertainty."""
-from hashlib import sha256
 from base64 import b64encode
+from hashlib import sha256
 
 import httpx
 import pytest
 
 from wechat_agent.v3 import audio as pcm
 from wechat_agent.v3.contracts import Message, Rejected
-from wechat_agent.v3.device import Device, Confirmation, _payload
+from wechat_agent.v3.device import Confirmation, Device, _payload
 from wechat_agent.v3.devices import FRESH_MS
+
 from .http_support import running_gateway
-from .support import ALICE, ROOM
-from .test_speech import audio, record, wav, SAY
+from .support import ALICE, ROOM, bind
+from .test_speech import SAY, record, wav
+from .test_speech import audio as audio  # noqa: PLC0414 - shared pytest fixture
 
 
 def upload(http, ticket, data, **headers):
@@ -53,22 +55,21 @@ def login(device):
 
 def test_direct_voice_roundtrip_with_live_gateway_and_no_duplicate_submit(audio, tmp_path):
     rig, clips = audio, []
-    with running_gateway(rig.app, register=False) as client:
-        with Device(tmp_path, client, ROOM, "desk") as d:
-            login(d)
-            d.stage(Message("native", ALICE, "[语音]", rig.now[0], True, kind="voice"))
-            assert d.upload() == 1
-            assert rig.app.work_one()
-            d.upload_voice(lambda key, actor: clips.append((key, actor)) or wav())
-            d.upload_voice(lambda *_: pytest.fail("repeated export"))
-            assert clips == [("native", ALICE)]
-            rig.model.replies = [{"action": "answer"}, {"text": "今天适合读书"}]
-            assert rig.app.work_one()
-            sent = []
-            assert d.poll(lambda: True, sent.append, formats=("voice",)) == "uncertain"
-            assert sent[0].wav == wav() and not sent[0].png and not sent[0].text
-            assert not d.poll(lambda: True, sent.append) and len(sent) == 1
-            assert not d.db.execute("SELECT 1 FROM voice_exports").fetchone()
+    with running_gateway(rig.app, register=False) as client, Device(tmp_path, client, ROOM, "desk") as d:
+        login(d)
+        d.stage(Message("native", ALICE, "[语音]", rig.now[0], True, kind="voice"))
+        assert d.upload() == 1
+        assert rig.app.work_one()
+        d.upload_voice(lambda key, actor: clips.append((key, actor)) or wav())
+        d.upload_voice(lambda *_: pytest.fail("repeated export"))
+        assert clips == [("native", ALICE)]
+        rig.model.replies = ["今天适合读书"]
+        assert rig.app.work_one()
+        sent = []
+        assert d.poll(lambda: True, sent.append, formats=("voice",)) == "uncertain"
+        assert sent[0].wav == wav() and not sent[0].png and not sent[0].text
+        assert not d.poll(lambda: True, sent.append) and len(sent) == 1
+        assert not d.db.execute("SELECT 1 FROM voice_exports").fetchone()
 
 
 def test_voice_device_missing_bytes_bounded_across_restart_and_no_spinning(audio, tmp_path):
@@ -113,7 +114,8 @@ def test_voice_only_downgraded_before_begin(audio, tmp_path, mode):
     rig, sent = audio, []
     with running_gateway(rig.app, register=False) as client, Device(tmp_path, client, ROOM, "desk") as d:
         login(d)
-        rig.model.replies = [SAY, {"text": "周末好。"}]
+        bind(rig.app, ROOM, ALICE, "hi", SAY)
+        rig.model.replies = ["周末好。"]
         rig.app.receive(ROOM, Message("hi", ALICE, "用语音问好", rig.now[0], True))
         assert rig.app.work_one()
         if mode == "corrupt":
@@ -132,4 +134,7 @@ def test_voice_only_downgraded_before_begin(audio, tmp_path, mode):
 @pytest.mark.parametrize("data", [b"invalid", wav(seconds=31), wav(rate=16000)])
 def test_native_packet_rejects_invalid_audio_even_with_checksum(data):
     with pytest.raises(Rejected):
-        _payload(ROOM, dict(item="packet", kind="voice", wav=b64encode(data), sha256=sha256(data).hexdigest()))
+        _payload(
+            ROOM,
+            {"item": "packet", "kind": "voice", "wav": b64encode(data), "sha256": sha256(data).hexdigest()},
+        )

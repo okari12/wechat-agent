@@ -141,3 +141,29 @@ def test_disabled_never_stages_an_export(rig, tmp_path):
         assert device.upload() == 1
         assert not device.media_pending()
         device.upload_media(lambda *_: pytest.fail("unexpected export"))
+
+
+def test_late_bare_mention_reissues_only_the_original_authorized_position(photos, tmp_path):
+    rig = photos
+    with running_gateway(rig.app) as client, Device(tmp_path / "d", client, ROOM, "desk") as device:
+        device.stage(incoming(rig))
+        assert device.upload() == 1
+        old = rig.app.media.tickets(ROOM, "photo")[0]["ticket"]
+        device.upload_media(lambda *_: {})
+        assert not device.media_pending()
+    rig.now[0] += 168_000
+    with running_gateway(rig.app) as client, Device(tmp_path / "d", client, ROOM, "desk") as device:
+        message = Message("ping", ALICE, "", rig.now[0], True)
+        device.stage(message)
+        assert device.upload() == 1 and device.media_pending() == 1
+        ticket = rig.app.media.tickets(ROOM, "photo")[0]["ticket"]
+        assert old != ticket and upload(client, old, picture()).status_code == 400
+        seen = []
+        def export(key, parts):
+            seen.append((key, parts))
+            return {"1": picture()}
+        device.upload_media(export)
+        device.stage(message)
+        assert device.upload() == 1 and not device.media_pending()
+        assert seen == [("photo", ("1",))]
+        assert rig.app.media.status(ROOM)["ready"] == 1

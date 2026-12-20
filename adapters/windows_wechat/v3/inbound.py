@@ -23,18 +23,20 @@ def directory(chat, scope, info):
     groups = [g for g in chat.get_groups() if g.get("username") == scope.peer]
     if len(groups) != 1:
         raise Rejected("group_unavailable")
-    names = {}
+    names,public = {},{}
     for m in groups[0].get("members") or ():
         user = m.get("username")
         if not user:
             continue
-        names[user] = tuple(dict.fromkeys(
-            str(m[k]).strip() for k in ("room_nick", "display_name", "nick_name", "remark")
-            if m.get(k) and str(m[k]).strip() and m[k] != user
-        ))
+        # Remarks and ambiguous display names may be private to the logged-in account.
+        pair = tuple(" ".join(str(m.get(k) or "").replace("\x00","").split())[:256]
+                     for k in ("room_nick","nick_name"))
+        card,nick=(v if v!=user else "" for v in pair)
+        names[user] = tuple(dict.fromkeys(v for v in (card,nick) if v))
+        public[user] = card,nick
     if info.get("nick_name"):
         names[scope.account] = names.get(scope.account, ()) + (info["nick_name"],)
-    return Directory(names)
+    return Directory(names,public)
 
 
 def sequence(row):
@@ -54,6 +56,30 @@ def _aliases(row):
         yield source_key(server)
 
 
+def origin(device, source, row, *, register=False):
+    """A slot may gain its first server id. It must never change owners or replace an id."""
+    sid = numeric(row.get("server_id"))
+    strong = source_key(sid) if sid else ""
+    if strong and source.startswith("wx:") and strong != source:
+        return False
+    slot = next(_aliases(row), "")
+    sender = digest(str(row.get("sender_username") or ""), str(row.get("type") or ""))
+    args = device.binding, source
+    old = device.db.execute("SELECT slot,sender,server FROM wx_origins WHERE b=? AND source=?", args).fetchone()
+    if old:
+        if old[0] != slot or old[1] != sender or old[2] and strong and old[2] != strong:
+            return False
+        if strong and not old[2]:
+            return bool(device.db.execute(
+                "UPDATE wx_origins SET server=? WHERE b=? AND source=? AND server IN ('',?)",
+                (strong, *args, strong)).rowcount)
+        return True
+    if not register:
+        return False
+    device.db.execute("INSERT INTO wx_origins VALUES(?,?,?,?,?)", (*args, slot, sender, strong))
+    return True
+
+
 class Inbox:
     def __init__(self, device, chat, *, page=32, ceiling=2048):
         if not 1 <= page <= ceiling <= 8192:
@@ -69,6 +95,9 @@ class Inbox:
             CREATE TABLE IF NOT EXISTS wx_cursor(b TEXT PRIMARY KEY, seq INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS wx_seen(
                 b TEXT, alias TEXT, source TEXT NOT NULL, PRIMARY KEY(b,alias)
+            );
+            CREATE TABLE IF NOT EXISTS wx_origins(
+                b TEXT, source TEXT, slot TEXT, sender TEXT, server TEXT, PRIMARY KEY(b,source)
             );
         """)
 
@@ -114,6 +143,9 @@ class Inbox:
             self.rejected += 1
             return False
         source = next(iter(keys), aliases[0])
+        if keys and not origin(self.device, source, row, register=True):
+            self.rejected += 1
+            return False
         message = None
         if not keys and (not initial or self.device.generation):
             try:
@@ -129,6 +161,8 @@ class Inbox:
                     if mapping and mapping[0].startswith(("local:", "wx:")):
                         message = replace(message, reply_to=mapping[0])
                 self.device.stage(message, history=initial)
+        if not keys and not origin(self.device, source, row, register=True):
+            raise Rejected("source_conflict")
         self.db.executemany("INSERT OR IGNORE INTO wx_seen VALUES(?,?,?)",
                             ((self.binding, alias, source) for alias in aliases))
         return message is not None

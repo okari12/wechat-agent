@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 from . import clues
-from .agent import parse
-from .archive import Archive, RANGE_KEYS, authorize, dates, line, name
+from .archive import RANGE_KEYS, Archive, authorize, dates, line, name
 from .calendar import display
-from .contracts import Rejected, identifier
+from .contracts import Rejected, identifier, parse
 from .reports import clean, plain
 from .runtime import check_lease
 from .storage import capabilities, invalidate
@@ -118,7 +117,7 @@ def read(app, run, args):
             records, edges = items, []
         else:
             main, related = args.get("keyword"), args.get("related", [])
-            if (not isinstance(main, str) or not main or main not in view.request
+            if (not isinstance(main, str) or not main or not view.timeline and main not in view.request
                     or not isinstance(related, list) or len(related) > 3
                     or any(not isinstance(t, str) or not t or clean(t, 48) != t for t in [main, *related])):
                 raise Rejected("invalid_keyword")

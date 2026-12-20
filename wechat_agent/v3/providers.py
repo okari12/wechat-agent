@@ -1,13 +1,75 @@
 """Explicit choices for the V3 service and opt-in model evaluation."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 import os
-from types import SimpleNamespace
 import re
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import httpx
+
+from .contracts import digest
+from .hosted.image_port import VerifiedImage
+from .hosted.port import VerifiedSearch
+from .provider_capabilities import ProviderCapability
+
+
+@dataclass(frozen=True)
+class NativeRead:
+    """Operator attestation for this connection. No inference from the model's marketing name."""
+    protocol: str
+    model: str
+    image_in: bool = False
+    effort: bool = False
+    endpoint: str = ""
+    actions: bool = False
+    chat_continuation: bool = False
+    hosted: VerifiedSearch | None = field(default=None, repr=False)
+
+    # Rotate after re-verifying a changed deployment even when its URL and model are unchanged.
+    verification_id: str = field(default="", repr=False)
+
+    hosted_image: VerifiedImage | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        if not isinstance(self.verification_id, str) or len(self.verification_id) > 128 or (
+            self.verification_id and not self.verification_id.strip()
+        ):
+            raise ValueError("invalid_connection")
+        if (self.protocol not in ("chat", "responses") or not self.model
+                or any(type(flag) is not bool for flag in (self.image_in,self.effort,self.actions,self.chat_continuation))
+                or (self.chat_continuation and self.protocol!="chat")):
+            raise ValueError("invalid_connection")
+        if self.hosted is not None and (not isinstance(self.hosted, VerifiedSearch)
+                                        or not self.hosted.matches(self)):
+            raise ValueError("invalid_hosted_connection")
+        if self.hosted_image is not None and (
+            not isinstance(self.hosted_image, VerifiedImage) or not self.hosted_image.matches(self)
+        ):
+            raise ValueError("invalid_image_connection")
+
+    @property
+    def exchange(self):
+        inputs = ("text", "tool_result") + (("image",) if self.image_in else ())
+        return ProviderCapability("exchange", self.protocol, 1, inputs, "Turn._invoke", None)
+
+    @property
+    def capabilities(self):
+        return (self.exchange, *(p.capability for p in (self.hosted, self.hosted_image) if p))
+
+    @property
+    def key(self):
+        key = digest(self.primary_key, self.hosted.identity) if self.hosted else self.primary_key
+        return digest(key, self.hosted_image.identity) if self.hosted_image else key
+
+    @property
+    def primary_key(self):
+        return digest(
+            "read-v3", vars(self.exchange), self.model, self.endpoint, self.effort,
+            self.actions, self.chat_continuation, self.verification_id,
+        )
 
 
 def failure_code(exc):
@@ -34,14 +96,17 @@ def failure_code(exc):
 def provider_for(args):
     if args.codex_auth:
         from wechat_agent.providers.codex_responses import CodexResponsesProvider
-        return CodexResponsesProvider(auth_path=args.codex_auth, model=args.model, require_completion=True)
+        effort = "" if getattr(args,"native_read",False) and not getattr(args,"native_effort",False) else "low"
+        return CodexResponsesProvider(auth_path=args.codex_auth, model=args.model, require_completion=True,
+                                      reasoning_effort=effort)
     from wechat_agent.providers.openai_compat import OpenAICompatProvider
     url = urlsplit(args.base_url)
     if (not url.hostname or url.username or url.password or url.query or url.fragment
             or not (url.scheme == "https" or (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")))):
         raise ValueError("invalid_provider_url")
     return OpenAICompatProvider(base_url=args.base_url, api_key=os.environ.get("WECHAT_V3_MODEL_KEY", ""),
-                                model=args.model, require_completion=True)
+                                model=args.model, require_completion=True,
+                                chat_continuation=getattr(args,"chat_continuation",False))
 
 
 @contextmanager

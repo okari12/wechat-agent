@@ -690,21 +690,39 @@ def message_anchors(recent, target):
     return {name: offset for name, offset in offsets.items() if offset is not None}
 
 
-def locate_record(rows, record, anchors, *, last=1):
-    """Infer where the card should be relative to the current WeChat viewport."""
+def _aligned_row(rows, anchors):
     votes = {}
-    hits = []
     for i, (kind, name) in enumerate(rows):
         if kind == "mmui::ChatTextItemView":
             key = _compact(name)
             if key in anchors:
                 votes.setdefault(i - anchors[key], set()).add(key)
-        elif record_matches(kind, name, record.title, record.preview):
-            hits.append(i)
     best = max(map(len, votes.values()), default=0)
     indices = [i for i, keys in votes.items() if len(keys) == best]
-    if best >= 2 and len(indices) == 1:
-        index = indices[0]
+    return (indices[0] if best >= 2 and len(indices) == 1 else None), votes
+
+
+def locate_photo(rows, pictures, rank, anchors):
+    """Return a candidate row or a signed wheel distance. Export verification remains mandatory."""
+    index, _ = _aligned_row(rows, anchors)
+    if index is not None:
+        if index in pictures:
+            return index, 0
+        if index < 0:
+            return None, 7 if index <= -6 else 4 if index <= -3 else 2
+        if index >= len(rows):
+            return None, -2
+    if 0 <= rank < len(pictures):
+        return pictures[-1-rank], 0
+    return None, 3
+
+
+def locate_record(rows, record, anchors, *, last=1):
+    """Infer where the card should be relative to the current WeChat viewport."""
+    index, votes = _aligned_row(rows, anchors)
+    hits = [i for i, (kind, name) in enumerate(rows)
+            if record_matches(kind, name, record.title, record.preview)]
+    if index is not None:
         if index < 0 or index >= len(rows):
             return None, 1 if index < 0 else -1
         if index in hits or record_matches(*rows[index], record.title, record.preview, aligned=True):
@@ -736,13 +754,16 @@ def record_matches(kind, name, title, preview, *, aligned=False):
 
 class PictureSave:
     """WeChat may ignore the requested path and create a new file in Pictures."""
-    _name = re.compile(r"微信图片_(\d{4}-\d\d-\d\d_\d{6})_\d{3}\.(?:jpe?g|png|webp|gif|bmp)", re.I)
+    # Forwarded records use save time. Main-chat images use message time + local id.
+    _name = re.compile(r"微信图片_(?:(?P<saved>\d{4}-\d\d-\d\d_\d{6})_\d{3}|"
+                       r"(?P<message>\d{14}_[1-9]\d{0,18})_\d{1,10})\.(?:jpe?g|png|webp|gif|bmp)", re.I)
 
     def __init__(self, directory):
         self.directory = directory
         self.started = time.time()
         self.before = self._names()
         self.new = set()
+        self.receipt = None
 
     def _names(self):
         try:
@@ -752,7 +773,7 @@ class PictureSave:
             pass
         return None
 
-    def collect(self, target, checks):
+    def collect(self, target, checks, *, photo=None):
         if self.before is None or not checks or target.exists() or target.is_symlink():
             return False
         now = self._names()
@@ -766,22 +787,44 @@ class PictureSave:
         path = self.directory / name
         try:
             info = path.lstat()
-            created = time.mktime(time.strptime(self._name.fullmatch(name)[1], "%Y-%m-%d_%H%M%S"))
+            match = self._name.fullmatch(name)
+            message = match["message"]
+            if message:
+                if not photo or message != photo.export_id or checks != photo.checks:
+                    return False
+            else:
+                created = time.mktime(time.strptime(match["saved"], "%Y-%m-%d_%H%M%S"))
+                if not self.started - 12 <= created <= time.time() + 1:
+                    return False
+            born = getattr(info, "st_birthtime", info.st_ctime)
             if (not stat.S_ISREG(info.st_mode) or _redirect(info) or info.st_nlink != 1
-                    or not 0 < info.st_size <= 24 << 20 or info.st_ctime < self.started - .25
-                    or not self.started - 12 <= created <= time.time() + 1
-                    or info.st_size not in {size for size, _ in checks}):
+                    or not 0 < info.st_size <= 24 << 20 or not self.started - .25 <= born <= time.time() + 1):
+                return False
+            exact_size = info.st_size in {size for size, _ in checks}
+            if not exact_size and not (message and photo.accepts_size(info.st_size)):
                 return False
             with path.open("rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    return False
                 data = stream.read(info.st_size + 1)
-            if (len(data), hashlib.md5(data, usedforsecurity=False).hexdigest()) not in checks:
+            if len(data) != info.st_size:
                 return False
+            receipt = None
+            if exact_size:
+                if (len(data), hashlib.md5(data, usedforsecurity=False).hexdigest()) not in checks:
+                    return False
+            elif path.suffix.lower() not in (".jpg", ".jpeg") or not photo.check_jpeg(data):
+                return False
+            else:
+                receipt = (message, hashlib.sha256(data).digest())
             current = path.lstat()
             if (not os.path.samestat(info, current) or current.st_mtime_ns != info.st_mtime_ns
-                    or _redirect(current) or self._names() != now):
+                    or current.st_nlink != 1 or current.st_size != info.st_size
+                    or _redirect(current) or self._names() != now or target.exists() or target.is_symlink()):
                 return False
             # Move only the new, verified WeChat export. The encrypted source stays put.
             path.rename(target)
+            self.receipt = receipt
             return True
         except (OSError, OverflowError, ValueError):
             return False
@@ -789,29 +832,41 @@ class PictureSave:
 
 @dataclass(frozen=True)
 class PhotoSource:
-    """Position guides the click. Only the original WeChat size + digest authorizes the bytes."""
+    """Bind the preview to a scoped DB row. Its screen position alone grants no access."""
     index: int
     checks: tuple
+    export_id: str = ""
+    thumbnail: tuple = ()
 
     @staticmethod
-    def from_xml(raw):
+    def _metadata(raw):
         if not raw or len(raw) > 120_000 or "<!DOCTYPE" in raw or "<msg" not in raw:
-            return ()
+            return (), ()
         try:
             element = ET.fromstring(raw[raw.index("<msg"):]).find("img")
         except ET.ParseError:
-            return ()
+            return (), ()
         if element is None:
-            return ()
+            return (), ()
         digest = element.get("md5", "").lower()
         if not re.fullmatch("[0-9a-f]{32}", digest):
-            return ()
+            return (), ()
         sizes = [element.get(key, "") for key in ("length", "hdlength")]
-        return tuple(dict.fromkeys((int(v), digest) for v in sizes
-                                   if re.fullmatch(r"[1-9]\d{0,7}", v) and int(v) <= 24 << 20))
+        checks = tuple(dict.fromkeys((int(v), digest) for v in sizes
+                                     if re.fullmatch(r"[1-9]\d{0,7}", v) and int(v) <= 24 << 20))
+        # The Windows client may re-encode the mid-size image when no HD original exists.
+        dims = [element.get(key, "") for key in ("cdnthumbwidth", "cdnthumbheight")]
+        if (sizes[1] in ("", "0") and re.fullmatch(r"[1-9]\d{0,7}", element.get("hevc_mid_size", ""))
+                and all(re.fullmatch(r"\d{2,4}", d) and 64 <= int(d) <= 2048 for d in dims)):
+            return checks, tuple(map(int, dims))
+        return checks, ()
 
     @classmethod
-    def resolve(cls, db, body, msg, decode):
+    def from_xml(cls, raw):
+        return cls._metadata(raw)[0]
+
+    @classmethod
+    def resolve(cls, db, body, msg, decode, *, anchors=None):
         room = body["conversationId"]
         local, shard = msg.get("local_id"), msg.get("shard")
         if not local or not body.get("serverMsgId"):
@@ -819,26 +874,68 @@ class PhotoSource:
         row = db.get_message_row(room, local, shard=shard)
         if not row or str(row.get("server_id") or "") != body["serverMsgId"]:
             return None
-        checks = cls.from_xml(decode(row.get("content")))
+        checks, thumb = cls._metadata(decode(row.get("content")))
         if not checks:
             return None
-        recent = sorted((r for r in db.get_messages(room, limit=120) if r.get("type") == "图片"),
-                        key=lambda r: int(r.get("sort_seq") or 0), reverse=True)
-        for index, current in enumerate(recent):
+        recent = sorted(db.get_messages(room, limit=120), key=lambda r: int(r.get("sort_seq") or 0), reverse=True)
+        photos = ((i, r) for i, r in enumerate(recent) if r.get("type") == "图片")
+        for index, (position, current) in enumerate(photos):
             if current.get("local_id") != local or current.get("shard") != shard:
                 continue
             if (str(current.get("server_id") or body["serverMsgId"]) != body["serverMsgId"]
                     or current.get("sort_seq") != msg.get("sort_seq")):
                 return None
-            return cls(index, checks)
+            created = row.get("create_time")
+            export_id = ""
+            if (isinstance(created, int) and 0 < created < 1 << 32
+                    and re.fullmatch(r"[1-9]\d{0,18}", str(local))):
+                export_id = time.strftime("%Y%m%d%H%M%S", time.localtime(created)) + "_" + str(local)
+            if anchors is not None and export_id:
+                anchors.update(message_anchors(recent, position))
+            return cls(index, checks, export_id, thumb)
         return None
 
-    def matches(self, path):
+    def accepts_size(self, size):
+        # Only for an exact new export id. Never fall back from a failed digest at the original size.
+        if not self.export_id or not self.thumbnail or len(self.checks) != 1:
+            return False
+        expected = self.checks[0][0]
+        return 0 < abs(size - expected) * 100 <= expected * 4
+
+    def check_jpeg(self, data):
+        if not self.accepts_size(len(data)):
+            return False
+        # Some Windows exports append a 24-byte trailer. Decode only the image.
+        if data[-26:-24] == b"\xff\xd9":
+            data = data[:-24]
+        if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+            return False
+        try:
+            from PIL import Image
+        except ImportError:
+            return False
+        try:
+            with Image.open(io.BytesIO(data), formats=("JPEG",)) as image:
+                w, h = image.size
+                tw, th = self.thumbnail
+                if w * h > 32_000_000 or abs(w * th - h * tw) > max(w, h):
+                    return False
+                image.load()
+                return True
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            return False
+
+    def matches(self, path, *, receipt=None):
         if not path:
             return False
         info = path.lstat()
         if (_redirect(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or info.st_size not in {n for n, _ in self.checks}):
+                or not 0 < info.st_size <= 24 << 20):
+            return False
+        if receipt is not None:
+            return (self.accepts_size(info.st_size)
+                    and receipt == (self.export_id, hashlib.sha256(path.read_bytes()).digest()))
+        if info.st_size not in {n for n, _ in self.checks}:
             return False
         return (info.st_size, hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest()) in self.checks
 
@@ -990,6 +1087,7 @@ class RecordViewer:
         self.details = set()
         self.previous_previews = set()
         self.expected_files = ()
+        self.photo_source = self.photo_receipt = None
         self.reused = {}
         self.accepted = set()
 
@@ -1377,7 +1475,8 @@ class RecordViewer:
                         size = current
                     except OSError:
                         pass
-                elif fallback and fallback.collect(target, self.expected_files):
+                elif fallback and fallback.collect(target, self.expected_files, photo=self.photo_source):
+                    self.photo_receipt = fallback.receipt
                     self._note("default_save")
                     return target
                 elif not self.stats.get("awaiting_file"):
@@ -1512,40 +1611,109 @@ class RecordViewer:
                 time.sleep(.25)
                 self._close(hwnd)
 
+    def _photo_title(self):
+        """Retain one live control for this scan. Do not cache its name or share it across jobs."""
+        try:
+            from wechatauto.uia_driver import _clean_chat_name
+            edit = self.ui._chat_input()
+        except (ImportError, AttributeError):
+            return self.ui.current_chat
+        if edit is None:
+            return self.ui.current_chat
+
+        def read():
+            try:
+                return _clean_chat_name(edit.Name)
+            except Exception:
+                # A detached UIA element no longer authorizes another scroll.
+                self._note("input_detached")
+                return None
+
+        return read
+
     def photo(self, source, folder):
         """Use the verified chat and picture control, never a screenshot of the latest sticker."""
+        self.verified_export = None
         import win32api
         import win32gui
         if not self.title or idle_seconds() < 1 or self.stop.is_set():
+            self._note("busy")
             return None
         self.ui = self.gui._get_uia()
         self._check_previews(folder.parent)
         hwnd = self.gui.main_hwnd
         if not self.ui.ensure_window(wake=False):
+            self._note("window_unavailable")
             return None
-        if self.ui.current_chat() != self.title and not self.ui.open_chat(self.title, section="群聊", retries=1):
-            return None
-        if not self._owns(hwnd) or self.ui.current_chat() != self.title:
+        title = self._photo_title()
+        if title() != self.title:
+            if not self.ui.open_chat(self.title, section="群聊", retries=1):
+                self._note("chat_unavailable")
+                return None
+            title = self._photo_title()
+        if not self._owns(hwnd) or title() != self.title:
+            self._note("wrong_chat")
             return None
         cursor = win32gui.GetCursorPos()
+        scrolled = False
         try:
             self.ui.scroll_message_list_to_bottom(max_rounds=8)
             panel = self.ui._message_list()
-            if panel is None or not self._owns(hwnd):
+            if panel is None:
+                self._note("missing_panel")
                 return None
-            photos = [r for r in self._visible(panel) if self._is_image(r)]
-            if len(photos) <= source.index or self.ui.current_chat() != self.title or not self._owns(hwnd):
-                return None
+            # A short burst can push a queued photo above the viewport. Never scroll
+            # without an exact message binding, or keep paging after losing focus.
+            for page in range(9):
+                if not self._owns(hwnd) or title() != self.title:
+                    self._note("wrong_chat")
+                    return None
+                visible = [r for r in self._visible(panel) if r.ClassName != "mmui::ChatItemView"]
+                rows = [(r.ClassName, r.Name if r.ClassName == "mmui::ChatTextItemView" else "") for r in visible]
+                photos = [i for i, row in enumerate(visible) if self._is_image(row)]
+                self.stats["visible_max"] = max(len(photos), self.stats.get("visible_max", 0))
+                index, wheel = locate_photo(rows, photos, source.index, self.anchors)
+                if not self._owns(hwnd) or title() != self.title:
+                    self._note("wrong_chat")
+                    return None
+                if index is not None:
+                    if len(photos) <= source.index:
+                        self._note("anchored_photo")
+                    # Resolve the current input from the live tree before opening a preview,
+                    # even if the original edit control still reports the expected name.
+                    if self.ui.current_chat() != self.title or not self._owns(hwnd):
+                        self._note("wrong_chat")
+                        return None
+                    self.stats["preview_budget_ms"] = round((self.deadline - time.monotonic()) * 1000)
+                    break
+                if not source.export_id or page == 8:
+                    self._note("not_visible")
+                    return None
+                scrolled = True
+                if wheel != 3:
+                    self._note("aligned_pages")
+                if not self._page(hwnd, panel, 1 if wheel > 0 else -1, abs(wheel)):
+                    self._note("scroll_blocked")
+                    return None
+                self._note("pages")
             self.details.add(hwnd)
             self.expected_files = source.checks
-            saved = self._image(hwnd, photos[-1-source.index], folder)
-            if saved and saved.parent == folder and source.matches(saved):
+            self.photo_source, self.photo_receipt = source, None
+            saved = self._image(hwnd, visible[index], folder)
+            if saved and saved.parent == folder and source.matches(saved, receipt=self.photo_receipt):
+                self.verified_export = self.photo_receipt
+                self._note("verified_jpeg" if self.photo_receipt else "verified_original")
                 return saved
+            self._note("mismatch" if saved else "not_saved")
             return None
         finally:
+            self.photo_source = self.photo_receipt = None
             self.details.discard(hwnd)
-            if self._owns(hwnd) and self.ui.current_chat() == self.title:
-                win32api.SetCursorPos(cursor)
+            if self._owns(hwnd) and title() == self.title and self.ui.current_chat() == self.title:
+                if scrolled and self._owns(hwnd):
+                    self.ui.scroll_message_list_to_bottom(max_rounds=8)
+                if self._owns(hwnd) and title() == self.title:
+                    win32api.SetCursorPos(cursor)
 
     def export(self, record, folder):
         import win32api
@@ -1624,9 +1792,9 @@ class RecordViewer:
                 win32api.SetCursorPos(cursor)
 
 
-def record_check(folder, enabled, names, *, now=None):
+def record_check(folder, enabled, names, *, now=None, photo=False):
     """Consume a fresh, local, single-use operator request. No chat or gateway controls this."""
-    path = folder / "record-check.json"
+    path = folder / ("photo-check.json" if photo else "record-check.json")
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or _redirect(info) or info.st_size > 256:

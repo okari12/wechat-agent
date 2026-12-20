@@ -2,9 +2,8 @@
 import pytest
 
 from adapters.windows_wechat.v3.messages import Directory, decode, source_key
-from wechat_agent.v3.contracts import Rejected
-
 from evals.v3.desktop_fixture import DM, ROOM, row
+from wechat_agent.v3.contracts import Rejected
 
 DIRECTORY = Directory(
     {"alice": ("甲",), "bob": ("乙",), ROOM.account: ("小助手", "助手")},
@@ -93,3 +92,40 @@ def test_native_share_only_uses_direct_fields_and_never_invokes_the_card_title()
     only_title = raw.replace("<url><![CDATA[" + url + "]]></url>", "")
     assert not decode(ROOM, row(only_title, type="卡片"), DIRECTORY).link
     assert not decode(ROOM, row(raw.replace(url, "file:///tmp/private"), type="卡片"), DIRECTORY).link
+
+
+@pytest.mark.parametrize("at_tail", [False, True])
+def test_pasted_sheet_keeps_the_last_empty_column(at_tail):
+    text = "用沙箱算差额\n名称\t进\t出\n梨\t\t2\n枇杷\t12\t"
+    addressed = text + " @助手" if at_tail else "@助手\u2005" + text
+    msg = decode(ROOM, row("alice:\n" + addressed), DIRECTORY)
+    assert msg.addressed and msg.text == text
+
+
+def test_real_mention_uses_only_native_sender_metadata():
+    from adapters.windows_wechat.v3.records import expand
+
+    source = f"<msgsource><atuserlist><![CDATA[,{ROOM.account},]]></atuserlist></msgsource>"
+    incoming = row("alice:\n@朋友 备注\u2005今天几点？")
+    assert not decode(ROOM, incoming, DIRECTORY).addressed
+    assert not decode(ROOM, row(source), DIRECTORY).addressed
+    actual = decode(ROOM, dict(incoming, source=source.encode()), DIRECTORY)
+    assert actual.addressed and actual.text == "今天几点？" and actual.actor == "alice"
+    assert not decode(ROOM, row("@小助手 今天", source=source.replace(ROOM.account, "bob")), DIRECTORY).addressed
+    multi = row("@乙 @备注 谁来？", source=source.replace(ROOM.account, "bob," + ROOM.account))
+    assert decode(ROOM, multi, DIRECTORY).text == "@乙 @备注 谁来？"
+    for invalid in ("notify@all", "bob", "x" + ROOM.account):
+        assert not decode(ROOM, dict(incoming, source=source.replace(ROOM.account, invalid)), DIRECTORY).addressed
+    for invalid in ("<!DOCTYPE msgsource>" + source, "<other>" + source + "</other>", source[:-3]):
+        assert not decode(ROOM, dict(incoming, source=invalid), DIRECTORY).addressed
+
+    class Chat:
+        def get_message_row(self, peer, local_id, shard):
+            assert peer == ROOM.peer and local_id == incoming["local_id"]
+            return dict(incoming, server_id=self.server, source=source)
+
+    chat = Chat()
+    chat.server = incoming["server_id"]
+    assert decode(ROOM, expand(chat, ROOM, incoming), DIRECTORY).addressed
+    chat.server = 12345
+    assert not decode(ROOM, expand(chat, ROOM, incoming), DIRECTORY).addressed

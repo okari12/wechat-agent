@@ -1,22 +1,27 @@
 """Public text and search port. No model, memory, account profile or persistent cookie jar."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from html.parser import HTMLParser
 import re
 import time
+from dataclasses import dataclass, replace
+from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from .public_http import PublicHTTP, Unsafe as Unsafe, public_url as public_url, remaining
-from .public_http import redact as redact, target as target
+from .diagnostics import attempt, transport
+from .excerpts import article
+from .public_http import PublicHTTP, Unsafe, public_url, redact, remaining, target
 from .sites import Registry
+from .sites.content import content_rule
 from .sites.search import endpoints, search_rows
 
+__all__ = ["Page", "PublicReader", "Unsafe", "public_url", "redact", "target"]
+_DEFAULT_SITES = Registry()
+
 _LIMITED = re.compile(r"请.{0,5}(?:登录|登陆)|(?:登录|登陆)(?:后|即可|查看更多)|需要登录|"
-                      r"(?:log|sign) in (?:to|for)|login required|^登录$", re.I)
-_BLOCKED = re.compile(r"安全验证|访问异常|人机验证|请完成验证|访问过于频繁|captcha|verify you are human|access denied", re.I)
+                      r"(?:log|sign) in (?:to|for)|login required|^登录$", re.IGNORECASE)
+_BLOCKED = re.compile(r"安全验证|访问异常|人机验证|请完成验证|访问过于频繁|captcha|verify you are human|access denied", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -30,6 +35,9 @@ class Page:
     images: tuple[str, ...] = ()
     duration: float = 0
     video_bytes: int = 0
+    safe_code: str = ""
+    image_ordinals: tuple[int, ...] = ()
+    image_slots: int = 0
 
 
 def compact(value, size):
@@ -37,8 +45,10 @@ def compact(value, size):
 
 
 class _Article(HTMLParser):
-    def __init__(self):
+    def __init__(self, article_id=""):
         super().__init__()
+        self.article_id = article_id
+        self.container = ""
         self.ignored = []
         self.title = []
         self.article = []
@@ -51,15 +61,21 @@ class _Article(HTMLParser):
         self.clips, self.pictures = [], []
 
     def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "nav", "footer", "noscript", "svg", "template", "iframe"):
+        # Semantic footers within an article can contain corrections and eligibility conditions.
+        if tag in ("script", "style", "nav", "noscript", "svg", "template", "iframe") or (tag == "footer" and not self.depth):
             self.ignored.append(tag)
         if self.ignored:
             return
         if tag == "title":
             self.heading = True
-        if tag in ("article", "main"):
-            self.depth += 1
         fields = dict(attrs)
+        if self.article_id:
+            if not self.depth and fields.get("id") == self.article_id:
+                self.container = tag
+            if tag == self.container:
+                self.depth += 1
+        elif tag in ("article", "main"):
+            self.depth += 1
         if tag == "video":
             self.in_video = True
         if tag in ("source", "video") and self.in_video and len(self.clips) < 8:
@@ -87,8 +103,10 @@ class _Article(HTMLParser):
             self.in_video = False
         if tag == "title":
             self.heading = False
-        if tag in ("article", "main"):
+        if (tag == self.container if self.article_id else tag in ("article", "main")):
             self.depth = max(0, self.depth - 1)
+            if not self.depth:
+                self.container = ""
 
     def handle_data(self, value):
         if self.ignored:
@@ -116,6 +134,9 @@ def _assets(url, links):
 
 
 def _resolve(url, status, kind, raw):
+    rule = content_rule(url)
+    if rule.blocked:
+        return Page("restricted", redact(url))
     if status == 401:
         return Page("login_required", url)
     if status in (403, 429):
@@ -126,16 +147,25 @@ def _resolve(url, status, kind, raw):
         return Page("partial", url, channel="video", video=url)
     title, description, assets = "", "", {}
     if kind == "text/plain":
-        text = compact(raw, 6000)
+        text, shortened = article(raw)
+        if rule.article_id:
+            return Page("restricted", redact(url))
     else:
-        data = _Article()
+        data = _Article(rule.article_id)
         data.feed(raw)
         data.close()
         assets = {"video": next(iter(_assets(url, data.clips)), ""),
                   "images": tuple(_assets(url, data.pictures)[:4])}
         title = compact(" ".join(data.title) or data.meta_title, 180)
         description = compact(data.description, 500)
-        text = compact(" ".join(data.article or data.body), 6000)
+        if rule.article_id:
+            text, shortened = article(" ".join(data.article))
+            if not text or rule.is_wall(text):
+                return Page("restricted", redact(url))
+            return Page("ok" if len(text) >= 32 and not shortened else "partial", url, title, text, **assets)
+        text, shortened = article(" ".join(data.article or data.body))
+    if rule.is_interstitial(title,text):
+        return Page("restricted",redact(url))
     if _LIMITED.search(title) or (len(text) < 400 and _LIMITED.search(text)):
         return Page("login_required", url)
     if _BLOCKED.search(title) or (len(text) < 400 and _BLOCKED.search(text)):
@@ -144,39 +174,62 @@ def _resolve(url, status, kind, raw):
         if not (description or title or text or assets.get("video") or assets.get("images")):
             return Page("unreadable", url)
         return Page("partial", url, title, description or text, **assets)
-    return Page("ok", url, title, text, **assets)
+    return Page("partial" if shortened else "ok", url, title, text, **assets)
 
 
 class PublicReader:
-    def __init__(self, *, transport=None, resolve=None, render=None, sites=Registry(),
-                 allow_browser=True, allow_search=True, allow_media=False):
+    def __init__(self, *, transport=None, resolve=None, render=None, sites=_DEFAULT_SITES,
+                 allow_browser=True, allow_search=True, allow_media=False, ports=None, allow_recovery=False):
+        self.ports = ports
+        self.allow_recovery = allow_recovery
         self.sites = sites
         self.durations = sites.durations
         self.target, self.redact, self.duration = sites.target, sites.redact, sites.duration
-        self.cache_identity = (sites.version, allow_browser, allow_media)
+        self.cache_identity = ("article-3", sites.version, allow_browser, allow_media)
         self.allow_media = allow_media
         self.http = PublicHTTP(transport=transport, resolve=resolve, referer=sites.referer)
         self.render = render or sites.render
         self.allow_browser, self.allow_search = allow_browser, allow_search
 
-    def read(self, url, *, browser=False, media=None, timeout_s=15.0):
+    def for_task(self, boundary):
+        """Carry the per-run disclosure policy into redirects and media I/O without mutating a shared port."""
+        from copy import copy
+
+        bound = copy(self)
+        bound.http = copy(self.http)
+        bound.http.destination = boundary.open
+        return bound
+
+    def read_scoped(self, url, *, host, timeout_s):
+        """Exact-host supplementary text, including redirects. No browser, CDN or site API expansion."""
+        try:
+            return self.read(url, browser=False, media=False, timeout_s=timeout_s, host_only=host)
+        except Unsafe:
+            return Page("unreadable", url, safe_code="search_scope_unavailable")
+
+    def read(self, url, *, browser=False, media=None, timeout_s=15.0, host_only=""):
         end = time.monotonic() + min(timeout_s, 20)
         initial = self.target(url)
         try:
-            address, status, kind, raw = self.http.get(initial, end=end)
+            options = {"host_only": host_only} if host_only else {}
+            address, status, kind, raw = self.http.get(initial, end=end, **options)
             site = self.sites.find(urlsplit(address).hostname)
             if site and site.login:
                 return Page("login_required", address)
             page = _resolve(address, status, kind, raw)
-            if status == 200:
+            if status != 200:
+                page = replace(page, safe_code=transport(status))
+            if status == 200 and not host_only:
                 page = self.sites.enrich(page, raw, self.http, end, self.allow_media and media in (None, True))
         except Unsafe:
             raise
         except (TimeoutError, httpx.TimeoutException):
             raise TimeoutError() from None
-        except (ValueError, OSError, httpx.HTTPError, httpx.InvalidURL):
+        except (OSError, httpx.TransportError):
+            page = Page("unreadable", initial, safe_code="connection_error")
+        except (ValueError, httpx.HTTPError, httpx.InvalidURL):
             page = Page("unreadable", initial)
-        if (browser and self.allow_browser and page.status in ("partial", "unreadable")
+        if (not host_only and browser and self.allow_browser and page.status in ("partial", "unreadable")
                 and (known := self.sites.browser(page.url))):
             left = end - time.monotonic()
             if left > 1:
@@ -203,27 +256,33 @@ class PublicReader:
             raise OSError("media_unreadable") from None
 
     def search(self, query, *, timeout_s=12.0):
+        return self.search_with_attempts(query, timeout_s=timeout_s)[0]
+
+    def search_with_attempts(self, query, *, timeout_s=12.0):
+        attempts = []
         if not self.allow_search:
-            return []
+            return [], [attempt("search", "feature_disabled")]
         end = time.monotonic() + min(15, timeout_s)
         channels = tuple(endpoints(query))
         for i, (channel, link) in enumerate(channels):
             left = len(channels) - i
             now = time.monotonic()
             if now >= end:
+                attempts.append(attempt(channel, "read_timeout"))
                 break
             # Leave time for an independent channel without broadcasting a query in parallel.
             deadline = end if left == 1 else now + min(3.0, (end - now) / left)
             try:
                 _, status, _, raw = self.http.get(link, end=deadline)
                 if status != 200:
+                    attempts.append(attempt(channel, transport(status)))
                     continue
                 hits = []
                 for row in search_rows(channel, raw):
                     if not row["title"] or not row["description"]:
                         continue
                     try:
-                        url = self.target(row["link"])
+                        url = self.http.destination(self.target(row["link"]))
                         self.http.pin(url, deadline)
                     except (ValueError, OSError):
                         continue
@@ -233,8 +292,13 @@ class PublicReader:
                     if len(hits) >= 5:
                         break
                 if hits:
-                    return hits
+                    return hits, [*attempts, attempt(channel, "ok")]
                 remaining(end)
-            except (OSError, httpx.HTTPError, httpx.InvalidURL, ValueError):
-                continue
-        return []
+                attempts.append(attempt(channel, "empty_result"))
+            except (TimeoutError, httpx.TimeoutException):
+                attempts.append(attempt(channel, "read_timeout"))
+            except (OSError, httpx.TransportError):
+                attempts.append(attempt(channel, "connection_error"))
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+                attempts.append(attempt(channel, "service_unavailable"))
+        return [], attempts

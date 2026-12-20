@@ -20,7 +20,8 @@ MAX_SIZE = 200 * MiB
 CHUNK = 2 * MiB
 RANGES = {"download_mb": (0, 200), "target_mb": (0, 100), "send_mb": (1, 200),
           "duration_s": (0, 3600), "analysis_mb": (0, 100),
-          "analysis_s": (1, 1800), "analysis_timeout_s": (0, 120), "max_images": (0, 4)}
+          "analysis_s": (1, 1800), "analysis_timeout_s": (0, 120), "max_images": (0, 4),
+          "search_candidates": (0, 5)}
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class Limits:
     analysis_s: int = 180
     analysis_timeout_s: int = 30
     max_images: int = 3
+    search_candidates: int = 0
 
     def __post_init__(self):
         if type(self.enabled) is not bool or self.target_mb > self.send_mb:
@@ -43,8 +45,8 @@ class Limits:
                 or any(not isinstance(k, str) or not re.fullmatch("[a-z][a-z0-9_]{0,31}", k)
                        or type(v) is not int or not 0 <= v <= 1800 for k, v in self.site_duration_s.items())):
             raise Rejected("invalid_video_settings")
-        for field, (low, high) in RANGES.items():
-            n = getattr(self, field)
+        for name, (low, high) in RANGES.items():
+            n = getattr(self, name)
             if type(n) is not int or not low <= n <= high:
                 raise Rejected("invalid_video_settings")
 

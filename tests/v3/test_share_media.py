@@ -1,18 +1,17 @@
 """Same-scope reuse, separate checks and part receipts. Fake web and model, real MP4."""
 from dataclasses import replace
-from io import BytesIO
-import json
-from pathlib import Path
 
 import pytest
 
 from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Message
 from wechat_agent.v3.public_reader import Page
-from .support import ALICE, ROOM, deliver
+
+from .support import ALICE, ROOM, bind, deliver, visible
 from .test_media import picture
-from .test_shares import ALLOW, DENY, OK, OTHER, URL, card, request, web
-from .test_video import movies
+from .test_shares import ALLOW, DENY, OK, OTHER, URL, card, request
+from .test_shares import web as web  # noqa: PLC0414 - shared pytest fixture
+from .test_video import movies as movies  # noqa: PLC0414 - shared pytest fixture
 
 FORWARD = {"action": "forward_share"}
 INSPECT = {"action": "inspect_share"}
@@ -109,7 +108,7 @@ def test_visual_failure_never_summarizes_publishes_or_caches_hidden_material(vis
     r = visual
     forward(r, more=(ALLOW, decision))
     row = deliver(r)
-    assert row.kind == "text" and "减少了等待" not in row.text and len(r.model.calls) == 3
+    assert row.kind == "text" and "减少了等待" not in row.text and len(r.model.calls) == 2
     assert not r.app.delivery.claim(ROOM, "desk")
     assert not list(r.app.store.root.glob("v3-share-*"))
     with r.app.store.read() as db:
@@ -155,7 +154,7 @@ def test_no_media_for_ungranted_actor_or_disabled_group_or_forged_url(visual):
             r.app.grant(ROOM, ALICE, {"links.read"})
         forward(r, str(i), plan=cmd, more=())
         assert deliver(r).kind == "text" and not r.transfers and not r.reader.calls
-    assert "forward_share" not in json.loads(r.model.calls[-1]["messages"][0]["content"])["allowed"]
+    assert "forward_share" not in visible(r.app)
 
 
 def test_media_invalidated_before_or_after_summary_delivery(visual):
@@ -165,7 +164,8 @@ def test_media_invalidated_before_or_after_summary_delivery(visual):
     r.app.set_video(ROOM, max_images=1)
     assert not r.app.delivery.claim(ROOM, "desk")
     assert r.app.status(ROOM, ALICE, rid)["outcome"] == "partial"
-    r.model.replies = [FORWARD, ALLOW, ALLOW, lambda: r.app.grant(ROOM, ALICE, set()) or OK]
+    bind(r.app, ROOM, ALICE, "second", FORWARD)
+    r.model.replies = [ALLOW, ALLOW, lambda: r.app.grant(ROOM, ALICE, set()) or OK]
     r.app.receive(ROOM, Message("second", ALICE, "请发附图 "+URL, r.now[0], True))
     r.app.work_one()
     assert not r.app.delivery.claim(ROOM, "desk")
@@ -186,6 +186,7 @@ def test_broken_asset_is_not_reused_or_sent(visual):
 
 def test_slow_download_does_not_hold_the_chat_worker_and_manual_work_consumes_one_attempt(visual):
     from threading import Event
+
     from wechat_agent.v3.service import workers
     r, started, release, ordinary = visual, Event(), Event(), Event()
     original = r.reader.download
@@ -197,10 +198,11 @@ def test_slow_download_does_not_hold_the_chat_worker_and_manual_work_consumes_on
 
     def speak():
         ordinary.set()
-        return {"text": "你好"}
+        return "你好"
 
     r.reader.download = download
-    r.model.replies = [FORWARD, ALLOW, {"action": "answer"}, speak, ALLOW, OK]
+    bind(r.app, ROOM, ALICE, "slow", FORWARD)
+    r.model.replies = [ALLOW, speak, ALLOW, OK]
     rid = r.app.receive(ROOM, Message("slow", ALICE, "请发这条分享的图片 "+URL, r.now[0], True))
     with workers(r.app, ROOM, interval=.02):
         try:
@@ -212,7 +214,7 @@ def test_slow_download_does_not_hold_the_chat_worker_and_manual_work_consumes_on
     assert r.app.status(ROOM, "bob", other)["state"] == "committed"
     assert r.app.status(ROOM, ALICE, rid)["attempts"] == 1
     assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending"]*3
-    assert r.app.status(ROOM, ALICE, rid)["model_calls"] == 4
+    assert r.app.status(ROOM, ALICE, rid)["model_calls"] == 3
 
 
 def test_direct_video_cache_keeps_only_the_frame_coverage(clips):
@@ -256,8 +258,9 @@ def test_use_hints_to_stop_large_video_before_downloading(visual, field, expecte
 
 
 def test_new_install_explicit_defaults_and_disabled_runtime_never_fetches_media(tmp_path):
-    from wechat_agent.v3.app import Application
     from wechat_agent.v3.access import bind_local
+    from wechat_agent.v3.app import Application
+
     from .support import Model
     from .test_shares import Reader
     model = Model()
@@ -289,7 +292,7 @@ def test_picture_only_page_needs_visual_review_and_keeps_its_label_on_reuse(visu
         reply = deliver(r).text
         assert "配图" in reply and "红色" in reply and "正文" in reply
         assert [deliver(r).kind for _ in range(2)] == ["image", "image"]
-    assert len(r.transfers) == 2 and len(r.reader.calls) == 1 and len(r.model.calls) == 6
+    assert len(r.transfers) == 2 and len(r.reader.calls) == 1 and len(r.model.calls) == 4
 
 
 def test_denied_picture_only_page_does_not_publish_or_cache(visual):
@@ -308,7 +311,7 @@ def test_unavailable_pictures_do_not_allow_title_to_be_summarized(visual):
     r.files[PICTURES[0]] = b"not a picture"
     forward(r, more=(ALLOW, OK))
     text = deliver(r).text
-    assert "附件" in text and "等待时间" not in text and len(r.model.calls) == 2
+    assert "附件" in text and "等待时间" not in text and len(r.model.calls) == 1
 
 
 def test_simple_read_does_not_fetch_picture_only_material(visual):

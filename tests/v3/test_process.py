@@ -1,7 +1,7 @@
 """Exercise actual process death without closing the writer or unwinding an open transaction."""
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -10,20 +10,20 @@ from wechat_agent.v3.app import Message
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.render import FONTS
 
-from .support import ALICE, MONTH, ROOM, ask, deliver
+from .support import ALICE, MONTH, ROOM, ask, deliver, enable_tools
 
 CHILD = """
 import os
 from pathlib import Path
 import sys
-from evals.v3.replay import Script
+from tests.v3.support import Model\nfrom tests.v3.native_support import tools\nfrom wechat_agent.v3.providers import NativeRead
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.contracts import Scope
 from wechat_agent.v3.runtime import claim_run
 
 path, clock, step = sys.argv[1:]
-model = Script()
-app = Application(Path(path), provider=model, merge_ms=0, clock=lambda: int(clock))
+model = Model()
+app = Application(Path(path), provider=model, native_read=NativeRead("responses", "sample", actions=True), merge_ms=0, clock=lambda: int(clock))
 if step == "claimed":
     with app.store.write() as db:
         assert claim_run(db, int(clock))
@@ -34,7 +34,7 @@ elif step == "image":
     with app.store.write() as db:
         db.create_function("disconnect", 0, disconnect)
         db.execute("CREATE TEMP TRIGGER crash_at_enqueue BEFORE INSERT ON outbox BEGIN SELECT disconnect(); END")
-    model.responses.extend([{"action":"report", "period":"previous_week", "format":"image"}, {}])
+    model.replies.extend([tools(("r","group_report",{"period":"previous_week", "format":"image"})), "好", {}])
     app.work_one()
     raise RuntimeError("failed to reach image checkpoint")
 elif step == "submit":
@@ -48,22 +48,37 @@ os._exit(13)
 
 
 def crash(rig, step):
-    result = subprocess.run([sys.executable, "-B", "-c", CHILD, str(rig.app.store.root),
-                             str(rig.now[0]), step], cwd=Path(__file__).resolve().parents[2],
-                            capture_output=True, text=True, timeout=12)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", CHILD, str(rig.app.store.root), str(rig.now[0]), step],
+        check=False,
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=12,
+    )
     assert result.returncode == 13, result.stderr
     rig.app.close()
     rig.app = rig.reopen()
-    rig.now[0] += 121000
+    enable_tools(rig)
+    if step == "submit":
+        rig.now[0] += 121000
+    else:
+        with rig.app.store.read() as db:
+            expiry = db.execute("SELECT until_ms FROM runs WHERE state='running'").fetchone()[0]
+        assert expiry > rig.now[0]
+        rig.now[0] = expiry + 1
     with rig.app.store.read() as db:
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 
 def test_process_dies_holding_generation_lease(rig):
+    enable_tools(rig)
     run = rig.app.receive(ROOM, Message("a", ALICE, MONTHLY, rig.now[0], True))
     crash(rig, "claimed")
-    rig.model.replies.append(MONTH)
+    from .native_support import tools
+
+    rig.model.replies = [tools(("m", "schedule", MONTH)), "好"]
     assert rig.app.work_one() == run
     assert rig.app.status(ROOM, ALICE, run)["attempts"] == 2
     assert "已设置" in deliver(rig).text
@@ -74,6 +89,7 @@ def test_process_dies_during_result_commit_after_png_is_written(rig):
     pytest.importorskip("PIL.Image")
     if not any(Path(p).is_file() for p in FONTS):
         pytest.skip("CJK font required")
+    enable_tools(rig)
     rig.app.backfill(ROOM, [Message("a", ALICE, "校对", stamp(MONDAY))])
     run = rig.app.receive(ROOM, Message("b", ALICE, "上周群报长图", rig.now[0], True))
     crash(rig, "image")

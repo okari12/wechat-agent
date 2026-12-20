@@ -210,3 +210,35 @@ def test_decision_view_distinguishes_candidate_and_fixed_path_failures():
     assert data["candidate_rev"] == REV and data["suite_rev"] == REVISION
     assert decision_view(live)["groups_clear"] is None
     assert decision_view(assess(clean(), live=False, independent=True, revision=REV))["groups_clear"] is None
+
+def test_native_offline_report_binds_executor_and_all_bundle_files(tmp_path):
+    from evals.v3.golden.audit import verify
+    from evals.v3.golden.release import fixed_checks
+    out=tmp_path/"native"
+    assert main(["--native-read","--native-actions","--native-effort","--output",str(out),
+                 "--cases","E05-bundle","E14-concurrent","E03","E09"])==1
+    report=verify(out)
+    assert report["executor"]["actions"] and report["executor"]["effort"]
+    assert not report["live"] and not report["independent_judge"]
+    assert not any(row["failures"] for row in report["results"])
+    with pytest.raises(ValueError,match="incompatible_fixed_replay"):
+        fixed_checks(report,report["candidate_rev"])
+    path=out/"report.json"
+    path.write_text(json.dumps(dict(report,executor="planner")))
+    with pytest.raises(ValueError,match="changed_executor"):
+        verify(out)
+    path.write_text(json.dumps(report))
+    files=list((out/"E05-bundle").glob("*.png"))
+    assert len(files)==3
+    files[1].write_bytes(files[0].read_bytes())
+    with pytest.raises(ValueError,match="changed_image"):
+        verify(out)
+
+
+@pytest.mark.parametrize("bad",[["--native-effort"],["--native-actions"],
+                               ["--native-read","--chat-continuation"],["--verify","--native-read"]])
+def test_invalid_native_eval_options_rejected_before_replay(tmp_path,bad):
+    out=tmp_path/"absent"
+    with pytest.raises(SystemExit):
+        main(["--output",str(out),*bad])
+    assert not out.exists()

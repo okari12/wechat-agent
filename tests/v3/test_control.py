@@ -4,11 +4,11 @@ from threading import Barrier
 
 import pytest
 
-from evals.v3.scenarios import MONTHLY, FRIDAY
+from evals.v3.scenarios import FRIDAY, MONTHLY
 from wechat_agent.v3.calendar import DAY, display, stamp
 from wechat_agent.v3.contracts import Rejected
 
-from .support import ALICE, MONTH, WEEK, ROOM, ask, deliver
+from .support import ALICE, MONTH, ROOM, WEEK, ask, deliver
 
 
 def test_preview_and_command_idempotency_do_not_advance_clock(rig):

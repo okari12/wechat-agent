@@ -1,27 +1,52 @@
 """Composition and trusted operator API for the standalone application."""
 from __future__ import annotations
 
-from dataclasses import asdict
 import json
-from pathlib import Path
 import time
+from dataclasses import asdict
+from pathlib import Path
 
-from . import (access, burst, clues, conversation, devices, evidence, features, follow_up,
-               image_index, jobs, media, memory, participation, schedule_policy, share_sources,
-               sharing, signals, speech, stickers, triggers, video, voice, watches)
+from . import (
+    access,
+    burst,
+    clues,
+    conversation,
+    devices,
+    evidence,
+    features,
+    follow_up,
+    image_index,
+    jobs,
+    media,
+    memory,
+    participation,
+    schedule_policy,
+    schedule_receipts,
+    share_sources,
+    sharing,
+    signals,
+    speech,
+    stickers,
+    triggers,
+    video,
+    voice,
+    watches,
+)
 from .actions import HANDLERS, Registry
-from .agent import Kernel
 from .budget import Budget
-from .contracts import Message as Message
-from .contracts import Rejected, Scope, identifier
+from .catalog import assemble
+from .contracts import Message, Rejected, Scope, identifier
 from .delivery import Delivery
-from .hooks import ContextHooks
-from .planning import DEFAULT_HOOKS
+from .hooks import DEFAULT_HOOKS, ContextHooks
+from .intake import Intake
+from .recollection import indexing
 from .render import image_bytes
 from .runner import Runner
-from .runtime import Intake
 from .storage import Store, policy
 from .turn import Turn
+
+__all__ = ["Application", "Message", "Scope", "clock_ms"]
+_DEFAULT_BUDGET = Budget()
 
 
 def clock_ms():
@@ -29,21 +54,52 @@ def clock_ms():
 
 
 class Application(Intake):
-    def __init__(self, root: Path, *, provider, clock=clock_ms, renderer=image_bytes,
-                 context_hooks=DEFAULT_HOOKS, budget=Budget(), web=None, merge_ms=burst.QUIET_MS,
-                 extra_handlers=(), speech_service=None):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        provider,
+        clock=clock_ms,
+        renderer=image_bytes,
+        context_hooks=DEFAULT_HOOKS,
+        budget=_DEFAULT_BUDGET,
+        web=None,
+        merge_ms=burst.QUIET_MS,
+        extra_handlers=(),
+        speech_service=None,
+        native_read=None,
+        verified_original_devices=(),
+        sandbox=None,
+        history_encoder=None,
+        illustrator=None,
+    ):
+        self.verified_original_devices = frozenset(verified_original_devices)
+        self.native_read = native_read
         self.budget = budget
         self.speech = speech_service
+        self.sandbox = sandbox
+        self.illustrator = illustrator
+        self.history_encoder = history_encoder
         handlers = Registry((*HANDLERS, *extra_handlers), availability={
+            "grounded_memory": lambda: self.native_read is not None and self.native_read.actions,
+            "hosted_image": lambda: self.native_read is not None and self.native_read.hosted_image is not None,
             "share_media": lambda: getattr(self.web, "allow_media", False)
                              and getattr(self.provider, "supports_vision", False),
+            "illustrations": lambda: self.illustrator is not None and self.native_read is not None
+                                      and self.native_read.actions and self.native_read.image_in,
+            "sandbox": lambda: self.sandbox is not None and self.native_read is not None,
             "voice_input": lambda: voice.available(self.speech, "input"),
             "voice_output": lambda: voice.available(self.speech, "output"),
         })
-        self.runner = Runner(handlers, Kernel(handlers.skills), ContextHooks(context_hooks),
-                             {"watch_event": signals.execute, "follow_up": follow_up.execute},
-                             {"voice": speech.prime, "ambient": speech.prime})
-        super().__init__(Store(root), clock, merge_ms=merge_ms)
+        self.context_hooks = ContextHooks(context_hooks)
+        self.runner = Runner(
+            handlers,
+            {"watch_event": signals.execute, "follow_up": follow_up.execute},
+            {"voice": speech.prime, "ambient": speech.prime},
+            assemble,
+        )
+        super().__init__(Store(root), clock, merge_ms=merge_ms, resolve_reply=schedule_receipts.route,
+                         capture_request=schedule_receipts.capture)
         self.provider = provider
         self.renderer = renderer
         self.web = web
@@ -76,12 +132,12 @@ class Application(Intake):
 
     def set_skill(self, scope, name, *, enabled):
         with self.store.write() as db:
-            features.configure(db, scope.key, self.runner.kernel.skills, name, enabled)
+            features.configure(db, scope.key, self.runner.actions.handlers, name, enabled)
 
     def skill_settings(self, scope):
         with self.store.read() as db:
             config = features.flags(db, scope.key)
-            return {name: config.get(name, name not in features.OPTIONAL) for name in self.runner.kernel.skills}
+            return {name: config.get(name, name not in features.OPTIONAL) for name in self.runner.actions.handlers}
 
     def set_participation(self, scope, **options):
         with self.store.write() as db:
@@ -91,9 +147,10 @@ class Application(Intake):
         with self.store.read() as db:
             return participation.status(db, scope.key, self.clock())
 
-    def set_web(self, scope, *, enabled, browser=False, search=False, auto=False):
+    def set_web(self, scope, *, enabled, browser=False, search=False, auto=False, llm_review=None):
         with self.store.write() as db:
-            share_sources.configure(db, scope.key, enabled=enabled, browser=browser, search=search, auto=auto)
+            share_sources.configure(db, scope.key, enabled=enabled, browser=browser, search=search, auto=auto,
+                                    llm_review=llm_review)
 
     def video_settings(self, scope):
         with self.store.read() as db:
@@ -116,6 +173,10 @@ class Application(Intake):
     def set_media(self, scope, *, enabled, indexing="off"):
         self.media.configure(scope, enabled=enabled, indexing=indexing)
 
+    def set_history_index(self, scope, *, mode):
+        with self.store.write() as db:
+            indexing.configure(db, scope.key, mode=mode, available=self.history_encoder is not None)
+
     def save_sticker(self, scope, label, event, *, ordinal=1):
         stickers.save(self, scope, label, event, ordinal)
 
@@ -126,6 +187,11 @@ class Application(Intake):
     def remove_sticker(self, scope, label):
         with self.store.write() as db:
             return stickers.remove(db, scope.key, label)
+
+    def set_group_access(self, scope, *, personas=None, repeat_reminders=None, defaults=None):
+        """Host-only. Empty maps clear the whitelist or defaults. Omitted options stay unchanged."""
+        with self.store.write() as db:
+            conversation.set_group_access(db, scope.key, personas, repeat_reminders, defaults)
 
     def set_persona(self, scope, *, name, style, voice=""):
         with self.store.write() as db:
@@ -160,7 +226,7 @@ class Application(Intake):
 
     def memories(self, scope, actor, *, shared=False):
         with self.store.read() as db:
-            return memory.visible(db, scope.key, actor, shared=shared)
+            return memory.visible(db, scope.key, actor, shared=shared, now=self.clock())
 
     def watch_policy(self, scope):
         with self.store.read() as db:
@@ -178,6 +244,10 @@ class Application(Intake):
         with self.store.write() as db:
             schedule_policy.configure(db, scope.key, **options)
 
+    @property
+    def schedule_connection(self):
+        return self.native_read.key if self.native_read else ""
+
     def jobs(self, scope, actor):
         with self.store.read() as db:
             policy(db, scope.key)
@@ -187,7 +257,7 @@ class Application(Intake):
         """Side-effect-free preview for a trusted control plane."""
         identifier(actor)
         with self.store.read() as db:
-            old, job, _ = jobs.propose(db, scope.key, actor, args, self.clock())
+            old, job, _ = jobs.propose(db, scope.key, actor, args, self.clock(), connection=self.schedule_connection)
             if not job:
                 raise Rejected("invalid_preview")
             return {"zone": "Asia/Shanghai", "cron": triggers.stored(job.rule).cron(), "rule": job.rule,
@@ -204,7 +274,7 @@ class Application(Intake):
     def manage(self, scope, actor, key, args):
         identifier(actor)
         with self.store.write() as db:
-            return jobs.command(db, scope.key, actor, key, args, self.clock())
+            return jobs.command(db, scope.key, actor, key, args, self.clock(), connection=self.schedule_connection)
 
     def set_recall(self, scope, *, mode, max_daily=100, timeout_ms=5000):
         with self.store.write() as db:
@@ -219,6 +289,7 @@ class Application(Intake):
             row = db.execute(
                 "SELECT p.data FROM runs r JOIN reports p ON p.s=r.s AND p.id=r.report_id "
                 "JOIN scopes c ON c.s=r.s WHERE r.s=? AND r.id=? AND c.enabled AND p.memory=c.memory "
+                "AND NOT EXISTS(SELECT 1 FROM report_requests q WHERE q.s=r.s AND q.run=r.id AND q.detached) "
                 "AND c.policy=r.policy AND r.access=(SELECT revision FROM members WHERE s=r.s AND actor=r.actor)",
                 (scope.key, run_id),
             ).fetchone()
@@ -229,5 +300,18 @@ class Application(Intake):
             return jobs.register_due(db, self.clock())
 
     def work_one(self, *, lane=None):
-        turn = Turn(self.store, self.clock, self.provider, self.budget, self.renderer, self.web, self.speech)
+        turn = Turn(
+            self.store,
+            self.clock,
+            self.provider,
+            self.budget,
+            self.renderer,
+            self.web,
+            self.speech,
+            self.native_read,
+            self.sandbox,
+            self.history_encoder,
+            self.illustrator,
+            self.context_hooks,
+        )
         return self.runner.step(turn, lane=lane)

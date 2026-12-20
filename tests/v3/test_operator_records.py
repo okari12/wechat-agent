@@ -4,8 +4,10 @@ import json
 import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected
-from .support import ALICE, MONTH, ROOM, ask, deliver
-from .test_operator_commands import OTHER, Client, panel
+
+from .support import ALICE, ROOM, ask, deliver
+from .test_operator_commands import OTHER, Client
+from .test_operator_commands import panel as panel  # noqa: PLC0414 - shared pytest fixture
 
 
 def scoped(rig, *rights):
@@ -16,7 +18,7 @@ def scoped(rig, *rights):
 def test_shared_trace_is_bounded_and_contains_no_message_or_identity(panel):
     r = panel
     r.app.receive(ROOM, Message("original-private-id", "private-sender", "秘密材料", r.now[0]))
-    run = ask(r, "secret-identifier", "每个月4号提醒发月报", MONTH)
+    run = ask(r, "secret-identifier", "每个月4号要发月报吗", "可以问问负责人。")
     deliver(r)
     observer = scoped(r, "observe")
     for client in (r.mac, r.phone, observer):
@@ -26,7 +28,7 @@ def test_shared_trace_is_bounded_and_contains_no_message_or_identity(panel):
         assert runs["items"][0]["id"] == run and runs["items"][0]["outcome"] == "confirmed"
         stages = client.request("GET", f"/v3/traces/{ROOM.key}/{run}")["data"]
         assert stages["delivery"][0]["state"] == "confirmed" and stages["model_calls"] == 1
-        assert any(x["stage"] == "intent" for x in stages["trace"])
+        assert any(x["stage"] == "exchange" for x in stages["trace"])
         text = json.dumps([overview,runs,stages], ensure_ascii=False)
         assert not any(s in text for s in ("secret-identifier", "private", "秘密材料", ALICE, "发月报"))
     for path in [f"/v3/traces/{OTHER.key}/{run}", "/v3/runs/"+OTHER.key, f"/v3/traces/{ROOM.key}/"+"f"*32]:
@@ -40,14 +42,14 @@ def test_separate_authorized_history_rechecks_exclusion_and_audits_without_text(
         r.app.receive(ROOM, Message(f"private-key-{i}", ALICE, f"秘密材料{i}", r.now[0]+i))
     viewer = scoped(r, "observe", "history")
     path = "/v3/history/"+ROOM.key
-    arg = dict(request_id="read")
+    arg = {"request_id": "read"}
     with pytest.raises(Rejected):
         scoped(r, "observe").request("POST", path, arg)
     with pytest.raises(Rejected):
         viewer.request("POST", "/v3/history/"+OTHER.key, arg)
     batch = viewer.request("POST", path, arg)["data"]
     assert len(batch["items"]) == 30 and batch["items"][0]["text"] == "秘密材料32"
-    older = viewer.request("POST", path, dict(request_id="read2", before=batch["before"]))["data"]
+    older = viewer.request("POST", path, {"request_id": "read2", "before": batch["before"]})["data"]
     assert len(older["items"]) == 3 and not older["before"]
     assert "private-key" not in str(batch)
     r.app.exclude(ROOM, "private-key-32")
@@ -66,7 +68,7 @@ def test_revoking_the_phone_revokes_every_route_and_new_session_changes_device_r
     with pytest.raises(Rejected, match="stale_revision"):
         r.mac.request("POST", path, {"request_id":"stale", "revision":devices["revision"]})
     current = r.mac.request("GET", "/v3/devices")
-    args = dict(request_id="revoke", revision=current["revision"])
+    args = {"request_id": "revoke", "revision": current["revision"]}
     first = r.mac.request("POST", path, args)
     assert first == r.mac.request("POST", path, args)
     with pytest.raises(Rejected, match="session_expired"):

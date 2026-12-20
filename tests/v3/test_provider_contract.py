@@ -1,16 +1,16 @@
 """Provider failures cannot create a job even if a partial response parses as JSON."""
-from contextlib import closing
 import json
+from contextlib import closing
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from evals.v3.scenarios import MONTHLY
-from wechat_agent.v3.providers import provider_for
 from wechat_agent.v3.contracts import Message
+from wechat_agent.v3.providers import NativeRead, provider_for
 
-from .support import ALICE, MONTH, ROOM, deliver
+from .support import ALICE, MONTH, NATIVE_MONTH, ROOM, deliver
 
 
 def execute(rig):
@@ -62,14 +62,26 @@ def test_chat_completions_omitted_finish_marker_is_not_success(rig):
 ])
 def test_codex_requires_positive_end_of_stream(tmp_path, rig, terminal, accepted):
     args = SimpleNamespace(model="fixture", codex_auth=tmp_path / "unused")
-    payload = [{"type": "response.output_text.delta", "delta": json.dumps(MONTH)}]
+    item = {
+        "type": "function_call",
+        "id": "fc1",
+        "call_id": "c1",
+        "name": "schedule",
+        "arguments": json.dumps(NATIVE_MONTH),
+    }
+    payload = [{"type": "response.output_item.done", "item": item}]
     if terminal:
-        payload.append({"type": terminal, "response": {}})
+        payload.append({"type": terminal, "response": {"output": [item], "status": terminal.split(".")[-1]}})
+    rig.app.native_read = NativeRead("responses", "fixture", actions=True)
     stream = "".join("data: " + json.dumps(p) + "\n\n" for p in payload) + "data: [DONE]\n\n"
     with closing(provider_for(args)) as provider:
         rig.app.provider = provider
         provider._get_credentials = lambda **kw: ("fixture", "fixture")
         provider._client.close()
-        provider._client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=stream)))
+        final = 'data: {"type":"response.output_text.delta","delta":"ok"}\n\ndata: {"type":"response.completed","response":{}}\n\n'
+        replies = iter([stream, final])
+        provider._client = httpx.Client(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, text=next(replies)))
+        )
         execute(rig)
         assert bool(rig.app.jobs(ROOM, ALICE)) is accepted

@@ -2,40 +2,48 @@
 
 from contextlib import ExitStack
 from hashlib import sha256
-from types import SimpleNamespace
 
+from wechat_agent.types import LLMResponse, ToolCall
 from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.contracts import Message, Scope
+from wechat_agent.v3.providers import NativeRead
 from wechat_agent.v3.public_reader import PublicReader
 
 from .fixed import ALLOW, HTML, NOW, STYLE, SUMMARY, Provider, encode, photo
 
 
 class Script(Provider):
-    def chat(self, **kw):
-        if not self.calls:
-            import json
-
-            self.direct = "answer_style" in json.loads(kw["messages"][0]["content"])
-        return super().chat(**kw)
-
     def response(self, case, i):
-        answer = {"text": case.reply}
+        def call(name, args):
+            return LLMResponse(tool_calls=(ToolCall("c", name, args),), finish_reason="tool_calls")
+
+        answer = LLMResponse(case.reply)
         replies = {
-            "tools": [{"action": "create", "trigger": {"kind": "monthly", "day": case.day}, "text": "发月报"}],
-            "reports": [{"action": "report", "period": "today", "format": "image"}, SUMMARY],
-            "chat": [dict(answer, action="answer")] if self.direct else [{"action": "answer"}, answer],
-            "media": [{"action": "inspect"}, answer],
-            "links": [{"action": "read_share"}, ALLOW, dict(answer, refs=[1])],
+            "tools": [
+                call(
+                    "schedule",
+                    {"op": "create", "trigger": {"kind": "monthly", "day": case.day}, "text": "发月报"},
+                ),
+                answer,
+            ],
+            "reports": [
+                call("group_report", {"period": "today", "format": "image"}),
+                answer,
+                LLMResponse(encode(SUMMARY)),
+            ],
+            "chat": [answer],
+            "media": [answer],
+            "links": [call("web_fetch", {"target": "link1"}), LLMResponse(encode(ALLOW)), answer],
         }[case.kind]
         if case.kind == "links" and i == 2:
             self.reviewed = True
         if i > len(replies):
             self.unexpected = True
             raise ValueError("unexpected_call")
-        text = encode(replies[i - 1])
-        return SimpleNamespace(content=text), text
+        reply = replies[i - 1]
+        output = reply.content + "".join(encode(vars(tc)) for tc in reply.tool_calls)
+        return reply, output
 
 
 class Session(ExitStack):
@@ -44,7 +52,14 @@ class Session(ExitStack):
         web = PublicReader(allow_search=False)
         web.http.get = self.fetch
         self.model = Script()
-        self.app = Application(folder / "data", provider=self.model, clock=lambda: NOW, merge_ms=0, web=web)
+        self.app = Application(
+            folder / "data",
+            provider=self.model,
+            clock=lambda: NOW,
+            merge_ms=0,
+            web=web,
+            native_read=NativeRead("responses", "fixture", True, actions=True),
+        )
         self.callback(self.app.close)
         self.png = photo()
 
@@ -60,7 +75,7 @@ class Session(ExitStack):
         s = self.scope = Scope("account", "group", case.room)
         self.app.configure(s, enabled=True)
         self.app.set_persona(s, name="助手", style=STYLE)
-        self.app.set_web(s, enabled=True)
+        self.app.set_web(s, enabled=True, llm_review=True)
         self.app.set_media(s, enabled=True)
         self.app.grant(s, "alice", {"schedule.repeat", "history.read", "schedule.report", "media.read", "links.read"})
         self.app.backfill(s, (Message(e, a, t, ms, author=n) for e, a, n, t, ms in case.history))
@@ -109,6 +124,8 @@ class Session(ExitStack):
             and tasks[0].rule["kind"] == "monthly"
             and tasks[0].rule["day"] == case.day
         )
-        return bool(parts) and info["delivery"] == ["confirmed"] * len(parts), dict(
-            job=job, fetch=self.fetches == 1, tools_ok=info["state"] == "committed"
-        )
+        return bool(parts) and info["delivery"] == ["confirmed"] * len(parts), {
+            "job": job,
+            "fetch": self.fetches == 1,
+            "tools_ok": info["state"] == "committed",
+        }

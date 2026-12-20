@@ -3,6 +3,7 @@ import pytest
 
 from wechat_agent.v3.calendar import DAY, window
 from wechat_agent.v3.contracts import Message, Rejected, Scope
+
 from .support import ALICE, ANALYSIS, ROOM, ask, deliver
 
 WATCH = {"history.read", "schedule.watch"}
@@ -19,7 +20,7 @@ def messages(rig, first, end, *, scope=ROOM):
 def test_501st_live_message_is_included_and_only_one_run_per_local_day(rig):
     app = rig.app
     app.grant(ROOM, ALICE, WATCH | {"schedule.report"})
-    ask(rig, "sub", "今天消息超过500条就总结一次", CONDITION)
+    ask(rig, "sub", "每天消息超过500条就总结一次", CONDITION)
     assert "500" in deliver(rig).text
     job, = app.jobs(ROOM, ALICE)
     assert app.preview(ROOM, ALICE, {"action": "pause", "ref": job.ref})["next_at"] is None
@@ -32,7 +33,7 @@ def test_501st_live_message_is_included_and_only_one_run_per_local_day(rig):
     messages(rig, 1, 499)
     assert not app.work_one() and not app.register_due()
     messages(rig, 500, 500)
-    assert not app.work_one() and len(rig.model.calls) == 1
+    assert not app.work_one() and not rig.model.calls
     rig.app = rig.reopen()
     messages(rig, 501, 501)
     messages(rig, 501, 502)
@@ -44,7 +45,7 @@ def test_501st_live_message_is_included_and_only_one_run_per_local_day(rig):
     rig.app.exclude(ROOM, "1")
     rig.app.exclude(ROOM, "2")
     messages(rig, 503, 504)
-    assert not rig.app.work_one() and len(rig.model.calls) == 2
+    assert not rig.app.work_one() and len(rig.model.calls) == 1
     rig.now[0] = window("today", rig.now[0])[0] + DAY
     messages(rig, 505, 1004)
     assert not rig.app.work_one()

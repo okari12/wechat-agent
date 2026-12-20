@@ -1,14 +1,18 @@
 """A single V3 file. Never migrate or open a V2 database as the V3 store."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-from pathlib import Path
 import sqlite3
 import threading
+from contextlib import contextmanager
+from pathlib import Path
 
 from .contracts import Rejected
+from .execution.schema import EXECUTION_SCHEMA, upgrade_receipts
 from .hooks import require_host
+from .knowledge import schema as knowledge_schema
+from .memory_schema import MEMORY_SCHEMA
 from .readers import Readers
+from .recollection.schema import SCHEMA as TEXT_INDEX_SCHEMA
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS scopes(
@@ -53,6 +57,20 @@ CREATE TABLE IF NOT EXISTS open_mentions(
  expires INTEGER NOT NULL, policy INTEGER NOT NULL, access INTEGER NOT NULL,
  PRIMARY KEY(s,actor), FOREIGN KEY(s,event) REFERENCES events(s,key)
 );
+CREATE TABLE IF NOT EXISTS mention_candidates(
+ s TEXT NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL, expires INTEGER NOT NULL,
+ policy INTEGER NOT NULL, memory INTEGER NOT NULL, access INTEGER NOT NULL,
+ PRIMARY KEY(s,actor,event), FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
+CREATE INDEX IF NOT EXISTS mention_expiry ON mention_candidates(s,expires);
+CREATE TABLE IF NOT EXISTS bound_inputs(
+ s TEXT NOT NULL, run TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('image','text')),
+ PRIMARY KEY(s,run), UNIQUE(s,source), FOREIGN KEY(s,source) REFERENCES events(s,key),
+ FOREIGN KEY(s,run) REFERENCES runs(s,id)
+);
+CREATE TABLE IF NOT EXISTS share_text_review(
+ s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+);
 CREATE TABLE IF NOT EXISTS share_settings(
  s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL, auto INTEGER NOT NULL,
  browser INTEGER NOT NULL, search INTEGER NOT NULL
@@ -87,6 +105,10 @@ CREATE TABLE IF NOT EXISTS media(
  FOREIGN KEY(s,event) REFERENCES events(s,key)
 );
 CREATE INDEX IF NOT EXISTS media_hash ON media(s,sha);
+CREATE TABLE IF NOT EXISTS media_renewals(
+ s TEXT NOT NULL, event TEXT NOT NULL, run TEXT NOT NULL,
+ PRIMARY KEY(s,event), UNIQUE(s,run), FOREIGN KEY(s,run) REFERENCES bound_inputs(s,run)
+);
 CREATE TABLE IF NOT EXISTS media_files(
  s TEXT NOT NULL REFERENCES scopes, sha TEXT NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL,
  created INTEGER NOT NULL, PRIMARY KEY(s,sha)
@@ -147,6 +169,14 @@ CREATE TRIGGER IF NOT EXISTS reset_count_after_activation AFTER INSERT ON jobs
  WHEN NEW.next_at=-1 BEGIN DELETE FROM activity WHERE s=NEW.s; END;
 CREATE TRIGGER IF NOT EXISTS reset_count_after_resume AFTER UPDATE ON jobs
  WHEN NEW.next_at=-1 BEGIN DELETE FROM activity WHERE s=NEW.s; END;
+CREATE TABLE IF NOT EXISTS job_bindings(
+ s TEXT NOT NULL, job TEXT NOT NULL, objective TEXT NOT NULL, connection TEXT NOT NULL,
+ PRIMARY KEY(s,job), FOREIGN KEY(s,job) REFERENCES jobs(s,id)
+);
+CREATE TABLE IF NOT EXISTS job_authority(
+ s TEXT NOT NULL, job TEXT NOT NULL, owner TEXT NOT NULL, snapshot TEXT NOT NULL,
+ PRIMARY KEY(s,job), FOREIGN KEY(s,job) REFERENCES job_bindings(s,job) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS job_modes(
  s TEXT NOT NULL, job TEXT NOT NULL, focus TEXT NOT NULL, PRIMARY KEY(s,job),
  FOREIGN KEY(s,job) REFERENCES jobs(s,id)
@@ -178,6 +208,11 @@ CREATE TABLE IF NOT EXISTS runs(
  CHECK((job IS NULL AND event IS NOT NULL AND occurrence IS NULL AND job_rev IS NULL)
     OR (job IS NOT NULL AND event IS NULL AND occurrence IS NOT NULL AND job_rev IS NOT NULL))
 );
+CREATE TABLE IF NOT EXISTS dispatch_turn(
+ s TEXT NOT NULL REFERENCES scopes, lane TEXT NOT NULL CHECK(lane IN ('chat','share')),
+ tick INTEGER NOT NULL, run TEXT NOT NULL, lease TEXT NOT NULL, PRIMARY KEY(s,lane)
+);
+CREATE INDEX IF NOT EXISTS dispatch_clock ON dispatch_turn(lane,tick);
 CREATE TABLE IF NOT EXISTS voice_settings(
  s TEXT PRIMARY KEY REFERENCES scopes, input_enabled INTEGER NOT NULL, output_enabled INTEGER NOT NULL,
  transcribe_all INTEGER NOT NULL, max_duration INTEGER NOT NULL, daily_asr INTEGER NOT NULL, daily_tts INTEGER NOT NULL
@@ -243,6 +278,8 @@ CREATE INDEX IF NOT EXISTS runnable ON runs(state,ready);
 CREATE INDEX IF NOT EXISTS by_event ON runs(s,event);
 CREATE INDEX IF NOT EXISTS expiring ON runs(until_ms) WHERE state='running';
 CREATE INDEX IF NOT EXISTS by_actor ON runs(s,actor,state);
+-- rowid orders ties and late receipts cannot move an old request ahead of the new one.
+CREATE INDEX IF NOT EXISTS recent_activity ON runs(s,actor);
 CREATE INDEX IF NOT EXISTS recent_dialogue ON runs(s,actor,policy,access,memory,anchor)
  WHERE state='committed' AND reason IN ('answer','speak');
 DROP INDEX IF EXISTS by_dialogue;
@@ -294,6 +331,11 @@ CREATE TABLE IF NOT EXISTS model_usage(
 );
 CREATE INDEX IF NOT EXISTS cost_by_day ON model_usage(day,s);
 CREATE INDEX IF NOT EXISTS cost_by_run ON model_usage(s,run);
+CREATE UNIQUE INDEX IF NOT EXISTS one_hosted_image ON model_usage(s,run) WHERE stage='hosted_image';
+CREATE UNIQUE INDEX IF NOT EXISTS one_hosted_search ON model_usage(s,run) WHERE stage='hosted_search';
+CREATE TABLE IF NOT EXISTS hosted_suspensions(
+ verification TEXT PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES model_usage
+);
 CREATE TABLE IF NOT EXISTS run_budget(
  s TEXT NOT NULL, run TEXT NOT NULL, reserved INTEGER NOT NULL,
  PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)
@@ -303,6 +345,44 @@ CREATE TABLE IF NOT EXISTS amendments(
  PRIMARY KEY(s,run,revision), UNIQUE(s,event),
  FOREIGN KEY(s,run) REFERENCES runs(s,id), FOREIGN KEY(s,event) REFERENCES events(s,key)
 );
+CREATE TABLE IF NOT EXISTS report_requests(
+ s TEXT NOT NULL, run TEXT NOT NULL, revision INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+ anchor INTEGER NOT NULL, leader TEXT NOT NULL, detached INTEGER NOT NULL,
+ PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id), FOREIGN KEY(s,leader) REFERENCES runs(s,id)
+);
+CREATE INDEX IF NOT EXISTS report_equivalent ON report_requests(s,fingerprint,anchor);
+CREATE INDEX IF NOT EXISTS report_waiters ON report_requests(s,leader);
+CREATE VIEW IF NOT EXISTS current_report_requests AS
+ SELECT q.* FROM report_requests q
+ JOIN runs r ON r.s=q.s AND r.id=q.run AND r.revision=q.revision
+ JOIN report_requests owner ON owner.s=q.s AND owner.run=q.leader AND owner.leader=owner.run
+     AND owner.fingerprint=q.fingerprint
+ JOIN runs base ON base.s=owner.s AND base.id=owner.run AND base.revision=owner.revision
+ WHERE (r.state IN ('queued','running') OR (r.state='committed' AND r.report_id=base.id))
+ AND (base.state IN ('queued','running') OR (base.state='committed' AND base.report_id=base.id));
+CREATE TRIGGER IF NOT EXISTS unlink_revised_reports AFTER UPDATE OF revision ON runs
+ WHEN OLD.revision!=NEW.revision BEGIN
+ UPDATE runs SET ready=0 WHERE s=NEW.s AND state='queued' AND reason='waiting_group'
+ AND id IN (SELECT run FROM report_requests q WHERE q.s=NEW.s AND q.leader=NEW.id AND q.run!=q.leader);
+ DELETE FROM report_requests WHERE s=NEW.s AND leader=NEW.id AND run!=leader;
+END;
+CREATE TRIGGER IF NOT EXISTS invalidate_report_subscription AFTER UPDATE OF state ON runs
+ WHEN NEW.state NOT IN ('queued','running') AND NEW.report_id IS NULL BEGIN
+ DELETE FROM report_requests WHERE s=NEW.s AND run=NEW.id AND leader!=run;
+END;
+CREATE TRIGGER IF NOT EXISTS withdraw_unwanted_report AFTER DELETE ON report_requests
+ WHEN OLD.run!=OLD.leader AND EXISTS(
+    SELECT 1 FROM report_requests WHERE s=OLD.s AND run=OLD.leader AND detached)
+ AND NOT EXISTS(SELECT 1 FROM current_report_requests WHERE s=OLD.s AND leader=OLD.leader AND NOT detached)
+ BEGIN
+ UPDATE outbox SET state='cancelled' WHERE s=OLD.s AND run=OLD.leader AND state IN ('pending','leased');
+END;
+CREATE TRIGGER IF NOT EXISTS wake_report_request AFTER UPDATE OF state,revision ON runs
+ WHEN NEW.state NOT IN ('queued','running') OR OLD.revision!=NEW.revision BEGIN
+ UPDATE runs SET ready=0 WHERE s=NEW.s AND state='queued' AND reason='waiting_group'
+ AND id IN (SELECT run FROM report_requests q WHERE q.s=NEW.s AND q.leader=NEW.id AND q.run!=q.leader);
+ DELETE FROM report_requests WHERE s=NEW.s AND run=NEW.id AND revision!=NEW.revision;
+END;
 CREATE TABLE IF NOT EXISTS reports(
  s TEXT NOT NULL, id TEXT NOT NULL, memory INTEGER NOT NULL, data TEXT NOT NULL,
  PRIMARY KEY(s,id), FOREIGN KEY(s,id) REFERENCES runs(s,id)
@@ -336,6 +416,10 @@ CREATE INDEX IF NOT EXISTS profile_origin ON profile_fields(origin,fact) WHERE a
 CREATE TABLE IF NOT EXISTS conversation_resets(
  s TEXT NOT NULL REFERENCES scopes, actor TEXT NOT NULL, through_seq INTEGER NOT NULL, PRIMARY KEY(s,actor)
 );
+CREATE TABLE IF NOT EXISTS group_options(
+ s TEXT PRIMARY KEY REFERENCES scopes(s), personas TEXT NOT NULL, member_repeat INTEGER NOT NULL,
+ defaults TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS personas(
  s TEXT PRIMARY KEY REFERENCES scopes, name TEXT NOT NULL, style TEXT NOT NULL, voice TEXT NOT NULL
 );
@@ -355,11 +439,26 @@ CREATE TABLE IF NOT EXISTS run_links(
  FOREIGN KEY(s,child) REFERENCES runs(s,id), FOREIGN KEY(s,parent) REFERENCES runs(s,id)
 );
 CREATE INDEX IF NOT EXISTS by_parent ON run_links(s,parent);
+CREATE TABLE IF NOT EXISTS clarification_holds(
+ s TEXT NOT NULL, parent TEXT NOT NULL, question TEXT NOT NULL, PRIMARY KEY(s,parent),
+ FOREIGN KEY(s,parent) REFERENCES runs(s,id), FOREIGN KEY(s,question) REFERENCES runs(s,id)
+);
+CREATE TRIGGER IF NOT EXISTS release_finished_hold AFTER UPDATE OF state ON runs
+ WHEN NEW.state NOT IN ('queued','running') BEGIN
+ DELETE FROM clarification_holds WHERE s=NEW.s AND parent=NEW.id;
+END;
 CREATE TRIGGER IF NOT EXISTS wake_dependent AFTER UPDATE OF state ON outbox
  WHEN NEW.part=0 AND NEW.state IN ('confirmed','failed','uncertain','cancelled','expired')
  BEGIN
     UPDATE runs SET ready=0 WHERE s=NEW.s AND state='queued' AND reason='waiting_report'
     AND id IN (SELECT child FROM run_links WHERE s=NEW.s AND parent=NEW.run AND kind='report');
+ END;
+CREATE TRIGGER IF NOT EXISTS wake_shared_dependent AFTER UPDATE OF state ON outbox
+ WHEN NEW.part=0 AND NEW.state IN ('confirmed','failed','uncertain','cancelled','expired')
+ BEGIN
+    UPDATE runs SET ready=0 WHERE s=NEW.s AND state='queued' AND reason='waiting_report'
+    AND id IN (SELECT l.child FROM current_report_requests q JOIN run_links l ON l.s=q.s AND l.parent=q.run
+      WHERE q.s=NEW.s AND q.leader=NEW.run AND q.leader!=q.run AND l.kind='report');
  END;
 CREATE TABLE IF NOT EXISTS attempts(
  s TEXT NOT NULL, id TEXT NOT NULL, item TEXT NOT NULL, number INTEGER NOT NULL,
@@ -388,6 +487,9 @@ CREATE TABLE IF NOT EXISTS trace(
  code TEXT NOT NULL, at INTEGER NOT NULL, tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL,
  FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
+CREATE TRIGGER IF NOT EXISTS trace_outbox_ready AFTER INSERT ON outbox WHEN NEW.part=0 BEGIN
+ INSERT INTO trace(s,run,stage,code,at,tokens_in,tokens_out) VALUES(NEW.s,NEW.run,'delivery','enqueued',NEW.ready,0,0);
+END;
 CREATE INDEX IF NOT EXISTS scope_trace ON trace(s,at);
 CREATE INDEX IF NOT EXISTS run_trace ON trace(s,run,seq);
 -- A single scheduled occurrence has no following time (0). Keep it cancellable
@@ -401,7 +503,7 @@ CREATE VIEW IF NOT EXISTS open_jobs AS
    ))
  ));
 PRAGMA user_version=1;
-"""
+""" + EXECUTION_SCHEMA + MEMORY_SCHEMA + TEXT_INDEX_SCHEMA + knowledge_schema.SCHEMA
 
 
 class Store:
@@ -421,12 +523,25 @@ class Store:
         try:
             if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
                 raise Rejected("unsupported_schema")
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
-                if db.execute("PRAGMA application_id").fetchone()[0] != 0x57584133:
-                    raise Rejected("foreign_database")
+            if (
+                db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone()
+                and db.execute("PRAGMA application_id").fetchone()[0] != 0x57584133
+            ):
+                raise Rejected("foreign_database")
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA foreign_keys=ON")
-            db.executescript("BEGIN IMMEDIATE;\nPRAGMA application_id=0x57584133;\n" + _SCHEMA + "COMMIT;")
+            db.executescript("BEGIN IMMEDIATE;\nPRAGMA application_id=0x57584133;\n" + _SCHEMA)
+            knowledge_schema.upgrade_slots(db)
+            upgrade_receipts(db)
+            # Old agent jobs have no provable permission ceiling. Never adopt today's grants.
+            db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE state='active' AND format='agent' "
+                       "AND NOT EXISTS(SELECT 1 FROM job_authority a WHERE a.s=jobs.s AND a.job=jobs.id)")
+            # Additive migration under the writer lock. A legacy row has no inferred device proof.
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(outbox)")}
+            for field in ("requested", "actual", "fallback_reason", "receipt"):
+                if field not in columns:
+                    db.execute(f"ALTER TABLE outbox ADD COLUMN {field} TEXT NOT NULL DEFAULT ''")
+            db.commit()
         except BaseException:
             db.close()
             raise
@@ -510,6 +625,7 @@ def invalidate(db, s):
     db.execute(
         "UPDATE runs SET memory=(SELECT memory FROM scopes WHERE s=?) WHERE s=? AND state='queued' "
         "AND attempts=0 AND model_calls=0 AND decision IS NULL AND job IS NULL AND NOT EXISTS "
+        "(SELECT 1 FROM bound_inputs b WHERE b.s=runs.s AND b.run=runs.id) AND NOT EXISTS "
         "(SELECT 1 FROM fragments f JOIN events p ON f.s=p.s AND f.event=p.key "
         "WHERE f.s=runs.s AND f.run=runs.id AND p.excluded) AND NOT EXISTS "
         "(SELECT 1 FROM events e WHERE e.s=runs.s AND e.key=runs.event AND e.excluded)",
@@ -517,33 +633,53 @@ def invalidate(db, s):
     )
 
 
-def valid(db, run):
+def valid(db, run, *, now=None):
+    if now is not None and not knowledge_schema.valid_at(db,run,now):
+        return False
     row = db.execute("SELECT enabled,policy,memory FROM scopes WHERE s=?", (run["s"],)).fetchone()
     if not row or not row["enabled"]:
         return False
     if run["job"]:
-        job = db.execute("SELECT period,owner,json_extract(rule,'$.kind') AS kind FROM jobs WHERE s=? AND id=? AND state='active' AND revision=?",
+        job = db.execute("SELECT period,owner,format,rule,json_extract(rule,'$.kind') AS kind FROM jobs WHERE s=? AND id=? AND state='active' AND revision=?",
                          (run["s"], run["job"], run["job_rev"])).fetchone()
         if not job or job["owner"] != run["actor"]:
             return False
-        # Fixed notifications depend only on the live plan. Disabling scheduling,
-        # removing its grant or changing the plan revokes the job revision atomically.
-        if run["state"] == "committed" and not job["period"] and job["kind"] not in ("event", "condition"):
+        # Only fixed notifications can depend solely on the live plan. Native work
+        # must still match the bound task, connection and access snapshots at delivery.
+        if job["format"] == "agent":
+            from . import job_tasks
+            try:
+                job_tasks.load(db, run)
+            except Rejected:
+                return False
+        elif run["state"] == "committed" and not job["period"] and job["kind"] not in ("event", "condition"):
+            import json
+
+            from . import schedule_policy
+            try:
+                schedule_policy.permit(db, run["s"], run["actor"], "", policy(db, run["s"])["kind"],
+                                       json.loads(job["rule"]), "")
+            except Rejected:
+                return False
             return True
     if row["policy"] != run["policy"]:
         return False
     if grant_version(db, run["s"], run["actor"]) != run["access"]:
         return False
     if row["memory"] != run["memory"] and (
-        run["report_id"] or run["state"] != "committed"
+        run["report_id"] or run["state"] != "committed" or (run["job"] and job["format"] == "agent")
         or db.execute("SELECT 1 FROM derived_outputs WHERE s=? AND run=?", (run["s"], run["id"])).fetchone()
     ):
         return False
-    if not run["job"] and db.execute(
+    if run["job"]:
+        return True
+    reset = db.execute(
         "SELECT 1 FROM conversation_resets WHERE s=? AND actor=? AND through_seq>?",
         (run["s"], run["actor"], run["through_seq"]),
-    ).fetchone() and (run["state"] != "committed" or db.execute(
-        "SELECT 1 FROM derived_outputs WHERE s=? AND run=?", (run["s"], run["id"])
-    ).fetchone()):
-        return False
-    return True
+    ).fetchone()
+    return not reset or (
+        run["state"] == "committed"
+        and db.execute(
+            "SELECT 1 FROM derived_outputs WHERE s=? AND run=?", (run["s"], run["id"])
+        ).fetchone() is None
+    )

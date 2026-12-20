@@ -1,7 +1,7 @@
 """Exercise the actual HTTP gateway and device journal using synthetic WeChat objects."""
+import sys
 from contextlib import contextmanager
 from pathlib import Path
-import sys
 from threading import Event
 
 import httpx
@@ -9,13 +9,14 @@ import pytest
 
 from adapters.windows_wechat.v3.bridge import Bridge, client_for
 from adapters.windows_wechat.v3.desktop import Desktop
+from adapters.windows_wechat.v3.messages import source_key
 from adapters.windows_wechat.v3.native import exclusive
+from evals.v3.desktop_fixture import ROOM, Chat, Window, row
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.device import Device
 
 from .http_support import running_gateway
-from .support import ALICE, MONTH
-from evals.v3.desktop_fixture import Chat, ROOM, Window, row
+from .support import ALICE, MONTH, bind
 
 
 @contextmanager
@@ -28,19 +29,28 @@ def scenario(rig, tmp_path, *, send=True):
     chat.rows.append(row("@助手 上线前的旧指令", sort_seq=1, server_id=5))
     desktop = Desktop(chat, window, ROOM, chat.name, active=lambda _: window.active,
                       gate=lambda: None, settle=lambda: None, timeout=0)
-    with running_gateway(app, register=False, scope=ROOM) as http:
-        with Device(tmp_path / "desk", http, ROOM, "desk") as device:
-            bridge = Bridge(device, chat, desktop if send else None)
-            assert bridge.tick()["uploaded"] == 0
-            chat.rows.append(row("@助手 每个月4号提醒发月报", sort_seq=2, server_id=60, local_id=101,
-                                 create_time=rig.now[0] // 1000))
-            yield bridge, window, chat
+    with (
+        running_gateway(app, register=False, scope=ROOM) as http,
+        Device(tmp_path / "desk", http, ROOM, "desk") as device,
+    ):
+        bridge = Bridge(device, chat, desktop if send else None)
+        assert bridge.tick()["uploaded"] == 0
+        chat.rows.append(
+            row(
+                "@助手 每个月4号提醒发月报",
+                sort_seq=2,
+                server_id=60,
+                local_id=101,
+                create_time=rig.now[0] // 1000,
+            )
+        )
+        yield bridge, window, chat
 
 
 def test_native_message_to_agent_to_verified_reply_and_no_echo(rig, tmp_path):
-    with scenario(rig, tmp_path) as (bridge, window, chat):
+    with scenario(rig, tmp_path) as (bridge, window, _chat):
         assert bridge.tick()["uploaded"] == 1
-        rig.model.replies.append(MONTH)
+        bind(rig.app, ROOM, ALICE, source_key("60"), MONTH)
         run = rig.app.work_one()
         window.edit = "已有草稿"
         assert bridge.tick()["desktop"] == "draft"
@@ -63,14 +73,14 @@ def test_receive_only_and_wrong_account_are_independent_of_connectivity(rig, tmp
         assert state["fresh"] and not state["receiving"]
         chat.account = ROOM.account
         assert bridge.tick()["uploaded"] == 1
-        rig.model.replies.append(MONTH)
+        bind(rig.app, ROOM, ALICE, source_key("60"), MONTH)
         run = rig.app.work_one()
         assert bridge.tick()["desktop"] == "receive_only"
         assert rig.app.status(ROOM, ALICE, run)["delivery"] == ["pending"] and window.count == 0
 
 
 def test_temporary_network_error_keeps_the_inbound_cursor_and_upload(rig, tmp_path):
-    with scenario(rig, tmp_path) as (bridge, window, chat):
+    with scenario(rig, tmp_path) as (bridge, window, _chat):
         real = bridge.device.post
 
         def fail(path, body):
@@ -87,7 +97,7 @@ def test_temporary_network_error_keeps_the_inbound_cursor_and_upload(rig, tmp_pa
 
 
 def test_background_retries_are_bounded_and_do_not_log_chat_text(rig, tmp_path):
-    with scenario(rig, tmp_path) as (bridge, window, chat):
+    with scenario(rig, tmp_path) as (bridge, _window, _chat):
         states, delays = [], []
 
         def fail():
@@ -144,9 +154,7 @@ def test_entrypoint_requires_explicit_mode_for_storage_or_network(monkeypatch, t
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 kernel mutex")
 def test_native_mutex_excludes_a_second_adapter_and_releases_on_exit(tmp_path):
     name = "Local\\test_" + Path(tmp_path).name
-    with exclusive(name):
-        with pytest.raises(Rejected, match="adapter_active"):
-            with exclusive(name):
-                pytest.fail("second adapter")
+    with exclusive(name), pytest.raises(Rejected, match="adapter_active"), exclusive(name):
+        pytest.fail("second adapter")
     with exclusive(name):
         pass

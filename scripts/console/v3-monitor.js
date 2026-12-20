@@ -12,6 +12,7 @@
   submitting:'提交中',cancelled:'已取消',silent:'静默结束',queued:'排队中',running:'处理中',expired:'已过期',committed:'处理完成',
   input:'接收',delivery:'投递',intent:'意图识别',answer:'生成回复',dialogue:'日常对话',run:'执行',model_started:'模型请求',model_finished:'模型完成',
   received:'已接收',claimed:'开始处理',create:'创建日程',pause:'暂停',resume:'恢复',cancel:'取消日程',skill:'选择能力',report:'群报',read_share:'分享解读',
+  skipped:'已跳过',overlap:'上期仍在处理，本期跳过',missed_window:'错过执行时间',job_changed:'日程已变更',
   admission:'参与判断',schedule:'定时触发',model_limit:'调用次数达到上限',turn_budget:'单轮用量达到上限',daily_limit:'今日额度已用完',
   render:'生成图片',missing_font:'缺少可用中文字体，改用文字',missing_renderer:'缺少绘图组件，改用文字',
   render_limit:'图片超出排版限制，改用文字',render_failed:'出图失败，改用文字',
@@ -62,7 +63,7 @@
  };
  function runRows(batch){
   return batch.items.map(x=>'<button class="trace-row" data-act="trace-'+x.id+'">'+
-   '<span class="trace-head"><time>'+stamp(x.anchor)+'</time>'+chip(x.scheduled?'日程':'消息')+
+   '<span class="trace-head"><time>'+stamp(x.anchor)+'</time>'+chip(x.agent_action||(x.scheduled?'日程':'消息'))+
    '<strong>'+esc(show(x.reason||x.state))+'</strong><small>'+x.id.slice(0,8)+'</small></span>'+
    status(x.outcome==='none'?x.state:x.outcome)+'</button>').join('')+
    (batch.before?btn('moreRuns','更早的记录'):'');
@@ -92,7 +93,7 @@
   const stop=v3.owner&&!t.job&&(['running','queued'].includes(t.state)||
    t.reason==='report'&&t.delivery.some(x=>['pending','leased'].includes(x.state)));
   const box=$('#traceDetail');
-  box.innerHTML=card(title('执行轨迹',status(t.outcome==='none'?t.state:t.outcome))+
+  box.innerHTML=card(title(t.agent_action||'执行轨迹',status(t.outcome==='none'?t.state:t.outcome))+
    '<small class="run-key">'+esc(id)+'</small>'+between(chip(show(t.state)),chip('模型调用 '+t.model_calls+' 次'),chip('策略版本 '+t.policy))+
    (t.metering?.calls?'<p>'+esc(usage(t.metering))+'</p>':'')+
    '<ol class="timeline">'+timeline+'</ol>'+parts+(links?row('关联运行'+links):'')+

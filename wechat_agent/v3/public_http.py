@@ -1,14 +1,15 @@
 """Read a bounded public response. Resolve, validate and pin the destination for every hop."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from contextlib import contextmanager
 import ipaddress
 import json
 import re
 import socket
-from threading import BoundedSemaphore
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import contextmanager
+from threading import BoundedSemaphore
 from urllib.parse import unquote_plus, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -46,8 +47,12 @@ def public_url(value):
 def target(value):
     value = public_url(value)
     p = urlsplit(value)
-    kept = [item for item in p.query.split("&")
-            if not unquote_plus(item.partition("=")[0]).lower().startswith("utm_")]
+    kept = [
+        item
+        for item in p.query.split("&")
+        if not unquote_plus(item.partition("=")[0]).lower().startswith("utm_")
+        and unquote_plus(item.partition("=")[0]).casefold() != "share_token"
+    ]
     return p._replace(query="&".join(kept)).geturl()
 
 
@@ -64,6 +69,9 @@ def remaining(end):
 
 class PublicHTTP:
     def __init__(self, *, transport=None, resolve=None, referer=None):
+        from .egress import destination
+
+        self.destination = destination
         self.referer = referer
         self.transport, self.resolve = transport, resolve or socket.getaddrinfo
 
@@ -86,28 +94,37 @@ class PublicHTTP:
         return str(min(ips, key=lambda ip: ip.version))
 
     @contextmanager
-    def stream(self, raw, *, end, accept, redirects=True):
-        url = public_url(raw)
+    def stream(self, raw, *, end, accept, redirects=True, host_only=""):
+        url = self.destination(raw)
         for _ in range(6):
             host = urlsplit(url).hostname
+            if host_only and host != host_only:
+                raise Unsafe("outside_requested_site")
             addr = self.pin(url, end)
             pinned = httpx.URL(url).copy_with(host=addr)
             headers = {"Host": host, "Accept-Encoding": "identity", "Accept": accept,
                        "User-Agent": "Mozilla/5.0 (compatible; WechatReader/3.0)"}
             if self.referer and (ref := self.referer(host)):
                 headers["Referer"] = ref
-            with httpx.Client(transport=self.transport, trust_env=False, follow_redirects=False,
-                              timeout=min(6, remaining(end))) as client:
-                with client.stream("GET", pinned, headers=headers, extensions={"sni_hostname": host}) as response:
-                    if redirects and response.is_redirect and "location" in response.headers:
-                        url = public_url(urljoin(url, response.headers["location"]))
-                        continue
-                    yield url, response
-                    return
+            with (
+                httpx.Client(
+                    transport=self.transport,
+                    trust_env=False,
+                    follow_redirects=False,
+                    timeout=min(6, remaining(end)),
+                ) as client,
+                client.stream("GET", pinned, headers=headers, extensions={"sni_hostname": host}) as response,
+            ):
+                if redirects and response.is_redirect and "location" in response.headers:
+                    url = self.destination(urljoin(url, response.headers["location"]))
+                    continue
+                yield url, response
+                return
         raise Unsafe("redirect_limit")
 
-    def get(self, raw, *, end):
-        with self.stream(raw, end=end, accept="text/html,text/plain,application/rss+xml") as (url, response):
+    def get(self, raw, *, end, host_only=""):
+        with self.stream(raw, end=end, accept="text/html,text/plain,application/rss+xml",
+                         host_only=host_only) as (url, response):
             if response.status_code != 200:
                 return url, response.status_code, "", ""
             kind = response.headers.get("content-type", "").partition(";")[0].lower().strip()

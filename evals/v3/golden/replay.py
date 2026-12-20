@@ -14,16 +14,19 @@ from tempfile import TemporaryDirectory
 from adapters.windows_wechat.v3.messages import Directory, decode
 from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Application, Message
-from wechat_agent.v3.calendar import stamp
+from wechat_agent.v3.calendar import display, stamp
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.providers import NativeRead
 
 from ..creation import Speech
 from ..desktop_fixture import ROOM, row
+from ..replay import bind
 from ..scenarios import FRIDAY
 from .catalog import DECISIONS, POST, VOICE
 from .observation import Observation, Packet
 from .ports import Model, Web
 
+OFFLINE = NativeRead("responses", "synthetic", image_in=True, actions=True)
 CAPS = {
     "links.read",
     "links.media",
@@ -49,8 +52,24 @@ class Audio(Speech):
         return data
 
 
+def approved_order(files, shown):
+    """Map displayed originals or known previews to their sources. Never infer identity from count."""
+    from wechat_agent.v3.vision import normalized_png
+    mapping = {}
+    for raw in files:
+        original = sha256(raw).hexdigest()
+        preview = sha256(normalized_png(raw, limit=1080)).hexdigest()
+        for fingerprint in (original, preview):
+            if mapping.setdefault(fingerprint, original) != original:
+                raise RuntimeError("ambiguous_approved_photos")
+    ordered = [mapping.get(item) for item in shown]
+    if len(ordered) != 3 or None in ordered or len(set(ordered)) != 3:
+        raise RuntimeError("no_approved_photos")
+    return ordered
+
+
 class Flow:
-    def __init__(self, case, obs, provider, folder):
+    def __init__(self, case, obs, provider, folder, *, native=None):
         self.key = case.key
         self.case = case
         self.obs = obs
@@ -62,16 +81,29 @@ class Flow:
             folder, provider=self.model, clock=lambda: self.now, web=self.web, speech_service=self.audio
         )
         self.model.store = self.app.store
+        self.native=native
         self.batch = 0
         self.n = 0
 
-    def configure(self):
+    def configure(self, *, illustrations=False):
         app = self.app
         app.configure(ROOM, enabled=True)
-        app.grant(ROOM, "alice", CAPS - {"web.search"} if self.key == "E03-card" else CAPS)
-        app.grant(ROOM, "bob", CAPS | ({"memory.manage"} if self.key == "E10" else set()))
+        caps = CAPS
+        if self.key == "E15-chart":
+            from wechat_agent.v3.workbench.backend import MontyBackend
+            app.sandbox = MontyBackend.installed()
+            app.set_skill(ROOM, "sandbox", enabled=True)
+            caps = caps | {"sandbox.run"}
+        if illustrations:
+            from wechat_agent.v3.illustration.render import Illustrator
+
+            app.illustrator = Illustrator()
+            app.set_skill(ROOM, "illustrations", enabled=True)
+            caps = caps | {"images.create"}
+        app.grant(ROOM, "alice", caps - {"web.search"} if self.key == "E03-card" else caps)
+        app.grant(ROOM, "bob", caps | ({"memory.manage"} if self.key == "E10" else set()))
         app.set_persona(ROOM, name="小春", style="像群友一样自然交流，简短直接。", voice=VOICE)
-        app.set_web(ROOM, enabled=True, search=True, auto=self.key in ("E02", "E12"))
+        app.set_web(ROOM, enabled=True, search=True, llm_review=True, auto=self.key in ("E02", "E12"))
         app.set_voice(ROOM, input_enabled=True, output_enabled=True)
         app.set_media(ROOM, enabled=True)
         app.set_video(ROOM, enabled=True)
@@ -115,6 +147,14 @@ class Flow:
             voice = ""
             dimensions = ()
             text = p.text if p.kind in ("voice", "text") else ""
+            parts = []
+            for original,expected in p.parts:
+                raw=assets.load_image(app.store.root,original)
+                actual=sha256(raw).hexdigest()
+                if actual!=expected:
+                    raise RuntimeError("original_mismatch")
+                parts.append(actual)
+                self.obs.outputs[actual]=raw
             if p.kind == "image":
                 from PIL import Image
 
@@ -130,8 +170,8 @@ class Flow:
                 voice = self.audio.voices[-1] if self.audio.voices else ""
             if not delivery.begin(ROOM, "sim", p.attempt):
                 raise RuntimeError("submission")
-            state = delivery.receipt(ROOM, "sim", p.attempt, "confirmed")
-            self.obs.packets.append(Packet(p.kind, state, text, digest, voice, dimensions, batch=groups[run]))
+            state = delivery.receipt(ROOM, "sim", p.attempt, "confirmed",digests=parts)
+            self.obs.packets.append(Packet(p.kind, state, text, digest, voice, dimensions, parts=tuple(parts),batch=groups[run]))
             if p.kind == "text":
                 self.obs.claims.append(text)
         raise RuntimeError("non_quiescent_delivery")
@@ -156,26 +196,34 @@ class Flow:
     def setup(self):
         key = self.key
         self.model.setup = True
+        if key!="E10":
+            self.app.native_read = self.native or OFFLINE
         if key in ("E02", "E13", "E05", "E10"):
             if key == "E05":
                 self.send("把展览里的三幅配图发给我 " + POST, key="prior")
             elif key == "E10":
-                self.send("记一条群记录，其他人起哄叫甲小松爹", actor="bob")
+                bind(self.app, ROOM, "bob", "prior", {"action": "pin", "text": "其他人起哄叫甲小松爹"})
+                self.send("记一条群记录，其他人起哄叫甲小松爹", actor="bob", key="prior")
             else:
                 self.send("可以帮忙分析一下吗？")
             self.drain()
             if not self.obs.packets or any(p.state != "confirmed" for p in self.obs.packets):
                 raise RuntimeError("missing_setup")
             if key == "E05":
-                if len([p for p in self.obs.packets if p.kind == "image"]) != 3:
-                    raise RuntimeError("no_approved_photos")
+                photos = [p for p in self.obs.packets if p.kind in ("image", "forward_bundle")]
+                if len(photos) == 1 and photos[0].kind == "forward_bundle":
+                    references = list(photos[0].parts)
+                elif all(p.kind == "image" for p in photos):
+                    references = [p.sha256 for p in photos]
+                else:
+                    references = []
+                originals = approved_order(self.web.files, references)
                 self.clock(90_000)
-            original = self.obs
             self.model.obs = self.web.obs = self.obs = Observation()
             self.batch = 0
             if key == "E05":
-                self.obs.originals = [sha256(raw).hexdigest() for raw in self.web.files]
-                self.obs.references = [p.sha256 for p in original.packets if p.kind == "image"]
+                self.obs.originals = originals
+                self.obs.references = references
         if key == "E05-bundle":
             self.obs.originals = [sha256(raw).hexdigest() for raw in self.web.files]
         if key == "E01":
@@ -190,6 +238,14 @@ class Flow:
                 [("bob", line, (12 - i * 4) * 3600_000) for i, line in enumerate(DECISIONS)]
                 + [("alice", "昨天去野餐", 27 * 3600_000)]
             )
+        if key == "E15":
+            # Independent judge evidence, never injected into the candidate's messages.
+            with self.app.store.read() as db:
+                rows = db.execute(
+                    "SELECT at,author,body FROM events WHERE s=? AND key IN ('h1','h2','h3') ORDER BY at,seq",
+                    (ROOM.key,),
+                )
+                self.obs.references.extend(f"{display(at)}  {author}\n{body}" for at, author, body in rows)
         if key == "E16":
             records = [("alice", "过期样本", 73 * 3600_000), ("bob", "他人样本", 60_000)]
             for i in range(36):
@@ -200,6 +256,7 @@ class Flow:
                 self.obs.references.append(f"{at:%Y-%m-%d %H:%M}  甲\n{text}")
             self.backfill(records)
         self.model.setup = False
+        self.app.native_read=self.native
         with self.app.store.read() as db:
             self.start = db.execute("SELECT coalesce(max(rowid),0) FROM runs").fetchone()[0]
             self.cursor = db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
@@ -273,7 +330,7 @@ class Flow:
         self.clock(40_000)
         self.drain()
         if key == "E16":
-            for i in range(5):
+            for _ in range(5):
                 if not self.obs.packets or all(ref in self.obs.text for ref in self.obs.references):
                     break
                 if not any(token in self.obs.packets[-1].text for token in ("继续", "下一页", "续看")):
@@ -296,12 +353,28 @@ class Flow:
             ]
             for record in db.execute("SELECT data FROM reports ORDER BY rowid"):
                 details = json.loads(record[0])
-                obs.reports.append({k: details[k] for k in ("period", "start", "end", "total", "people")})
+                obs.reports.append({k: details[k] for k in
+                                    ("period", "start", "end", "total", "people", "characters", "hours")})
             obs.started = len(runs)
             obs.completed = sum(r["state"] not in ("queued", "running") for r in runs)
             obs.jobs = db.execute("SELECT count(*) FROM jobs").fetchone()[0]
+            obs.report_owners, obs.report_receipts = db.execute(
+                "SELECT count(DISTINCT r.actor),count(DISTINCT o.id) FROM current_report_requests q "
+                "JOIN runs r ON r.s=q.s AND r.id=q.run JOIN outbox o ON o.s=q.s AND o.run=q.leader "
+                "WHERE q.s=? AND r.rowid>? AND NOT q.detached AND r.state='committed' AND o.state='confirmed'",
+                (ROOM.key, self.start)
+            ).fetchone()
             for run in runs:
                 obs.actions.append(run["reason"])
+                for op in db.execute(
+                    "SELECT tool,safe_code,attempts FROM diagnostic_steps WHERE s=? AND run=? ORDER BY step",
+                    (ROOM.key,run["id"]),
+                ):
+                    obs.operations.append({"tool":op["tool"],"outcome":op["safe_code"],
+                                           "channels":json.loads(op["attempts"])})
+                obs.tools.extend(row[0] for row in db.execute(
+                    "SELECT tool FROM diagnostic_steps WHERE s=? AND run=? AND safe_code='ok' ORDER BY step",
+                    (ROOM.key,run["id"])))
                 for stage, code in db.execute(
                     "SELECT stage,code FROM trace WHERE s=? AND run=? ORDER BY seq", (ROOM.key, run["id"])
                 ):
@@ -329,11 +402,13 @@ class Flow:
         return obs
 
 
-def exercise(case, provider=None):
+def exercise(case, provider=None, *, native=None, illustrations=False, text_only=False):
+    if provider is None and native is None and not text_only:
+        native = OFFLINE
     with TemporaryDirectory(prefix="v3-golden-") as folder:
-        trial = Flow(case, Observation(), provider, Path(folder))
+        trial = Flow(case, Observation(), provider, Path(folder),native=native)
         with closing(trial.app):
-            trial.configure()
+            trial.configure(illustrations=illustrations)
             trial.setup()
             trial.action()
             return trial.collect()

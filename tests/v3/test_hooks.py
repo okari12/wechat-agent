@@ -1,11 +1,11 @@
-from dataclasses import FrozenInstanceError
 import json
+from dataclasses import FrozenInstanceError
 from threading import Event
 
 import pytest
 
 from wechat_agent.v3.app import Application
-from wechat_agent.v3.hooks import ContextHooks, Hook, Hint
+from wechat_agent.v3.hooks import ContextHooks, Hint, Hook
 
 from .support import ALICE, ROOM, ask, deliver
 
@@ -59,11 +59,11 @@ def test_first_party_projection_is_bound_to_actor_and_has_no_raw_message(rig):
     ask(rig, "r", "总结上周", REPORT)
     deliver(rig)
     rig.app.grant(ROOM, "other", {"history.read"})
-    ask(rig, "no", "做成长图", {"action": "render"}, actor="other")
+    ask(rig, "no", "上次报告是什么？", "请再说下是哪份。", actor="other")
     deliver(rig)
     other = json.loads(rig.model.calls[-1]["messages"][0]["content"])
     assert not other.get("hints")
-    ask(rig, "yes", "做成长图", {"action": "render"})
+    ask(rig, "yes", "上次报告是什么？", "是上周的。")
     own = json.loads(rig.model.calls[-1]["messages"][0]["content"])
     assert "2026-12-07" in own["hints"]["last_report"]
     assert ALICE not in str(own["hints"]) and "总结上周" not in str(own["hints"])
@@ -80,7 +80,9 @@ def test_hook_failure_cannot_mutate_permissions_or_change_outcome(rig):
     rig.app = Application(rig.apps[0].store.root, provider=rig.model, merge_ms=0, clock=lambda: rig.now[0],
                           context_hooks=(Hook("revoke", revoke),))
     rig.apps.append(rig.app)
-    result = ask(rig, "r2", "再做一次", REPORT)
-    assert rig.app.report(ROOM, result) is not None
+    result = ask(rig, "lookup", "上次报告是什么？", "没有其他信息。")
+    deliver(rig)
+    report = ask(rig, "r2", "再做一次", REPORT)
+    assert rig.app.report(ROOM, report) is not None
     trace = rig.app.status(ROOM, ALICE, result)["trace"]
     assert any(e["stage"] == "context.enrich" and e["code"] == "revoke.error" for e in trace)

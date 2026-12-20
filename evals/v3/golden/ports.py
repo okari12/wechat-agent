@@ -13,8 +13,8 @@ from .catalog import ARTICLE, DECISIONS, POST, SOURCE, WALL
 from .observation import Attempt
 
 PICTURES = tuple(f"https://static.example/photo-{n}.png" for n in range(3))
-ALLOW = dict(action="allow", category="safe", reason="clear", source="unknown")
-DENY = dict(action="skip", category="cn_politics", reason="political_issue", source="text")
+ALLOW = {"action": "allow", "category": "safe", "reason": "clear", "source": "unknown"}
+DENY = {"action": "skip", "category": "cn_politics", "reason": "political_issue", "source": "text"}
 
 
 def fixture_image(index):
@@ -35,6 +35,7 @@ def fixture_image(index):
 class Web:
     allow_media = True
     allow_search = True
+    allow_recovery = True
     cache_identity = ("golden-public",)
 
     def __init__(self, key, obs):
@@ -88,35 +89,7 @@ class Web:
         return [Page("ok", "https://public.example/source", "山谷项目", SOURCE)] if found else []
 
 
-def planned(key):
-    if key in ("E04", "E04-error"):
-        return dict(action="search", query='山谷项目 "0491"' if key == "E04" else "山谷项目")
-    if key in ("E05", "E05-bundle", "E08-video"):
-        return dict(action="forward_share")
-    if key in ("E01", "E02", "E06", "E05-deny") or key.startswith("E03"):
-        return dict(action="read_share")
-    if key == "E07":
-        return dict(action="inspect")
-    if key == "E08":
-        return dict(action="create", trigger={"kind": "monthly", "day": 4}, text="发月报")
-    if key == "E08-sticker":
-        return dict(action="sticker", label="开心")
-    if key.startswith("E09"):
-        return dict(action="speak")
-    if key in ("E14-before", "E14-after"):
-        return dict(action="list")
-    if key in ("E14", "E14-concurrent", "E15"):
-        return dict(action="report", period="today", format="image" if key == "E15" else "text")
-    if key == "E15-chart":
-        return dict(action="chart", kind="bar", unit="件", points=[["甲组", 12], ["乙组", 7]])
-    if key == "E16":
-        return dict(action="history", member="甲", period="rolling_week")
-    return dict(action="answer")
-
-
 def scripted(key, stage, data):
-    if stage == "intent":
-        return planned(key)
     if stage == "review":
         return ALLOW
     if stage == "summary":
@@ -150,6 +123,23 @@ class Model:
         self.used = 0
         self.units = 0
 
+    def _observed_material(self, messages, data):
+        """Only collect synthetic source excerpts that reached the candidate after review and budgeting."""
+        observed = {"web_search", "web_fetch", "recall"}
+        rows = [o["result"] for o in data.get("previous_observations", ()) if o.get("tool") in observed]
+        read_calls = {c["id"] for m in messages for c in m.get("tool_calls", ())
+                      if c["function"]["name"] in observed}
+        rows.extend(json.loads(m["content"]) for m in messages
+                    if m.get("role") == "tool" and m.get("tool_call_id") in read_calls)
+        if data.get("nearby"):
+            rows.append({"items":data["nearby"]})
+        for row in rows:
+            for item in row.get("items", ()):
+                evidence = {k:item[k] for k in ("ref","coverage","source","title","text","at","speaker",
+                                                "relation","reply_to","requester") if k in item}
+                if evidence and evidence not in self.obs.materials and len(self.obs.materials)<16:
+                    self.obs.materials.append(evidence)
+
     def chat(self, **kw):
         with self.store.read() as db:
             stage = db.execute(
@@ -158,13 +148,14 @@ class Model:
         payload = kw["messages"][0]["content"]
         raw = payload[0]["text"] if isinstance(payload, list) else payload
         data = json.loads(raw)
+        if stage=="exchange" and not self.setup:
+            self._observed_material(kw["messages"],data)
         if isinstance(data, dict) and isinstance(data.get("request"), str):
             self.obs.requests.append(data["request"])
-        if self.setup and self.key == "E10":
-            value = {"action": "pin", "text": "其他人起哄叫甲小松爹"}
-        elif self.setup and self.key != "E05":
-            value = {"action": "answer"} if stage == "intent" else {"text": "需要我接着按原文分析吗？"}
-        elif stage == "review" and self.key == "E05-deny":
+        if stage=="exchange" and (self.provider is None or self.setup):
+            from .native import scripted_exchange
+            return scripted_exchange(data,kw["messages"],kw["tools"])
+        if stage == "review" and self.key == "E05-deny":
             value = DENY
         elif self.provider is not None and not self.setup:
             self.used += 1

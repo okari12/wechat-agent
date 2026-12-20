@@ -1,0 +1,393 @@
+"""Credentialed reads have fixed origins. Article links, raw search results and CDNs never receive these keys."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from typing import ClassVar
+from urllib.parse import urlsplit
+
+import httpx
+
+from .. import diagnostics
+from ..contracts import Rejected
+from ..excerpts import article as article_text
+from ..external import Result
+from ..public_http import Unsafe, public_url
+from ..public_reader import Page
+
+
+def _wait(raw):
+    try:
+        seconds = int(raw) if raw.isdecimal() else parsedate_to_datetime(raw).timestamp() - time.time()
+        return min(86400000, max(0, int(seconds * 1000)))
+    except (ValueError, TypeError, OSError, OverflowError):
+        return 0
+
+
+class Service:
+    def __init__(self, token, *, daily, per_scope, transport=None):
+        if (
+            not isinstance(token, str)
+            or not token.strip()
+            or not token.isascii()
+            or not token.isprintable()
+            or type(daily) is not int
+            or type(per_scope) is not int
+            or not 1 <= per_scope <= daily <= 100_000
+        ):
+            raise ValueError("invalid_public_service")
+        self._token = token
+        self._transport = transport
+        self.daily = daily
+        self.per_scope = per_scope
+
+    def _read(self, path, timeout, parse, *, params=None, payload=None):
+        url = self.origin + path
+        headers = {"Authorization": "Bearer " + self._token}
+        end = time.monotonic() + timeout
+        try:
+            with (
+                httpx.Client(
+                    transport=self._transport,
+                    trust_env=False,
+                    follow_redirects=False,
+                    timeout=httpx.Timeout(timeout, connect=min(4, timeout)),
+                ) as client,
+                client.stream(
+                    "POST" if payload is not None else "GET",
+                    url,
+                    params=params,
+                    json=payload,
+                    headers=headers,
+                ) as r,
+            ):
+                if r.status_code in (401, 403):
+                    return Result("permission_denied")
+                if r.status_code != 200:
+                    return Result(
+                        diagnostics.transport(r.status_code), retry_ms=_wait(r.headers.get("retry-after", ""))
+                    )
+                raw = bytearray()
+                for chunk in r.iter_bytes(chunk_size=65536):
+                    if len(raw) + len(chunk) > 2 << 20 or time.monotonic() >= end:
+                        return Result("result_unknown")
+                    raw.extend(chunk)
+            return parse(json.loads(raw))
+        except (httpx.ConnectTimeout, httpx.ConnectError):
+            return Result("connection_error")
+        except (httpx.HTTPError, OSError, TypeError, ValueError, AttributeError, KeyError, RecursionError):
+            return Result("result_unknown")
+
+
+class Tavily(Service):
+    name = "tavily"
+    origin = "https://api.tavily.com"
+
+    def search_key(self, query, *, media):
+        # This port always requests text snippets. The caller's media preference is not sent.
+        return query
+
+    def search(self, query, token, timeout, *, media=False):
+        if token:
+            return Result("invalid_arguments")
+
+        def parse(data):
+            pages = []
+            for hit in data["results"][:5]:
+                title, text = hit.get("title"), hit.get("content")
+                if not isinstance(title, str) or not isinstance(text, str) or not text.strip():
+                    continue
+                try:
+                    pages.append(Page("ok", public_url(hit["url"]), title[:160], text[:500], self.name))
+                except Unsafe:
+                    continue
+            return Result("ok" if pages else "empty_result", tuple(pages))
+
+        return self._read(
+            "/search",
+            min(10, timeout),
+            parse,
+            payload={
+                "query": query,
+                "search_depth": "basic",
+                "max_results": 5,
+                "include_answer": False,
+                "include_raw_content": False,
+                "include_images": False,
+                "auto_parameters": False,
+            },
+        )
+
+
+@dataclass(frozen=True)
+class Route:
+    operation: str
+    value: str
+
+
+def route(url):
+    host = urlsplit(url)
+    if host.hostname not in (
+        "x.com",
+        "twitter.com",
+        "www.x.com",
+        "www.twitter.com",
+        "mobile.twitter.com",
+        "mobile.x.com",
+    ):
+        return None
+    path = host.path.rstrip("/")
+    post = re.fullmatch(
+        r"/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,20})(?:/(?:photo|video)/[1-4])?", path
+    )
+    if post:
+        return Route("post", post[1])
+    user = re.fullmatch(r"/([A-Za-z0-9_]{1,15})(?:/media)?", path)
+    if user and user[1].lower() not in (
+        "i",
+        "search",
+        "explore",
+        "home",
+        "settings",
+        "login",
+        "intent",
+        "messages",
+    ):
+        return Route("timeline", user[1].lower())
+    return None
+
+
+def account_url(handle):
+    if not isinstance(handle, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
+        raise ValueError("invalid_account")
+    return "https://x.com/" + handle
+
+
+def _photo(url):
+    u = urlsplit(public_url(url))
+    if (
+        u.scheme == "https"
+        and u.hostname == "pbs.twimg.com"
+        and re.fullmatch(r"/media/[A-Za-z0-9_-]{4,95}\.(?:jpe?g|png|webp)", u.path, re.IGNORECASE)
+    ):
+        return "https://pbs.twimg.com" + u.path + "?name=orig"
+    return ""
+
+
+def _status(row, users, media, *, owner):
+    post = row["id"]
+    author = row["author_id"]
+    user = users.get(author)
+    if (
+        not user
+        or not isinstance(post, str)
+        or not re.fullmatch(r"\d{1,20}", post)
+        or (owner and owner != author)
+        or user.get("protected") is not False
+    ):
+        return None
+    author_url = account_url(user["username"])
+    url = author_url + "/status/" + post
+    article, note = row.get("article") or {}, row.get("note_tweet") or {}
+    title = article.get("title") or row.get("article_title") or user["username"]
+    long_text = article.get("plain_text") or note.get("text")
+    text = long_text or row.get("text", "")
+    images, positions = [], []
+    slots = (row.get("attachments") or {}).get("media_keys", [])[:4]
+    for position, key in enumerate(slots, 1):
+        item = media.get(key)
+        if item and item.get("type") == "photo":
+            try:
+                if image := _photo(item.get("url", "")):
+                    images.append(image)
+                    positions.append(position)
+            except (ValueError, TypeError):
+                continue
+    if not (text or images):
+        return None
+    text, shortened = article_text(text)
+    status = "partial" if shortened or (article and not long_text) else "ok"
+    return Page(
+        status,
+        url,
+        title[:180],
+        text,
+        "x_api",
+        images=tuple(images),
+        image_ordinals=tuple(positions),
+        image_slots=len(slots),
+    )
+
+
+def _posts(data, owner="", post=""):
+    included = data.get("includes", {})
+    users = {r["id"]: r for r in included.get("users", [])}
+    media = {r["media_key"]: r for r in included.get("media", [])}
+    rows = data.get("data") or []
+    if isinstance(rows, dict):
+        rows = [rows]
+    seen, pages = set(), []
+    for row in rows[:10]:
+        if post and row.get("id") != post:
+            continue
+        try:
+            item = _status(row, users, media, owner=owner)
+        except (TypeError, KeyError, AttributeError, ValueError):
+            continue
+        if item and item.url not in seen:
+            pages.append(item)
+            seen.add(item.url)
+    token = (data.get("meta") or {}).get("next_token", "")
+    error = "access_wall" if rows or data.get("errors") else "empty_result"
+    return Result("ok" if pages else error, tuple(pages), token if pages else "", owner, primary=True)
+
+
+class XPublic(Service):
+    name = "x_api"
+    origin = "https://api.x.com"
+
+    def search_key(self, query, *, media):
+        return query + (" has:images" if media else "") + " -is:retweet"
+
+    fields: ClassVar[dict[str, str]] = {
+        "tweet.fields": "author_id,created_at,attachments,note_tweet,article,possibly_sensitive",
+        "expansions": "author_id,attachments.media_keys",
+        "user.fields": "username,protected",
+        "media.fields": "type,url,width,height",
+    }
+
+    def post(self, post, timeout):
+        if not re.fullmatch(r"\d{1,20}", post):
+            return Result("invalid_arguments")
+        return self._read(
+            "/2/tweets/" + post, timeout, lambda data: _posts(data, post=post), params=self.fields
+        )
+
+    def lookup(self, handle, timeout):
+        account_url(handle)
+
+        def parse(data):
+            user = data["data"]
+            if (
+                user["username"].casefold() != handle.casefold()
+                or user.get("protected") is not False
+                or not re.fullmatch(r"\d{1,20}", user["id"])
+            ):
+                return Result("access_wall")
+            return Result("ok", target=user["id"])
+
+        return self._read(
+            "/2/users/by/username/" + handle, timeout, parse, params={"user.fields": "username,protected"}
+        )
+
+    def timeline(self, owner, token, timeout):
+        if not re.fullmatch(r"\d{1,20}", owner):
+            return Result("invalid_arguments")
+        params = dict(self.fields, max_results=10, exclude="retweets,replies")
+        if token:
+            params["pagination_token"] = token
+        return self._read(
+            "/2/users/" + owner + "/tweets", timeout, lambda data: _posts(data, owner=owner), params=params
+        )
+
+    def search(self, query, token, timeout, *, media=False):
+        params = dict(self.fields, max_results=10, query=self.search_key(query, media=media))
+        if token:
+            params["next_token"] = token
+        return self._read("/2/tweets/search/recent", timeout, _posts, params=params)
+
+
+@dataclass(frozen=True)
+class Sources:
+    x: XPublic | None = None
+    tavily: Tavily | None = None
+    recognizer: object | None = None
+
+    @classmethod
+    def configured(cls, names, daily, per_scope, *, recognizer=None):
+        if not names:
+            return cls()
+        if not set(names) <= {"x", "tavily"}:
+            raise ValueError("invalid_public_service")
+        options = {"daily": daily, "per_scope": per_scope}
+        return cls(
+            XPublic(os.environ.get("WECHAT_V3_X_BEARER", ""), **options) if "x" in names else None,
+            Tavily(os.environ.get("TAVILY_API_KEY", ""), **options) if "tavily" in names else None,
+            recognizer,
+        )
+
+    def plan(self, text):
+        """Default channel when the model omits scope. Public terms are chosen by the model."""
+        if excludes_x(text):
+            return "web"
+        explicit = re.search(r"(?<![a-z0-9_])(?:X|Twitter|推特)(?![a-z0-9_])", text, re.IGNORECASE)
+        if explicit:
+            return "x"
+        return "web"
+
+    def channels(self, scope):
+        if scope == "x":
+            return self.x
+        return self.tavily
+
+    def web_access(self, text):
+        """Only explicit channel exclusions and user-ordered fallback constrain the second source."""
+        if re.search(
+            r"(?:只|仅)(?:用|限|搜|查|在)?\s*(?:X\b|Twitter|推特)|(?:不要|不许|禁止|别用).{0,5}(?:网页|全网|web)",
+            text,
+            re.IGNORECASE | re.ASCII,
+        ):
+            return "denied"
+        if re.search(
+            r"(?:失败|不行|没结果|搜不到|查不到|超时|限流|报错).{0,12}(?:网页|全网|网络|web)",
+            text,
+            re.IGNORECASE,
+        ):
+            return "fallback"
+        return "allowed"
+
+    def identify(self, url, request):
+        if excludes_x(request) and is_x(url):
+            raise Rejected("missing_authorization")
+        action = route(url) if self.x else None
+        if (
+            action
+            and action.operation == "timeline"
+            and not re.search(
+                r"主页|最近|近期|时间线|近.{0,3}条|最新|账号|timeline|recent posts", request, re.IGNORECASE
+            )
+        ):
+            return None
+        return action
+
+    def read_port(self, action):
+        return self.x
+
+    @property
+    def identity(self):
+        return tuple(
+            (service.name, service.daily, service.per_scope) for service in (self.x, self.tavily) if service
+        )
+
+
+def is_x(url):
+    host = (urlsplit(url).hostname or "").rstrip(".").lower()
+    return any(host == h or host.endswith("." + h) for h in ("x.com", "twitter.com", "twimg.com", "t.co"))
+
+
+def excludes_x(text):
+    return bool(
+        re.search(
+            r"(?:别|勿|不|禁止|无需|排除|避开|除了?|不要|不可|不用|不能|不许|不需要|不能用|"
+            r"(?:do not|don't|never|except|exclude|without|no)\b)[^，,。；;！!？?\n]{0,16}?"
+            r"(?<![a-z0-9_])(?:X|Twitter|推特)(?![a-z0-9_])|"
+            r"(?<![a-z0-9_])(?:X|Twitter|推特)(?![a-z0-9_])\s*(?:不要|除外|禁用|不允许|不准|别用|不可用)",
+            text,
+            re.IGNORECASE,
+        )
+    )

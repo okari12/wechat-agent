@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 from contextlib import closing
 from datetime import timedelta
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wechat_agent.v3.app import Application, Message, Scope
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.providers import provider_for
+
+from .replay import profile
 from .scenarios import FRIDAY
 
 
@@ -19,9 +21,18 @@ def evaluate(provider):
     actor = "organizer"
     checks, outcomes, traces = {}, [], []
     grants = {"history.read", "schedule.repeat", "schedule.report", "schedule.watch", "schedule.agent"}
-    with TemporaryDirectory() as directory, closing(
-        Application(Path(directory), provider=provider, merge_ms=0, clock=lambda: now)
-    ) as app:
+    with (
+        TemporaryDirectory() as directory,
+        closing(
+            Application(
+                Path(directory),
+                provider=provider,
+                native_read=profile(provider),
+                merge_ms=0,
+                clock=lambda: now,
+            )
+        ) as app,
+    ):
         def process(scope):
             rid = app.work_one()
             if not rid:

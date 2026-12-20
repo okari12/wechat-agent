@@ -1,16 +1,25 @@
-from datetime import timedelta
 import json
+from copy import copy
+from datetime import timedelta
 from types import SimpleNamespace
 
+from evals.v3.replay import ServiceRunner, bind
 from evals.v3.scenarios import FRIDAY
+from wechat_agent.types import LLMResponse
 from wechat_agent.v3.app import Application, Message, Scope
 from wechat_agent.v3.calendar import stamp
+from wechat_agent.v3.providers import NativeRead
 
 ROOM = Scope("account", "group", "a")
 ALICE = "alice"
 MONTH = {"action": "create", "trigger": {"kind": "monthly", "day": 4}, "text": "发月报"}
-WEEK = {"action": "create", "trigger": {"kind": "weekly", "weekday": 5, "hour": 21},
-        "period": "this_week", "format": "image"}
+NATIVE_MONTH = {"op": "create", "trigger": MONTH["trigger"], "text": MONTH["text"]}
+WEEK = {
+    "action": "create",
+    "trigger": {"kind": "weekly", "weekday": 5, "hour": 21},
+    "period": "this_week",
+    "format": "image",
+}
 ANALYSIS = {"topics": [{"title": "校对", "body": "本周已确认", "refs": [1]}], "quotes": [1]}
 
 
@@ -25,7 +34,13 @@ class Model:
         reply = self.replies.pop(0)
         if callable(reply):
             reply = reply()
-        return SimpleNamespace(content=json.dumps(reply, ensure_ascii=False), input_tokens=10, output_tokens=4)
+        if isinstance(reply, LLMResponse):
+            return reply
+        return SimpleNamespace(
+            content=reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False),
+            input_tokens=10,
+            output_tokens=4,
+        )
 
 
 def build(tmp_path):
@@ -35,6 +50,8 @@ def build(tmp_path):
 
     def open_app():
         a = Application(tmp_path, provider=model, merge_ms=0, clock=lambda: time[0])
+        if apps and isinstance(apps[-1].runner, ServiceRunner):
+            a.runner = ServiceRunner(**vars(a.runner), orders=apps[-1].runner.orders)
         apps.append(a)
         return a
 
@@ -44,11 +61,25 @@ def build(tmp_path):
     return SimpleNamespace(app=app, model=model, now=time, reopen=open_app, apps=apps)
 
 
+def enable_tools(rig, **options):
+    rig.app.native_read = NativeRead("responses", "sample", actions=True, **options)
+
+
 def ask(rig, key, text, decision, actor=ALICE):
-    rig.model.replies.append(decision)
+    if isinstance(decision, dict) and decision.get("action") not in (None, "answer"):
+        bind(rig.app, ROOM, actor, key, decision)
+    else:
+        rig.model.replies.append(decision)
     request = rig.app.receive(ROOM, Message(key, actor, text, rig.now[0], addressed=True))
     assert rig.app.work_one() == request
     return request
+
+
+def visible(app, scope=ROOM, actor=ALICE):
+    registry = app.runner.actions
+    with app.store.read() as db:
+        names, _ = registry.visible(db, {"s": scope.key, "actor": actor})
+    return {name for name, handler in registry.actions.items() if handler.skill.name in names}
 
 
 def deliver(rig, status="confirmed", device="desk", *, scope=ROOM):
@@ -58,3 +89,24 @@ def deliver(rig, status="confirmed", device="desk", *, scope=ROOM):
     assert delivery.begin(scope, device, row.attempt)
     delivery.receipt(scope, device, row.attempt, status)
     return row
+
+
+def service_inputs(monkeypatch, module, select):
+    """Exercise an evaluator's state and receipt checks with explicit host operations.
+
+    Only used in unit tests of the scorer. An unanswered sample still goes to the
+    real loop. No model output is ever parsed or elevated to a command.
+    """
+
+    class Fixture(Application):
+        def receive(self, scope, message, *, guard=None):
+            if message.addressed or message.reply_to:
+                args = select(self, scope, message)
+                if args:
+                    bind(self, scope, message.actor, message.key, args)
+                    intake = copy(self)
+                    intake.native_read = None
+                    return Application.receive(intake, scope, message, guard=guard)
+            return super().receive(scope, message, guard=guard)
+
+    monkeypatch.setattr(module, "Application", Fixture)

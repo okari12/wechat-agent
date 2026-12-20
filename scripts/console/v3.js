@@ -9,6 +9,8 @@ const v3 = (() => {
   unavailable:'权限不足或内容已不可用',invalid_request:'请检查输入内容',invalid_arguments:'请检查输入内容',
   request_conflict:'这个请求已用于另一项操作',duplicate_job:'已有同样的日程',schedule_limit:'当前日程数量已达上限',
   stale_job:'这条日程已经变化，请重新加载',job_busy:'日程正在执行',job_due:'已经到点，请检查本次运行记录',
+  agent_forbidden:'请检查该成员在本群的定时委托和任务所需权限',
+  job_connection_changed:'委托绑定的模型连接已变更，请恢复原连接或重新创建委托',
   report_forbidden:'需要群报和历史读取权限',repeat_forbidden:'该成员没有循环提醒权限',watch_forbidden:'缺少群消息监听权限',
   skill_disabled:'相关能力已关闭',invalid_schedule:'请检查触发时间和周期',invalid_reminder:'提醒正文需要 1–200 个字，不能包含 @ 或换行',
   interval_too_short:'间隔小于当前会话允许的最短时间',invalid_grants:'请选择本会话已确认的成员',

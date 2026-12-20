@@ -54,6 +54,23 @@ class Budget:
                     continue
             raise Rejected("input_budget")
 
+    def exchange(self, instructions, messages, tools):
+        """Count the whole wire conversation, tool schemas and opaque continuation on every call."""
+        rows, images = [], 0
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, list):
+                texts = [p for p in content if p["type"] != "image_url"]
+                images += len(content) - len(texts)
+                message = dict(message, content=texts)
+            rows.append(message)
+        raw = encode({"messages": rows, "tools": tools})
+        units = self.estimate(instructions, raw)
+        if (type(units) is not int or units <= 0 or len(raw) > 200_000 or images > 9
+                or units + images * 4096 + self.reserve > self.window):
+            raise Rejected("input_budget")
+        return units + images * 4096
+
     def charge(self, db, s, run, units, *, limit):
         limit = min(self.per_turn, limit)
         amount = units + self.reserve

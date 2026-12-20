@@ -4,12 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from adapters.windows_wechat.voice import RecordingUnresolved
 from adapters.windows_wechat.v3.bridge import Bridge
 from adapters.windows_wechat.v3.desktop import Desktop
 from adapters.windows_wechat.v3.messages import source_key
-from evals.v3.desktop_fixture import Chat, ROOM, Window, row
-from wechat_agent.v3.device import Device, Confirmation, Payload
+from adapters.windows_wechat.voice import RecordingUnresolved
+from evals.v3.desktop_fixture import ROOM, Chat, Window, row
+from wechat_agent.v3.device import Confirmation, Device, Payload
+
 from .http_support import running_gateway
 from .test_speech import Speech, wav
 
@@ -37,7 +38,7 @@ def native(tmp_path):
 
 
 def test_single_actor_single_source_and_cleanup_after_private_export(native):
-    chat, calls, capture = native
+    _chat, calls, capture = native
     assert capture()(source_key("890"), "alice") == wav()
     assert len(calls) == 1 and not calls[0].exists()
     assert capture(alias=lambda key: "local:123")("local:123", "alice") == wav()
@@ -110,7 +111,7 @@ def test_native_voice_only_confirm_new_own_matching_rows(desktop, change, confir
 
 
 def test_voice_requires_last_focus_and_unresolved_recorder_blocks_other_input(desktop):
-    desk, window, chat = desktop
+    desk, window, _chat = desktop
     desk.gate = lambda: setattr(window, "edit", "未完成的草稿")
     desk.play_voice = lambda *_: pytest.fail("played into a draft")
     assert not desk.submit(VOICE)
@@ -127,7 +128,7 @@ def test_voice_requires_last_focus_and_unresolved_recorder_blocks_other_input(de
 
 
 def test_bridge_directed_voice_export_and_confirmed_speech_on_synthetic_desktop(rig, desktop, tmp_path):
-    desk, window, chat = desktop
+    desk, _window, chat = desktop
     rig.app.configure(ROOM, enabled=True)
     rig.app.set_voice(ROOM, input_enabled=True, output_enabled=True)
     rig.app.speech = Speech()
@@ -152,7 +153,7 @@ def test_bridge_directed_voice_export_and_confirmed_speech_on_synthetic_desktop(
             assert bridge.tick()["uploaded"] == 2
             bridge.voice.finish(timeout=3)
             assert exports == [(source_key("892"), "alice")]
-            rig.model.replies = [{"action": "answer"}, {"text": "多喝水"}]
+            rig.model.replies = ["多喝水"]
             run = rig.app.work_one()
             assert rig.app.speech.tts == [("多喝水", "longanyang")]
             assert bridge.tick()["delivery"] == "confirmed"

@@ -3,8 +3,10 @@ import pytest
 
 from wechat_agent.v3.calendar import DAY
 from wechat_agent.v3.contracts import Message, Rejected
+
 from .support import ALICE, ROOM, ask, deliver
-from .test_operator_commands import OTHER, panel
+from .test_operator_commands import OTHER
+from .test_operator_commands import panel as panel  # noqa: PLC0414 - shared pytest fixture
 
 
 def test_lower_memory_limit_preserves_existing_facts_and_updates(panel):
@@ -27,15 +29,15 @@ def test_calls_are_reserved_before_io_and_optional_recall_yields(panel):
     r.app.set_recall(ROOM, mode="always")
     client = r.phone
     client.patch("limit", client.show()["revision"], "limits", {"daily_calls":2,"max_calls":2})
-    r.model.replies = [{"action":"answer"}, {"text":"测试通过"}]
-    for i in range(2):
+    r.model.replies = ["测试通过", "再测试通过"]
+    for i in range(3):
         rid = r.app.receive(ROOM, Message(f"msg{i}", ALICE, "普通问题", r.now[0], True))
         assert r.app.work_one() == rid
         text = deliver(r).text
-        assert ("测试通过" if not i else "额度") in text
+        assert ("测试通过" if i < 2 else "额度") in text
     assert len(r.model.calls) == client.show()["data"]["monitor"]["calls"] == 2
     r.now[0] += DAY
-    ask(r, "next", "你能做什么", {"action":"help"})
+    ask(r, "next", "你能做什么", "我可以帮你整理资料。")
     assert len(r.model.calls) == 3
     deliver(r)
 
@@ -44,11 +46,12 @@ def test_per_turn_can_only_reduce_host_budget_and_bad_values_are_atomic(panel):
     r = panel
     client = r.mac
     rev = client.show()["revision"]
-    for entry in [{"max_calls": 7}, {"personal_facts": -1}, {"daily_calls": True},
+    for entry in [{"max_calls": 9}, {"personal_facts": -1}, {"daily_calls": True},
                   {"shared_facts": "8"}, {"per_turn": r.app.budget.per_turn+1}, {"per_turn": 0}]:
         with pytest.raises(Rejected):
             client.patch("bad", rev, "limits", entry)
-    client.patch("small", rev, "limits", {"per_turn":r.app.budget.reserve+1})
+    client.patch("small", rev, "limits", {"per_turn":r.app.budget.reserve+1, "max_calls":8})
+    assert client.show()["data"]["settings"]["limits"]["max_calls"] == 8
     run = r.app.receive(ROOM, Message("blocked", ALICE, "普通提问", r.now[0], True))
     assert r.app.work_one() == run and not r.model.calls and "预算" in deliver(r).text
     assert client.show()["data"]["monitor"]["calls"] == 0

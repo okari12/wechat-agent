@@ -2,6 +2,8 @@
 
 2026-12-18 · 设计稿 · 对照版本 `c0af6fb`
 
+2026-12-20 已实施范围及接口变化见[运行说明](v3-runtime.md)、[原生工具试验](v3-native-trial.md)和[日程设计](v3-scheduling.md)。
+
 [系统概要](v3-design.md) · [Agent 与扩展](v3-extensions.md) · [SQLite 与恢复](v3-storage.md) · [记忆](v3-memory.md) · [日程](v3-scheduling.md) · [场景清单](v3-acceptance.md) · [测试方案](v3-testing.md) · [旧测试处置](v3-test-audit.md)
 
 ## 设计决策
@@ -168,5 +170,5 @@ Render   = (report_id, template_rev, locale, format, asset_refs[], required_part
 
 1. 定义上述不可变类型和[状态提交点](v3-storage.md)。先用可控时钟、假模型和模拟设备接通空的业务入口，能解释一条消息从何处进入、为何停止。
 2. 用三条首期链路贯穿同一份授权、报告、日程和投递实现。任何手动或定时路径都无法绕开发布校验。先验证中断恢复，再扩展更多能力。
-3. 用[场景清单](v3-acceptance.md)逐项迁移有效用途。管理、媒体、记忆与平台交付可以分别演进。图谱、图片向量、每轮回忆线索和本人授权画像按群独立评估。
+3. 用[场景清单](v3-acceptance.md)逐项迁移有效用途。管理、媒体、记忆与平台交付可以分别演进。[四层记忆](v3-memory.md#四层记忆) 在同一会话内查证，禁止跨群共享画像。图谱、图片向量和额外回忆线索按群独立评估。
 4. 隔离演练一次性导入和回退。账号与会话的实际切换只在[效果达标](v3-acceptance.md#上线前的判断)后执行。旧运行时退出后保留只读对照材料，生产不再依赖旧分发器。

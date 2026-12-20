@@ -38,6 +38,11 @@ def verdict(app, run, decision):
     return {"allow": "", "skip": DENIED}.get(action, UNKNOWN)
 
 
+def denies(text):
+    """Pure check for material considered inside an existing transaction."""
+    return bool(match(topics=TOPICS, title="", text=text, url=""))
+
+
 def screen(app, run, *, title="", text="", url=""):
     block = match(topics=TOPICS, title=title, text=text, url=url)
     return verdict(app, run, block) if block else ""
@@ -51,6 +56,8 @@ def review(app, run, material, *, images=(), visual_sources=()):
         "拦截露骨色情、性行为、裸露私密部位、性交易和未成年人性化。"
         "成年人的非露骨写真、泳装穿搭和艺术评论可以转述。单独的敏感标签不构成拦截依据。"
         "检查全部材料和视觉来源。明确触及任一禁区则 skip，不能判断则 unknown。"
+        "按看得到的内容判断有无上述风险，不要求看懂作品含义或确认发布背景。"
+        "区分无风险的可辨认画面与材料缺失。缺图、关键部分模糊或风险无法排除仍选 unknown。"
         + output_contract(TOPICS, tuple(visual_sources))
     )
     try:

@@ -1,6 +1,5 @@
 """A data drawing uses the requesting user's figures only. It never becomes a report."""
 from io import BytesIO
-import json
 from pathlib import Path
 
 import pytest
@@ -9,10 +8,17 @@ from wechat_agent.v3 import render
 from wechat_agent.v3.app import Message, Scope
 from wechat_agent.v3.assets import load_image
 from wechat_agent.v3.contracts import Rejected
-from .support import ALICE, ROOM, ANALYSIS, ask, deliver
+
+from .support import ALICE, ANALYSIS, ROOM, ask, bind, deliver, visible
 
 INPUT = "请画折线图，标题「本周净增」，单位人。周一 -12 人，周二 0 人，周三 43 人。"
-CHART = dict(action="chart", kind="line", title="本周净增", unit="人", points=[["周一", -12], ["周二", 0], ["周三", 43]])
+CHART = {
+    "action": "chart",
+    "kind": "line",
+    "title": "本周净增",
+    "unit": "人",
+    "points": [["周一", -12], ["周二", 0], ["周三", 43]],
+}
 
 
 @pytest.fixture
@@ -27,7 +33,7 @@ def test_draw_requires_permission_and_skill_is_absent_when_disabled(rig):
             rig.app.grant(ROOM, ALICE, {"charts.draw"})
             rig.app.set_skill(ROOM, "charts", enabled=False)
         ask(rig, key, INPUT, CHART)
-        assert "chart" not in json.loads(rig.model.calls[-1]["messages"][0]["content"])["allowed"]
+        assert "chart" not in visible(rig.app)
         assert deliver(rig).kind == "text"
     assert not list(rig.app.store.root.glob("v3-*.png"))
 
@@ -75,7 +81,8 @@ def test_data_rendering_preserves_mixed_sign_precision_labels_and_extremes(kind,
 
 def test_number_matching_does_not_merge_digits_from_labels_decimal_or_ranges():
     from wechat_agent.v3 import charts
-    args = dict(action="chart", kind="bar", points=[["设备1", 23], ["设备2", -3.5]])
+
+    args = {"action": "chart", "kind": "bar", "points": [["设备1", 23], ["设备2", -3.5]]}
     data = charts.validate("设备1 为 23，设备2 为 -3.50", args)
     assert data.points == (("设备1","23"), ("设备2","-3.50"))
     for value in ("设备123，设备2 -3.50", "设备1 230，设备2 -3.50", "设备1 23.9，设备2 -3.50",
@@ -95,7 +102,7 @@ def test_missing_font_uses_verified_table_without_changing_data(charts, monkeypa
     assert [t["code"] for t in details["trace"] if t["stage"] == "render"] == ["missing_font"]
     assert details["outcome"] == "confirmed"
     assert row.kind == "text" and all(word in row.text for word in ("本周净增", "-12", "周二", "43", "人"))
-    assert len(charts.model.calls) == 1
+    assert not charts.model.calls
 
 
 def test_new_chart_and_report_do_not_exchange_titles_artifacts_or_targets(charts):
@@ -106,7 +113,9 @@ def test_new_chart_and_report_do_not_exchange_titles_artifacts_or_targets(charts
     r.app.configure(other, enabled=True)
     r.app.grant(other, ALICE, {"history.read"})
     r.app.backfill(other, [Message("e", "bob", "文档校对完成", r.now[0]-5000)])
-    r.model.replies = [CHART, {"action": "report", "period": "today", "format": "image"}, ANALYSIS]
+    bind(r.app, ROOM, ALICE, "a", CHART)
+    bind(r.app, other, ALICE, "b", {"action": "report", "period": "today", "format": "image"})
+    r.model.replies = [ANALYSIS]
     run = r.app.receive(ROOM, Message("a", ALICE, INPUT, r.now[0], True))
     summary = r.app.receive(other, Message("b", ALICE, "做一张今天的群报", r.now[0], True))
     assert r.app.work_one() == run and r.app.work_one() == summary
@@ -117,7 +126,7 @@ def test_new_chart_and_report_do_not_exchange_titles_artifacts_or_targets(charts
     assert "本周净增" not in str(r.app.report(other, summary))
     assert r.app.report(ROOM, run) is None
     assert all(load_image(r.app.store.root, x.asset) for x in [first, second])
-    assert len(r.model.calls) == 3
+    assert len(r.model.calls) == 1
 
 
 def test_permission_revoked_during_drawing_cancels_artifact(charts, monkeypatch):
@@ -157,4 +166,6 @@ def test_plot_includes_short_names_and_numbers_above_the_table(monkeypatch):
 def test_no_silent_mixed_units_ranges_or_dropped_rows(source):
     from wechat_agent.v3 import charts
     with pytest.raises(Rejected):
-        charts.validate(source, dict(action="chart", kind="bar", unit="个", points=[["苹果", 8], ["香蕉", 3]]))
+        charts.validate(
+            source, {"action": "chart", "kind": "bar", "unit": "个", "points": [["苹果", 8], ["香蕉", 3]]}
+        )

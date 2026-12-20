@@ -4,7 +4,7 @@ from __future__ import annotations
 from .contracts import Rejected
 from .storage import policy
 
-OPTIONAL = frozenset({"fortune"})
+OPTIONAL = frozenset({"fortune", "sandbox", "illustrations", "hosted_search", "hosted_image", "grounded_memory"})
 
 
 def flags(db, s):
@@ -30,6 +30,10 @@ def configure(db, s, catalog, name, enabled):
         return
     db.execute("INSERT OR REPLACE INTO features VALUES(?,?,?)", (s, name, enabled))
     db.execute("UPDATE scopes SET policy=policy+1 WHERE s=?", (s,))
+    if name == "grounded_memory":
+        # A legacy profile can depend on this scope even if its target did not change settings.
+        db.execute("UPDATE scopes SET policy=policy+1 WHERE s IN "
+                   "(SELECT s FROM profile_fields WHERE origin=? AND active)", (s,))
     if not enabled and name in ("schedules", "group_insights"):
         db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active' "
                    "AND (? OR period!='')", (s, int(name == "schedules")))

@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import json
 from contextlib import closing
 from datetime import timedelta
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wechat_agent.v3.providers import provider_for
 from wechat_agent.v3.app import Application, Message
 from wechat_agent.v3.calendar import display, stamp
 from wechat_agent.v3.contracts import Scope
+from wechat_agent.v3.providers import provider_for
 
+from .replay import profile
 from .scenarios import FRIDAY, MONDAY, MONTHLY, WEEKLY
 
 
@@ -22,9 +23,18 @@ def evaluate(provider):
     calls = 0
     usage = {"input": 0, "output": 0}
     actor = "alice"
-    with TemporaryDirectory() as directory, closing(
-        Application(Path(directory), provider=provider, merge_ms=0, clock=lambda: now)
-    ) as app:
+    with (
+        TemporaryDirectory() as directory,
+        closing(
+            Application(
+                Path(directory),
+                provider=provider,
+                native_read=profile(provider),
+                merge_ms=0,
+                clock=lambda: now,
+            )
+        ) as app,
+    ):
 
         def scenario(name):
             scope = Scope("fixture", "group", name)

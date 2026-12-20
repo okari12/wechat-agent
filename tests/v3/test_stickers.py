@@ -3,10 +3,11 @@ from io import BytesIO
 import pytest
 
 from wechat_agent.v3.assets import load_image
-from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.contracts import Message, Rejected
 
-from .support import ALICE, ROOM, ask, deliver
-from .test_media import OTHER, offer, photos, picture, put
+from .support import ALICE, ROOM, ask, deliver, enable_tools
+from .test_media import OTHER, offer, picture, put
+from .test_media import photos as photos  # noqa: PLC0414 - shared pytest fixture
 
 
 def save(rig, label="开心", **kw):
@@ -24,7 +25,17 @@ def test_explicit_source_role_and_room_only_no_paths_or_guessed_files(photos):
     assert rig.app.stickers(ROOM) == ["开心"] and rig.app.stickers(OTHER) == []
     ask(rig, "a", "你有哪些表情", {"action": "stickers"})
     assert "开心" in deliver(rig).text and "sensitive-event-key-61" not in str(rig.model.calls)
-    ask(rig, "b", "发表情就好", {"action": "sticker", "label": "开心"})
+    assert not rig.model.calls
+    from .native_support import tools
+
+    enable_tools(rig)
+    rig.model.replies = [tools(("approved", "sticker", {"label": "开心"})), "好"]
+    run = rig.app.receive(ROOM, Message("b", ALICE, "发个开心表情就好", rig.now[0], True))
+    assert rig.app.work_one() == run
+    assert "sensitive-event-key" not in str(rig.model.calls) and str(rig.app.store.root) not in str(
+        rig.model.calls
+    )
+    rig.app.native_read = None
     image = deliver(rig)
     assert image.kind == "image"
     from PIL import Image
@@ -70,3 +81,23 @@ def test_invalid_user_selected_paths_never_open_any_file(photos):
     save(rig)
     ask(rig, "ask", "发表情", {"action": "sticker", "label": "开心", "path": "input.png"})
     assert deliver(rig).kind == "text"
+
+
+def test_sticker_is_selected_by_meaning_from_the_active_persona_only(photos):
+    from .native_support import names, tools
+
+    r = photos
+    put(r, offer(r, "sensitive-event-key-61"), picture())
+    save(r, "鼓掌")
+    enable_tools(r)
+    r.model.replies = [tools(("cheer", "sticker", {"label": "鼓掌"})), "好"]
+    rid = r.app.receive(ROOM, Message("congrats", ALICE, "项目过审啦！来个表情", r.now[0], True))
+    assert r.app.work_one() == rid
+    spec = next(t["function"] for t in r.model.calls[0]["tools"] if t["function"]["name"] == "sticker")
+    assert spec["parameters"]["properties"]["label"]["enum"] == ["鼓掌"]
+    assert deliver(r).kind == "image" and not r.app.delivery.claim(ROOM, "desk")
+    r.app.set_persona(ROOM, name="另一角色", style="简明")
+    r.model.replies = ["恭喜你！"]
+    rid = r.app.receive(ROOM, Message("again", ALICE, "再来个表情", r.now[0], True))
+    assert r.app.work_one() == rid and "sticker" not in names(r.model.calls[-1])
+    assert deliver(r).text == "恭喜你！"

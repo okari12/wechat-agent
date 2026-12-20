@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .. import devices, metering, runtime
+from ..activity.projection import agent_action
 from ..calendar import window
 from ..contracts import Rejected
 
@@ -51,10 +52,12 @@ def _delivery(db, s, rid):
 
 def runs(db, s, args):
     batch = _page(db.execute(
-        "SELECT rowid AS cursor,id,anchor,state,reason,attempts,model_calls,job IS NOT NULL AS scheduled "
+        "SELECT rowid AS cursor,id,anchor,state,reason,attempts,model_calls,job,job IS NOT NULL AS scheduled "
         "FROM runs WHERE s=? AND rowid<? ORDER BY rowid DESC LIMIT ?", (s, _cursor(args), PAGE+1)))
     for item in batch["items"]:
         rid = item["id"]
+        if label := agent_action(db, s, rid, item.pop("job"), item["reason"]):
+            item["agent_action"] = label
         item["outcome"] = _outcome(db, s, rid, _delivery(db, s, rid))
     return batch
 
@@ -74,7 +77,8 @@ def trace(db, s, rid):
     for item in entries:
         item["elapsed_ms"] = max(0, item["at"]-previous)
         previous = item["at"]
-    return dict(row, links=links, delivery=parts, trace=entries, outcome=_outcome(db, s, rid, parts),
+    return dict(row, agent_action=agent_action(db, s, rid, row["job"], row["reason"]),
+                links=links, delivery=parts, trace=entries, outcome=_outcome(db, s, rid, parts),
                 metering=metering.summary(db, s, row["anchor"], run=rid))
 
 

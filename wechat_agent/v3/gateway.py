@@ -1,21 +1,20 @@
 """Bound development transport. A peer or an explicitly enrolled account on IPv4 loopback."""
 from __future__ import annotations
 
+import json
+import sqlite3
+import time
 from base64 import b64encode
 from dataclasses import asdict
 from hashlib import sha256
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import json
 from socketserver import ThreadingMixIn
-import sqlite3
 from threading import BoundedSemaphore
-import time
 
 from . import audio, devices, directory, media
-from .agent import parse
-from .assets import load_image, load_voice, video_info, read_chunk
-from .contracts import Message, Rejected, digest, encode, identifier
+from .assets import load_image, load_voice, read_chunk, video_info
+from .contracts import Message, Rejected, digest, encode, identifier, parse
 from .reports import as_text
 
 MAX_BODY = 256 * 1024
@@ -91,12 +90,31 @@ class _Channel:
     def resolve(self, db, now, **kw):
         return directory.resolve(db, self.account, self.device, self.binding, self.generation, now, **kw)
 
-    def _claim(self, ready, lease, formats):
+    def _claim(self, ready, lease, formats, original_proof=False):
         if type(ready) is not bool:
             raise Rejected("invalid_ready")
         delivery = self.app.delivery
         packet = delivery.claim(self.scope, self.device, ready=ready, lease=lease)
         media = {}
+        if packet and packet.parts:
+            fmt="original_image" if len(packet.parts)==1 else "forward_bundle"
+            reason = ("format_unsupported" if fmt not in formats else
+                      "proof_unsupported" if not original_proof else
+                      "device_unverified" if (self.scope.key, self.device, fmt) not in self.app.verified_original_devices
+                      else "")
+            try:
+                if reason:
+                    raise ValueError(reason)
+                ordered=[]
+                for path,expected in packet.parts:
+                    data=load_image(self.app.store.root,path)
+                    if sha256(data).hexdigest()!=expected:
+                        raise ValueError("changed_file")
+                    ordered.append({"kind":"image","sha256":expected,"image":b64encode(data).decode("ascii")})
+                media={"originals":ordered}
+            except (ValueError,OSError):
+                packet = delivery.downgrade(self.scope, self.device, packet.attempt, _fallback,
+                                            reason=reason or "asset_unavailable")
         if packet and packet.kind == "video":
             try:
                 if "video" not in formats:
@@ -104,8 +122,9 @@ class _Channel:
                 size, checksum = video_info(self.app.store.root, packet.asset)
                 media = {"size": size, "sha256": checksum}
             except (OSError, ValueError):
-                packet = delivery.downgrade(self.scope, self.device, packet.attempt, _fallback)
-        if packet and packet.kind in ("image", "voice"):
+                packet = delivery.downgrade(self.scope, self.device, packet.attempt, _fallback,
+                                            reason="asset_unavailable" if "video" in formats else "format_unsupported")
+        if packet and not packet.parts and packet.kind in ("image", "voice"):
             try:
                 if packet.kind == "voice" and "voice" not in formats:
                     raise ValueError("unsupported_voice")
@@ -113,11 +132,14 @@ class _Channel:
                 data = fetch(self.app.store.root, packet.asset)
                 media = {field: b64encode(data).decode("ascii"), "sha256": sha256(data).hexdigest()}
             except (OSError, ValueError):
-                packet = delivery.downgrade(self.scope, self.device, packet.attempt, _fallback)
+                unsupported = packet.kind == "voice" and "voice" not in formats
+                packet = delivery.downgrade(self.scope, self.device, packet.attempt, _fallback,
+                                            reason="format_unsupported" if unsupported else "asset_unavailable")
         if not packet:
             return {"packet": None}
         result = asdict(packet)
         del result["asset"]
+        del result["parts"]
         return {"packet": {**result, **media}}
 
     def guard(self, lease):
@@ -149,6 +171,12 @@ class _Channel:
             result = {"run": app.receive(scope, message, guard=self.guard(lease))}
             if message.kind == "image" or message.images:
                 result["media"] = app.media.tickets(scope, message.key)
+            elif result["run"] and message.kind == "text" and message.addressed and not message.text.strip():
+                with app.store.read() as db:
+                    prior = db.execute("SELECT event FROM media_renewals WHERE s=? AND run=?",
+                                       (scope.key, result["run"])).fetchone()
+                if prior and app.media.tickets(scope, prior[0]):
+                    result["retry_photo"] = prior[0]
             return result
         if path == "/v3/media/pending" and set(data) == {"source"}:
             return {"media": app.media.tickets(scope, data["source"])}
@@ -167,24 +195,30 @@ class _Channel:
             return {"accepted": len(rows)}
         if path == "/v3/outbox/claim":
             formats = data.get("formats", [])
-            if (set(data) - {"formats"} != {"ready"} or not isinstance(formats, list)
-                    or len(formats) > 2 or any(f not in ("voice", "video") for f in formats)
+            proof = data.get("original_proof", False)
+            if (set(data) - {"formats", "original_proof"} != {"ready"} or not isinstance(formats, list)
+                    or type(proof) is not bool
+                    or len(formats) > 4 or any(f not in ("voice", "video","original_image","forward_bundle") for f in formats)
                     or len(set(formats)) != len(formats)):
                 raise Rejected("invalid_claim")
-            return self._claim(data["ready"], lease, formats)
+            return self._claim(data["ready"], lease, formats, proof)
         if path == "/v3/outbox/chunk":
             if set(data) != {"attempt", "offset"}:
                 raise Rejected("invalid_chunk")
             name = app.delivery.video_asset(scope, device, identifier(data["attempt"]), lease)
             return read_chunk(app.store.root, name, data["offset"])
         if path == "/v3/outbox/begin":
-            if set(data) != {"attempt"}:
+            if set(data) - {"originals"} != {"attempt"}:
                 raise Rejected("invalid_attempt")
-            return {"permit": app.delivery.begin(scope, device, identifier(data["attempt"]), lease=lease)}
+            return {"permit": app.delivery.begin(scope, device, identifier(data["attempt"]), lease=lease,
+                                                  originals=data.get("originals"),
+                                                  verified=app.verified_original_devices)}
         if path == "/v3/outbox/receipt":
-            if set(data) != {"attempt", "result"}:
+            digests=data.get("digests",[])
+            if (set(data)-{"digests"} != {"attempt", "result"} or not isinstance(digests,list)
+                    or len(digests)>4 or any(not isinstance(h,str) or len(h)!=64 for h in digests)):
                 raise Rejected("invalid_receipt")
-            return {"state": app.delivery.receipt(scope, device, identifier(data["attempt"]), data["result"])}
+            return {"state": app.delivery.receipt(scope, device, identifier(data["attempt"]), data["result"], digests=digests)}
         if path == "/v3/runs/amend":
             if set(data) != {"run", "revision", "event"}:
                 raise Rejected("invalid_amendment")
@@ -296,6 +330,6 @@ class _Handler(BaseHTTPRequestHandler):
             return self.respond(400, {"error": "invalid_request"})
         except (sqlite3.Error, OSError):
             return self.respond(503, {"error": "storage_unavailable"})
-        except Exception:
+        except Exception:  # noqa: BLE001 - Only fixed codes may reach the device.
             return self.respond(500, {"error": "internal_error"})
         self.respond(200, result)

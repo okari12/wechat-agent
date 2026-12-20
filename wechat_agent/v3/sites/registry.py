@@ -7,6 +7,7 @@ import re
 from typing import Callable
 from urllib.parse import urlsplit
 
+from ..excerpts import ARTICLE_CHARS
 from ..public_http import Unsafe, public_url, redact, target
 
 
@@ -137,7 +138,7 @@ def _valid(source, result):
     if (type(result) is not type(source) or result.url != source.url
             or result.status not in ("ok", "partial", "unreadable", "restricted", "login_required")
             or not isinstance(result.title, str) or len(result.title) > 180
-            or not isinstance(result.text, str) or len(result.text) > 6000
+            or not isinstance(result.text, str) or len(result.text) > ARTICLE_CHARS
             or not isinstance(result.channel, str) or not 1 <= len(result.channel) <= 48
             or type(result.duration) not in (int, float) or not math.isfinite(result.duration) or result.duration < 0
             or type(result.video_bytes) is not int or result.video_bytes < 0

@@ -1,13 +1,16 @@
 """Scope-first, snapshot-stable history and aggregate queries. All times are UTC ms."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import re
 
 from . import image_notes
 from .calendar import CN, DAY, PERIODS, display, local, stamp, window
 from .contracts import Rejected
+from .knowledge import aliases
+from .recollection import search
+from .recollection.scope import Timeline
 from .reports import clean, select_index
 from .runtime import inputs
 from .storage import capabilities, policy
@@ -45,10 +48,15 @@ def dates(start, end):
     return left if left == right else f"{left} 至 {right}"
 
 
-def latest_member(db, run, name):
+def latest_member(db, run, name, *, timeline=None):
     """Only a unique display name may resolve to a subject. Never accept an actor ID from a model."""
     if not isinstance(name, str) or not name or clean(name, 32) != name:
         raise Rejected("unknown_member")
+    if aliases.active(db,run["s"]):
+        match=(timeline or Timeline.bind(db,run)).restrict(db,{"speaker":name})
+        if not match or not match.only:
+            raise Rejected("unknown_member")
+        return match.only
     rows = db.execute(
         "SELECT DISTINCT e.actor FROM events e WHERE e.s=? AND e.author=? AND e.seq<=? "
         "AND NOT e.excluded AND e.kind NOT IN ('system','bot') AND e.at<=? AND NOT EXISTS "
@@ -87,6 +95,7 @@ class Archive:
     params: tuple
     request: str
     reference: str = ""
+    timeline: Timeline | None = None
 
     @classmethod
     def open(cls, db, run, args, *, default="all"):
@@ -99,16 +108,25 @@ class Archive:
         clause = ("s=? AND at>=? AND at<? AND seq<=? AND NOT excluded AND NOT request AND category!='' "
                   "AND actor!=?")
         params = (s, start, end, run["through_seq"], policy(db, s)["account"])
+        timeline=None
+        if aliases.active(db,s):
+            timeline=replace(Timeline.bind(db,run),start=start,end=min(end-1,run["anchor"]))
+            clause+=" AND seq>?"
+            params+=(timeline.reset,)
         if "member" in args:
-            member = latest_member(db, run, args["member"])
-            if args["member"] not in request:
+            member = latest_member(db, run, args["member"],timeline=timeline)
+            if timeline:
+                if not aliases.requested(db,timeline,member,args["member"],request,reference):
+                    raise Rejected("unknown_member")
+                timeline=replace(timeline,only=member)
+            elif args["member"] not in request:
                 raise Rejected("unknown_member")
             clause += " AND actor=?"
             params += (member,)
         if reference:
             clause += " AND key=?"
             params += (reference,)
-        return cls(start, end, clause, params, request, reference)
+        return cls(start, end, clause, params, request, reference, timeline)
 
     def find(self, db, terms, limit=5):
         where = self.where
@@ -143,13 +161,23 @@ class Archive:
     def exact(self, db, args, run):
         keyword = args.get("keyword", "")
         if ("keyword" in args and (not isinstance(keyword, str) or not keyword.strip() or len(keyword) > 64
-                                  or keyword not in self.request or clean(keyword) != keyword)
+                                  or not self.timeline and keyword not in self.request or clean(keyword) != keyword)
                 or not keyword and "member" not in args and not self.reference):
             raise Rejected("invalid_keyword")
         if image_notes.allowed(db, run["s"], run["actor"]):
             total, items = image_notes.find(db, run, self, keyword)
         else:
             total, items = self.find(db, [keyword] if keyword else [])
+        if not total and self.timeline and keyword and not self.reference:
+            matches, more, _ = search.Retrieval().page(db,self.timeline,keyword)
+            if matches:
+                ids=list(matches)[:5]
+                marks=",".join("?" for _ in ids)
+                rows=db.execute("SELECT * FROM events WHERE "+self.where+
+                                f" AND seq IN ({marks}) ORDER BY at,seq",(*self.params,*ids))
+                note="，还有后续内容" if more or len(matches)>5 else ""
+                return "\n\n".join([f"{dates(self.start,self.end)} · 相关片段，未逐字命中{note}",
+                                     *(line(r,matches[r["seq"]]) for r in rows)])
         header = f"{dates(self.start, self.end)} · 命中 {total} 条，显示 {len(items)} 条"
         return "\n\n".join([header] + [line(row, keyword) for row in items])
 

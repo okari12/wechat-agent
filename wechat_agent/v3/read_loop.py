@@ -1,0 +1,139 @@
+"""Bounded native tool loop. Business policy, evidence and delivery are owned by the host."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from . import interrupts, quota
+from .contracts import Rejected, encode
+from .execution import steps
+from .execution.task import MAX_TOOLS, Task
+from .execution.tools import SELECT
+from .runtime import check_lease, read_deadline
+from .submission import CommitPlan, Repair
+
+FAST_MS, SOFT_MS, SOFT_TOOLS = 20_000, 75_000, 8
+
+
+def _assistant(response, profile):
+    calls = [{"type": "function", "id": c.call_id, "function": {"name": c.name, "arguments": encode(c.arguments)}}
+             for c in response.tool_calls]
+    row = {"role": "assistant", "content": None, "tool_calls": calls}
+    if profile.protocol == "responses" and getattr(response, "continuation", ()):
+        row["_response_items"] = response.continuation
+    if profile.chat_continuation and getattr(response, "chat_continuation", None) is not None:
+        row["reasoning_content"] = response.chat_continuation
+    return row
+
+
+def _check_connection(turn, run):
+    profile = turn.native_read
+    if not profile or run["read"]["connection"] != profile.key or any(
+        getattr(turn.provider, k, v) != v for k, v in (("protocol", profile.protocol), ("meter_model", profile.model),
+                                                   ("chat_continuation", profile.chat_continuation))):
+        raise Rejected("service_unavailable")
+    if turn.clock() >= read_deadline(run):
+        raise Rejected("budget_exhausted")
+    with turn.store.read() as db:
+        key = run["s"], run["id"], run["revision"]
+        if db.execute("SELECT 1 FROM pending_exchanges WHERE s=? AND run=? AND revision=?", key).fetchone():
+            raise Rejected("result_unknown")
+
+
+@dataclass(frozen=True)
+class TextTurn:
+    """No function calls or repair. The same exchange ends with text or silence."""
+
+    instructions: str
+    data: dict
+    resolve: Callable
+    timeout_ms: int = FAST_MS
+
+
+class Loop:
+    def __init__(self, turn, run, actions, lane, assemble):
+        self.turn, self.run = turn, run
+        if run.get("read"):
+            _check_connection(turn, run)
+        self.session, self.messages = assemble(turn, run, actions), []
+        self.task = Task(turn, run, self.session.tools, lane) if run.get("read") else None
+        self.deadline = self.task.deadline if self.task else min(run["deadline"], turn.clock() + self.session.timeout_ms)
+
+    def _exchange(self, instructions, tools=(), *, deep=False, serial=False, reserve=0):
+        task, session, profile = self.task, self.session, self.turn.native_read
+        effort = ("medium" if deep and not session.batch.closing else "low") if profile and profile.effort else None
+        until = min(self.deadline, task.started + FAST_MS) if task and not deep else self.deadline - reserve
+        while True:
+            if task:
+                session.context.observe(self.messages, task.observed)
+            try:
+                return self.turn.exchange(self.run, instructions, list(self.messages), tools,
+                                          effort=effort, deadline=until, serial=serial)
+            except Rejected as exc:
+                if task and str(exc) == "model_unavailable" and session.batch.error:
+                    raise Rejected(session.batch.error) from exc
+                if (not task or str(exc) not in ("input_budget", "turn_budget")
+                        or not session.context.trim(self.messages, task.observed)):
+                    raise
+
+    def _next(self):
+        task, session = self.task, self.session
+        with self.turn.store.read() as db:
+            now = self.turn.clock()
+            used = check_lease(db, self.run, now)["model_calls"]
+            left = quota.remaining(db, self.run["s"], now, self.turn.budget, used, run=self.run)
+        elapsed, state = now - task.started, task.state
+        closing = (session.batch.closing or left <= 1 or task.deadline - now < 6000
+                   or task.used >= MAX_TOOLS or state["stall"] >= 2)
+        offered = {} if closing else session.tools.current(task.observed)
+        if elapsed >= SOFT_MS:
+            offered = {n: t for n, t in offered.items() if t.policy is SELECT and not state.get("staged")}
+        note = ""
+        if closing or elapsed >= SOFT_MS:
+            note = "请收尾，说明已核实部分和缺口。提案仅暂存，提交结果由系统核实。"
+        elif used >= 5 or task.used >= SOFT_TOOLS:
+            note = "请优先收尾。只补查影响结论的关键缺口。"
+        response = self._exchange(
+            session.context.instructions + note + state.pop("repair_note", ""), [t.spec for t in offered.values()],
+            deep=bool(used or session.complex or elapsed >= FAST_MS),
+            reserve=3000 if elapsed >= SOFT_MS and offered else 0,
+            serial=any(t.serial or state.get("split_once") and t.policy.exclusive for t in offered.values()))
+        session.context.validate()
+        previous = state.get("repair_coverage", -1)
+        gained = previous is not None and len(state["coverage"]) > previous
+        return response, offered, not closing and elapsed < SOFT_MS and gained
+
+    def execute(self) -> CommitPlan:
+        task, session = self.task, self.session
+        interrupts.check(self.turn, self.run)
+        if not task:
+            payload, _ = self.turn.budget.fit("answer", session.instructions, session.data)
+            self.messages.append({"role": "user", "content": payload})
+            response = self._exchange(session.instructions)
+            interrupts.check(self.turn, self.run)
+            return CommitPlan(self.deadline, prepared=session.resolve(response.content))
+        if task.state.get("stopped"):
+            return session.prepare(task)
+        steps.drain(task)
+        if task.observed:
+            session.context.data["previous_observations"] = list(task.observed)
+        self.messages.append(session.context.first())
+        while True:
+            interrupts.check(self.turn, self.run)
+            response, offered, can_retry = self._next()
+            if getattr(response, "tool_calls", ()):
+                refusal = steps.accept(task, response.tool_calls, offered, self.messages)
+                self.messages.append(_assistant(response, self.turn.native_read))
+                if refusal:
+                    self.messages.extend({"role": "tool", "tool_call_id": c.call_id, "content": encode(refusal)}
+                                         for c in response.tool_calls)
+                else:
+                    steps.drain(task, self.messages)
+                continue
+            result = session.resolve(task, response.content, can_retry=can_retry)
+            if not isinstance(result, Repair):
+                return result
+            if not can_retry:
+                raise Rejected("invalid_output")
+            earned = None if "repair_coverage" in task.state else len(task.state["coverage"])
+            task.state.update(repair_note=result.prompt, repair_coverage=earned)
+            task.save()

@@ -10,7 +10,7 @@
 - 业务 ID 用应用生成的不透明文本。`s` 代表 `scope_id`，由账号、会话类型和平台会话键唯一确定。所有会话子表都带 `s`。主键为 `(s, id)` 的表，其子表用相同范围的复合外键。跨会话引用默认非法。索引和向量库不向调用方暴露全局任意查询。
 - 时刻统一为 UTC 整数毫秒。规则另存时区和日历。区间一律左闭右开。运行用单调时钟测量耗时，同时保存可跨重启核对的绝对到期时刻。余额用整数最小计价单位，计价版本、币种和未定价用量单列。
 - 以下表格省略常规创建与更新时间。`PK`、`U`、`I` 分别表示主键、唯一约束、查询索引。键列必填，`?` 表示可空。状态与枚举有白名单检查，版本与尝试次数非负。可变参数用带模式版本的结构化值，授权、范围、时间、状态与去重键独立成列。
-- 先建首期链路实际用到的表。扩展索引、图关系和跨群授权在对应能力开发时创建。避免全量复制聊天正文。`*_ref` 的业务引用带所属范围与类型，禁止用机器路径、外部 URL 或隐式行号作持久身份。
+- 一期预留记忆基础表。全文和向量索引、图关系到对应能力接入时创建。避免全量复制聊天正文。`*_ref` 的业务引用带所属范围与类型，禁止用机器路径、外部 URL 或隐式行号作持久身份。
 
 ## 关系与查询
 
@@ -45,13 +45,28 @@
 
 `runs` 约束计划 ID、版本与期次键同时存在或同时为空。动作包含触发依据、截止条件、预期输出和静默条件。时间键按计划 UTC 时刻，事件键按实时来源 ID，条件键按规则和业务窗口，手动键按显式请求 ID。键使用不同类型前缀。计划版本不参与同一期的唯一性。手动运行不推进自动计划。
 
+### 原生循环增加的记录
+
+以下名称对应当前 [SQLite 建表语句](../wechat_agent/v3/storage.py)，与上面的目标模型分开。恢复时先查运行、有效修订和主体权限。
+
+| 记录 | 写入及失效规则 |
+|---|---|
+| `mention_candidates`、`bound_inputs`、`media_renewals`、`clarification_holds` | 绑定同人未解问题、材料事件和续取窗口。歧义暂停目标任务。明确引用、终态或过期释放等待，不将另一人的最近图片充当缺失图片 |
+| `read_runs`、`read_cursors` | 固定连接、首次领取、累计调用、下个队列和检查点。游标仅授权同群、同任务、同修订、同目标及同查询。换修订和终态清除检查点及游标，已用预算不重置。服务商推理续接项仅在同进程本轮使用 |
+| `external_attempts` | 每次付费来源调用前登记操作摘要、次数、日期和待定结果。按来源、群和运行扣额度，限流等待跨午夜。未知结果禁止自动重发 |
+| `diagnostic_steps`、`diagnostic_refs` | 只向用户和模型投影安全枚举。异常追问使用原任务引用，不复制查询词、外部响应或堆栈。五分钟是查询有效窗口，不代表已物理删除审计行 |
+| `artifacts`、`media_reads`、`read_handles`、`presentations` | 原件、预览、短期访问柄与实际展示顺序独立。原件可重取窗口 15 分钟，跨轮重新核权并签发。修订或终态清除运行句柄。清理时保留待投递、投递中和结果不确定的素材，详见 [sweep](../wechat_agent/v3/assets.py) |
+| `schedule_views`、`report_requests`、`current_report_requests` | 序号指向当时看到的任务版本。等价公共群报只共用生成和投递，保留独立请求。查询视图校验双方修订，撤销或更正时解除失效关联 |
+
+这些运行表与长期记忆分开。进入试用前需单列检查点体积、诊断和账本保留期、过期文件回收及数据库增长。任何文件清理只涉及本服务管理的派生产物。
+
 ### 证据、记忆与产物
 
 | 表 | 主要字段 | 约束与访问方式 |
 |---|---|---|
 | `evidence` | `s, id, revision, event_id, position?, change_seq, content_ref, visible, role_id?, classification` | `PK(s,id,revision) I(s,event_id,change_seq)`。补图或更正追加版本，原附件保留 |
-| `facts` | `s, id, revision, subject, field, value_ref, role_id?, valid_from, valid_to?, certainty, replaces?, state` | `PK(s,id,revision) I(s,subject,field,state,valid_from)`。多值属性可并存，单值属性在同事务关闭旧版本 |
-| `episodes`、`quotes` | 话题含 `start_at, end_at, subject, conclusion_ref, state`。金句含 `author, event_ref?, custom, text_ref, state` | 均为 `PK(s,id,revision)`。话题 `I(s,start_at)`。金句 `I(s,state,author)` |
+| `facts`、`fact_evidence` | 旧版个人偏好与群记录，按 `s,id,revision` 管理 | 一期保留现有读写。二期回查有效来源后才允许单独迁入新结构，不能直接从旧表名推定分类 |
+| `quotes` | 金句含 `author, event_ref?, custom, text_ref, state` | 保留原消息关联，引用或收藏不提供当事人确认 |
 | `derived_sources` | `s, output_kind, output_id, output_rev, evidence_id, evidence_rev` | 以上字段构成主键。`I(s,evidence_id,evidence_rev)` 反查派生项。写入时将派生依赖展开到原证据，引用到同范围证据版本 |
 | `exclusions` | `s, kind, ref, effective_seq, cause, operation_id` | `PK(s,kind,ref)`。遗忘屏障保留最少标识及生效水位，不存被忘记的原文 |
 | `snapshots` | `s, id, start_at, end_at, zone, through_seq, filter_rev, guards, coverage_ref?, manifest_ref?` | `PK(s,id) I(s,start_at,end_at,through_seq)`。明确按条数查询时另记取样模式及数量 |
@@ -60,7 +75,24 @@
 
 报告引用和统计以冻结的 `through_seq` 为入库上界。查询在指定业务窗口内，按原时间排序，取各来源不超过上界的最新版本。再按**当前**可见性、撤权和遗忘规则过滤。冻结位置不能保留过期权限。整窗统计与精确引语同时受限。事件删除或权限变化时整窗聚合先失效，禁止只剔除引语后继续显示旧统计。
 
-增强项按需创建。关系边 `edges(s,src,relation,dst,revision)` 可从两端查证。文本与图片向量分区含范围、模型、维度、预处理版本与内容摘要，出现记录映射到原消息位置。检索先限定授权候选，中文短词保留原文匹配。跨群基础偏好走独立 `profile_consents(account,subject,field,target_scope,rev)`，以本人授权字段、目标群和有效期为限。目标群只取值，禁止反查原群历史。撤销或遗忘时同步提升受影响群的可见性版本。
+### 记忆表预留
+
+[基础记忆表](../wechat_agent/v3/memory_schema.py) 和 [证据与失效表](../wechat_agent/v3/knowledge/schema.py) 随 [Store 初始化](../wechat_agent/v3/storage.py) 在同一事务内幂等创建。全新环境默认不开启四层记忆。只有单群显式开启后，才为相应新消息收集身份和话题线索并接受已授权提案。不回填旧资料，不向旧 `facts` 双写。见[四层记忆试用边界](v3-memory.md#一期与二期的边界)和[结构测试](../tests/v3/test_memory_schema.py)。
+
+| 层 | 预留表 | 数据约束 |
+|---|---|---|
+| 0 | `memory_identities`、`memory_aliases` | 同一 `s` 内以 `wxid` 为身份锚点。别名按类型、原名、检索键和有效区间关联。当前群名片与原昵称各限一个，多人可同名。确认称呼必有同范围来源，二期核验发言人为本人 |
+| 1 | 复用 `events`、引用与重置边界 | `s` 对应 `scope_id`，`key` 对应 `event_id`。读取 30–50 条现场窗口及本人近期轮次，不另存一份聊天正文 |
+| 2 | `memory_episodes`、`memory_episode_events` | 每个话题版本记录起止时间、快照、摘要。按提议、变更、决议、撤回或上下文关联同范围原消息。原消息可参与多个话题与阶段 |
+| 3 | `memory_entries`、`memory_entry_sources` | 分类仅 `fact / meme / tentative`。主来源必填，从 `events.actor / at` 还原发言人和原时间。个人对象绑定同群身份，群决议绑定话题版本。附加证据区分支持、上下文、确认和纠正，同一原话可支持多条主张 |
+
+同一 `(s,id)` 最多一个活动版本，后继只能引用该记录的前一版。`tentative` 必须有晚于入库时刻的到期时间，当前只接收实时委托，有效期 3 天。在模型调用、提交、投递领取和开始发送前检查依赖。到期直接停用，后台清理的进度不决定可见性。
+
+- `verified_notes` 限定经核验的类别。`memory_spans` 记录每条原话的字符区间及指纹。每次回查都从 `events` 验证署名、原文、排除标记和范围。
+- `memory_entry_sources` 为共同决定保留多份独立确认。旧版纠正后，即使撤掉新来源也不恢复旧版。`memory_uses` 绑定本轮实际读取的版本。`memory_lookups` 排除后续会话中的记忆问答，防止把玩笑重新当作事实。
+- `topic_sources` 和 `topic_links` 保存消息序号、阶段和候选关系。停用成员记忆、归档或整群服务时清理候选索引。原始聊天和附件仍保留。
+
+二期用 SQLite FTS5 分词与轻量向量索引检索同范围事件和主张，均为可重建派生项。索引绑定范围、来源版本和用途，向量另记模型、维度、预处理版本和内容摘要。撤权、纠正和遗忘立即阻止旧版被访问，再异步清理。旧 `profile_fields` 不接入二期跨群召回。关系边 `edges(s,src,relation,dst,revision)` 和图片索引按需扩展。
 
 ### 投递与审计
 

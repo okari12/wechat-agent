@@ -35,7 +35,7 @@ def test_local_wordcloud_is_bounded_and_recoverable_if_blob_disappears(rig):
     populate(rig)
     run = ask(rig, "a", "上周的词云", CMD)
     got = rig.app.delivery.claim(ROOM, "desk")
-    assert got.kind == "image" and len(rig.model.calls) == 1
+    assert got.kind == "image" and not rig.model.calls
     data = load_image(rig.app.store.root, got.asset)
     with pil.open(BytesIO(data)) as png:
         assert png.size == (1080, 1350)
@@ -92,11 +92,12 @@ def test_timed_wordcloud_uses_occurrence_cutoff_and_no_new_model_call(rig, monke
     assert rig.app.work_one()
     result = deliver(rig).text
     assert "1 条" in result and "校对" in result and "撤销" not in result and "补录" not in result
-    assert len(rig.model.calls) == 1
+    assert not rig.model.calls
 
 
 def test_scheduled_wordcloud_obeys_archive_and_report_switches(rig):
     from wechat_agent.v3.contracts import Rejected
+
     from .support import WEEK
     act = dict(WEEK, format="wordcloud")
     with pytest.raises(Rejected):

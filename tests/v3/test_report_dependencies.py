@@ -6,7 +6,8 @@ from evals.v3.scenarios import MONDAY
 from wechat_agent.v3 import cloud
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Message
-from .support import ALICE, ANALYSIS, ROOM, ask, deliver
+
+from .support import ALICE, ANALYSIS, ROOM, ask, bind, deliver
 
 REPORT = {"action": "report", "period": "previous_week"}
 CLOUD = {"action": "wordcloud", "source": "report"}
@@ -18,7 +19,8 @@ def populate(rig):
 
 
 def begin(rig, cmd=None):
-    rig.model.replies = [cmd or REPORT, ANALYSIS]
+    bind(rig.app, ROOM, ALICE, "q", cmd or REPORT)
+    rig.model.replies = [ANALYSIS]
     run = rig.app.receive(ROOM, Message("q", ALICE, "总结上周", rig.now[0], True))
     assert rig.app.work_one() == run
     return run
@@ -42,8 +44,8 @@ def test_followup_waits_for_confirmation_and_reuses_parent_snapshot_across_resta
     deliver(rig)
     assert rig.app.work_one() == child
     status = rig.app.status(ROOM, ALICE, child)
-    assert status["attempts"] == status["model_calls"] == 1
-    assert status["parent"] == parent and len(rig.model.calls) == 3
+    assert status["attempts"] == 1 and status["model_calls"] == 0
+    assert status["parent"] == parent and len(rig.model.calls) == 1
     packet = deliver(rig)
     if action == CLOUD:
         assert "poster  3" in packet.text and "unseen" not in packet.text and "2 条" in packet.text
@@ -91,7 +93,7 @@ def test_another_member_cannot_take_report_by_event_id_and_no_raw_injection(rig)
     populate(rig)
     parent = begin(rig)
     packet = deliver(rig)
-    rig.model.replies = [CLOUD]
+    bind(rig.app, ROOM, "bob", "other", CLOUD)
     rid = rig.app.receive(ROOM, Message("other", "bob", "按这张画", rig.now[0], True, reply_to=packet.item))
     rig.app.work_one()
     assert rig.app.status(ROOM, "bob", rid)["reason"] == "no_report"

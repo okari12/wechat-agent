@@ -126,12 +126,13 @@ def parity(data, revision):
     return {"status": "recorded", "diagnostics": risks}
 
 
-def fixed_checks(report, revision):
+def fixed_checks(report, revision, executor="planner"):
     """Probe specific action paths that a free candidate can avoid. No second judge is expected."""
     if report is None:
         return {"status": "missing", "blocked": sorted(CASES), "gates": []}
     if (
         report["candidate_rev"] != revision
+        or report.get("executor","planner")!=executor
         or report["suite_rev"] != REVISION
         or report["live"] is not False
         or report["independent_judge"] is not False
@@ -157,12 +158,13 @@ def trial_decision(score, local, revision, fixed):
     return "ready" if score["eligible"] and not local["gates"] and clean and fixed["status"] == "clear" else "blocked"
 
 
-def assess(results, *, live, independent, revision, field=None, comparison=None, fixed=None):
+def assess(results, *, live, independent, revision, field=None, comparison=None, fixed=None, executor="planner"):
     score = summarize(results, live=live, independent=independent)
     local = feedback(field, revision)
     diagnostic = parity(comparison, revision)
-    checks = fixed_checks(fixed, revision)
+    checks = fixed_checks(fixed, revision, executor)
     return dict(
+        executor=executor,
         suite_rev=REVISION,
         candidate_rev=revision,
         live=live,
@@ -184,7 +186,7 @@ def reassess(report, *, fixed=None, field=None, comparison=None):
     if fixed is not None:
         if not report["live"] or checks["status"] != "missing":
             raise ValueError("cannot_replace_fixed_replay")
-        checks = fixed_checks(fixed, revision)
+        checks = fixed_checks(fixed, revision, report.get("executor","planner"))
     original = report["feedback"]
     local = feedback(field, revision) if field is not None else original
     if not set(original["gates"]).issubset(local["gates"]):
@@ -208,6 +210,7 @@ def decision_view(report):
         count = sum(state == "pass" and group not in blocked for group, state in candidate["families"].items())
     return dict(
         candidate_rev=report["candidate_rev"],
+        executor=report.get("executor","planner"),
         suite_rev=report["suite_rev"],
         test_group_quality=report["test_group_quality"],
         production=report["production"],

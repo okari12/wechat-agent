@@ -1,9 +1,11 @@
 """Semantic subscriptions may only select bound evidence. No general agent loop."""
 import json
+
 import pytest
 
 from wechat_agent.v3.calendar import DAY
 from wechat_agent.v3.contracts import Message, Rejected
+
 from .support import ALICE, ROOM, ask, deliver
 from .test_media import images, offer, picture, put
 
@@ -58,7 +60,7 @@ def test_t06_semantic_matching_only_for_live_sources_once_per_batch(rig):
     text = deliver(rig).text
     assert "团队还缺" in text and "越来越少" not in text
     assert not rig.app.receive(ROOM, b) and not work(rig)
-    assert len(rig.model.calls) == 2
+    assert len(rig.model.calls) == 1
     with rig.app.store.read() as db:
         assert db.execute("SELECT count(*) FROM watch_sources").fetchone()[0] == 2
 

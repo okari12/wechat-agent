@@ -25,6 +25,8 @@ class LLMProvider(Protocol):
         tools: Sequence[dict[str, Any]] = (),
         timeout_s: float = 40.0,
         session_key: str = "",
+        reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> LLMResponse: ...
 
 

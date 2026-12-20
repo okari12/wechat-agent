@@ -5,6 +5,7 @@ import pytest
 
 from wechat_agent.v3.budget import Budget
 from wechat_agent.v3.contracts import Message, Rejected
+
 from .support import ALICE, ROOM, deliver
 
 
@@ -31,12 +32,15 @@ def test_independent_scene_and_model_limits_do_not_trust_broken_token_counts():
         budget.fit("intent", "system", {"request": "字" * 20100})
     for n in (False, -1, None, "5"):
         with pytest.raises(Rejected, match="input_budget"):
-            Budget(estimate=lambda i, p: n).fit("answer", "", {})
+            Budget(estimate=lambda i, p, count=n: count).fit("answer", "", {})
 
 
-def test_one_request_budget_prevents_reusing_a_partly_charged_turn(rig):
+def test_one_request_budget_prevents_reusing_a_partly_charged_turn(trial):
+    from .native_support import tools
+
+    rig = trial
     rig.app.budget = Budget(window=4096, reserve=512, per_turn=2000, estimate=lambda i, p: 1120)
-    rig.model.replies = [{"action": "answer"}, {"text": "不应调用第二次"}]
+    rig.model.replies = [tools(("recall", "recall", {"query": "天气"})), "不应调用第二次"]
     run = rig.app.receive(ROOM, Message("a", ALICE, "说点什么", rig.now[0], True))
     assert rig.app.work_one() == run
     assert len(rig.model.calls) == 1 and "预算" in deliver(rig).text
@@ -48,7 +52,7 @@ def test_one_request_budget_prevents_reusing_a_partly_charged_turn(rig):
 def test_same_length_dialogues_100_and_1000_rounds_have_constant_input(rig):
     lengths = []
     for i in range(1000):
-        rig.model.replies.extend([{"action": "answer"}, {"text": "一条等长回复" * 20}])
+        rig.model.replies.extend(["一条等长回复" * 20])
         run = rig.app.receive(ROOM, Message(str(i), ALICE, "给个例子" * 20, rig.now[0], True))
         assert rig.app.work_one() == run
         deliver(rig)

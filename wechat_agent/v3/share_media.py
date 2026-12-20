@@ -113,7 +113,7 @@ def lookup(turn, run, key, mode):
     return dict(hit, coverage=parts[0]["coverage"]), Material(tuple(found), reused=True)
 
 
-def _clip(turn, run, page, folder, cfg, end, inspect):
+def prepare_clip(turn, run, page, folder, cfg, end, inspect):
     cap = cfg.source_limit(inspect)
     if not cap:
         raise Rejected("media_disabled")
@@ -168,7 +168,7 @@ def gather(turn, run, page, folder, cfg, mode):
     end = time.monotonic()+min(cap, (run["until_ms"]-turn.clock())/1000-24)
     try:
         if page.video:
-            return Material((_clip(turn, run, page, folder, cfg, end, inspect),))
+            return Material((prepare_clip(turn, run, page, folder, cfg, end, inspect),))
         if page.images:
             return Material(_pictures(turn, run, page, cfg, end))
         if share_sources.automatic(run):

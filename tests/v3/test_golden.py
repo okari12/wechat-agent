@@ -105,10 +105,12 @@ def test_vision_review_requires_the_delivered_bytes_and_independent_factual_chec
     from types import SimpleNamespace
 
     from evals.v3.golden.judge import VISION, review
+    from evals.v3.golden.catalog import decision_metrics
 
     Image = pytest.importorskip("PIL.Image")
     case = CASES["E15"]
     sample = obs()
+    sample.reports = [decision_metrics()]
     io = BytesIO()
     Image.new("RGB", (1080, 1400), "white").save(io, "PNG")
     image = io.getvalue()
@@ -129,6 +131,7 @@ def test_vision_review_requires_the_delivered_bytes_and_independent_factual_chec
     parts = calls[0]["messages"][0]["content"]
     assert base64.b64decode(parts[1]["image_url"]["url"].split(",")[1]) == image
     assert "东厅" in parts[0]["text"] and "清单" in parts[0]["text"]
+    assert json.loads(parts[0]["text"])["reference_metrics"]["characters"] == 38
     assert grade(case, sample, opinion)["status"] == "fail"
     vote["visual"]["no_overlap"] = True
     assert grade(case, sample, review(judge, case, sample))["status"] == "pass"

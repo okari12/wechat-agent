@@ -112,6 +112,18 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class HostedCall:
+    """An operation already attempted by the provider. Never dispatch as a local function."""
+    item_id: str
+    kind: str
+    status: str
+    sources: tuple[str, ...] = field(default=(), repr=False)
+    result: str = field(default="", repr=False)
+    operation: str = field(default="", repr=False)
+    queries: tuple[str, ...] = field(default=(), repr=False)
+
+
+@dataclass(frozen=True)
 class LLMResponse:
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
@@ -121,6 +133,10 @@ class LLMResponse:
     raw_model: str = ""
     cached_input_tokens: int = 0
     usage_reported: bool | None = None
+    hosted_calls: tuple[HostedCall, ...] = ()
+    # Transient provider material. Not chat history and not part of diagnostic records.
+    continuation: tuple[dict[str, Any], ...] = field(default=(), repr=False)
+    chat_continuation: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

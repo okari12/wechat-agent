@@ -5,7 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from .test_public_reader import reader, HOST, BODY
+from .test_public_reader import BODY, HOST, reader
 
 
 def test_agent_runner_and_generic_network_stack_do_not_select_specific_sites():
@@ -15,7 +15,7 @@ def test_agent_runner_and_generic_network_stack_do_not_select_specific_sites():
     for path in root.glob("*.py"):
         code = path.read_text("utf8").lower()
         assert not any(v in code for v in identifiers), path.name
-    for item in ("agent", "runner", "runtime", "scheduled", "turn", "jobs"):
+    for item in ("read_loop", "runner", "runtime", "scheduled", "turn", "jobs", "workspace"):
         src = (root / (item+".py")).read_text("utf8")
         assert all(word not in src for word in ("import sites", ".sites import", "public_reader", "public_http"))
 
@@ -61,7 +61,7 @@ def test_custom_rule_does_not_propagate_across_redirects():
 
 
 def test_no_site_specific_network_call_or_browser_without_explicit_enablement():
-    from .test_public_reader import PRODUCT, POST
+    from .test_public_reader import POST, PRODUCT
     from .test_social_sources import VIDEO
     calls, renders = [], []
 
@@ -77,7 +77,8 @@ def test_no_site_specific_network_call_or_browser_without_explicit_enablement():
 
 def test_only_named_adapter_applies_and_browser_requires_a_separate_grant():
     from wechat_agent.v3.sites import configured
-    from .test_public_reader import PRODUCT, POST
+
+    from .test_public_reader import POST, PRODUCT
     from .test_social_sources import VIDEO
     registry = configured(["weibo"])
     with pytest.raises(ValueError):
@@ -102,7 +103,7 @@ def test_only_named_adapter_applies_and_browser_requires_a_separate_grant():
 
 
 def test_invalid_extractor_output_or_failure_keeps_verified_page():
-    from wechat_agent.v3.sites import Registry, Adapter
+    from wechat_agent.v3.sites import Adapter, Registry
 
     def bad(page, raw, **options):
         raise RuntimeError("malformed source")
@@ -118,10 +119,12 @@ def test_invalid_extractor_output_or_failure_keeps_verified_page():
 
 
 def test_disabled_or_revised_extension_never_reuses_enriched_material(rig):
-    from wechat_agent.v3.sites import Registry, Adapter
-    from .test_shares import request, deliver, ROOM, ALICE
+    from wechat_agent.v3.sites import Adapter, Registry
+
+    from .test_shares import ALICE, ROOM, deliver, request
+
     rig.app.grant(ROOM, ALICE, {"links.read"})
-    rig.app.set_web(ROOM, enabled=True)
+    rig.app.set_web(ROOM, enabled=True, llm_review=True)
     reads = []
 
     def serve(req):
@@ -137,11 +140,12 @@ def test_disabled_or_revised_extension_never_reuses_enriched_material(rig):
         request(rig, str(i), question="读一下 " + HOST)
         deliver(rig)
         assert ("扩展中的独有内容" in str(rig.model.calls[-1])) == bool(version)
-    assert len(reads) == 3 and len(rig.model.calls) == 12
+    assert len(reads) == 3 and len(rig.model.calls) == 8
 
 
 def test_metadata_has_a_fixed_origin_and_cannot_redirect_or_retry_indefinitely():
-    from wechat_agent.v3.sites import Registry, Adapter
+    from wechat_agent.v3.sites import Adapter, Registry
+
     observed, results = [], []
 
     def extract(page, raw, *, media, metadata):
@@ -176,6 +180,7 @@ def test_service_accepts_only_installed_sites_and_starts_with_the_exact_selectio
     import sys
     from contextlib import nullcontext
     from types import SimpleNamespace
+
     from wechat_agent.v3 import __main__ as service
     from wechat_agent.v3.sites import configured
 

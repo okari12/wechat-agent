@@ -7,7 +7,7 @@ import re
 from dataclasses import asdict
 from hashlib import sha256
 
-from wechat_agent.v3.agent import parse
+from wechat_agent.v3.contracts import parse
 
 from .catalog import CASES, REVISION
 from .measure import grade, summarize
@@ -37,13 +37,14 @@ def restore(folder, raw):
     if obs.outputs:
         raise ValueError("untrusted_bytes")
     for p in obs.packets:
-        if p.kind == "image":
-            if not re.fullmatch("[a-f0-9]{64}", p.sha256):
+        digests=(p.sha256,) if p.kind=="image" else p.parts if p.kind=="forward_bundle" else ()
+        for checksum in digests:
+            if not re.fullmatch("[a-f0-9]{64}", checksum):
                 raise ValueError("unverified_filename")
-            image = read(folder / (p.sha256 + ".png"), 4 * 1024**2)
-            if sha256(image).hexdigest() != p.sha256:
+            image = read(folder / (checksum + ".png"), 4 * 1024**2)
+            if sha256(image).hexdigest() != checksum:
                 raise ValueError("changed_image")
-            obs.outputs[p.sha256] = image
+            obs.outputs[checksum] = image
     return obs
 
 
@@ -60,7 +61,8 @@ def verify(output, *, nested=False):
     fixed = None
     if report["live"] and "fixed" in report:
         fixed = verify(output / "fixed", nested=True)
-    checks = fixed_checks(fixed, report["candidate_rev"])
+    executor=report.get("executor","planner")
+    checks = fixed_checks(fixed, report["candidate_rev"],executor)
     results = report["results"]
     for item in results:
         case = CASES.get(item["key"])
@@ -72,6 +74,8 @@ def verify(output, *, nested=False):
         if item["evidence_sha256"] != digest:
             raise ValueError("changed_observation")
         entry = parse(raw.decode(), max_chars=MAX_JSON)
+        if entry.get("executor","planner")!=executor:
+            raise ValueError("changed_executor")
         if entry["case"] != json.loads(json.dumps(asdict(case))):
             raise ValueError("changed_fixture")
         replayed = grade(case, restore(folder, entry["observation"]), entry["judge"])

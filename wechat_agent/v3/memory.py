@@ -1,12 +1,12 @@
 """Versioned member preferences and shared group notes with revocable source evidence."""
 from __future__ import annotations
 
-from . import quota, sharing
+from . import features, quota, sharing
 from .archive import latest_member
-from .contracts import Rejected, identity, identifier
-from .reports import clean
-from . import features
 from .burst import evidence
+from .contracts import Rejected, identifier, identity
+from .knowledge import ledger
+from .reports import clean
 from .runtime import inputs
 from .storage import capabilities, invalidate, policy
 
@@ -14,11 +14,20 @@ ACTIONS = ("remember", "forget", "memories")
 SHARED_ACTIONS = ("pin", "unpin")
 
 
-def visible(db, s, actor, *, shared=False):
+def visible(db, s, actor, *, shared=False, now=None):
     identifier(actor)
     scope = policy(db, s)
     if shared and scope["kind"] != "group":
         return []
+    if features.allowed(db, s, "grounded_memory"):
+        if now is None or not features.allowed(db, s, "memory"):
+            return []
+        if shared and (not features.allowed(db, s, "group_notes") or
+                       "history.read" not in capabilities(db, s, actor)):
+            return []
+        return [{"ref": r["ref"], "revision": r["revision"], "text": r["value"],
+                 "created": r["created_at"], "drawer": r["drawer"], "expires_at": r["expires_at"]}
+                for r in ledger.records(db, s, actor, now, shared=shared)]
     rows = db.execute(
         "SELECT f.ref,f.revision,f.member,f.text,f.created,"
         "(SELECT e.key FROM fact_evidence v JOIN events e ON e.s=v.s AND e.key=v.source "
@@ -65,6 +74,8 @@ def labels(rows):
 def change(db, run, args, now):
     """Run inside the same transaction as the response and run completion."""
     action, actor, s = args["action"], run["actor"], run["s"]
+    if features.allowed(db, s, "grounded_memory"):
+        raise Rejected("feature_disabled")
     shared = action in SHARED_ACTIONS
     scope = policy(db, s)
     if shared and (scope["kind"] != "group" or "memory.manage" not in capabilities(db, s, actor)):
@@ -132,6 +143,7 @@ def exclude(db, s, source):
     """Removing a single source may leave independent attestations of the same version."""
     if not db.execute("UPDATE events SET excluded=1 WHERE s=? AND key=? AND NOT excluded", (s, source)).rowcount:
         return
+    ledger.exclude(db, s, source)
     db.execute(
         "UPDATE facts SET active=0,text='',forgotten=1 WHERE s=? AND active AND id IN "
         "(SELECT fact FROM fact_evidence WHERE s=? AND source=?) AND NOT EXISTS "
@@ -142,3 +154,8 @@ def exclude(db, s, source):
     for r in db.execute("SELECT fact FROM fact_evidence WHERE s=? AND source=?", (s, source)):
         sharing.revoke_fact(db, s, r[0])
     invalidate(db, s)
+
+
+def reply(db, run, args, now):
+    from .submission import Reply
+    return Reply(change(db, run, args, now), derived=args["action"] == "memories")

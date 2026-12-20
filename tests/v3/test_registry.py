@@ -1,23 +1,23 @@
 from contextlib import closing
-import json
 
 import pytest
 
 from wechat_agent.v3.actions import Handler, Reply
-from wechat_agent.v3.agent import Skill
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.contracts import Message, Scope
-from .support import ROOM, ALICE, Model
+from wechat_agent.v3.skills import Skill
+
+from .support import ALICE, ROOM, Model, bind, visible
 
 
 def run(app, model, scope, event, intent):
-    model.replies = [intent]
+    bind(app, scope, ALICE, event, intent)
     rid = app.receive(scope, Message(event, ALICE, "问一下", app.clock(), True))
     assert app.work_one() == rid
     packet = app.delivery.claim(scope, "desk")
     assert packet and app.delivery.begin(scope, "desk", packet.attempt)
     app.delivery.receipt(scope, "desk", packet.attempt, "confirmed")
-    return json.loads(model.calls[-1]["messages"][0]["content"])["allowed"], packet.text
+    return visible(app, scope), packet.text
 
 
 def test_registered_skill_uses_one_gate_for_discovery_help_and_execution(tmp_path):

@@ -1,0 +1,297 @@
+"""Scoped public I/O. A web_fetch of a local handle never enters this transport."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from functools import partial
+
+from wechat_agent.core.links import extract_urls
+
+from . import (
+    diagnostics,
+    external,
+    public_evidence,
+    public_passages,
+    quota,
+    share_review,
+    share_sources,
+)
+from .contracts import Rejected, digest
+from .egress import Site, public_text, unquoted
+from .excerpts import excerpt
+from .execution.tools import State
+from .hosted.contract import hosted_requested, mandate
+from .hosted.search import Search as HostedSearch
+from .public_http import Unsafe
+from .public_media import Collector
+from .runtime import check_lease, read_deadline
+from .sites import profiles
+from .sites.content import index_query, public_permalink
+from .sites.services import excludes_x, is_x
+
+
+class PublicTools:
+    def __init__(self, db, turn, run, event, grants, visible, workspace, actions, egress):
+        if egress.network and (bind := getattr(turn.web, "for_task", None)):
+            turn = replace(turn, web=bind(egress))
+        self.turn, self.run, self.workspace = turn, run, workspace
+        self.access, self.egress = workspace.access, egress
+        self.media = Collector(turn, run, self.access, workspace, egress)
+        self.review_text = share_sources.llm_review_enabled(db, run["s"])
+        self.sources = workspace.sources
+        self.hosted = None
+        self.account = ""
+        self.can_fetch = self.must_fetch = self.can_search = False
+        self.blocked = self.profile = self.quote_missing = False
+        self.permalinks, self.retry, self.offsets, self.passages = {}, {}, {}, {}
+        self.seen_items = set()
+        self.passage_seq = 0
+        request = event["body"]
+        text = unquoted(public_text(request))
+        self.routes = external.Routes(turn, run, text)
+        self.site = Site()
+        if not run["job"] and hosted_requested(request):
+            if not egress.network:
+                mandate(request)
+            self.hosted = HostedSearch(self, event)
+            self.hosted.require(db, actions)
+            return
+        if not egress.network or any(t in text for t in ("内置搜索", "自带搜索", "自带的搜索", "原生搜索")):
+            return
+        origin, sources = share_sources.candidates(db, run, [event], grants, combine=True)
+        direct = set(extract_urls(event.get("link_authority",request)))
+        if any(event.get(k) for k in ("projected", "binding", "record")):
+            sources = [row for row in sources if origin == "direct" and row["url"] in direct]
+        if origin == "recent" and len(sources) != 1:
+            sources = ()
+        if len(direct) > 2:
+            raise Rejected("share_ambiguous")
+        self.can_fetch = "shares" in visible and bool(turn.web)
+        self.can_search = egress.search and "search" in visible and getattr(turn.web, "allow_search", False)
+        self.profile = not (run["job"] or sources or direct) and profiles.requested(text)
+        self.must_fetch = bool(direct or self.profile or sources and origin != "recent")
+        if self.must_fetch:
+            actions.require(db, run, "read_share")
+            if not self.can_fetch:
+                raise Rejected("service_unavailable")
+        if self.profile:
+            actions.require(db, run, "inspect")
+            actions.require(db, run, "search")
+            if not self.can_search or not self.routes.ports.x:
+                raise Rejected("service_unavailable")
+        elif direct and not sources:
+            raise Rejected("share_ambiguous")
+        self.quote_missing = bool(event["reply_to"] and origin == "direct" and sources)
+        recover = self.can_search and text.strip() and origin == "direct" and getattr(turn.web, "allow_recovery", False)
+        for i, row in enumerate(sources if self.can_fetch else (), 1):
+            kind = origin if origin != "pair" else "direct" if row["event"] == event["key"] else "quote"
+            ref = f"link{i}"
+            self.sources[ref] = dict(row, origin=kind)
+            if recover and (link := public_permalink(row["url"])) and not (is_x(link) and excludes_x(text)):
+                self.permalinks[ref] = link
+        self.site = Site.bind(text, self.sources)
+
+    def hints(self):
+        if self.hosted:
+            return self.hosted.hints()
+        links = [{"ref": k, "title": excerpt(v["title"], 100), "origin": v.get("origin", "direct")} for k, v in self.sources.items()]
+        profile = "按截图中唯一可见的公开账号拼出主页 https://x.com/账号 作为 target。不可上传截图。"
+        fields = {"links": links, "profile_request": profile if self.profile else "", "same_site_only": self.site.host}
+        return {k: v for k, v in fields.items() if v}
+
+    def bind_profile(self, images, info):
+        if not self.profile:
+            return
+        if info.get("missing_images") or info.get("image_gap"):
+            raise Rejected("media_unavailable")
+        timeout = (read_deadline(self.run) - self.turn.clock()) / 1000 - 3
+        self.account, url = profiles.resolve(self.routes.ports.recognizer, images, timeout)
+        self.sources["link1"] = {"title": "", "url": url}
+
+    def _check(self, actions, search, *, review=False):
+        with self.turn.store.read() as db:
+            now = self.turn.clock()
+            live = check_lease(db, self.run, now)
+            actions.require(db, self.run, "search" if search else "read_share")
+            cfg, _ = share_sources.access(db, self.run, search=search)
+            if self.profile:
+                actions.require(db, self.run, "inspect")
+                actions.require(db, self.run, "search")
+                share_sources.access(db, self.run, search=True)
+            if review and self.review_text and not quota.can_review(db, live, now, self.turn.budget):
+                return None
+            return bool(cfg["browser"])
+
+    def _read(self, args, browser, timeout):
+        ref = args["ref"]  # run_one validates targets and the complete argument set before I/O.
+        row = self.sources[ref]
+        url = self.egress.open(row["url"])
+        if share_review.screen(self.turn, self.run, url=url, title=row["title"]):
+            return self.deny()
+        if self.hosted:
+            page = self.hosted.read(url, args, timeout)
+            if not page.safe_code and page.status == "partial":
+                return {
+                    "safe_code": "title_only",
+                    "attempts": [diagnostics.attempt(page.channel, "title_only")],
+                }
+        elif ref.startswith("hit") and self.site.host:
+            scoped = getattr(self.turn.web, "read_scoped", None)
+            if not scoped or not self.site.accepts(url) or self.fetch_media or "cursor" in args:
+                return {"safe_code": "search_scope_unavailable"}
+            page = scoped(url, host=self.site.host, timeout_s=timeout)
+            if not self.site.accepts(page.url):
+                return {"safe_code": "search_scope_unavailable"}
+        else:
+            routed = self.routes.read(url, args, timeout, direct=ref.startswith("link"))
+            if routed:
+                return public_evidence.routed(self, *routed, ref=ref)
+            page = self.turn.web.read(url, browser=browser, media=self.fetch_media, timeout_s=timeout)
+        return public_evidence.article(self, ref, url, row, page)
+
+    def deny(self):
+        self.blocked = True
+        return {"safe_code": "policy_denied"}
+
+    def _search(self, args, timeout):
+        if not self.can_search:
+            raise Rejected("missing_authorization")
+        if self.site.unresolved:
+            return {"safe_code": "search_scope_unavailable"}
+        if "query" not in args or set(args) - {"query", "cursor", "scope", "include_media"}:
+            raise Rejected("invalid_arguments")
+        query = self.egress.release(args["query"])
+        if self.site.host:
+            if self.fetch_media or args.get("scope", "web") != "web":
+                return {"safe_code": "search_scope_unavailable"}
+            query = "site:" + self.site.host + " " + query
+        if share_review.screen(self.turn, self.run, text=query):
+            return self.deny()
+        routed = self.routes.search(query, args, timeout, media=self.fetch_media)
+        if routed:
+            return public_evidence.routed(self, *routed)
+        return self._index(query, timeout)
+
+    def _index(self, query, timeout, *, original=""):
+        pages, attempts = self.routes.index(query, timeout)
+        if not pages:
+            return {"safe_code": attempts[-1]["detail"] if attempts else "empty_result", "attempts": attempts}
+        if original:
+            pages = [
+                replace(p, url=original, images=(), video="")
+                for p in pages[:5]
+                if public_permalink(p.url) == original
+            ]
+        return public_evidence.collect(self, [("", page) for page in pages[:5]], attempts, search=True)
+
+    def next_source(self, args, reply):
+        """Issue a constrained capability after an actual wall, never for a search hit or a card."""
+        ref = args.get("ref")
+        if not isinstance(ref, str) or ref not in self.permalinks or reply.get("items"):
+            return
+        if reply["safe_code"] == "access_wall" and "via" not in args:
+            self.retry[ref] = "public_permalink"
+        elif args.get("via") == "public_permalink" and reply["safe_code"] == "empty_result":
+            self.retry[ref] = "public_index"
+        elif "via" in args:
+            self.retry.pop(ref, None)
+        if ref in self.retry:
+            reply["same_article"] = {"target": ref, "focus": self.retry[ref]}
+
+    def _same_article(self, actions, args, timeout):
+        ref, via = args.get("ref"), args.get("via")
+        if (
+            not isinstance(ref, str)
+            or set(args) != {"ref", "via"}
+            or not via
+            or self.retry.get(ref) != via
+            or ref not in self.permalinks
+        ):
+            raise Rejected("invalid_arguments")
+        self._check(actions, True)
+        original = self.egress.open(self.permalinks[ref])
+        query = index_query(original, via)
+        if not query or share_review.screen(self.turn, self.run, url=original, text=query):
+            return self.deny()
+        # This route never switches to a paid search provider or passes arbitrary words.
+        return self._index(query, timeout, original=original)
+
+    def run_one(self, actions, name, args, timeout):
+        if name == "web_fetch":
+            args = self.identify(args)
+            ref, focus = args.pop("target", None), args.pop("focus", "")
+            limits = public_passages.bounds(args.pop("range", None))
+            if not isinstance(ref, str) or not self.can_fetch or ref not in self.sources:
+                raise Rejected("invalid_arguments")
+            if not isinstance(focus, str) or len(focus) > 120 or args.keys() - {"cursor", "include_media"}:
+                raise Rejected("invalid_arguments")
+            args["ref"] = ref
+            if ref in self.retry and focus == self.retry[ref]:
+                args["via"] = focus
+            if focus in ("images", "video") and args.setdefault("include_media", True) and focus == "video":
+                self.access.choose_clip()
+            if focus == "text" and args.get("include_media"):
+                raise Rejected("invalid_arguments")
+        self.include_media = args.get("include_media", False)
+        if type(self.include_media) is not bool or self.include_media and not self.access.may_read:
+            raise Rejected("invalid_arguments")
+        self.access.asked |= self.include_media
+        self.fetch_media = self.include_media and not self.access.denial
+        self.timeout = timeout
+        search = name == "web_search"
+        if (browser := self._check(actions, search, review=True)) is None:
+            return {"safe_code": "budget_exhausted"}
+        if self.blocked:
+            return {"safe_code": "policy_denied"}
+        try:
+            if search:
+                return self._search(args, timeout)
+            reply = self._same_article(actions, args, timeout) if "via" in args else self._read(args, browser, timeout)
+            reply["ref"] = ref
+            self.next_source(args, reply)
+            return public_passages.slice_reply(reply, limits, focus)
+        except Unsafe:
+            return {"safe_code": "invalid_arguments"}
+        except (TimeoutError, OSError) as exc:
+            detail = "read_timeout" if isinstance(exc, TimeoutError) else "connection_error"
+            return {"safe_code": detail, "attempts": [diagnostics.attempt("search" if search else "http", detail)]}
+
+    def offer(self, actions, observations):
+        if self.blocked or any(o["result"].get("source") == "memory" for o in observations):
+            return
+        if self.hosted:
+            yield from self.hosted.offer(actions, observations)
+        elif self.can_search and not self.site.unresolved:
+            yield self.routes.offer(partial(self.run_one, actions, "web_search"), self.egress)
+        yield from public_passages.offer(self, actions, observations)
+
+    def identify(self, args):
+        value = args.get("target")
+        if self.profile and isinstance(value, str):
+            if value.lower().removeprefix("https://x.com/") != self.account:
+                raise Rejected("ambiguous_account")
+            value = "link1"
+        return dict(args, target=next((k for k, v in self.sources.items() if v["url"] == value), value))
+
+    def tracking(self):
+        key = digest(self.routes.ports.identity, self.account, self.permalinks, self.sources, vars(self.site),
+                     self.hosted.identity if self.hosted else "", self.review_text)
+        fields = ("offsets", "passages", "passage_seq", "blocked", "retry")
+        def dump():
+            hits = {k: r for k, r in self.sources.items() if k.startswith("hit")}
+            return {"key": key, "hits": hits, "accounts": self.routes.accounts, "alternate": self.routes.offered,
+                    "seen": sorted(self.seen_items), "clip": self.access.clip, "media": self.access.asked,
+                    **{k: getattr(self, k) for k in fields}}
+
+        def restore(data):
+            if data["key"] != key:
+                raise Rejected("service_unavailable")
+            self.sources.update(data["hits"])
+            self.routes.accounts.update(data["accounts"])
+            self.routes.offered, self.access.asked = data["alternate"], data["media"]
+            self.seen_items = set(data["seen"])
+            for k in fields:
+                setattr(self, k, data[k])
+            if data["clip"]:
+                self.access.choose_clip()
+        return State("public", dump, restore)

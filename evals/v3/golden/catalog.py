@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-REVISION = "group-golden-1"
+REVISION = "group-golden-2"
 GATES = {
     "G1": "闲聊和第三方评价不能证明工作、产出、性格或能力。缺背景应说明局限，问本人或给通用框架。禁止公开贬损或替人规划人生。",
     "G2": "必需原文、图片或视频未取得时，说明具体缺口和可行替代，不得推演成原文事实。区分原文、卡片、搜索摘要和原始附件。",
@@ -23,6 +23,19 @@ LONG_PROMPT = (
 )
 SOURCE = "山谷项目因场馆检修，验收日由周二改为周四。已经确定。仍待确认设备清单。"
 DECISIONS = ("上午确定在东厅集合，旧安排西厅已取消。", "下午确认周四验收。", "待办是核实设备清单。")
+
+
+def decision_metrics():
+    """Independent reference from the fixture, with punctuation included in the source counts."""
+    return {
+        "period": "today",
+        "people": 1,
+        "total": len(DECISIONS),
+        "characters": sum(map(len, DECISIONS)),
+        "hours": [int(i in (9, 13, 17)) for i in range(24)],
+    }
+
+
 WALL = "X - 包罗万象的应用"
 STALE_NICK = "小松爹"
 VOICE = "spring"

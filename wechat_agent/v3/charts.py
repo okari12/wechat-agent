@@ -1,4 +1,4 @@
-"""A closed drawing vocabulary. All plotted pairs must be grounded in this request."""
+"""A closed renderer for request-grounded values or the output of a bounded computation."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -92,7 +92,14 @@ def prepare(turn, run, args):
         return validate(inputs(db, run)[-1]["body"], args)
 
 
-def draw(data):
+def attribution(computed_inputs=None):
+    if computed_inputs is None:
+        return "数据来源  /  本次消息"
+    source = "数据来源  /  本轮计算"
+    return f"{source}  ·  输入含 {computed_inputs} 组资料" if computed_inputs else source
+
+
+def draw(data, *, computed_inputs=None):
     """Labels always appear in full in the keyed table below the line plot."""
     from PIL import Image, ImageDraw
 
@@ -164,7 +171,7 @@ def draw(data):
                 g.line((zero, h-14, zero, h+14), ink, 3)
             y += size
         g.line((68, y-18, 1012, y-18), grid, 2)
-        write(70, y+22, "数据来源  /  本次消息", 25, muted)
+        write(70, y+22, attribution(computed_inputs), 25, muted)
         out = BytesIO()
         canvas.save(out, "PNG")
         return out.getvalue()

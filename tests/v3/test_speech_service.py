@@ -8,7 +8,7 @@ from wechat_agent.v3.access import bind_local
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.storage import capabilities
 
-from .support import ROOM, ALICE, deliver
+from .support import ALICE, ROOM, deliver
 from .test_speech import record, upload, wav
 
 
@@ -34,9 +34,8 @@ def test_service_requires_explicit_provider_and_server_key(rig, monkeypatch):
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
     with speech_for(False, False) as speech:
         assert speech is None
-    with pytest.raises(ValueError):
-        with speech_for(True, False):
-            pytest.fail("missing key")
+    with pytest.raises(ValueError), speech_for(True, False):
+        pytest.fail("missing key")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "dummy")
     with speech_for(False, True) as speech:
         rig.app.speech = speech
@@ -67,7 +66,7 @@ def test_beijing_voice_binding_and_untrusted_result_uses_text(rig, monkeypatch):
         rig.app.set_voice(ROOM, input_enabled=True, output_enabled=True)
         record(rig, direct=True)
         upload(rig, wav())
-        rig.model.replies = [{"action": "answer"}, {"text": "你好呀。"}]
+        rig.model.replies = ["你好呀。"]
         rig.app.work_one()
         assert calls == ["qwen3-asr-flash", "cosyvoice-v3-flash"]
         msg = deliver(rig)

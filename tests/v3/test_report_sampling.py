@@ -7,11 +7,12 @@ from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Message
 from wechat_agent.v3.reports import Evidence, select
 
-from .support import ALICE, ROOM
+from .support import ALICE, ROOM, bind
 
 
 def analyze(rig, key="report", *, scope=ROOM, period="previous_week", **kw):
-    rig.model.replies.extend([{"action": "report", "period": period, **kw}, {}])
+    bind(rig.app, scope, ALICE, key, {"action": "report", "period": period, **kw})
+    rig.model.replies.extend([{}])
     run = rig.app.receive(scope, Message(key, ALICE, "总结一下", rig.now[0], True))
     assert rig.app.work_one() == run
     messages = json.loads(rig.model.calls[-1]["messages"][0]["content"])
@@ -68,7 +69,8 @@ def test_linked_artifacts_cannot_cross_a_recent_limit_or_reintroduce_exclusions(
 
 def test_late_edge_cannot_influence_an_already_frozen_request(rig):
     rig.app.backfill(ROOM, [Message("first", "u", "初稿", stamp(MONDAY))])
-    rig.model.replies.extend([{"action": "report", "period": "previous_week"}, {}])
+    bind(rig.app, ROOM, ALICE, "q", {"action": "report", "period": "previous_week"})
+    rig.model.replies.extend([{}])
     run = rig.app.receive(ROOM, Message("q", ALICE, "上周群报", rig.now[0], True))
     rig.app.backfill(ROOM, [Message("late", "u", "晚到的更正", stamp(MONDAY) + 1, reply_to="first")])
     assert rig.app.work_one() == run

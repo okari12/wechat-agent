@@ -8,7 +8,7 @@ from wechat_agent.v3.app import Message
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Rejected
 
-from .support import ALICE, MONTH, ROOM, ask, deliver
+from .support import ALICE, MONTH, ROOM, ask, bind, deliver
 
 REPORT = {"action": "report", "period": "previous_week"}
 
@@ -35,7 +35,7 @@ def test_inflight_revision_keeps_budget_and_cancels_stale_model_result(rig):
         events.append(rig.app.amend(ROOM, run, 1, update))
         return {"action": "report", "period": "this_week"}
 
-    rig.model.replies.extend([slow, REPORT])
+    rig.model.replies.extend([slow, "好的，只看上周。"])
     assert rig.app.work_one() == run
     assert events == ["stale_run", "stale_run", 2]
     assert rig.app.delivery.claim(ROOM, "desk") is None
@@ -47,7 +47,9 @@ def test_inflight_revision_keeps_budget_and_cancels_stale_model_result(rig):
     assert context["request"] == update.text and context["earlier"] == [msg.text]
     status = rig.app.status(ROOM, ALICE, run)
     assert (status["revision"], status["model_calls"], status["attempts"]) == (2, 2, 2)
-    assert rig.app.report(ROOM, run)["start"] == stamp(MONDAY)
+    assert "只看上周" in deliver(rig).text and not rig.app.report(ROOM, run)
+    current = ask(rig, "current", "总结上周", REPORT)
+    assert rig.app.report(ROOM, current)["start"] == stamp(MONDAY)
     assert rig.app.work_one() is None
     with pytest.raises(Rejected):
         rig.app.amend(ROOM, run, 2, Message("later", ALICE, "改今天", rig.now[0], True))
@@ -72,7 +74,7 @@ def test_confirmed_image_followup_accepts_delivery_reference_and_honors_age(rig)
     no_match = ask(rig, "late", "做成长图", {"action": "render"})
     assert rig.app.report(ROOM, no_match) is None
     deliver(rig)
-    rig.model.replies.append({"action": "render"})
+    bind(rig.app, ROOM, ALICE, "quote", {"action": "render"})
     reply = Message("quote", ALICE, "把这份做成长图", rig.now[0], True, reply_to=packet.item)
     ref = rig.app.receive(ROOM, reply)
     assert rig.app.work_one() == ref

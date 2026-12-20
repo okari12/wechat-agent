@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import argparse
+import json
+import wave
 from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import wave
 
+from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Application, Message, Scope
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.providers import provider_for
+from wechat_agent.v3.workbench.backend import MontyBackend
+
+from .replay import profile
 from .scenarios import FRIDAY
 
 
@@ -39,15 +43,28 @@ def evaluate(provider):
     now, speaker = stamp(FRIDAY), "reader"
     scope = Scope("example", "group", "garden")
     outcomes, traces, checks, speech = [], [], {}, Speech()
-    with TemporaryDirectory() as directory, closing(Application(
-            Path(directory), provider=provider, speech_service=speech, clock=lambda: now, merge_ms=0)) as app:
+    with (
+        TemporaryDirectory() as directory,
+        closing(
+            Application(
+                Path(directory),
+                provider=provider,
+                native_read=profile(provider, images=True),
+                speech_service=speech,
+                clock=lambda: now,
+                merge_ms=0,
+            )
+        ) as app,
+    ):
         app.configure(scope, enabled=True)
         app.set_voice(scope, input_enabled=True, output_enabled=True)
         app.set_persona(scope, name="助手", style="简洁自然", voice="approved")
-        app.grant(scope, speaker, {"history.read", "schedule.repeat", "charts.draw"})
+        app.sandbox = MontyBackend.installed()
+        app.set_skill(scope, "sandbox", enabled=True)
+        app.grant(scope, speaker, {"history.read", "schedule.repeat", "charts.draw", "sandbox.run"})
         app.backfill(scope, [Message("note", "friend", "海报校对已经完成", now-1000)])
 
-        def prove(name, text, condition, *, reply_to="", direct=False):
+        def prove(name, text, condition, *, reply_to="", direct=False, chart=()):
             rid = app.receive(scope, Message(name, speaker, text, now, True, reply_to=reply_to,
                                              kind="voice" if direct else "text"))
             for _ in range(2):
@@ -59,16 +76,25 @@ def evaluate(provider):
                     break
             traces.extend(state["trace"])
             outcomes.append(state["reason"])
-            packet = app.delivery.claim(scope, "simulator")
-            checks[name] = bool(packet and condition(packet))
-            if packet and app.delivery.begin(scope, "simulator", packet.attempt):
-                app.delivery.receipt(scope, "simulator", packet.attempt, "confirmed")
+            parts = []
+            while packet := app.delivery.claim(scope, "simulator"):
+                if not app.delivery.begin(scope, "simulator", packet.attempt):
+                    break
+                assert app.delivery.receipt(scope, "simulator", packet.attempt, "confirmed") == "confirmed"
+                parts.append(packet)
+            if chart:
+                images = [p for p in parts if p.kind == "image"]
+                caption = "".join(p.text for p in parts)
+                checks[name] = (len(images) == 1 and all(w in caption for w in chart)
+                                and assets.load_image(app.store.root, images[0].asset).startswith(b"\x89PNG"))
+            else:
+                checks[name] = len(parts) == 1 and condition(parts[0])
             return rid
 
         prove("line", "画一张折线图，标题用净增人数。周一 -12 人，周二 0 人，周三 43 人。",
-              lambda p: p.asset.startswith("v3-chart-") and "净增人数" in p.text and "-12" in p.text)
+              None, chart=("净增人数", "-12", "43"))
         prove("bars", "按我给的比例画条形图，东区 27.1%，西区 72.9%。",
-              lambda p: p.asset.startswith("v3-chart-") and "27.1%" in p.text and "72.9%" in p.text)
+              None, chart=("27.1%", "72.9%"))
         original = prove("summary", "文字总结一下今天本群的聊天", lambda p: p.kind == "text" and "校对" in p.text)
         copy = prove("report_image", "再把刚才这份总结绘制成长图", lambda p: p.asset.startswith("v3-report-"))
         summary = app.report(scope, original)

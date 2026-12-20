@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from ..excerpts import article
 from ..public_http import Unsafe, public_url
 from .registry import Adapter
 
@@ -72,7 +73,8 @@ def _note(page, raw, *, metadata, media):
         note = notes.get(note_id, {}).get("note")
     if not isinstance(note, dict) or (note.get("noteId") or note.get("id") or note_id) != note_id:
         return page
-    title, text = _text(note.get("title")), _text(note.get("desc"), 6000)
+    title = _text(note.get("title"))
+    text, shortened = article(note.get("desc"))
     if not title and not text:
         return page
     pictures = []
@@ -96,7 +98,7 @@ def _note(page, raw, *, metadata, media):
         value = source.get("capa", {}).get("duration", 0)
         if type(value) in (int, float) and value > 0:
             duration = value/1000 if value > 10000 else value
-    return replace(page, status="ok", title=title, text=text, channel="note",
+    return replace(page, status="partial" if shortened else "ok", title=title, text=text, channel="note",
                    images=tuple(pictures[:4]), video=video, duration=duration)
 
 

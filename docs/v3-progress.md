@@ -1,6 +1,10 @@
 # 微信 Agent V3 验收进度
 
-2026-12-18 · 旧版对照 `c0af6fb` · 本地开发分支 `feat/v3-agent-foundation` · 尚未上线
+2026-12-20 更新 · 本地开发分支 `feat/v3-agent-foundation` · 尚未上线
+
+本轮进展见[日程、检索和生图复核](v3-polish-verification.md)。此前 A–F 的实现和阶段性证据见[群聊体验与复杂任务验证记录](v3-evolution-verification.md)。
+
+新一轮的[原生工具试验](v3-native-trial.md)、[复杂任务运行说明](v3-runtime.md)、[定期群报](v3-scheduling.md)和[可选检索基准](v3-retrieval.md)已单列。下方 2026-12-18 的评审和证据数量是历史基线。
 
 **当前不进真实测试群。** [独立质量首轮实测](v3-quality-results.md)覆盖 16 组、31 个变体。真实模型单独通过 6 组，叠加固定动作检查后 5 组满足本轮要求。详见[评测规则](v3-quality.md)和[分批修复计划](v3-quality-plan.md)。下表记录的是已有证据类型，不能据此推断回答质量。
 

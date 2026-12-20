@@ -1,7 +1,7 @@
 """Retrieve verified public image formats or a fresh export from the bound WeChat preview."""
 from __future__ import annotations
 
-from hashlib import md5
+from hashlib import md5, sha256
 import os
 from pathlib import Path
 import stat
@@ -12,8 +12,8 @@ from wechat_agent.v3.media import MAX_BATCH, MAX_BYTES
 from ..managed import PhotoSource, RecordFiles, _redirect, message_anchors
 from . import records
 from .desktop import _matches
-from .inbound import check_account
-from .messages import numeric, row_key
+from .inbound import _aliases, check_account
+from .messages import numeric, row_key, source_key
 
 
 class _InPlace:
@@ -46,7 +46,7 @@ class BoundPreview:
         return _InPlace(self.gui._get_uia(), self.title)
 
 
-def _verified(folder, path, checks):
+def _verified(folder, path, checks, *, photo=None, receipt=None):
     if not path or not checks:
         return None
     try:
@@ -61,17 +61,22 @@ def _verified(folder, path, checks):
             if not os.path.samestat(before, os.fstat(f.fileno())):
                 return None
             data = f.read(MAX_BYTES + 1)
-        if (len(data) == before.st_size and before == path.lstat()
-                and (len(data), md5(data, usedforsecurity=False).hexdigest()) in checks):
+        if len(data) != before.st_size or before != path.lstat():
+            return None
+        if (len(data), md5(data, usedforsecurity=False).hexdigest()) in checks:
+            return data
+        if (photo and receipt and receipt == (photo.export_id, sha256(data).digest())
+                and photo.check_jpeg(data)):
             return data
     except OSError:
         return None
 
 
 class Capture:
-    def __init__(self, chat, scope, root, *, viewer=None, alias=lambda k: k):
+    def __init__(self, chat, scope, root, *, viewer=None, alias=lambda k: k, verify=None):
         self.chat, self.scope = chat, scope
         self.root, self.viewer, self.alias = root, viewer, alias
+        self.verify = verify
 
     def __call__(self, source, paths):
         try:
@@ -80,7 +85,7 @@ class Capture:
             matches = []
             for i, row in enumerate(recent or ()):
                 try:
-                    if self.alias(row_key(row)) == source:
+                    if any(self.alias(key) == source for key in (row_key(row), *_aliases(row))):
                         matches.append(i)
                 except Rejected:
                     continue
@@ -89,8 +94,12 @@ class Capture:
             index = matches[0]
             row = recent[index]
             full = records.native_row(self.chat, self.scope, row)
-            sid = numeric(row.get("server_id"))
+            sid = numeric(full.get("server_id")) if full else ""
             if not full or not sid:
+                return None
+            if source.startswith("wx:") and source_key(sid) != source:
+                return None
+            if self.verify and not self.verify(source, dict(row, server_id=sid)):
                 return None
             check_account(self.chat, self.scope)
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -113,14 +122,15 @@ class Capture:
         if not self.viewer:
             return {}
         body = {"conversationId": self.scope.peer, "serverMsgId": sid}
-        src = PhotoSource.resolve(self.chat, body, row, records.content)
+        anchors = {}
+        src = PhotoSource.resolve(self.chat, body, row, records.content, anchors=anchors)
         if not src:
             return None
-        preview = self.viewer({})
+        preview = self.viewer(anchors)
         if not preview:
             return None
         path = preview.photo(src, folder)
-        raw = _verified(folder, path, src.checks)
+        raw = _verified(folder, path, src.checks, photo=src, receipt=getattr(preview, "verified_export", None))
         return {"1": raw} if raw else None
 
     def _record(self, full, sid, paths, folder, anchors):

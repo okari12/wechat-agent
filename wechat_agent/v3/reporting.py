@@ -3,10 +3,9 @@ from __future__ import annotations
 
 import json
 
-from . import features
-from .agent import parse
+from . import features, report_sharing
 from .calendar import PERIODS, window
-from .contracts import Rejected, encode
+from .contracts import Rejected, encode, parse
 from .history import activity, recent, relations, selected, timeline
 from .reports import Evidence, interpret, material, select_index
 from .runtime import Deferred, check_lease, finish_run, inputs
@@ -24,7 +23,8 @@ def previous(db, run, ref, *, pending=False):
         "SELECT p.id,p.data,o.state,r.id AS parent,base.through_seq,base.request_key FROM reports p "
         "JOIN runs base ON base.s=p.s AND base.id=p.id "
         "JOIN runs r ON r.s=p.s AND r.report_id=p.id "
-        "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 "
+        "LEFT JOIN current_report_requests q ON q.s=r.s AND q.run=r.id "
+        "JOIN outbox o ON o.s=r.s AND o.run=coalesce(q.leader,r.id) AND o.part=0 AND NOT coalesce(q.detached,0) "
         "WHERE p.s=? AND r.actor=? AND p.memory=? AND r.policy=? AND r.access=? AND r.state='committed' "
         "AND (?='' OR r.id=?) AND ((?='' AND r.anchor>=? AND r.through_seq>=coalesce("
         "(SELECT through_seq FROM conversation_resets WHERE s=r.s AND actor=r.actor),0)) "
@@ -104,7 +104,16 @@ def build_report(store, clock, infer, run, args):
             start, end = window(period, run["anchor"])
             index = timeline(db, s, start, end, run["through_seq"])
         links = relations(db, s, start, end, run["through_seq"])
+        shared = report_sharing.Snapshot() if (run["request_key"].startswith("event:") and not run["job"]) else None
+        if shared:
+            index=shared.stream(index)
         sample = select_index(index, lambda ids: (Evidence(*r) for r in selected(db, s, ids)), links=links)
+        if shared:
+            fingerprint=shared.key(run,args,start,end,sample,capabilities(db,s,run["actor"]))
+    if shared:
+        owner=report_sharing.join(store,clock,run,fingerprint)
+        if owner!=run["id"]:
+            return None,owner
     analysis = {}
     if sample.rows:
         try:

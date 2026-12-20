@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import features, image_index
 from .contracts import Rejected, digest, identifier, identity
-from .storage import grant_version, invalidate, policy
+from .storage import grant_version, invalidate, policy, valid
 
 MAX_BYTES = 8 << 20
 MAX_BATCH = 24 << 20
@@ -38,11 +38,14 @@ def register(db, s, message, now):
 
 def candidates(db, run, events, grants):
     """Take the input snapshot, including unavailable positions. Never fill gaps with later images."""
+    if events[0].get("binding") == "text":
+        return False, []
     ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
-    args = (run["s"], run["through_seq"], run["actor"], int("history.read" in grants))
+    args = (run["s"], run["through_seq"], run["actor"], int("history.read" in grants), run["actor"])
     query = (
         "SELECT e.key,e.actor,e.kind,e.at,e.seq FROM events e WHERE e.s=? AND e.seq<=? "
         "AND (e.actor=? OR ?) AND NOT e.excluded AND e.kind IN ('image','card') "
+        "AND e.seq>coalesce((SELECT through_seq FROM conversation_resets WHERE s=e.s AND actor=?),0) "
         "AND EXISTS (SELECT 1 FROM media m WHERE m.s=e.s AND m.event=e.key) "
     )
     if ref:
@@ -107,6 +110,27 @@ def load(root, s, sha):
         raise Rejected("media_unavailable") from None
 
 
+def renew_photo(db, s, event, run, now):
+    """Only a new, unique same-author binding can reopen an expired or failed position."""
+    if not features.allowed(db, s, "vision"):
+        return
+    if db.execute(
+        "UPDATE media SET ticket=?,expires=?,state='pending' WHERE s=? AND event=? AND ordinal=1 "
+        "AND (state='unavailable' OR (state='pending' AND expires<=?)) "
+        "AND generation=(SELECT generation FROM media_policy WHERE s=? AND enabled) "
+        "AND NOT EXISTS(SELECT 1 FROM media_renewals WHERE s=? AND event=?)",
+        (identity(), now + 35_000, s, event, now, s, s, event),
+    ).rowcount:
+        db.execute("INSERT INTO media_renewals VALUES(?,?,?)", (s, event, run))
+
+
+def renewal_valid(db, s, event, now):
+    run = db.execute("SELECT r.* FROM media_renewals m JOIN runs r ON r.s=m.s AND r.id=m.run "
+                     "WHERE m.s=? AND m.event=?", (s, event)).fetchone()
+    return not run or (run["state"] in ("queued", "running") and run["deadline"] > now
+                       and run["revision"] == 1 and valid(db, run))
+
+
 def _ticket(db, s, ticket, now):
     policy(db, s)
     row = db.execute(
@@ -114,7 +138,8 @@ def _ticket(db, s, ticket, now):
         "JOIN media_policy p ON m.s=p.s AND m.generation=p.generation "
         "WHERE m.s=? AND m.ticket=? AND p.enabled AND NOT e.excluded", (s, identifier(ticket)),
     ).fetchone()
-    if not row or (row["state"] == "pending" and now >= row["expires"]):
+    if not row or (row["state"] == "pending" and
+                   (now >= row["expires"] or not renewal_valid(db, s, row["event"], now))):
         raise Rejected("invalid_ticket")
     return row
 
@@ -249,6 +274,8 @@ class Library:
         with self.store.read() as db:
             s = scope.key
             policy(db, s)
+            if not renewal_valid(db, s, identifier(event), self.clock()):
+                return []
             rows = db.execute(
                 "SELECT m.ordinal,m.part,m.ticket,m.expires FROM media m JOIN events e ON e.s=m.s AND e.key=m.event "
                 "JOIN media_policy p ON m.s=p.s AND m.generation=p.generation "

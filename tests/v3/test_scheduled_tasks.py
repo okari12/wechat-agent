@@ -1,11 +1,12 @@
 """Scheduled analysis has no access to ordinary chat tools, persona or preferences."""
-from datetime import datetime
 import json
+from datetime import datetime
 
 import pytest
 
 from wechat_agent.v3.calendar import CN, DAY, stamp, window
 from wechat_agent.v3.contracts import Message, Rejected, Scope
+
 from .support import ALICE, ANALYSIS, ROOM, WEEK, ask, deliver
 
 TRACK = {**WEEK, "trigger": {"kind": "daily", "hour": 22}, "period": "today", "focus": "track", "format": "text"}
@@ -67,7 +68,7 @@ def test_t05_delegation_has_separate_grant_only_reads_its_group_and_window(rig):
     assert "不能带出群" not in str(payload) and "已经超过一周" not in str(payload)
     assert "在哪里校对" in deliver(rig).text
     assert due(rig)["state"] == "silent"
-    assert len(rig.model.calls) == 2
+    assert rig.model.calls == [payload]
 
 
 def test_task_progress_is_separate_from_delivery_and_preserved_after_restart(rig):

@@ -20,8 +20,9 @@ from typing import Any, Sequence
 
 import httpx
 
-from wechat_agent.providers.base import response_usage, retry_connection
-from wechat_agent.types import LLMResponse, ToolCall
+from wechat_agent.providers.base import retry_connection
+from wechat_agent.types import LLMResponse
+from .response_events import Events, HOSTED, chat_calls, function
 
 DEFAULT_CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -52,6 +53,8 @@ def _convert_messages_to_responses_input(messages: Sequence[dict[str, Any]]) -> 
     """Convert internal Chat-Completions-style messages to Responses API `input` items."""
     items: list[dict[str, Any]] = []
     for msg in messages:
+        if "reasoning_content" in msg:
+            raise ValueError("wrong_protocol")
         role = str(msg.get("role") or "user")
         content = msg.get("content")
 
@@ -66,6 +69,17 @@ def _convert_messages_to_responses_input(messages: Sequence[dict[str, Any]]) -> 
             continue
 
         if role == "assistant":
+            replayed = []
+            for continuation in msg.get("_response_items", ()):
+                if continuation.get("type") == "function_call":
+                    replayed.append(function(continuation["call_id"], continuation["name"], continuation["arguments"]))
+                elif continuation.get("type") != "reasoning" or not continuation.get("encrypted_content"):
+                    raise ValueError("invalid_continuation")
+                items.append(continuation)
+            if replayed:
+                if tuple(replayed) != chat_calls(msg.get("tool_calls")):
+                    raise ValueError("continuation_mismatch")
+                continue
             text_val = str(content or "").strip() if isinstance(content, str) else ""
             if text_val:
                 items.append(
@@ -119,6 +133,11 @@ def _convert_messages_to_responses_input(messages: Sequence[dict[str, Any]]) -> 
 def _convert_tools_to_responses_tools(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     converted: list[dict[str, Any]] = []
     for t in tools:
+        if t.get("type") in HOSTED.values():
+            converted.append(dict(t))
+            continue
+        if t.get("type") not in (None, "function"):
+            raise ValueError("unsupported_tool")
         fn = t.get("function") if t.get("type") == "function" else t
         if not isinstance(fn, dict):
             continue
@@ -135,6 +154,7 @@ def _convert_tools_to_responses_tools(tools: Sequence[dict[str, Any]]) -> list[d
 
 class CodexResponsesProvider:
     """Direct stateless HTTP SSE client for ChatGPT Plus Codex Responses API."""
+    protocol = "responses"
 
     def __init__(
         self,
@@ -240,13 +260,9 @@ class CodexResponsesProvider:
         body: dict[str, Any],
         timeout_s: float,
     ) -> LLMResponse:
-        text_chunks: list[str] = []
-        tool_calls: list[ToolCall] = []
-        seen_calls: set[str] = set()
-        usage = {}
-        finish_reason = "stop"
-        completed = invalid = False
-
+        events = Events()
+        end = time.monotonic() + timeout_s
+        size = 0
         with self._client.stream("POST", self._url, headers=headers, json=body, timeout=timeout_s) as resp:
             if resp.status_code == 401:
                 raise CodexAuthError("HTTP 401 Unauthorized from Codex Responses API")
@@ -255,71 +271,20 @@ class CodexResponsesProvider:
                 raise CodexProviderError(f"HTTP {resp.status_code}: {err_body}")
 
             for raw_line in resp.iter_lines():
-                if not raw_line or not raw_line.startswith("data:"):
+                size += len(raw_line)
+                if time.monotonic() >= end:
+                    raise httpx.ReadTimeout("stream_deadline")
+                if size > 32 << 20:
+                    raise CodexProviderError("response_too_large")
+                if not raw_line.startswith("data:"):
                     continue
-                data_str = raw_line[5:].strip()
-                if not data_str or data_str == "[DONE]":
-                    continue
-                try:
-                    evt = json.loads(data_str)
-                except ValueError:
-                    invalid = True
-                    continue
-
-                etype = str(evt.get("type") or "")
-                if completed or etype in ("response.failed", "response.incomplete", "response.cancelled"):
-                    invalid = True
-                if etype == "response.output_text.delta":
-                    delta = evt.get("delta")
-                    if isinstance(delta, str):
-                        text_chunks.append(delta)
-                elif etype == "response.output_item.done":
-                    item = evt.get("item") or {}
-                    if item.get("type") == "function_call":
-                        call_id = str(item.get("call_id") or item.get("id") or "")
-                        if call_id and call_id not in seen_calls:
-                            seen_calls.add(call_id)
-                            raw_args = item.get("arguments") or "{}"
-                            try:
-                                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                            except Exception:
-                                parsed_args = {}
-                            tool_calls.append(
-                                ToolCall(
-                                    call_id=call_id,
-                                    name=str(item.get("name") or ""),
-                                    arguments=parsed_args if isinstance(parsed_args, dict) else {},
-                                )
-                            )
-                elif etype == "response.completed":
-                    response_obj = evt.get("response") or {}
-                    completed = response_obj.get("status", "completed") == "completed"
-                    usage = response_obj.get("usage") or {}
-                    # Fallback text extraction if deltas were omitted
-                    if not text_chunks:
-                        for item in response_obj.get("output") or ():
-                            if item.get("type") == "message":
-                                for part in item.get("content") or ():
-                                    if part.get("type") == "output_text" and part.get("text"):
-                                        text_chunks.append(str(part["text"]))
-                elif etype == "error":
-                    msg = str((evt.get("error") or {}).get("message") or evt)
-                    raise CodexProviderError(f"Codex SSE error: {msg}")
-
-        if self._require_completion and (not completed or invalid):
-            finish_reason = "incomplete"
-        elif tool_calls:
-            finish_reason = "tool_calls"
-
-        return LLMResponse(
-            content="".join(text_chunks).strip(),
-            tool_calls=tuple(tool_calls),
-            finish_reason=finish_reason,
-            **response_usage(usage, "input_tokens", "output_tokens"),
-            raw_model=self._model,
-        )
+                data = raw_line[5:].strip()
+                if data and data != "[DONE]":
+                    events.feed(data)
+        return events.result(self._model, require_completion=self._require_completion)
 
     billing = None
+    supports_serial_calls = True
 
     @retry_connection
     def chat(
@@ -330,6 +295,9 @@ class CodexResponsesProvider:
         tools: Sequence[dict[str, Any]] = (),
         timeout_s: float = 40.0,
         session_key: str = "",
+        reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
+        parallel_tool_calls: bool = True,
     ) -> LLMResponse:
         body: dict[str, Any] = {
             "model": self._model,
@@ -338,15 +306,22 @@ class CodexResponsesProvider:
             "store": False,
             "stream": True,
             "tool_choice": "auto",
-            "parallel_tool_calls": True,
+            "parallel_tool_calls": parallel_tool_calls,
         }
-        if self._reasoning_effort:
-            body["reasoning"] = {"effort": self._reasoning_effort}
+        if max_output_tokens is not None:
+            body["max_output_tokens"] = max_output_tokens
+        effort = self._reasoning_effort if reasoning_effort is None else reasoning_effort
+        if effort:
+            body["reasoning"] = {"effort": effort}
         if session_key:
             body["prompt_cache_key"] = hashlib.sha256(session_key.encode("utf-8")).hexdigest()
         converted_tools = _convert_tools_to_responses_tools(tools)
         if converted_tools:
             body["tools"] = converted_tools
+            if self._require_completion:
+                body["include"] = ["reasoning.encrypted_content"]
+                if any(t["type"] == "web_search" for t in converted_tools):
+                    body["include"].append("web_search_call.action.sources")
 
         def send():
             access, account_id = self._get_credentials(force_refresh=False)

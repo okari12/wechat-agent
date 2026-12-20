@@ -4,6 +4,8 @@
 
 **当前决定为阻断测试群灰度。** 先验证实际用户目标，再考虑真实设备。独立质量结果、授权试用反馈和旧版回归检查分别列出。任何一条红线失败都不能通过调高其他分数或修改比较对象抵消。
 
+2026-12-20 的[隔离演练](v3-native-trial.md#验收快照)将同模型诊断、独立评审和固定动作分列。质量门槛继续采用下列规则，专项复测不回填旧轮次。
+
 ## 三种证据回答三个问题
 
 | 问题 | 证据 | 对放行的影响 |
@@ -54,6 +56,17 @@ python -m evals.v3.golden --output data/quality-offline
 python -m evals.v3.golden --cases E02 E03 E04 E07 --output data/quality-focused
 python -m evals.v3.golden --verify --output data/quality-offline
 ```
+
+[原生工具循环](v3-native-trial.md)另建一套证据，以下是固定动作的本地复现命令。两次命令分别执行，离线缺少独立评审时退出码为 1。
+
+```sh
+out="data/v3-quality/native-$(date +%Y%m%d-%H%M%S)"
+mkdir -p data/v3-quality
+python -m evals.v3.golden --output "$out" --native-read --native-actions --native-effort
+python -m evals.v3.golden --verify --output "$out"
+```
+
+`--native-read` 选择原生执行器，`--native-actions` 加入强类型业务提案，`--native-effort` 验证按轮次切换推理档位。真实连接按实际协议选择，特定 Chat 连接才用 `--chat-continuation`。复核只读已保存配置。报告和每个证据包绑定执行器与能力位。固定动作、候选和复核不能混用不同执行器。旧报告无此字段时按历史规划器解释。原图与合并交付需逐项核对内容和次序。工作区标记为 `-modified` 的报告不能获得试用资格。
 
 完整真实评测会产生模型请求。只有显式指定 `--live` 才允许调用模型。每次真实评测先用相同输入走一遍固定动作，保存在 `fixed/`，这一步不调用外部模型。固定动作不需要另一次内容打分，只忽略预期的缺少评审标记。任何已知失败、运行不全或缺项都阻断该版，即使本次模型绕过了有问题的动作。模型和评审分别使用独立的无状态客户端，评审看不到旧版答案和胜负。两边都应支持图像。可用不同模型提升独立性。同一模型分会话评审仍可能有共同偏差，必须在记录中标明。
 

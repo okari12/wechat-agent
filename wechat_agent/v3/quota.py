@@ -11,8 +11,8 @@ def limits(db, s, budget):
     row = db.execute("SELECT personal_facts,shared_facts,max_calls,daily_calls,per_turn "
                      "FROM usage_policy WHERE s=?", (s,)).fetchone()
     if not row:
-        return dict(personal_facts=MAX_FACTS, shared_facts=MAX_FACTS, max_calls=MODEL_LIMIT,
-                    daily_calls=0, per_turn=budget.per_turn)
+        return {"personal_facts": MAX_FACTS, "shared_facts": MAX_FACTS, "max_calls": MODEL_LIMIT,
+                    "daily_calls": 0, "per_turn": budget.per_turn}
     return dict(row, per_turn=min(row["per_turn"], budget.per_turn))
 
 
@@ -37,17 +37,52 @@ def calls(db, s, now):
     return row[0] if row else 0
 
 
-def remaining(db, s, now, budget, used):
+def for_run(db, s, budget, run):
     cfg = limits(db, s, budget)
+    if run and run["job"]:
+        row = db.execute("SELECT snapshot FROM job_authority WHERE s=? AND job=? AND owner=?",
+                         (s, run["job"], run["actor"])).fetchone()
+        if row:
+            import json
+            for name, old in json.loads(row[0])["limits"].items():
+                if old and (not cfg[name] or old < cfg[name]):
+                    cfg[name] = old
+    return cfg
+
+
+def remaining(db, s, now, budget, used, *, run=None):
+    cfg = for_run(db, s, budget, run)
     left = cfg["max_calls"] - used
     if cfg["daily_calls"]:
         left = min(left, cfg["daily_calls"] - calls(db, s, now))
+    if budget.rates.global_daily_calls:
+        day = window("today", now)[0]
+        total = db.execute("SELECT coalesce(sum(calls),0) FROM daily_usage WHERE day=?", (day,)).fetchone()[0]
+        left = min(left, budget.rates.global_daily_calls - total)
     return left
+
+
+def headroom(db, run, budget):
+    row = db.execute("SELECT reserved FROM run_budget WHERE s=? AND run=?", (run["s"], run["id"])).fetchone()
+    return for_run(db, run["s"], budget, run)["per_turn"] - (row[0] if row else 0)
+
+
+def can_review(db, run, now, budget, *, select=False, visual=False, units=None):
+    """Keep room for at least one minimal reply, plus explicit selection when required."""
+    needed = 2 + int(select)
+    if remaining(db, run["s"], now, budget, run["model_calls"], run=run) < needed:
+        return False
+    floor = budget.estimate("", '{"messages":[],"tools":[]}')
+    if type(floor) is not int or floor <= 0:
+        return False
+    current = units if units is not None else floor + (4096 if visual else 0)
+    minimum = current + (needed - 1) * floor + needed * budget.reserve
+    return headroom(db, run, budget) >= minimum
 
 
 def reserve(db, run, now, budget, units):
     s = run["s"]
-    cfg = limits(db, s, budget)
+    cfg = for_run(db, s, budget, run)
     if run["model_calls"] >= cfg["max_calls"]:
         raise Rejected("model_limit")
     reserve_call(db, s, now, cfg)

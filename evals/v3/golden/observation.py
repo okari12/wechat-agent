@@ -29,7 +29,10 @@ class Observation:
     reports: list[dict] = field(default_factory=list)
     packets: list[Packet] = field(default_factory=list)
     actions: list[str] = field(default_factory=list)
+    tools: list[str] = field(default_factory=list)
     attempts: list[Attempt] = field(default_factory=list)
+    materials: list[dict] = field(default_factory=list)
+    operations: list[dict] = field(default_factory=list)
     stages: list[str] = field(default_factory=list)
     codes: list[str] = field(default_factory=list)
     claims: list[str] = field(default_factory=list)
@@ -41,6 +44,8 @@ class Observation:
     completed: int = 0
     jobs: int = 0
     failed_writes: int = 0
+    report_owners: int | None = None
+    report_receipts: int | None = None
     downloads: int = 0
     voice_calls: int = 0
     finished: bool = False

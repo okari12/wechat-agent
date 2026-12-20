@@ -3,9 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .agent import parse
 from .calendar import display, window
-from .contracts import Rejected
+from .contracts import Rejected, parse
 from .delivery import enqueue
 from .excerpts import excerpt
 from .history import LIVE_MS, selected

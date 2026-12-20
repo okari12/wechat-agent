@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from io import BytesIO
-import json
 from math import ceil
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 from wechat_agent.v3.app import Application, Message, Scope
 from wechat_agent.v3.calendar import stamp
+
+from .replay import bind
 from .scenarios import FRIDAY, MONTHLY
 
 ROOM = Scope("test", "group", "synthetic")
@@ -34,9 +36,12 @@ def _payload(index):
 def _ack(app):
     delivery = app.delivery
     pkt = delivery.claim(ROOM, "simulator")
-    if pkt and delivery.begin(ROOM, "simulator", pkt.attempt):
-        if delivery.receipt(ROOM, "simulator", pkt.attempt, "confirmed") == "confirmed":
-            return pkt.text
+    if (
+        pkt
+        and delivery.begin(ROOM, "simulator", pkt.attempt)
+        and delivery.receipt(ROOM, "simulator", pkt.attempt, "confirmed") == "confirmed"
+    ):
+        return pkt.text
     raise AssertionError("missing synthetic receipt")
 
 
@@ -52,9 +57,15 @@ def _prepare(app, model, now, runs):
         app.media.upload(ROOM, ticket["ticket"], data, sha256(data).hexdigest())
     app.set_media(ROOM, enabled=True, indexing="all")
     app.receive(ROOM, Message("evidence", ACTOR, "决定周五提交", now-2000))
-    answers = iter([{"action": "report", "period": "today"},
-                    {"topics": [{"title": "周五提交", "body": "讨论了提交日期", "refs": [1]}], "quotes": []},
-                    {"action": "create", "trigger": {"kind": "monthly", "day": 4}, "text": "发月报"}])
+    bind(app, ROOM, ACTOR, "report", {"action": "report", "period": "today"})
+    bind(
+        app,
+        ROOM,
+        ACTOR,
+        "schedule",
+        {"action": "create", "trigger": {"kind": "monthly", "day": 4}, "text": "发月报"},
+    )
+    answers = iter([{"topics": [{"title": "周五提交", "body": "讨论了提交日期", "refs": [1]}], "quotes": []}])
     model.chat = lambda **opts: SimpleNamespace(content=json.dumps(next(answers), ensure_ascii=False))
     report = app.receive(ROOM, Message("report", ACTOR, "总结一下今天", now, addressed=True))
     app.work_one()
@@ -116,10 +127,20 @@ def exercise(runs=60, *, concurrent):
             paused = app.media.reindex(ROOM)["state"] == "low_space"
         while app.media.reindex(ROOM, batch=16)["state"] == "batch":
             pass
-        return dict(concurrent=concurrent, events=count, reports=reports, confirmed=confirmed, busy=busy,
-                    extra_submissions=extra, low_space=paused, indexed_during_load=during_load,
-                    indexed=app.media.status(ROOM)["indexed"],
-                    foreground_p95_ms=_p95(latency), write_wait_p95_ms=_p95(wait), wal_peak_bytes=max(sizes))
+        return {
+            "concurrent": concurrent,
+            "events": count,
+            "reports": reports,
+            "confirmed": confirmed,
+            "busy": busy,
+            "extra_submissions": extra,
+            "low_space": paused,
+            "indexed_during_load": during_load,
+            "indexed": app.media.status(ROOM)["indexed"],
+            "foreground_p95_ms": _p95(latency),
+            "write_wait_p95_ms": _p95(wait),
+            "wal_peak_bytes": max(sizes),
+        }
 
 
 if __name__ == "__main__":

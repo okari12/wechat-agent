@@ -1,19 +1,9 @@
 """Durable D4 registration shared by automatic and operator-initiated runs."""
 from __future__ import annotations
 
-from .calendar import DAY, window
+from . import job_dispatch
 from .contracts import Rejected, digest, identity
-from .delivery import TTL, enqueue
 from .storage import grant_version, trace
-
-
-def deadline_for(job, anchor):
-    deadline = anchor + (DAY if job.period else TTL)
-    if job.period == "today":
-        deadline = window("today", anchor)[0] + DAY
-    elif job.period == "this_week":
-        deadline = min(deadline, window("this_week", anchor)[0] + 7 * DAY)
-    return deadline
 
 
 def busy(db, s, job_id, now):
@@ -31,8 +21,9 @@ def queue(db, scope, actor, job, now, key, occurrence, anchor, *, skip=False,
     rid = identity()
     if through is None:
         through = db.execute("SELECT coalesce(max(seq),0) FROM events WHERE s=?", (s,)).fetchone()[0]
+    handoff = job_dispatch.for_job(job, anchor)
     if deadline is None:
-        deadline = deadline_for(job, anchor)
+        deadline = handoff.deadline
     if skip:
         state, reason = "cancelled", "skipped"
     elif deadline <= now:
@@ -40,7 +31,7 @@ def queue(db, scope, actor, job, now, key, occurrence, anchor, *, skip=False,
     elif overlap and busy(db, s, job.id, now):
         state, reason = "silent", "overlap"
     else:
-        state, reason = ("queued" if job.period or job.rule["kind"] == "event" else "committed"), ""
+        state, reason = handoff.state, ""
     if not db.execute(
         "INSERT INTO runs(s,id,request_key,actor,job,job_rev,occurrence,anchor,through_seq,policy,"
         "memory,access,state,ready,deadline,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
@@ -50,8 +41,8 @@ def queue(db, scope, actor, job, now, key, occurrence, anchor, *, skip=False,
     ).rowcount:
         return None
     trace(db, s, rid, "schedule", reason or state, now)
-    if state == "committed":
-        enqueue(db, s, rid, now, f"定时提醒 · {job.text}", deadline=deadline)
+    if not reason and handoff.register:
+        handoff.register(db, s, rid, job, now, deadline)
     return rid
 
 

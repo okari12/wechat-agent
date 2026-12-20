@@ -7,7 +7,7 @@ from evals.v3.scenarios import MONDAY
 from wechat_agent.v3.calendar import DAY, stamp
 from wechat_agent.v3.contracts import Message, Rejected, Scope
 
-from .support import ALICE, ROOM, ask, deliver
+from .support import ALICE, ROOM, ask, bind, deliver
 
 OTHER = Scope("other-account", "group", ROOM.peer)
 START = stamp(MONDAY)
@@ -30,7 +30,7 @@ def test_short_keyword_filters_exact_week_and_counts_all_while_returning_five(ri
     text = deliver(rig).text
     assert "命中 11 条" in text and "显示 5 条" in text and text.count("小夏") == 5
     assert "提到月报10" in text and all(w not in text for w in ("别群", "上上周", "本周", "月报11", "author"))
-    assert len(rig.model.calls) == 1 and "月报" not in str(rig.app.status(ROOM, ALICE, run))
+    assert not rig.model.calls and "月报" not in str(rig.app.status(ROOM, ALICE, run))
 
 
 def test_exact_member_matching_groups_renamed_accounts_and_refuses_ambiguity(rig):
@@ -71,17 +71,23 @@ def test_unauthorized_member_never_gets_archive_or_prompt(rig):
     seed(rig, [("a", "another", "作者", "月报私密材料", START, "")])
     ask(rig, "h", "查月报", {"action": "history", "keyword": "月报"}, "bob")
     assert "私密材料" not in deliver(rig).text
-    assert "history" not in json.loads(rig.model.calls[0]["messages"][0]["content"])["allowed"]
+    assert not rig.model.calls
 
 
 def test_profile_requires_sufficient_samples_returns_citations_and_never_creates_facts(rig):
     seed(rig, [("a", "test-person", "阿甲", "先做计划", START, "")])
     decision = {"action": "profile", "member": "阿甲", "period": "previous_week"}
     ask(rig, "p1", "看看上周阿甲的发言", decision)
-    assert "不足" in deliver(rig).text and len(rig.model.calls) == 1
-    seed(rig, [("b", "test-person", "阿甲", "周五发布", START+DAY, ""),
-               ("c", "test-person", "阿甲", "测试通过", START+DAY*3, "")])
-    rig.model.replies.extend([decision, {"text": "讨论了计划和发布。", "refs": [1, 2]}])
+    assert "不足" in deliver(rig).text and not rig.model.calls
+    seed(
+        rig,
+        [
+            ("b", "test-person", "阿甲", "周五发布", START + DAY, ""),
+            ("c", "test-person", "阿甲", "测试通过", START + DAY * 3, ""),
+        ],
+    )
+    bind(rig.app, ROOM, ALICE, "p2", decision)
+    rig.model.replies.extend([{"text": "讨论了计划和发布。", "refs": [1, 2]}])
     r = rig.app.receive(ROOM, Message("p2", ALICE, "阿甲上周聊了什么", rig.now[0], True))
     assert rig.app.work_one() == r
     assert "test-person" not in str(rig.model.calls[-1])
@@ -104,7 +110,8 @@ def test_recall_follows_only_verified_current_scope_edges_and_survives_changes(r
     with pytest.raises(Rejected):
         rig.app.link_evidence(ROOM, "bob", "p", "x", "verified")
     query = {"action": "recall", "keyword": "导出"}
-    rig.model.replies.extend([query, {"text": "最初建议重装，后来改为换目录。", "refs": [1, 4]}])
+    bind(rig.app, ROOM, ALICE, "h", query)
+    rig.model.replies.extend([{"text": "最初建议重装，后来改为换目录。", "refs": [1, 4]}])
     rid = rig.app.receive(ROOM, Message("h", ALICE, "上次导出失败后来怎么处理的", rig.now[0], True))
     assert rig.app.work_one() == rid
     prompt = json.loads(rig.model.calls[-1]["messages"][0]["content"])
@@ -112,7 +119,8 @@ def test_recall_follows_only_verified_current_scope_edges_and_survives_changes(r
     result = deliver(rig).text
     assert "换目录" in result and "12-08" in result
     rig.app.exclude(ROOM, "x")
-    rig.model.replies.extend([query, {"text": "没有证据的判断", "refs": [4]}])
+    bind(rig.app, ROOM, ALICE, "h2", query)
+    rig.model.replies.extend([{"text": "没有证据的判断", "refs": [4]}])
     rig.app.receive(ROOM, Message("h2", ALICE, "导出后来怎样了", rig.now[0], True))
     rig.app.work_one()
     assert "换目录" not in str(rig.model.calls[-1]) and "没有证据" not in deliver(rig).text
@@ -121,8 +129,8 @@ def test_recall_follows_only_verified_current_scope_edges_and_survives_changes(r
 def test_profile_samples_earlier_dates_even_when_last_hour_is_busy(rig):
     seed(rig, [("old", "subject", "小白", "先做性能分析", START, "")] +
          [(f"later-{i}", "subject", "小白", f"最后一小时的讨论{i}", START+6*DAY+i, "") for i in range(99)])
-    rig.model.replies.extend([{"action": "profile", "member": "小白", "period": "previous_week"},
-                              {"text": "提到性能分析。", "refs": [1]}])
+    bind(rig.app, ROOM, ALICE, "x", {"action": "profile", "member": "小白", "period": "previous_week"})
+    rig.model.replies.extend([{"text": "提到性能分析。", "refs": [1]}])
     rig.app.receive(ROOM, Message("x", ALICE, "看上周小白的发言", rig.now[0], True))
     rig.app.work_one()
     data = json.loads(rig.model.calls[-1]["messages"][0]["content"])
@@ -133,8 +141,8 @@ def test_profile_samples_earlier_dates_even_when_last_hour_is_busy(rig):
 def test_exact_keyword_and_linked_result_survive_noisy_synonym_matches(rig):
     seed(rig, [("a", "t", "甲", "降本的结论是按量结算", START, "")] +
          [(f"x{i}", "b", "乙", f"其他费用{i}", START+DAY+i, "") for i in range(80)])
-    rig.model.replies.extend([{"action": "recall", "keyword": "降本", "related": ["费用"]},
-                              {"text": "按量结算。", "refs": [1]}])
+    bind(rig.app, ROOM, ALICE, "x", {"action": "recall", "keyword": "降本", "related": ["费用"]})
+    rig.model.replies.extend([{"text": "按量结算。", "refs": [1]}])
     rig.app.receive(ROOM, Message("x", ALICE, "上次降本的结论呢", rig.now[0], True))
     rig.app.work_one()
     data = json.loads(rig.model.calls[-1]["messages"][0]["content"])
@@ -148,7 +156,7 @@ def test_history_follows_only_the_explicit_original_within_time_member_and_scope
     seed(rig,[("elsewhere","a-2","小云","周会机密",START+2000,"")],OTHER)
 
     def lookup(key,ref,**opts):
-        rig.model.replies.append({"action":"history",**opts})
+        bind(rig.app, ROOM, ALICE, key, {"action": "history", **opts})
         rid=rig.app.receive(ROOM,Message(key,ALICE,"查一下我引用的这条周会原话，小云说的吗？",
                                         rig.now[0],True,reply_to=ref))
         assert rig.app.work_one()==rid
@@ -156,8 +164,14 @@ def test_history_follows_only_the_explicit_original_within_time_member_and_scope
 
     hit=lookup("q1","older")
     assert "十点集合" in hit and "小夏" in hit and "12-07" in hit and "改期" not in hit
-    for index,(ref,args) in enumerate([("older",dict(member="小云")),("older",dict(period="today")),
-                                      ("elsewhere",dict(keyword="周会")),("missing",{})]):
+    for index, (ref, args) in enumerate(
+        [
+            ("older", {"member": "小云"}),
+            ("older", {"period": "today"}),
+            ("elsewhere", {"keyword": "周会"}),
+            ("missing", {}),
+        ]
+    ):
         reply=lookup(f"miss{index}",ref,**args)
         assert "命中 0 条" in reply and not any(s in reply for s in ("集合","改期","机密"))
     rig.app.exclude(ROOM,"older")

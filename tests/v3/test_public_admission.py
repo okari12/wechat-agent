@@ -1,0 +1,122 @@
+"""Offline egress tests. Search vocabulary is free, inputs and destinations are scoped."""
+
+import pytest
+
+from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.egress import Egress, destination
+from wechat_agent.v3.public_http import Unsafe
+
+from .native_support import ARTICLE, result, run, tools
+from .support import deliver
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "上海科技馆 儿童票",
+        "Shanghai Science and Technology Museum tickets",
+        "博物馆 儿童免票政策",
+        "HTTP/2 stream reset",
+        "std::vector iterator",
+        "LibDemo 2.1 ReadTimeout",
+        "planet visibility Beijing Friday",
+        "A17 official retail MSRP",
+    ],
+)
+def test_free_queries_after_observation(query):
+    assert Egress.bind("按材料查公开信息").release(query) == query
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "private@example.org",
+        "wxid_test",
+        "ｗｘｉｄ＿test",
+        "api_key=test-only",
+        "Bearer ABcd_123456",
+        "138 0000 0000",
+        "１３８００００００００",
+        "138%200000%200000",
+        "a%2540example.org",
+        "11010120000101003X",
+        "6222-0000-0000-0000",
+        "192.168.1.22",
+        "machine.internal",
+        "file:///home/private",
+        "secret:123",
+        "sk-dummy-sentinel",
+        "c:\\Users\\local",
+        "x\u200dy",
+        "site:internal",
+        "a\nb",
+        "群聊原话",
+        "token=secret",
+        "https://example.org/",
+        "已隐藏",
+    ],
+)
+def test_private_information_is_rejected_after_normalization(value):
+    with pytest.raises(Rejected, match="invalid_query"):
+        Egress.bind("查公开文档").release(value)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "http://127.0.0.1/a",
+        "https://user:pass@example.com",
+        "https://example.com/?token=redacted",
+        "https://example.com/secret%40mail.example",
+        "https://example.com/?q=wx%2569d_test",
+        "https://example.com/#fragment\n",
+        "https://example.com/?q=138%200000%200000",
+    ],
+)
+def test_untrusted_destination_is_never_opened(raw):
+    with pytest.raises(Unsafe):
+        destination(raw)
+
+
+def test_native_dlp_rejection_then_translation(trial):
+    trial.model.replies = [
+        tools(("bad", "web_search", {"query": "wxid_synthetic"})),
+        tools(("ok", "web_search", {"query": "Beijing planet visibility"})),
+        "周五可以看到行星。",
+    ]
+    trial.web.pages = [[ARTICLE]]
+    run(trial, "帮我查一下北京能看到什么行星")
+    assert "wxid_synthetic" not in str(trial.model.calls[1])
+    assert result(trial.model.calls[1], "bad")["safe_code"] == "invalid_query"
+    assert [call[1] for call in trial.web.calls] == ["Beijing planet visibility"]
+    assert "周五" in deliver(trial).text
+
+
+@pytest.mark.parametrize("veto", ["别联网", "仅在本地处理", "禁止对外搜索", "只读原文", "不允许外传"])
+def test_whole_request_veto_before_splitting(veto):
+    assert not Egress.bind("帮我联网核对上海科技馆周六的票价，另外提醒我发月报，" + veto).search
+
+
+@pytest.mark.parametrize("restricted", ["Acme Labs", "aCmeLaBs", "３５.００元", "¥35", "035.000"])
+def test_protected_cells_stay_local_in_queries_and_destinations(restricted):
+    from urllib.parse import quote_plus
+
+    boundary = Egress.bind("查型号", rows=[["型号", "客户", "内价"], ["T35", "ACME LABS", "￥35.00"]])
+    assert boundary.release("T35 retail") == "T35 retail"
+    with pytest.raises(Rejected, match="invalid_query"):
+        boundary.release("T35 " + restricted)
+    with pytest.raises(Unsafe):
+        boundary.open("https://public.example/search?q=" + quote_plus(restricted))
+
+
+def test_public_resource_number_does_not_exempt_host_or_query_from_dlp():
+    ref = "2000000000000000301"
+    link = f"https://x.com/alice/status/{ref}"
+    assert destination(link) == link
+    for url in [
+        link + "?q=" + ref,
+        link.replace("x.com", "x.com.example"),
+        link.replace("alice", "wxid_test"),
+    ]:
+        with pytest.raises(Unsafe):
+            destination(url)

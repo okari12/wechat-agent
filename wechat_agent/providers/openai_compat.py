@@ -5,18 +5,19 @@ Works out-of-the-box with DeepSeek, Qwen, OpenAI, Gemini OpenAI-compat, and loca
 
 from __future__ import annotations
 
-import json
 from typing import Any, Sequence
 
 import httpx
 
 from wechat_agent.providers.base import response_usage, retry_connection
-from wechat_agent.types import LLMResponse, ToolCall
+from wechat_agent.types import LLMResponse
+from .response_events import chat_calls
 from wechat_agent.providers.tls import client_verify
 
 
 class OpenAICompatProvider:
     billing = None
+    protocol = "chat"
 
     def __init__(
         self,
@@ -25,8 +26,10 @@ class OpenAICompatProvider:
         api_key: str,
         model: str,
         require_completion: bool = False,
+        chat_continuation: bool = False,
     ) -> None:
         self._require_completion = require_completion
+        self.chat_continuation = chat_continuation
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
@@ -42,6 +45,8 @@ class OpenAICompatProvider:
         tools: Sequence[dict[str, Any]] = (),
         timeout_s: float = 40.0,
         session_key: str = "",
+        reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> LLMResponse:
         full_messages: list[dict[str, Any]] = [
             {"role": "system", "content": instructions},
@@ -51,7 +56,18 @@ class OpenAICompatProvider:
             "model": self._model,
             "messages": full_messages,
         }
+        if max_output_tokens is not None:
+            body["max_completion_tokens"] = max_output_tokens
+        if reasoning_effort:
+            body["reasoning_effort"] = reasoning_effort
+        if any("_response_items" in m for m in messages):
+            raise ValueError("wrong_protocol")
+        if any("reasoning_content" in m and not (self.chat_continuation and m["role"]=="assistant"
+               and m.get("tool_calls")) for m in messages):
+            raise ValueError("unexpected_continuation")
         if tools:
+            if any(t.get("type") != "function" for t in tools):
+                raise ValueError("unsupported_tool")
             body["tools"] = list(tools)
             body["tool_choice"] = "auto"
 
@@ -74,30 +90,30 @@ class OpenAICompatProvider:
         msg = choice.get("message") or {}
         content = str(msg.get("content") or "").strip()
 
-        parsed_calls: list[ToolCall] = []
-        for raw_tc in msg.get("tool_calls") or ():
-            fn = raw_tc.get("function") or {}
-            raw_args = fn.get("arguments") or "{}"
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except Exception:
-                args = {}
-            parsed_calls.append(
-                ToolCall(
-                    call_id=str(raw_tc.get("id") or ""),
-                    name=str(fn.get("name") or ""),
-                    arguments=args if isinstance(args, dict) else {},
-                )
-            )
-
         usage = data.get("usage") or {}
-        implicit_end = "incomplete" if self._require_completion else ("tool_calls" if parsed_calls else "stop")
+        continued = None
+        try:
+            if msg.get("refusal") or (msg.get("content") is not None and not isinstance(msg["content"], str)):
+                raise ValueError("undeliverable_message")
+            parsed_calls = chat_calls(msg.get("tool_calls") or ())
+            reason = choice.get("finish_reason")
+            if not reason and not self._require_completion:
+                reason = "tool_calls" if parsed_calls else "stop"
+            if reason != ("tool_calls" if parsed_calls else "stop"):
+                raise ValueError("invalid_finish")
+            if self.chat_continuation and parsed_calls and "reasoning_content" in msg:
+                continued = msg["reasoning_content"]
+                if not isinstance(continued,str) or len(continued)>200000:
+                    raise ValueError("invalid_continuation")
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+            reason, parsed_calls, content,continued = "incomplete", (), "",None
         return LLMResponse(
             content=content,
             tool_calls=tuple(parsed_calls),
-            finish_reason=str(choice.get("finish_reason") or implicit_end),
+            finish_reason=reason,
             **response_usage(usage, "prompt_tokens", "completion_tokens"),
             raw_model=str(data.get("model") or self._model),
+            chat_continuation=continued,
         )
 
     def close(self) -> None:

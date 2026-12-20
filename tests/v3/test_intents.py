@@ -1,5 +1,5 @@
-from datetime import timedelta
 import json
+from datetime import timedelta
 
 import pytest
 
@@ -7,7 +7,7 @@ from evals.v3.scenarios import MONDAY
 from wechat_agent.v3.app import Message
 from wechat_agent.v3.calendar import stamp
 
-from .support import ALICE, MONTH, ROOM, ask, deliver
+from .support import ALICE, MONTH, ROOM, ask, bind, deliver
 
 
 def test_recent_count_uses_exact_messages_before_request_even_with_equal_timestamps(rig):
@@ -15,7 +15,8 @@ def test_recent_count_uses_exact_messages_before_request_even_with_equal_timesta
     rig.app.backfill(ROOM, [Message(str(i), "bob", f"决定 {i}", at) for i in range(12)])
     rig.app.backfill(ROOM, [Message("bot", "bot", "自发", at, kind="bot"),
                             Message("slash", ALICE, "/旧入口", at)])
-    rig.model.replies.extend([{"action": "report", "period": "recent", "count": 3}, {}])
+    bind(rig.app, ROOM, ALICE, "r", {"action": "report", "period": "recent", "count": 3})
+    rig.model.replies.extend([{}])
     run = rig.app.receive(ROOM, Message("r", ALICE, "总结最后三条", rig.now[0], True))
     rig.app.backfill(ROOM, [Message("late", "bob", "后来补录", at)])
     assert rig.app.work_one() == run
@@ -31,24 +32,30 @@ def test_recent_count_uses_exact_messages_before_request_even_with_equal_timesta
 def test_count_does_not_widen_time_range(rig, period, count):
     run = ask(rig, "r", "总结最近的消息", {"action": "report", "period": period, "count": count})
     assert rig.app.report(ROOM, run) is None
-    assert len(rig.model.calls) == 1
+    assert not rig.model.calls
 
 
 def test_yesterday_with_tasks_keeps_evidence_for_decisions_and_todos(rig):
     yesterday = int((MONDAY + timedelta(days=10, hours=12)).timestamp() * 1000)
     rig.app.backfill(ROOM, [Message("a", ALICE, "明天补文档", yesterday),
                             Message("b", ALICE, "已完成校对", yesterday + 1)])
-    rig.model.replies.extend([
-        {"action": "report", "period": "yesterday", "focus": "tasks"},
-        {"topics": [{"title": "文档", "body": "次日补文档", "refs": [1], "kind": "todo"},
+    bind(rig.app, ROOM, ALICE, "r", {"action": "report", "period": "yesterday", "focus": "tasks"})
+    rig.model.replies.extend(
+        [
+            {
+                "topics": [
+                    {"title": "文档", "body": "次日补文档", "refs": [1], "kind": "todo"},
                     {"title": "校对", "body": "校对已完成", "refs": [2], "kind": "decision"},
-                    {"title": "错误", "body": "没有依据", "refs": [0], "kind": "todo"}]},
-    ])
+                    {"title": "错误", "body": "没有依据", "refs": [0], "kind": "todo"},
+                ]
+            }
+        ]
+    )
     run = rig.app.receive(ROOM, Message("r", ALICE, "总结昨天，最后说待办", rig.now[0], True))
     rig.app.work_one()
     report = rig.app.report(ROOM, run)
     assert [t["sources"] for t in report["topics"]] == [["b"], ["a"]]
-    assert "待办" in rig.model.calls[1]["instructions"]
+    assert "待办" in rig.model.calls[0]["instructions"]
     text = deliver(rig).text
     assert "已完成" in text and "待办" in text and "没有依据" not in text
 

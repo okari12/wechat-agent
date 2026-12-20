@@ -1,9 +1,11 @@
-"""At most one in-scope share can be selected. No URLs from a model or forwarded caption."""
+"""Bind registered shares to visible events. Never accept URLs from the model or a forwarded caption."""
 from __future__ import annotations
 
 from wechat_agent.core.links import ShareCard, extract_urls
+
 from . import features
 from .contracts import Rejected, digest
+from .sites.content import commercial_card
 from .storage import capabilities, invalidate, policy
 
 RECENT_MS = 30 * 60_000
@@ -11,17 +13,25 @@ TTL = 15 * 60_000
 MAX_PAGES = 64
 
 
-def configure(db, s, *, enabled, browser=False, search=False, auto=False):
+def llm_review_enabled(db, s):
+    return bool(db.execute("SELECT 1 FROM share_text_review WHERE s=? AND enabled", (s,)).fetchone())
+
+
+def configure(db, s, *, enabled, browser=False, search=False, auto=False, llm_review=None):
     group = policy(db, s)["kind"] == "group"
     if (any(type(v) is not bool for v in (enabled, browser, search, auto))
+            or (llm_review is not None and type(llm_review) is not bool)
             or (not enabled and (browser or search or auto)) or (auto and not group)):
         raise Rejected("invalid_share_settings")
+    changed = llm_review is not None and llm_review_enabled(db, s) != llm_review
+    if changed:
+        db.execute("INSERT OR REPLACE INTO share_text_review VALUES(?,?)", (s, llm_review))
     if db.execute(
         "INSERT INTO share_settings VALUES(?,?,?,?,?) ON CONFLICT(s) DO UPDATE SET enabled=excluded.enabled,"
         "auto=excluded.auto,browser=excluded.browser,search=excluded.search "
         "WHERE (enabled,auto,browser,search)!=(excluded.enabled,excluded.auto,excluded.browser,excluded.search)",
         (s, enabled, auto, browser, search),
-    ).rowcount:
+    ).rowcount or changed:
         db.execute("DELETE FROM share_cache WHERE s=?", (s,))
         invalidate(db, s)
 
@@ -42,31 +52,45 @@ def register(db, s, msg):
         if len(url) <= 2048:
             db.execute("INSERT INTO share_sources VALUES(?,?,?,?,?,?)",
                        (s, msg.key, ordinal, url, card.title if card else "", card.description if card else ""))
+    # Auto-reading is an opt-in for standalone shares. A URL inside someone's conversation is still
+    # registered so an explicit question can refer to it without a second unsolicited summary.
     return bool(cfg["auto"] and len(urls) == 1 and len(urls[0]) <= 2048 and msg.actor != policy(db, s)["account"]
-                and (card or not msg.text.lstrip().startswith(("@", "＠", "/"))))
+                and (not commercial_card(card) if card else msg.text.strip().rstrip(".,;:!?，。；：！？") == urls[0]))
 
 
 def automatic(run):
     return run["request_key"].startswith("auto-share:")
 
 
-def candidates(db, run, events, grants):
+def candidates(db, run, events, grants, *, combine=False):
     s = run["s"]
     ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
     base = ("SELECT c.* FROM share_sources c JOIN events e ON c.s=e.s AND c.event=e.key "
-            "WHERE e.s=? AND NOT e.excluded AND (e.actor=? OR ?) ")
-    bind = (s, run["actor"], int("history.read" in grants))
+            "WHERE e.s=? AND NOT e.excluded AND (e.actor=? OR ?) "
+            "AND e.seq>coalesce((SELECT through_seq FROM conversation_resets WHERE s=e.s AND actor=?),0) ")
+    bind = (s, run["actor"], int("history.read" in grants), run["actor"])
+    # through_seq ends just before the current user input. Only historical dependencies use it.
+    history = base + "AND e.seq<=? AND e.at<=? "
+    horizon = (*bind, run["through_seq"], run["anchor"])
     if ref:
-        return "quote", db.execute(base + "AND c.event=? AND e.seq<=? LIMIT 2",
-                                   (*bind, ref, run["through_seq"])).fetchall()
+        quoted = db.execute(history + "AND c.event=? ORDER BY c.ordinal LIMIT 2", (*horizon, ref)).fetchall()
+        if combine:
+            direct = db.execute(base + "AND c.event=? ORDER BY c.ordinal", (*bind, events[-1]["key"])).fetchall()
+            if direct:
+                if not quoted:
+                    return "direct", direct
+                if len(quoted) + len(direct) > 2:
+                    raise Rejected("share_ambiguous")
+                return "pair", quoted + direct
+        return "quote", quoted
     for event in reversed(events):
-        direct = db.execute(base + "AND c.event=?", (*bind, event["key"])).fetchall()
+        direct = db.execute(base + "AND c.event=? ORDER BY c.ordinal", (*bind, event["key"])).fetchall()
         if direct:
             return "direct", direct
     recent = db.execute(
-        base + "AND NOT e.request AND e.category='shares' AND e.seq<=? AND e.at BETWEEN ? AND ? "
+        history + "AND NOT e.request AND e.category='shares' AND e.at>=? "
         "ORDER BY e.at DESC,e.seq DESC LIMIT 2",
-        (*bind, run["through_seq"], run["anchor"]-RECENT_MS, run["anchor"]),
+        (*horizon, run["anchor"]-RECENT_MS),
     ).fetchall()
     return "recent", recent
 
@@ -74,6 +98,10 @@ def candidates(db, run, events, grants):
 def access(db, run, *, search=False):
     cfg = settings(db, run["s"])
     grants = capabilities(db, run["s"], run["actor"])
+    if isinstance(run, dict) and (bound := run.get("bound_task")):
+        grants &= bound["grants"]
+        if cfg:
+            cfg = dict(cfg, browser=0, search=int("search" in bound["skills"]))
     auto = automatic(run)
     permit = cfg and ((cfg["search"] and "web.search" in grants and not auto) if search else
                       (cfg["auto"] if auto else "links.read" in grants))

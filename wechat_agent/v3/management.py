@@ -3,16 +3,17 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from . import (access, clues, conversation, directory, features, jobs, media, participation, quota, schedule_policy,
+from . import (access, clues, conversation, directory, features, job_tasks, jobs, media, participation, quota, schedule_policy,
                share_sources, sharing, triggers, video, voice, watches)
 from .contracts import Rejected, Scope, digest, identifier
+from .recollection import indexing
 from .storage import capabilities, grant_version
 
 _RIGHTS = {
     "scope": "scope", "persona": "persona", "voice": "voice", "grants": "grants",
     "participation": "settings", "web": "settings", "media": "settings", "skills": "settings",
     "schedule_policy": "settings", "watch_policy": "settings", "video": "settings",
-    "limits": "settings", "recall": "settings", "profile": "settings",
+    "limits": "settings", "recall": "settings", "profile": "settings", "history_index": "settings",
 }
 
 
@@ -77,7 +78,7 @@ def settings(app, db, operator, row):
         flags = features.flags(db, s)
         data.update(
             limits=quota.limits(db, s, app.budget),
-            skills={k: flags.get(k, k not in features.OPTIONAL) for k in app.runner.kernel.skills},
+            skills={k: flags.get(k, k not in features.OPTIONAL) for k in app.runner.actions.handlers},
             web=_values(db, s, "share_settings", dict(enabled=False, auto=False, browser=False, search=False)),
             media=_values(db, s, "media_policy", dict(enabled=False, indexing="off")),
             video=asdict(video.settings(db, s)), schedule_policy=schedule_policy.limits(db, s),
@@ -91,6 +92,9 @@ def settings(app, db, operator, row):
             data["watch_policy"] = {k: watch[k] for k in ("daily_checks", "max_daily", "cooldown_s")}
             data["profile"] = {"enabled": sharing._enabled(db, s)}
             data["recall"] = _values(db, s, "recall_policy", dict(zip(("mode","max_daily","timeout_ms"), clues.DEFAULT)))
+            index = _values(db, s, "text_index_policy", {"mode": "off"})
+            if app.history_encoder is not None or index["mode"] != "off":
+                data["history_index"] = index
     return data
 
 
@@ -164,9 +168,11 @@ def change(app, db, operator, row, section, values):
         access.configure(db, target(row), **merged)
     elif section == "profile":
         sharing.allow(db, target(row), **merged)
+    elif section == "history_index":
+        indexing.configure(db, s, available=app.history_encoder is not None, **merged)
     elif section == "skills":
         for key, enabled in values.items():
-            features.configure(db, s, app.runner.kernel.skills, key, enabled)
+            features.configure(db, s, app.runner.actions.handlers, key, enabled)
     elif section == "limits":
         quota.configure(db, s, app.budget, **merged)
     elif section == "participation":
@@ -185,24 +191,27 @@ def stop(db, row, run, now):
         raise Rejected("no_pending_work")
 
 
-def plans(db, operator, s):
+def plans(db, operator, s, *, connection):
     operator.require(s, "schedule")
     rows = db.execute(
         "SELECT j.*,coalesce(m.focus,'') AS focus FROM open_jobs j "
         "LEFT JOIN job_modes m ON m.s=j.s AND m.job=j.id WHERE j.s=? AND (? OR j.owner=?) "
         "ORDER BY j.next_at,j.id", (s, operator.owner, operator.actor))
     items = []
+    mismatched = job_tasks.mismatches(db, s, connection)
     for row in rows:
         job = jobs.from_row(row)
         rule = {k: v for k, v in job.rule.items() if k != "topic"}
         label = "主题监听" if rule["kind"] == "event" else triggers.stored(rule).label()
+        if job.id in mismatched:
+            label += " · " + job_tasks.BINDING_HINT
         items.append(dict(id=job.id, ref=job.ref, rule=rule, label=label, revision=job.revision,
                           state=job.state, owner=row["owner"], period=job.period, focus=job.focus,
                           format=job.format, next_at=job.next_at))
     return {"items": items, "actor": operator.actor}
 
 
-def schedule(db, operator, row, args, now):
+def schedule(db, operator, row, args, now, *, connection):
     s = row["s"]
     operator.require(s, "schedule")
     if set(args) != {"actor", "change", "revision", "request_id"}:
@@ -214,7 +223,7 @@ def schedule(db, operator, row, args, now):
     if not isinstance(change, dict) or change.get("action") == "list":
         raise Rejected("invalid_request")
     key = "console:" + digest(operator.device, args["request_id"])
-    jobs.command(db, s, actor, key, change, now)
+    jobs.command(db, s, actor, key, change, now, connection=connection)
 
 
 def services(app, db, operator, row):
@@ -225,8 +234,17 @@ def services(app, db, operator, row):
         result["voice"] = dict(input=voice.available(app.speech, "input"), output=voice.available(app.speech, "output"),
                                used_asr=usage["used_asr"], used_tts=usage["used_tts"])
     if operator.permits(s, "settings"):
-        result["model"] = dict(vision=bool(getattr(app.provider, "supports_vision", False)),
+        result["model"] = dict(vision=bool(getattr(app.provider, "supports_vision", False)), max_calls=quota.MODEL_LIMIT,
                                per_turn=app.budget.per_turn, reserve=app.budget.reserve)
+        if app.native_read and app.native_read.hosted_image:
+            result["image_service"] = app.native_read.hosted_image.status(db, s, now)
+        if row["kind"] == "group":
+            encoder = app.history_encoder
+            count = db.execute("SELECT count(*) FROM text_vectors WHERE s=? AND version=?",
+                               (s, encoder.version)).fetchone()[0] if encoder else 0
+            result["history_index"] = {"available": encoder is not None, "count": count}
+            if getattr(encoder, "reranker", None) is not None:
+                result["history_index"]["reranker"] = True
         result["web"] = dict(available=app.web is not None, durations=getattr(app.web, "durations", {}),
                              media=bool(getattr(app.web, "allow_media", False)),
                              browser=bool(getattr(app.web, "allow_browser", False)),
