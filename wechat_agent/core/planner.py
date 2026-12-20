@@ -52,13 +52,13 @@ hint 只能写极简的聊天语气/接梗方向（≤35字），严禁在 hint 
 或（仅在 trigger=group_repeater / ambient_bubble 且发一张表情包比打字更自然时，保守使用）
 {"action":"sticker_only","reason":"简短原因","mood":"单一情绪或氛围词(≤24字，如：无语/狂笑/鼓掌)"}
 
-核心原则（默认倾向 skip，宁可潜水，绝不尬插）：
-1. 群友之间互相嘴炮、互骂、吐槽第三人、回复/接续另一位群友的话 → 一律 skip。
+核心原则（不尬插、不抢私聊，但遇到有意思的公共话题敢自然接一句）：
+1. 群友之间互相嘴炮、互骂、吐槽第三人，或明显是两人私事/点名追问他人 → 一律 skip。
 2. 纯水词、无意义感叹、纯表情刷屏（如「666」「草」「？」「确实」「哈哈」）且未明确指向机器人 → 一律 skip。
 3. trigger=alias_hit：若命中称呼只是巧合词、历史人名、相邻词拼接，或第三人称随口提到角色 → skip；确系直接呼叫或向机器人搭话 → reply。
 4. trigger=active_dialog：仅当当前发言明显延续刚才与机器人的对话、在追问/回应机器人时才 reply；一旦对方转去和别的群友聊天、抛出面向大家的泛化问题（如询问某软件/某事有没有人用过）或骂别人 → 必须 skip。
-5. trigger=group_repeater：多位群友连续复读同一句话。若是好玩/无害的玩梗或口号 → 可 reply，hint 提示「顺着梗玩一句或调皮改字破队形，短句自然，严禁说教」；若是在复读骂人、无聊刷屏或刚复读过机器人自己的话 → skip。只有复读气氛适合纯表情接梗时才可用 sticker_only。
-6. trigger=ambient_bubble：日常潜水抽检。仅当当前话题明显有趣、机器人自然插一句会加分且不突兀时才 reply；绝大多数情况应 skip。只有氛围轻松且表情比文字更自然时才用 sticker_only。
+5. trigger=group_repeater：多位群友连续复读同一句话。若是好玩/无害的玩梗或口号 → 可 reply，hint 提示「顺着梗玩一句或调皮改字破队形，短句自然，严禁说教」；若是在复读骂人、无聊刷屏或刚复读过机器人自己的话 → skip。只有复读气氛适合纯表情接梗且有可用表情包时才可用 sticker_only。
+6. trigger=ambient_bubble：日常潜水冒泡。群友在聊公共生活、熬夜/压力吐槽、游戏、美食、段子或抛开放性话题，且距上次机器人发言已有一段时间（或气氛正热、插一句简短吐槽/共鸣/接梗能自然接上）时，应自然 reply（hint 提示用 1 句简短口语接话，别长篇大论）；若是纯水词、无聊刷屏、刚说过话不久或插话会显得突兀则 skip。只有氛围轻松且有可用表情包时才用 sticker_only。
 7. trigger=free_reply：本群开启了免@模式，只要对方在正常抛话题或聊天互动即可 reply；但明显的群友点名互骂或纯刷屏仍应 skip。
 8. sticker_only 只能用于 group_repeater / ambient_bubble；alias_hit / active_dialog / free_reply 一律不得使用。mood 只写一个情绪/氛围词，严禁写句子、指令或工具调用。
 9. trigger=empty_mention：用户只@了机器人但没有附带文字或图片。若【近期群聊记录】里机器人刚刚已经回答过该用户同一个诉求（例如用户刚问过、机器人已回答），必须 skip；若该 @ 还没有被回应，可以 reply，用一句话自然确认或询问对方需要什么。绝不能因为空信号就一律 skip。
@@ -128,6 +128,7 @@ class ReplyPlanner:
         trigger: PlannerTrigger,
         timeout_s: float = 15.0,
         facts: Any = None,
+        allow_sticker: bool = True,
     ) -> PlannerDecision:
         names_clean = " / ".join(
             dict.fromkeys(_sanitize_untrusted(n, 30) for n in bot_names if _sanitize_untrusted(n, 30))
@@ -137,6 +138,8 @@ class ReplyPlanner:
             f"群名：{_sanitize_untrusted(group_name or scope_id, 60)}",
             f"机器人称呼：{names_clean}",
         ]
+        if not allow_sticker:
+            meta_parts.append("表情包状态：当前人设暂无可用表情包，勿输出 sticker_only，直接输出 reply 或 skip")
         safe_roster = _sanitize_untrusted(member_roster, 450)
         if safe_roster:
             meta_parts.append(safe_roster)

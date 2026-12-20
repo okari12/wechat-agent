@@ -345,6 +345,11 @@ def _pick_state(
     return None, True
 
 
+def has_persona_stickers(db: Database, stickers_root: Path, persona: str) -> bool:
+    """Return True when the active persona has at least one indexed, readable sticker file."""
+    return bool(_indexed_candidates(db, stickers_root, persona))
+
+
 def resolve_sticker_selection(
     db: Database,
     stickers_root: Path,

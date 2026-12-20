@@ -846,3 +846,36 @@ def test_backfilled_dismissal_cannot_close_a_live_conversation():
         assert engine.snapshot("room").active_senders_1m == 0
         live = engine.observe("room", _arrival("继续", sender="alice", clock=clock), GroupSignals())
         assert live.trigger == "active_dialog"
+
+
+def test_repeater_ignores_single_char_interjections_between_repeated_lines() -> None:
+    signals = GroupSignals(chime_enabled=True, proactive_enabled=False)
+    for mode in ("legacy", "soft"):
+        engine, clock = _engine(
+            mode,
+            repeater_min_senders=3,
+            ambient_probe_every_n=12,
+            proactive_cooldown_s=0.0,
+            in_dialog_window_s=0.0,
+        )
+        engine.observe("r1", _arrival("我也打到六点半", sender="u1", clock=clock), signals)
+        engine.observe("r1", _arrival("唉", sender="u1", clock=clock), signals)
+        second = engine.observe("r1", _arrival("我也打到六点半", sender="u2", clock=clock), signals)
+        engine.observe("r1", _arrival("唉", sender="u2", clock=clock), signals)
+        third = engine.observe("r1", _arrival("我也打到六点半", sender="u3", clock=clock), signals)
+        if mode == "soft":
+            assert second.trigger == "group_repeater"
+        else:
+            assert third.trigger == "group_repeater"
+
+        # A real multi-char different topic still resets the wave.
+        engine.observe("r2", _arrival("一起吃饭", sender="u1", clock=clock), signals)
+        engine.observe("r2", _arrival("换个话题", sender="u2", clock=clock), signals)
+        after_topic = engine.observe("r2", _arrival("一起吃饭", sender="u3", clock=clock), signals)
+        assert after_topic.trigger != "group_repeater"
+
+        # Repeating a 1-char message itself still triggers normally.
+        engine.observe("r3", _arrival("草", sender="u1", clock=clock), signals)
+        s2 = engine.observe("r3", _arrival("草", sender="u2", clock=clock), signals)
+        s3 = engine.observe("r3", _arrival("草", sender="u3", clock=clock), signals)
+        assert (s2 if mode == "soft" else s3).trigger == "group_repeater"
