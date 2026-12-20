@@ -752,11 +752,19 @@ def record_matches(kind, name, title, preview, *, aligned=False):
     return bool(anchors) and all(s[:16] in content for s in anchors[:2])
 
 
+def _has_jpeg_trailer(data):
+    return len(data) >= 26 and data[-26:-24] == b"\xff\xd9"
+
+
 class PictureSave:
     """WeChat may ignore the requested path and create a new file in Pictures."""
     # Forwarded records use save time. Main-chat images use message time + local id.
     _name = re.compile(r"微信图片_(?:(?P<saved>\d{4}-\d\d-\d\d_\d{6})_\d{3}|"
                        r"(?P<message>\d{14}_[1-9]\d{0,18})_\d{1,10})\.(?:jpe?g|png|webp|gif|bmp)", re.I)
+    _dialog_message = re.compile(
+        r"微信图片_(?P<message>\d{14}_[1-9]\d{0,18})_\d{1,10}(?:\.(?:jpe?g|png|webp|gif|bmp))?",
+        re.I,
+    )
 
     def __init__(self, directory):
         self.directory = directory
@@ -810,13 +818,12 @@ class PictureSave:
             if len(data) != info.st_size:
                 return False
             receipt = None
-            if exact_size:
-                if (len(data), hashlib.md5(data, usedforsecurity=False).hexdigest()) not in checks:
-                    return False
-            elif path.suffix.lower() not in (".jpg", ".jpeg") or not photo.check_jpeg(data):
-                return False
-            else:
+            if exact_size and (len(data), hashlib.md5(data, usedforsecurity=False).hexdigest()) in checks:
+                pass
+            elif message and path.suffix.lower() in (".jpg", ".jpeg") and photo.check_jpeg(data):
                 receipt = (message, hashlib.sha256(data).digest())
+            else:
+                return False
             current = path.lstat()
             if (not os.path.samestat(info, current) or current.st_mtime_ns != info.st_mtime_ns
                     or current.st_nlink != 1 or current.st_size != info.st_size
@@ -895,18 +902,21 @@ class PhotoSource:
             return cls(index, checks, export_id, thumb)
         return None
 
-    def accepts_size(self, size):
-        # Only for an exact new export id. Never fall back from a failed digest at the original size.
+    def accepts_size(self, size, *, allow_exact=False):
+        # Only for an exact new export id. Never fall back from a failed digest at the original size
+        # unless the export carries WeChat's 24-byte re-encode trailer.
         if not self.export_id or not self.thumbnail or len(self.checks) != 1:
             return False
         expected = self.checks[0][0]
-        return 0 < abs(size - expected) * 100 <= expected * 4
+        diff = abs(size - expected)
+        return (diff >= 0 if allow_exact else diff > 0) and diff * 100 <= expected * 4
 
     def check_jpeg(self, data):
-        if not self.accepts_size(len(data)):
+        has_trailer = _has_jpeg_trailer(data)
+        if not self.accepts_size(len(data), allow_exact=has_trailer):
             return False
         # Some Windows exports append a 24-byte trailer. Decode only the image.
-        if data[-26:-24] == b"\xff\xd9":
+        if has_trailer:
             data = data[:-24]
         if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
             return False
@@ -933,8 +943,9 @@ class PhotoSource:
                 or not 0 < info.st_size <= 24 << 20):
             return False
         if receipt is not None:
-            return (self.accepts_size(info.st_size)
-                    and receipt == (self.export_id, hashlib.sha256(path.read_bytes()).digest()))
+            data = path.read_bytes()
+            return (self.accepts_size(len(data), allow_exact=_has_jpeg_trailer(data))
+                    and receipt == (self.export_id, hashlib.sha256(data).digest()))
         if info.st_size not in {n for n, _ in self.checks}:
             return False
         return (info.st_size, hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest()) in self.checks
@@ -1088,6 +1099,7 @@ class RecordViewer:
         self.previous_previews = set()
         self.expected_files = ()
         self.photo_source = self.photo_receipt = None
+        self.stale_preview = False
         self.reused = {}
         self.accepted = set()
 
@@ -1307,46 +1319,80 @@ class RecordViewer:
             return None
         self.attempts += 1
         points = self._content_points(hwnd, row)
-        fallback = points[-1] if len(points) == 2 else None
         bounds = row.BoundingRectangle
         position = (bounds.left, bounds.top, bounds.right, bounds.bottom)
         if not points or not self._is_image(row) or not self._click(hwnd, points[0]):
             self._note("invalid_point")
             return None
         self._note("photo_click")
-        until = min(self.deadline, time.monotonic() + 2)
-        while time.monotonic() < until:
-            time.sleep(.12)
-            # Only a transition from the exact foreground record to a recognized
-            # preview qualifies. An already-foreground preview is never a source.
-            previews = [(h, ctrl) for h, ctrl in dl._preview_windows(recheck=False) if self._owns(h)]
-            if (not previews and fallback and until - time.monotonic() < 1
-                    and self._owns(hwnd) and self._is_image(row)):
+        for round_idx in range(2):
+            if round_idx > 0:
+                wait_until = min(self.deadline, time.monotonic() + 0.6)
+                while time.monotonic() < wait_until and not self.stop.is_set():
+                    time.sleep(.1)
+                if not self._owns(hwnd) or not self._is_image(row):
+                    return None
                 current = row.BoundingRectangle
                 if position != (current.left, current.top, current.right, current.bottom):
                     return None
-                if self._click(hwnd, fallback):
-                    self._note("photo_retry")
-                fallback = None
-            for preview, control in previews:
-                if self._owns(preview):
-                    if preview in before:
-                        if len(before) != 1 or control.ProcessId != self.gui.pid or not self._is_image(row):
-                            self._note("ambiguous_preview")
+                if not self._click(hwnd, points[0]):
+                    return None
+                self._note("stale_reclick")
+            fallback = points[-1] if len(points) == 2 else None
+            until = min(self.deadline, time.monotonic() + 2)
+            stale_round = False
+            while time.monotonic() < until:
+                time.sleep(.12)
+                # Only a transition from the exact foreground record to a recognized
+                # preview qualifies. An already-foreground preview is never a source.
+                previews = [(h, ctrl) for h, ctrl in dl._preview_windows(recheck=False) if self._owns(h)]
+                if (not previews and fallback and until - time.monotonic() < 1
+                        and self._owns(hwnd) and self._is_image(row)):
+                    current = row.BoundingRectangle
+                    if position != (current.left, current.top, current.right, current.bottom):
+                        return None
+                    if self._click(hwnd, fallback):
+                        self._note("photo_retry")
+                    fallback = None
+                for preview, control in previews:
+                    if self._owns(preview):
+                        reused = preview in before
+                        if reused:
+                            if len(before) != 1 or control.ProcessId != self.gui.pid or not self._is_image(row):
+                                self._note("ambiguous_preview")
+                                return None
+                            self.reused[preview] = hwnd
+                            self._note("raised_preview")
+                            time.sleep(.32)
+                            if not self._owns(preview):
+                                self.reused.pop(preview, None)
+                                return None
+                        try:
+                            self._note("preview")
+                            self.stale_preview = False
+                            path = self._save_preview(preview, control, folder)
+                            if not path and reused and self.stale_preview:
+                                wait_until = min(self.deadline, time.monotonic() + 1.0)
+                                while time.monotonic() < wait_until and self._owns(preview):
+                                    time.sleep(.1)
+                                if self._owns(preview):
+                                    self.stale_preview = False
+                                    self._note("stale_retry")
+                                    path = self._save_preview(preview, control, folder)
+                            if path:
+                                self._note("saved")
+                                return path
+                            if reused and self.stale_preview and round_idx == 0 and self.deadline - time.monotonic() > 4.0:
+                                stale_round = True
+                                break
+                            self._note("save_failed")
                             return None
-                        self.reused[preview] = hwnd
-                        self._note("raised_preview")
-                        time.sleep(.32)
-                        if not self._owns(preview):
-                            self.reused.pop(preview, None)
-                            return None
-                    try:
-                        self._note("preview")
-                        path = self._save_preview(preview, control, folder)
-                        self._note("saved" if path else "save_failed")
-                        return path
-                    finally:
-                        self._leave(preview)
+                        finally:
+                            self._leave(preview)
+                if stale_round:
+                    break
+            if not stale_round:
+                return None
         return None
 
     def _save_dialog(self, preview, dialog):
@@ -1368,7 +1414,8 @@ class RecordViewer:
         import win32gui
         import uiautomation as auto
         dl = self.downloader
-        until = min(self.deadline, time.monotonic() + 1.5)
+        wait_s = 0.3 if preview in self.reused else 1.5
+        until = min(self.deadline, time.monotonic() + wait_s)
         button = None
         while time.monotonic() < until and self._owns(preview):
             button = dl._find_preview_button(control, ("保存", "Save"))
@@ -1442,7 +1489,15 @@ class RecordViewer:
             self._note("wrong_controls")
             return None
         value = edit.GetValuePattern()
-        suffix = Path(value.Value or "").suffix.lower()
+        default_raw = value.Value or ""
+        if self.photo_source and self.photo_source.export_id:
+            default_leaf = re.split(r"[\\/]", default_raw)[-1]
+            default_match = PictureSave._dialog_message.fullmatch(default_leaf)
+            if default_match and default_match["message"] != self.photo_source.export_id:
+                self.stale_preview = True
+                self._note("stale_preview")
+                return None
+        suffix = Path(default_raw).suffix.lower()
         if suffix not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
             suffix = ".jpg"
         target = folder / f"image-{self.attempts}{suffix}"
