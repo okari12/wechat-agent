@@ -26,13 +26,13 @@ if __package__:
     from .delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
     from .managed import (CacheRetention, ForwardRecord, PhotoSource, PhotoWorker, RecordFiles, RecordReader, RecordSlot, RecordViewer,
-                         attach_forward_images, lookup_forward, needs_record_images, record_check)
+                         attach_forward_images, lookup_forward, needs_record_images, parse_at_user_ids, record_check)
     from .voice import VoiceChat, attach_voice, send_clips
 else:
     from delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
     from managed import (CacheRetention, ForwardRecord, PhotoSource, PhotoWorker, RecordFiles, RecordReader, RecordSlot, RecordViewer,
-                         attach_forward_images, lookup_forward, needs_record_images, record_check)
+                         attach_forward_images, lookup_forward, needs_record_images, parse_at_user_ids, record_check)
     from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
@@ -1647,7 +1647,21 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     own_text = clean_text.partition("\n[引用 ")[0]
                     if clean_text.startswith("[转发聊天记录]"):
                         own_text = ""
-                    mentioned = any(f"@{bn}" in own_text for bn in bot_mention_names)
+                    at_user_ids: tuple[str, ...] = ()
+                    if "@" in own_text:
+                        raw_src = msg.get("source")
+                        if not raw_src and msg.get("local_id"):
+                            try:
+                                row_src = db.get_message_row(conv_id, int(msg["local_id"]), shard=msg.get("shard"))
+                                raw_src = (row_src or {}).get("source")
+                            except Exception:
+                                raw_src = None
+                        if raw_src:
+                            at_user_ids = parse_at_user_ids(_decompress_db_content(raw_src))
+                    mentioned = (
+                        (bool(self_username) and self_username in at_user_ids)
+                        or any(f"@{bn}" in own_text for bn in bot_mention_names)
+                    )
                     if TEST_TARGET:
                         if not sender_wxid or sender_wxid == self_username:
                             continue
@@ -1662,6 +1676,9 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         self_username=self_username,
                         self_nick=bot_group_nick or self_nick,
                     )
+                    for uid in at_user_ids:
+                        if uid != self_username and uid not in mentioned_uids:
+                            mentioned_uids.append(uid)
                     payload = {
                         "eventId": event_id,
                         "conversationId": conv_id,

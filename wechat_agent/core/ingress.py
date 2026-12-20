@@ -129,7 +129,11 @@ def strip_bot_mentions(
             s,
         ).strip()
 
-    if mentioned and s and not mentioned_other_ids and _STANDALONE_SINGLE_AT_RE.fullmatch(s):
-        return ""
+    if mentioned and s and not mentioned_other_ids:
+        if _STANDALONE_SINGLE_AT_RE.fullmatch(s):
+            return ""
+        # Protocol-level mention with a sender-side friend remark (`@remark\u2005...`):
+        # WeChat inserts U+2005 after real `@` picks; strip that leading remark cleanly.
+        s = re.sub(r"^@[^\u2005\n@]{1,40}\u2005\s*", "", s).strip()
 
     return s
