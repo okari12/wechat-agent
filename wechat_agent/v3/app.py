@@ -73,7 +73,13 @@ class Application(Intake):
         sandbox=None,
         history_encoder=None,
         illustrator=None,
+        mcp=None,
     ):
+        self.extension = None
+        if mcp is not None:
+            from .mcp import Mount
+            self.extension = mcp if isinstance(mcp, Mount) else Mount(mcp)
+            extra_handlers = (*extra_handlers, *self.extension.handlers)
         self.verified_original_devices = frozenset(verified_original_devices)
         self.native_read = native_read
         self.budget = budget
@@ -101,6 +107,8 @@ class Application(Intake):
         )
         super().__init__(Store(root), clock, merge_ms=merge_ms, resolve_reply=schedule_receipts.route,
                          capture_request=schedule_receipts.capture)
+        if self.extension:
+            self.extension.install(self.store)
         self.provider = provider
         self.renderer = renderer
         self.web = web
@@ -315,5 +323,6 @@ class Application(Intake):
             self.history_encoder,
             self.illustrator,
             self.context_hooks,
+            self.extension,
         )
         return self.runner.step(turn, lane=lane)

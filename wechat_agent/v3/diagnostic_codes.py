@@ -28,6 +28,7 @@ CHANNELS = {
     "duckduckgo": "DuckDuckGo",
     "tavily": "Tavily",
     "browser": "浏览器",
+    "mcp": "外部服务",
     "http": "网页直读",
     "search": "普通搜索",
     "hosted": "模型内置搜索",
@@ -53,6 +54,7 @@ PROVIDERS = frozenset(
     {
         "http",
         "browser",
+        "mcp",
         "search",
         "bing",
         "duckduckgo",
@@ -67,6 +69,7 @@ PROVIDERS = frozenset(
 )
 TOOLS = frozenset(
     {
+        "mcp",
         "web_fetch",
         "web_search",
         "recall",
@@ -131,6 +134,7 @@ CODES = (
             "feature_disabled",
             "service_unavailable",
             "browser_busy",
+            "mcp_busy", "mcp_error", "mcp_protocol",
             "job_connection_changed",
             "policy_denied",
             "review_inconclusive",
@@ -335,6 +339,9 @@ WHY = {
     "permission_denied": "你在这里缺少这项权限，可以请管理员单独授权",
     "feature_disabled": "这里没开启这项功能，可以请管理员在本群设置中开启",
     "service_unavailable": "当前服务未接通，需要管理员检查配置",
+    "mcp_busy": "外部服务正忙，请稍后再试",
+    "mcp_protocol": "外部服务的响应或工具声明与配置不符",
+    "mcp_error": "外部服务未能完成请求",
     "browser_busy": "浏览器正在处理其他请求，可稍后再试",
     "job_connection_changed": "定时委托的模型连接已变更，请恢复原连接或重新创建委托",
     "invalid_arguments": "请求参数没通过校验",

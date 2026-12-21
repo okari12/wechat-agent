@@ -107,6 +107,7 @@ def local_tools(db, batch, visible, event, grants):
         batch.register(outputs.voice_spec(schema), lambda db, n, a, p: [outputs.voice_proposal(body, a)])
     if not event["reply_to"] and "stickers" in visible and (labels := outputs.labels(db, run)):
         batch.register(outputs.sticker_spec(schema, labels), lambda db, n, a, p: [outputs.sticker_proposal(db, run, a)])
+    return not event["reply_to"] and not event.get("projected")
 
 
 def assemble(turn, run, actions):
@@ -135,13 +136,12 @@ def assemble(turn, run, actions):
                 event = dict(event, body=sheet.task, binding=True)
         space = Workspace(turn, run, MediaAccess(db, turn, run, event))
         space.files = files = documents.load(db, space, actions, event, visible, FILE_PLUGINS)
-        if has_files := files and (files.inputs or files.waiting):
-            event = dict(event, binding="files")
-        events[-1] = event
+        has_files = files and (files.inputs or files.waiting)
+        events[-1] = event = dict(event, binding="files") if has_files else event
         direct = source and not (source.bound or source.continuing or event.get("binding") or event.get("record"))
+        writable = direct and local_tools(db, batch, visible, event, grants)
         body = event["body"]
         if direct:
-            local_tools(db, batch, visible, event, grants)
             if not event["reply_to"] and (history := activity.requested(body) or scene.personal_request(body)):
                 actions.require(db, run, "recall")
             elif "grounded_memory" in visible:
@@ -151,6 +151,7 @@ def assemble(turn, run, actions):
         protected = {x[k] for x in targets for k in ("member", "reply_to") if k in x}
         boundary = egress.Egress.bind(body, handles=protected.union(files.withheld if files else ()),
                 rows=sheet.rows if sheet else (), local=private or event.get("binding") == "local_revision")
+        extra = turn.extension.bind(db, space, boundary, batch, writable) if turn.extension else None
         space.access.previous(db, space, event)
         basket = Basket(space, targets)
         public = PublicTools(db, turn, run, event, grants, visible, space, actions, boundary)
@@ -160,7 +161,7 @@ def assemble(turn, run, actions):
             art.mount(space)
         card = cards.bind(db, turn, run, actions, space) if "illustrations" in visible and direct else None
         context = Context(db, turn, run, events, visible, grants, space, local=bool(timer or history or sheet or public.hosted or has_files),
-                        connected=bool(public.can_search or public.can_fetch or public.hosted), profile=public.profile)
+                        connected=bool(extra or public.can_search or public.can_fetch or public.hosted), profile=public.profile)
         if files:
             files.context(context)
         if sheet:
@@ -177,8 +178,7 @@ def assemble(turn, run, actions):
                 context.data["schedule_question"] = {"body": prior["body"], "anchor": prior["anchor"]}
         assistant.restrict(db, run, context.data, local=bool(history or sheet or has_files or event.get("record")))
     context.load()
-    gap = read_material.gap(context.data)
-    if gap or context.data.get("quote_unavailable"):
+    if (gap := read_material.gap(context.data)) or context.data.get("quote_unavailable"):
         with turn.store.write() as db:
             check_lease(db, run, turn.clock())
             diagnostics.record(db, run, 0, "record", {"safe_code": "incomplete_material" if gap else "quote_unavailable"})
@@ -190,7 +190,7 @@ def assemble(turn, run, actions):
     context.data.update(public.hints())
     chat = context.allow_group_evidence and "archive" in visible
     recall = recall_tool.Recall(turn, context.scene_run, actions, history, notes, chat=chat) if (chat or notes) and not (public.hosted or context.data.get("quote_unavailable")) else None
-    plugins = [p for p in (basket, batch, recall, bench, art, card, files) if p]
+    plugins = [p for p in (basket, batch, recall, bench, art, card, files, extra) if p]
     states = [p.tracking() for p in (source, space, public, *plugins) if p]
     authority = digest(space.owner, bound["task"] if timer else None)
     tools = Toolset([partial(public.offer, actions), *(p.offer for p in plugins)], states=states, authority=authority, refusal=partial(actions.explain_missing, batch.items.clear))

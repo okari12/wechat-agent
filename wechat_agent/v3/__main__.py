@@ -79,6 +79,7 @@ def main():
     parser.add_argument("--web", action="store_true", help="explicitly enable public URL reads")
     parser.add_argument("--site", choices=NAMES, action="append", default=[],
                         help="opt in to one registered site adapter (repeat for multiple sites)")
+    parser.add_argument("--mcp-config", type=Path, help="trusted MCP server and exact group/tool allowlist JSON")
     parser.add_argument("--public-browser", action="store_true", help="allow isolated public rendering for authorized group requests")
     parser.add_argument("--search", action="store_true", help="allow public search using explicit query text")
     parser.add_argument("--public-recovery", action="store_true", help="allow same-article index lookup after an access wall")
@@ -159,6 +160,15 @@ def main():
     native = (NativeRead("responses" if args.codex_auth else "chat", args.model, args.vision or args.illustrations,
                          args.native_effort, args.base_url or "",actions=args.native_actions,
                          chat_continuation=args.chat_continuation) if args.native_read else None)
+    mcp = None
+    if args.mcp_config:
+        if not native:
+            parser.error("--mcp-config requires --native-read")
+        from .mcp import Mount
+        try:
+            mcp = Mount(args.mcp_config)
+        except ValueError:
+            parser.error("invalid MCP configuration or missing dedicated environment variable")
     if args.group_directory:
         if args.kind != "group" or args.member is not None or args.auto_share or args.charts:
             parser.error("--group-directory cannot bootstrap a member, charts, auto-share or direct messages")
@@ -206,7 +216,7 @@ def main():
               speech_for(args.voice_input, args.voice_output) as speech,
               closing(Application(args.data, provider=provider, budget=budget, speech_service=speech,
                                   native_read=native, sandbox=sandbox, illustrator=illustrator,
-                                  history_encoder=history_encoder)) as app):
+                                  history_encoder=history_encoder, mcp=mcp)) as app):
             provider.supports_vision = args.vision or args.illustrations
             provider.verified_output_limit = args.verified_output_limit
             if args.web:

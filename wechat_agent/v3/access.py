@@ -39,7 +39,7 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 
 CAPABILITIES = frozenset({
-    "chat.mention", "schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch", "history.read", "memory.manage",
+    "mcp.write", "chat.mention", "schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch", "history.read", "memory.manage",
     "files.read", "files.send", "sandbox.run", "images.create", "hosted.image", "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.render", "links.media", "web.search",
 })
 

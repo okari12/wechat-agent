@@ -74,7 +74,7 @@ def record(db, run, step, name, result):
             run["id"],
             run["revision"],
             step,
-            name if name in TOOLS else "runner",
+            name if name in TOOLS else "mcp" if name.startswith("mcp_") else "runner",
             code(result.get("safe_code")),
             encode(attempts[:12]),
         ),
