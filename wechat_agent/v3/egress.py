@@ -137,11 +137,11 @@ def _contains_private(value, withheld):
 
 def query(value, *, withheld=()):
     if not isinstance(value, str) or len(value) > 256:
-        raise Rejected("invalid_query")
+        raise Rejected("invalid_query", field="query")
     value = normalized(value).strip()
     if (not 1 <= len(value) <= 160 or not value.isprintable() or SENSITIVE.search(value)
             or "%" in value or _contains_private(value, withheld)):
-        raise Rejected("invalid_query")
+        raise Rejected("invalid_query", field="query")
     return " ".join(value.split())
 
 

@@ -6,7 +6,7 @@ from .. import charts, cloud, evidence, reminder_time
 from ..assets import render_image
 from ..calendar import PERIODS
 from ..contracts import Rejected
-from ..execution.tools import schema
+from ..execution.tools import choice, schema
 from ..report_sharing import check_shared
 from ..reporting import build_report, require_source
 from ..reports import as_text
@@ -163,8 +163,8 @@ def publication(body, data):
 
 
 def spec():
-    return schema("group_report", "立即发布本群报告，不能代替未来日程。",
-        {"period": {"type": "string", "enum": list(PERIODS)}, "format": {"type": "string", "enum": ["text", "image", "wordcloud"]}})
+    return schema("group_report", "本次回复发布一份本群报告，返回暂存状态。",
+        {"period": choice("统计周期。", PERIODS), "format": choice("文字、长图或词云。", ["text", "image", "wordcloud"])})
 
 
 def output(body, args):

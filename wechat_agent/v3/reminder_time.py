@@ -160,6 +160,14 @@ def _intervals(source):
     return found + ["半小时后"] * text.count("半小时后")
 
 
+def without_padding(fields, expected):
+    """Some clients fill unused clock fields with integer zero. Never discard a meaningful midnight."""
+    if not isinstance(fields, dict):
+        return fields
+    zeros = {"hour", "minute", "day", "weekday", "minutes", "after_minutes"} - expected.keys()
+    return {k: v for k, v in fields.items() if k not in zeros or type(v) is not int or v != 0}
+
+
 def verify(source, supplied, anchor, *, supplement="", current=None):
     """Bind a proposed calendar to a single explicit time, not to model wall time."""
     spans = _intervals(source)
@@ -188,6 +196,7 @@ def verify(source, supplied, anchor, *, supplement="", current=None):
             raise Rejected("invalid_schedule")
         supplied = parse(supplied, anchor)
     rule = triggers.requested(value, anchor, 1)
+    supplied = without_padding(supplied, value)
     if supplied is not None and (triggers.requested(supplied, anchor, 1) != rule or
                                  value["kind"] == "at" and supplied.keys() != value.keys()):
         raise Rejected("invalid_schedule")
@@ -212,6 +221,7 @@ def verify_change(source, kind, changes, anchor):
         given.pop("kind")
     else:
         raise Rejected("invalid_schedule")
+    changes = without_padding(changes, given)
     if changes != given or any(type(v) is not type(given[k]) for k, v in changes.items()):
         raise Rejected("unclear_change")
     return changes

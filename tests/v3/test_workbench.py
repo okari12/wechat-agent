@@ -13,7 +13,7 @@ from wechat_agent.v3.public_reader import Page
 from wechat_agent.v3.workbench import plot, values
 from wechat_agent.v3.workbench.backend import MontyBackend
 
-from .native_support import attachment_limit, names, receive, result, run, tools
+from .native_support import attachment_choices, names, receive, result, run, tools
 from .support import ALICE, MONTH, ROOM, deliver
 
 GRANTS = {"sandbox.run", "charts.draw", "web.search", "links.read", "history.read", "schedule.repeat"}
@@ -32,8 +32,8 @@ def image_id(r, key="calc"):
 
 def preview(r, key="calc", call="see"):
     def invoke():
-        assert attachment_limit(r.model.calls[-1]) == 0
-        return tools((call, "web_fetch", {"target": image_id(r, key)}))
+        assert not attachment_choices(r.model.calls[-1])
+        return tools((call, "web_fetch", {"target": image_id(r, key), "cursor": None, "range": [], "focus": "", "include_media": False}))
 
     return invoke
 
@@ -153,7 +153,8 @@ def test_prior_data_handles_cannot_be_reused_after_commit(bench):
     deliver(r)
     r.model.replies = [calc("inputs[0]", "copy", inputs=[asset_id]), "7", "7"]
     run(r, "用沙箱读取之前数据", key="new")
-    assert result(r.model.calls[-1], "copy") == {"safe_code": "invalid_arguments"}
+    reply = result(r.model.calls[-1], "copy")
+    assert reply["safe_code"] == "invalid_arguments" and reply["hint"] and asset_id not in str(reply)
     assert "7" not in deliver(r).text
 
 
@@ -186,6 +187,68 @@ def test_gate_rechecked_after_computation_before_any_figure_is_published(drawing
     rid = run(r, DRAW)
     assert r.app.status(ROOM, ALICE, rid)["state"] == "cancelled"
     assert not list(r.app.store.root.glob("*.png")) and not r.app.delivery.claim(ROOM, "desk")
+
+
+@pytest.mark.parametrize("limit", ["calls", "units"])
+def test_final_model_exchange_can_select_an_existing_preview_without_an_extra_call(drawing, limit):
+    from wechat_agent.v3 import quota
+    from wechat_agent.v3.budget import Budget
+
+    r = drawing
+    if limit == "units":
+        # Enough for the preview plus one selection, even though nine more calls are nominally available.
+        r.app.budget = Budget(estimate=lambda *_: 4000, per_turn=30000)
+    else:
+        with r.app.store.write() as db:
+            limits = quota.limits(db, ROOM.key, r.app.budget)
+            quota.configure(db, ROOM.key, r.app.budget, **dict(limits, max_calls=3))
+    r.model.replies = [calc("[['甲',8],['乙',10]]", outputs=PLOT), preview(r), pick(r)]
+    run(r, DRAW)
+    assert len(r.model.calls) == 3 and names(r.model.calls[-1]) == {"attach"}
+    assert deliver(r).kind == "image" and not r.app.delivery.claim(ROOM, "desk")
+
+
+@pytest.mark.parametrize("trailing", ["", "图表已发送。", "\n我已经设置好了。"])
+def test_partial_plot_keeps_computed_totals_and_confirms_only_the_committed_change(drawing, trailing):
+    r = drawing
+    conclusion = "青松馆 324 元，白鹭馆 330 元。选青松馆便宜 6 元。"
+    r.model.replies = [
+        tools(("monthly", "schedule", dict(MONTH, evidence="每月4号提醒发月报"))),
+        calc("[['青松馆',60*6*9//10],['白鹭馆',55*6]]", outputs=PLOT),
+        conclusion + trailing, conclusion + trailing,
+    ]
+    run(r, "青松馆60元打九折，白鹭馆55元，六人总价对比画张图，另外每月4号提醒发月报")
+    text = deliver(r).text
+    assert text.startswith(conclusion) and "未完成预览" in text
+    assert not trailing or trailing.strip() not in text
+    assert "已设置" in text and len(r.app.jobs(ROOM, ALICE)) == 1
+    assert not r.app.delivery.claim(ROOM, "desk")
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_x03_mixed_computation_and_local_proposal_split_before_dispatch(bench, repeat, reverse):
+    r = bench
+    compute = ("c", "sandbox", {"code": "330 - 324"})
+    stage = ("s", "schedule", dict(MONTH, evidence="每月4号提醒发月报"))
+    pair = [stage, compute] if reverse else [compute, stage]
+
+    def replan():
+        assert not r.app.jobs(ROOM, ALICE)
+        for key in ("s", "c"):
+            assert result(r.model.calls[-1], key)["safe_code"] == "split_required"
+        return tools(("c2", *compute[1:]), ("s2", *stage[1:])) if repeat else tools(("c2", *compute[1:]))
+
+    r.model.replies = [tools(*pair), replan, tools(("s2", *stage[1:])), "相差6元。"]
+    rid = run(r, "计算330和324的差额，另外每月4号提醒发月报")
+    with r.app.store.read() as db:
+        assert db.execute("SELECT tools FROM read_runs WHERE run=?", (rid,)).fetchone()[0] == (0 if repeat else 2)
+    if repeat:
+        assert r.app.status(ROOM, ALICE, rid)["reason"] == "multiple_changes"
+        assert not r.app.jobs(ROOM, ALICE) and len(r.model.calls) == 2
+    else:
+        assert result(r.model.calls[2], "c2")["value"] == 6
+        assert [j.text for j in r.app.jobs(ROOM, ALICE)] == ["发月报"]
 
 
 def test_x03_search_compare_discount_plot_preview_and_atomic_schedule(drawing):
@@ -317,7 +380,7 @@ def test_failed_redraw_followed_by_plain_calculation_never_sends_old_draft(drawi
     run(r, DRAW)
     assert result(r.model.calls[4], "bad")["safe_code"] == "chart_data"
     assert result(r.model.calls[5], "sum")["value"] == 18
-    assert attachment_limit(r.model.calls[-1]) == 0
+    assert not attachment_choices(r.model.calls[-1])
     assert "没有生成" in deliver(r).text
     assert not r.app.delivery.claim(ROOM, "desk")
 

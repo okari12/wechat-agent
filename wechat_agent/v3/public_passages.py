@@ -84,7 +84,7 @@ def bounds(value):
         return None
     if not (isinstance(value, list) and len(value) == 2 and all(type(n) is int for n in value)
             and 0 <= value[0] < value[1] <= 12000):
-        raise Rejected("invalid_arguments")
+        raise Rejected("invalid_arguments", field="range")
     return slice(*value)
 
 
@@ -109,8 +109,8 @@ def local(public, actions, spec, revisits, handles, args):
         return None
 
     def read(a, timeout):
-        if set(a) - {"target", "range", "focus"} or not isinstance(a.get("focus", ""), str):
-            raise Rejected("invalid_arguments")
+        if "cursor" in a:
+            raise Rejected("invalid_arguments", field="cursor")
         limits = bounds(a.get("range"))
         if not opaque:
             reply = expand(public, actions, revisits, {"ref": handle}, timeout)
@@ -118,8 +118,8 @@ def local(public, actions, spec, revisits, handles, args):
         if handle not in handles and handle not in workspace.data_ids():
             return {"safe_code": "invalid_asset", "local": True}
         kind, value = ("preview", handle) if handle in handles else workspace.read(handle)
-        if limits and (kind in ("preview", "original") or not isinstance(value, (list, str))):
-            raise Rejected("invalid_arguments")
+        if limits and kind not in ("preview", "original") and not isinstance(value, (list, str)):
+            raise Rejected("invalid_arguments", field="range")
         if kind == "preview":
             return {"safe_code": "ok", "preview": handle}
         if kind == "original":
@@ -135,14 +135,15 @@ def local(public, actions, spec, revisits, handles, args):
 def offer(public, actions, observations):
     reviewed = revisits(observations)
     handles = public.workspace.handles()
-    if not (public.sources or handles or public.workspace.data_ids() or reviewed):
+    remote = public.can_fetch and (not public.hosted or not observations or public.sources)
+    if not (remote or handles or public.workspace.data_ids() or reviewed):
         return
-    fields = {"target": {"type": "string", "minLength": 1, "maxLength": 2048}, "cursor": {"type": "string", "maxLength": 32},
-                  "range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
-                  "focus": {"type": "string", "maxLength": 120}, "include_media": {"type": "boolean"}}
-    spec = schema("web_fetch", "读公开 URL、来源 ref、expand_ref 或本轮 asset_id。cursor 翻页。"
-                  "range 为 [开始,结束)，focus 可填重点或 text、images、video，视频用 include_media=true。",
-                  fields, optional=fields.keys() - {"target"})
+    fields = {"target": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "本轮 URL、ref、expand_ref 或 asset_id。"},
+              "cursor": {"type": "string", "maxLength": 32, "description": "仅续页用上次游标，首次省略。"},
+              "range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2, "description": "文本区间，左闭右开。图片省略。"},
+              "focus": {"type": "string", "maxLength": 120, "description": "阅读重点，images 取图，video 取视频。"},
+              "include_media": {"type": "boolean", "description": "同时提取图片或视频。"}}
+    spec = schema("web_fetch", "读公开来源或本轮产物，返回正文、媒体句柄或预览。", fields, optional=fields.keys() - {"target"})
     yield Tool(spec, partial(public.run_one, actions, "web_fetch"), REMOTE_READ, bind_choices=True,
                specialize=partial(local, public, actions, spec, reviewed, handles), canonical=public.identify,
                progress=lambda r: ("access_wall",) if r["safe_code"] == "access_wall" else (),

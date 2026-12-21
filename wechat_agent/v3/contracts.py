@@ -10,6 +10,10 @@ from uuid import uuid4
 class Rejected(ValueError):
     """A bounded public error code, never a user-provided value."""
 
+    def __init__(self, code, *, field=""):
+        super().__init__(code)
+        self.field = field
+
 
 class MissingCapability(Rejected):
     """Keep registry metadata separate from the fixed failure code."""

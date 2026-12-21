@@ -218,7 +218,7 @@ def test_recurrence_schema_restart_and_delivery_are_consistent(calendar, text, r
     assert receive(r, text) == rid and r.app.work_one() is None
     tool = next(t["function"] for t in r.model.calls[0]["tools"] if t["function"]["name"] == "schedule")
     assert "monthly" in tool["parameters"]["properties"]["trigger"]["properties"]["kind"]["enum"]
-    assert "09:00" in tool["description"]
+    assert "09:00" in tool["parameters"]["properties"]["trigger"]["description"]
     assert "2027-01-04 " + clock in deliver(r).text
     [job] = r.app.jobs(ROOM, ALICE)
     r.now[0] = job.next_at - 1

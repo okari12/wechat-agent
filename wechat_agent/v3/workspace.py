@@ -94,7 +94,8 @@ class Workspace:
         count = self.access.limit if self.access.can_deliver and not self.access.denial else 0
         seen = {o["result"].get("preview") for o in observations}
         handles = [h for h in self.handles() if (h in seen if h in latest else count)]
-        return handles, len(latest) + count
+        capacity = max(count, int(self.access.can_deliver and not self.access.clip_denial))
+        return handles, len(latest) + count if handles else self.products.capacity + capacity
 
     def invalidate(self):
         self.chosen = None

@@ -19,12 +19,13 @@ _NO_PLOT = re.compile(
 )
 PLOT = {
     "type": "object",
+    "description": "需要出图时填写。代码须返回 2–12 个 [标签,数值] 对，图片需预览核对。",
     "additionalProperties": False,
     "required": ["kind", "title"],
     "properties": {
-        "kind": {"type": "string", "enum": ["bar", "line"]},
-        "title": {"type": "string", "minLength": 1, "maxLength": 48},
-        "unit": {"type": "string", "minLength": 1, "maxLength": 8},
+        "kind": {"type": "string", "enum": ["bar", "line"], "description": "柱状图或折线图。"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 48, "description": "图表标题。"},
+        "unit": {"type": "string", "minLength": 1, "maxLength": 8, "description": "数值单位。"},
     },
 }
 

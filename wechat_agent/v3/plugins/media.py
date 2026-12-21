@@ -116,8 +116,8 @@ def voice_requested(body):
 
 
 def voice_spec(schema):
-    return schema("voice", "用当前角色说一句简短的口语回复。按需求回答或朗读，不承诺未执行的操作。",
-                  {"text": {"type": "string", "minLength": 1, "maxLength": 120}})
+    return schema("voice", "用当前角色的音色回复或朗读，返回语音暂存结果。",
+                  {"text": {"type": "string", "minLength": 1, "maxLength": 120, "description": "简短自然的口语，不承诺未执行的操作。"}})
 
 
 def voice_proposal(body, args):
@@ -133,8 +133,8 @@ def voice_proposal(body, args):
 
 
 def sticker_spec(schema, approved):
-    return schema("sticker", "按语境选择一张本群当前角色已审核的表情。没有合适的就用文字。",
-                  {"label": {"type": "string", "enum": list(approved)}})
+    return schema("sticker", "选用当前角色的一张已审核表情，返回暂存结果。没有合适的就用文字。",
+                  {"label": {"type": "string", "enum": list(approved), "description": "与当前语境相符的候选标签。"}})
 
 
 def sticker_proposal(db, run, args):

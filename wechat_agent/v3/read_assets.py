@@ -6,7 +6,7 @@ from functools import partial
 from . import artifacts, derived, public_media, scene, video
 from .contracts import Rejected
 from .egress import indirect_order, unquoted
-from .execution.tools import SELECT, State, Tool, schema
+from .execution.tools import SELECT, State, Tool, argument_hint, schema
 from .submission import Route, Selection
 from .workspace import Workspace
 
@@ -65,28 +65,26 @@ class Basket:
         self.route = Route()
 
     def tracking(self):
-        def restore(state):
-            self.route = Route.parse(state, self.targets)
-        return State("routing", lambda: self.route.declaration() if self.workspace.chosen is not None else {}, restore)
+        return State("routing", lambda: self.route.declaration() if self.workspace.chosen is not None else {},
+                     lambda state: setattr(self, "route", Route.parse(state, self.targets)))
 
     def offer(self, observations=()):
         handles, limit = self.workspace.choices(observations)
-        if not handles and not self.targets:
+        if not limit and not self.targets:
             return []
-        prompt = ("替换本轮出站声明。只用当前 asset_id，空声明清空。layout 选自动、直发或合并。"
-                  "引用只用 reply_targets 的 reply_to，none 关闭自动引用。点名只用 member，最多三人。"
-                  "仅暂存，设备可能降级，不能声称已经发出。")
+        prompt = ("随微信回复发送本轮已获取或生成的图片、视频、文件或表情包，可选直发、合并转发、引用回复和 @ 提醒。"
+                  "返回暂存的附件列表，随最终回复一起发出。")
         asset = {"type": "string", "enum": handles} if handles else {"type": "string"}
         fields = {
-            "asset_ids": {"type": "array", "items": asset, "maxItems": limit if handles else 0},
-            "layout": {"type": "string", "enum": ["auto", "direct", "bundle"]},
-            "reply_to": {"type": "string", "maxLength": 20},
-            "mention_user_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+            "asset_ids": {"type": "array", "items": asset, "minItems": 0, "maxItems": limit, "description": "本轮 asset_id，生成图先预览。[] 清空。"},
+            "layout": {"type": "string", "enum": ["auto", "direct", "bundle"], "description": "自动、直发或合并转发。"},
+            "reply_to": {"type": "string", "maxLength": 20, "description": "近期消息句柄，none 关闭引用。"},
+            "mention_user_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 3, "description": "本群 member 句柄，最多三人。"},
         }
         spec = schema("attach", prompt, fields, optional=tuple(fields))
-        return [Tool(spec, partial(self.select, handles), SELECT, serial=bool(handles), on_split=self.workspace.invalidate)]
+        return [Tool(spec, partial(self.select, spec, handles), SELECT, serial=bool(handles), terminal=bool(handles and not self.workspace.chosen), on_split=self.workspace.invalidate)]
 
-    def select(self, handles, args, timeout):
+    def select(self, spec, handles, args, timeout):
         try:
             route = Route.parse(args, self.targets)
             ids = args.get("asset_ids", [])
@@ -99,7 +97,9 @@ class Basket:
                 self.workspace.selection(db, self.workspace.turn.clock())
         except Rejected as exc:
             self.workspace.invalidate()
-            return {"safe_code": str(exc), "staged": []}
+            field = exc.field or ("asset_ids" if str(exc) == "invalid_asset" else "")
+            hint = {"hint": argument_hint(spec, args, field)} if field else {}
+            return {"safe_code": str(exc), "staged": [], **hint}
         self.route = route
         return {"safe_code": "ok", "staged": self.workspace.chosen}
 
@@ -111,5 +111,4 @@ class Basket:
                 chosen = self.workspace.selection(db, turn.clock())
             for row in chosen:
                 artifacts.verified(turn.store.root, row)
-        if handles or route != Route():
-            return Selection(handles, self.workspace.selection, only, route)
+        return Selection(handles, self.workspace.selection, only, route) if handles or route != Route() else None

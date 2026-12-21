@@ -226,7 +226,7 @@ def test_owner_and_phone_use_the_same_per_room_controls(panel):
     updated = r.mac.show()
     assert updated["revision"] != first["revision"]
     assert updated["data"]["services"]["history_index"] == {"available": True, "count": 1}
-    assert updated["data"]["services"]["model"]["max_calls"] == 8
+    assert updated["data"]["services"]["model"]["max_calls"] == 12
     assert r.mac.show(OTHER)["data"]["settings"]["history_index"] == {"mode": "off"}
     assert "history_index" not in r.mac.show(PRIVATE)["data"]["settings"]
     r.app.history_encoder = None

@@ -324,7 +324,7 @@ def test_search_words_inside_multiple_notices_never_start_a_search(combined, sub
     if len(subjects) > 1:
         orders.append("每个月4号提醒发月报")
     r.model.replies = [
-        tools(*[(str(i), "schedule", {"op": "create", "execution": "notice", "text": text, "evidence": orders[i]})
+        tools(*[(str(i), "schedule", {"op": "create", "text": text, "evidence": orders[i]})
                 for i, text in enumerate(subjects)]),
         "请以回执为准。",
     ]

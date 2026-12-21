@@ -30,6 +30,8 @@ def _citation(url):
 
 def collect(public, pairs, attempts, *, search, primary=False):
     items, candidates, gaps = [], [], []
+    if not search and public.auto_clip and len(pairs) == 1 and pairs[0][1].video:
+        public.access.choose_clip()
     denied_x = excludes_x(public.routes.request)
     # Preserve original positions across pages and across restarts, not across independent links.
     source_key = "search" if search else pairs[0][0]

@@ -9,12 +9,7 @@ from .draft import Draft
 from .scene import Brief, eligible
 
 _POLICY = Policy(exclusive=True, external=True, max_chars=1024, timeout_s=6)
-_DESCRIPTION = (
-    "在本地绘制单只动物的卡通插画。按请求选择主角、动作、场景、配色和点缀。"
-    "top 和 bottom 是上下两行原文，没指定就填空字符串。不能增删指定文案。"
-    "输出临时图片。必须用 web_fetch 传 asset_id 预览核对，必要时可以调整一次，再用 attach 选最新版。"
-    "最终简短回应，无需描述操作过程。"
-)
+_DESCRIPTION = "在本地绘制单只动物的卡通插画，返回待预览的临时图片句柄。必要时可调整一次。"
 
 
 def enabled(db, turn, run, actions, event):

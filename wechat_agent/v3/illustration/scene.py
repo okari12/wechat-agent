@@ -49,9 +49,11 @@ class Brief:
         self.text = text
 
     def spec(self):
-        values = {"animal": ANIMALS, "scene": SCENES, "pose": POSES, "palette": PALETTES, "motif": MOTIFS}
-        return {**{k: {"type": "string", "enum": list(items)} for k, items in values.items()},
-                **{k: {"type": "string", "maxLength": 22} for k in ("top", "bottom")}}
+        values = {"animal": (ANIMALS, "主角"), "scene": (SCENES, "场景"), "pose": (POSES, "动作与表情"),
+                  "palette": (PALETTES, "配色"), "motif": (MOTIFS, "点缀")}
+        return {**{k: {"type": "string", "enum": list(items), "description": note} for k, (items, note) in values.items()},
+                **{k: {"type": "string", "maxLength": 22, "description": f"{pos}行指定原文，未指定填空字符串。"}
+                   for k, pos in (("top", "上"), ("bottom", "下"))}}
 
     def validate(self, args):
         if set(args) != {f.name for f in fields(Scene)}:

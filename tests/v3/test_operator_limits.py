@@ -46,7 +46,7 @@ def test_per_turn_can_only_reduce_host_budget_and_bad_values_are_atomic(panel):
     r = panel
     client = r.mac
     rev = client.show()["revision"]
-    for entry in [{"max_calls": 9}, {"personal_facts": -1}, {"daily_calls": True},
+    for entry in [{"max_calls": 13}, {"personal_facts": -1}, {"daily_calls": True},
                   {"shared_facts": "8"}, {"per_turn": r.app.budget.per_turn+1}, {"per_turn": 0}]:
         with pytest.raises(Rejected):
             client.patch("bad", rev, "limits", entry)

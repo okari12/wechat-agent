@@ -6,7 +6,7 @@ from .. import diagnostics, interrupts
 from ..contracts import MissingCapability, Rejected, encode
 from ..runtime import claim_inline_share
 from .task import MAX_TOOLS, Task
-from .tools import LOCAL_CHANGE, Tool
+from .tools import LOCAL_CHANGE, Tool, argument_hint, normalize
 
 
 def accept(task: Task, calls, offered: dict[str, Tool], transcript):
@@ -36,7 +36,8 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
                 break
         if not tool or len(encode(call.arguments)) > tool.policy.max_chars:
             raise Rejected("invalid_output")
-        tool = tool.resolve(call.arguments)
+        args = normalize(call.arguments, tool.spec["function"]["parameters"])
+        tool = tool.resolve(args)
         if tool.policy.exclusive:
             exclusive.append(tool.name)
         ids.add(call.call_id)
@@ -44,18 +45,17 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
             {
                 "name": tool.name,
                 "id": call.call_id,
-                "args": call.arguments,
+                "args": args,
                 "binding": tool.binding,
-                "offered": tool.offered(call.arguments),
+                "offered": tool.offered(args),
                 "local_change": tool.policy == LOCAL_CHANGE,
             }
         )
         external |= tool.policy.external
-    if external:
-        # A remote call cannot race a mutation or observe uncommitted private data.
-        exclusive.extend(op["name"] for op in pending if offered[op["name"]].policy == LOCAL_CHANGE)
-    if exclusive and len(calls) > 1:
-        if len(exclusive) != 1 or task.state.get("split_once"):
+    # A local proposal conflicts with external work, but is not a second exclusive operation.
+    changes = [op["name"] for op in pending if external and op["local_change"]]
+    if (exclusive or changes) and len(calls) > 1:
+        if len(exclusive) > 1 or len(changes) > 1 or task.state.get("split_once"):
             raise Rejected("multiple_changes")
         if not all(op["offered"] and offered[op["name"]].matches_offer(op["args"]) for op in pending):
             raise Rejected("invalid_output")
@@ -63,10 +63,10 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
             candidate = offered[op["name"]].resolve(op["args"])
             if candidate.policy.exclusive and candidate.on_split:
                 candidate.on_split()
-        # Account for all slots. None of this batch is evidence or a proposal, even on recovery.
-        note = f"上一批全部未执行。请分轮重新调用，{exclusive[0]} 必须单独调用。"
-        task.state.update(split_once=True, repair_note=note, stall=task.state["stall"] + 1)
-        task.save(len(calls), split=True)
+        # The provider call is already metered. No tool in this rejected batch executed.
+        note = f"上一批全部未执行。请分轮重新调用，{(exclusive or changes)[0]} 必须单独调用。"
+        task.state.update(split_once=True, repair_note=note)
+        task.save(split=True)
         return {"safe_code": "split_required", "hint": note}
     task.state.update(pending=pending, gained=False)
     transfer = False
@@ -95,27 +95,27 @@ def _attempt(task, op, tool):
     except Rejected as exc:
         if str(exc) not in ("invalid_arguments", "invalid_query"):
             raise
-        return {"safe_code": str(exc)}
+        return {"safe_code": str(exc), "hint": argument_hint(tool.spec, op["args"], exc.field)}
 
 
 def _run(task, op):
     name, args = op["name"], op["args"]
     # A saved call alone cannot authorize a new implementation, changed backend, or withdrawn tool.
-    if not op["offered"]:
-        return {"safe_code": "invalid_arguments"}
     tool = task.tools.current(task.observed).get(name)
     if tool:
         tool = tool.resolve(args)
     if not tool or op["binding"] != tool.binding:
         raise Rejected("missing_authorization")
-    if not tool.offered(args):
-        return {"safe_code": "invalid_arguments"}
+    if not op["offered"] or not tool.offered(args):
+        return {"safe_code": "invalid_arguments", "hint": argument_hint(tool.spec, args)}
     if "buffered" in op:
         return op["buffered"]
     key = tool.signature(args)
     if not tool.policy.repeatable and key in task.state["seen"]:
         return {"safe_code": "repeated_request"}
     reply = _attempt(task, op, tool)
+    if reply["safe_code"] in ("invalid_arguments", "invalid_query") and not reply.get("hint"):
+        reply["hint"] = argument_hint(tool.spec, args)
     now = task.turn.clock()
     if now >= task.deadline:
         raise Rejected("budget_exhausted")

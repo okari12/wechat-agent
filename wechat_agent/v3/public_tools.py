@@ -27,7 +27,7 @@ from .public_media import Collector
 from .runtime import check_lease, read_deadline
 from .sites import profiles
 from .sites.content import index_query, public_permalink
-from .sites.services import excludes_x, is_x
+from .sites.services import account_url, excludes_x, is_x
 
 
 class PublicTools:
@@ -95,7 +95,7 @@ class PublicTools:
         if self.hosted:
             return self.hosted.hints()
         links = [{"ref": k, "title": excerpt(v["title"], 100), "origin": v.get("origin", "direct")} for k, v in self.sources.items()]
-        profile = "按截图中唯一可见的公开账号拼出主页 https://x.com/账号 作为 target。不可上传截图。"
+        profile = "按截图中唯一的公开账号拼出 https://x.com/账号 作为 target。续页用原 ref 和返回的 cursor。不可上传截图。"
         fields = {"links": links, "profile_request": profile if self.profile else "", "same_site_only": self.site.host}
         return {k: v for k, v in fields.items() if v}
 
@@ -217,28 +217,25 @@ class PublicTools:
         return self._index(query, timeout, original=original)
 
     def run_one(self, actions, name, args, timeout):
-        if name == "web_fetch":
-            args = self.identify(args)
-            ref, focus = args.pop("target", None), args.pop("focus", "")
-            limits = public_passages.bounds(args.pop("range", None))
-            if not isinstance(ref, str) or not self.can_fetch or ref not in self.sources:
-                raise Rejected("invalid_arguments")
-            if not isinstance(focus, str) or len(focus) > 120 or args.keys() - {"cursor", "include_media"}:
-                raise Rejected("invalid_arguments")
-            args["ref"] = ref
+        search = name == "web_search"
+        focus = args.get("focus", "")
+        self.include_media = focus == "video" or args.get("include_media", focus == "images")
+        if self.include_media and (not self.access.may_read or self.hosted):
+            raise Rejected("invalid_arguments", field="include_media")
+        if not search:
+            ref = self.identify(args)["target"]
+            limits = public_passages.bounds(args.get("range"))
+            if not self.can_fetch or ref not in self.sources:
+                raise Rejected("invalid_arguments", field="target")
+            args = {"ref": ref, **({"cursor": args["cursor"]} if "cursor" in args else {})}
             if ref in self.retry and focus == self.retry[ref]:
                 args["via"] = focus
-            if focus in ("images", "video") and args.setdefault("include_media", True) and focus == "video":
+            if focus == "video":
                 self.access.choose_clip()
-            if focus == "text" and args.get("include_media"):
-                raise Rejected("invalid_arguments")
-        self.include_media = args.get("include_media", False)
-        if type(self.include_media) is not bool or self.include_media and not self.access.may_read:
-            raise Rejected("invalid_arguments")
+        self.auto_clip = not search and self.include_media and focus != "images" and self.access.can_deliver
         self.access.asked |= self.include_media
-        self.fetch_media = self.include_media and not self.access.denial
+        self.fetch_media = self.include_media and not self.access.denial or self.auto_clip and not self.access.clip_denial
         self.timeout = timeout
-        search = name == "web_search"
         if (browser := self._check(actions, search, review=True)) is None:
             return {"safe_code": "budget_exhausted"}
         if self.blocked:
@@ -268,9 +265,11 @@ class PublicTools:
     def identify(self, args):
         value = args.get("target")
         if self.profile and isinstance(value, str):
-            if value.lower().removeprefix("https://x.com/") != self.account:
+            if not self.account or self.sources.get("link1", {}).get("url") != account_url(self.account):
                 raise Rejected("ambiguous_account")
-            value = "link1"
+            if not (value == "link1" and args.get("cursor")) and value.lower().removeprefix("https://x.com/") != self.account:
+                raise Rejected("ambiguous_account")
+            return dict(args, target="link1")
         return dict(args, target=next((k for k, v in self.sources.items() if v["url"] == value), value))
 
     def tracking(self):

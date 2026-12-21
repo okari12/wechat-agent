@@ -39,7 +39,7 @@ def scripted_exchange(data, messages, tools):
     if results and results[-1].get("staged"):
         return stop("" if "合并转发" in question or "单独发" in question else "这张给你。")
     if not observed:
-        if "schedule" in offered and "提醒" in question:
+        if "schedule" in offered and ("提醒" in question or "定时任务" in question):
             if "月报" in question:
                 return call("schedule", op="create", trigger={"kind": "monthly", "day": 4}, text="发月报")
             return call("schedule", op="list")

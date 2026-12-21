@@ -62,11 +62,10 @@ class Card(Draft):
             return
         spec = schema(
             "render_card",
-            "将一篇已读的短公告完整排成通知图，不能增删原文。jade 为墨绿，ink 为深蓝。"
-            "返回临时图片，先 web_fetch 预览，再用 attach 选中。",
+            "将一篇已读的短公告完整排成通知图，返回待预览的临时图片句柄。",
             {
-                "ref": {"type": "string", "enum": list(choices)},
-                "palette": {"type": "string", "enum": list(render.PALETTES)},
+                "ref": {"type": "string", "enum": list(choices), "description": "本轮已读公告的来源引用。"},
+                "palette": {"type": "string", "enum": list(render.PALETTES), "description": "jade 为墨绿，ink 为深蓝。"},
             },
         )
         yield Tool(spec, partial(self.create, choices), _POLICY, bind_choices=True, on_split=self.invalidate)

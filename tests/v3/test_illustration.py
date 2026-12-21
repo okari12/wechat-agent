@@ -11,7 +11,14 @@ from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.illustration.render import Illustrator
 from wechat_agent.v3.illustration.scene import Brief, Scene, eligible
 
-from .native_support import attachment_limit, names, result, run, tools
+from .native_support import (
+    attachment_choices,
+    attachment_limit,
+    names,
+    result,
+    run,
+    tools,
+)
 from .support import ALICE, ROOM, deliver
 
 BODY = "请画一张兔子捧咖啡流眼泪的卡通贴纸，上面写“程序是好的”，下面写“我不太好”。"
@@ -51,9 +58,9 @@ def draw(key="a", **overrides):
 def preview(r, key="a"):
     def invoke():
         call = r.model.calls[-1]
-        assert attachment_limit(call) == 0
+        assert not attachment_choices(call)
         handle = result(call, key)["asset_ids"][0]
-        return tools(("preview" + key, "web_fetch", {"target": handle}))
+        return tools(("preview" + key, "web_fetch", {"target": handle, "cursor": "", "range": [], "focus": "", "include_media": False}))
 
     return invoke
 
@@ -179,9 +186,9 @@ def test_checked_image_in_outbox_matches_brief_without_any_public_tool(art, only
     r = art
     r.model.replies = [draw(), preview(r), pick(r), "小兔拿到了咖啡。"]
     rid = run(r, ("只发图，" if only else "") + BODY)
-    assert attachment_limit(r.model.calls[0]) == 0
+    assert attachment_limit(r.model.calls[0]) > 0 and not attachment_choices(r.model.calls[0])
     assert {"create_image", "attach"} <= names(r.model.calls[0]) and not r.web.calls
-    assert attachment_limit(r.model.calls[1]) == 0
+    assert not attachment_choices(r.model.calls[1])
     assert {"create_image", "web_fetch", "attach"} <= names(r.model.calls[1])
     with r.app.store.read() as db:
         proof = db.execute("SELECT kind,previewed,submitted FROM rendered_assets").fetchone()
@@ -301,7 +308,7 @@ def test_drawing_must_not_hijack_chat_or_send_to_a_different_audience(prepared, 
     if not enabled or not eligible({"body": text}):
         assert "create_image" not in names(r.model.calls[0])
     assert not r.web.calls
-    assert attachment_limit(r.model.calls[0]) == 0
+    assert not attachment_choices(r.model.calls[0])
     assert deliver(r).kind == "text" and not r.app.delivery.claim(ROOM, "desk")
 
 

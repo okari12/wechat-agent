@@ -1,4 +1,4 @@
-"""Commands for atomic reminders (/remind, /reminders, /delremind) and group automation (/日报, /插话, /自动摘要)."""
+"""Natural-language reminders and group automation (/日报, /插话, /自动摘要)."""
 
 from __future__ import annotations
 
@@ -69,9 +69,7 @@ def parse_reminder_spec(
         hh = _number(clock["hour"])
         mm = 30 if clock["half"] else _number(clock["minute"] or clock["part"] or "0")
         period = clock["period"]
-        if period in ("下午", "傍晚", "晚上") and 1 <= hh <= 11:
-            hh += 12
-        elif period == "中午" and 1 <= hh <= 5:
+        if (period in ("下午", "傍晚", "晚上") and 1 <= hh <= 11) or (period == "中午" and 1 <= hh <= 5):
             hh += 12
         elif period == "凌晨" and hh == 12:
             hh = 0
@@ -141,9 +139,7 @@ def _reminder_limits(ctx: ToolContext) -> tuple[int, int]:
 def _h_add_reminder(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     when_arg = str(args.get("when") or "").strip()
     content_arg = str(args.get("content") or "").strip()
-    structured = ctx.source == "llm"
-    raw_spec = when_arg if structured else ctx.raw_args
-    parsed = parse_reminder_spec(raw_spec, provided_content=content_arg if structured else None)
+    parsed = parse_reminder_spec(when_arg, provided_content=content_arg)
     if parsed is None:
         msg = "请写清时间和事项，例如「30分钟后 喝水」「每周一 10:00 开会」「每个月4号提醒发月报」。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="invalid_time")
@@ -153,7 +149,7 @@ def _h_add_reminder(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     # Key the requested schedule, never a moving "now + 5 minutes" timestamp.
     request_key = ""
     if ctx.event_id:
-        key = [raw_spec.strip(), content]
+        key = [when_arg, content]
         if repeat_spec:
             dt = datetime.fromtimestamp(trigger_ts, TZ_CN)
             key = [repeat_spec, dt.weekday() if repeat_spec == "weekly" else None, dt.strftime("%H:%M"), content]
@@ -261,7 +257,7 @@ def _h_list_reminders(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
 
 
 def _h_del_reminder(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
-    raw = str(args.get("reminder_id") or ctx.raw_args).strip().lstrip("#")
+    raw = str(args.get("reminder_id") or "").strip().lstrip("#")
     if not raw.isdigit():
         msg = "请提供要取消的提醒编号（可先查待触发提醒列表）。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="invalid_id")
@@ -356,7 +352,7 @@ def register_schedule_tools(registry: ToolRegistry) -> None:
             description=(
                 "管理当前会话的定时提醒。明确要求提醒时用 add，保留用户说的每天、每周、每月周期，勿自行换算成一次性日期。"
                 "如「每个月4号提醒发月报」传 when=每月4号、content=发月报，周期未指定时刻默认为北京时间09:00。"
-                "按工具结果告知下次日期、时刻与周期。list=查看待触发提醒；delete=按编号取消提醒（群内普通成员仅可设一次性提醒且仅可删自己的）。"
+                "按工具结果告知下次日期、时刻与周期。list=查询本人的定时任务和待触发提醒；delete=按编号取消提醒（群内普通成员仅可设一次性提醒且仅可删自己的）。"
             ),
             parameters_schema={
                 "type": "object",
@@ -383,33 +379,6 @@ def register_schedule_tools(registry: ToolRegistry) -> None:
                 "additionalProperties": False,
             },
             handler=_h_reminder_unified,
-        ),
-        ToolSpec(
-            name="add_reminder",
-            commands=("/提醒", "/remind"),
-            expose_to_llm=False,
-            help_group="提醒",
-            help_usage="/提醒 <时间> <内容>",
-            help_desc="设定提醒（如 30分钟后、每周一 10:00、每月4号）",
-            handler=_h_add_reminder,
-        ),
-        ToolSpec(
-            name="list_reminders",
-            commands=("/提醒列表", "/reminders"),
-            expose_to_llm=False,
-            help_group="提醒",
-            help_usage="/提醒列表",
-            help_desc="查看当前会话的待触发提醒",
-            handler=_h_list_reminders,
-        ),
-        ToolSpec(
-            name="delete_reminder",
-            commands=("/删提醒", "/delremind"),
-            expose_to_llm=False,
-            help_group="提醒",
-            help_usage="/删提醒 <编号>",
-            help_desc="取消指定编号的提醒（普通群友仅可删自己的）",
-            handler=_h_del_reminder,
         ),
         ToolSpec(
             name="group_digest",

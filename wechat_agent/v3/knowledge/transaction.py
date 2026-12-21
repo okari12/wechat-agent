@@ -16,21 +16,20 @@ SLOTS = sorted(ledger.UNIQUE | {"likes", "avoids", "fact", "joke", "plan", "deci
 
 def spec(schema):
     string = {"type": "string", "minLength": 1, "maxLength": 160}
-    fields = {"slot": {"type": "string", "enum": SLOTS}, "value": string, "evidence": string}
+    fields = {"slot": {"type": "string", "enum": SLOTS, "description": "address 仅本人确认的称呼。自述 fact，玩笑 joke，未定 plan，授权群决议 decision。"},
+              "value": {**string, "description": "有依据的值。length 为简短或详细，order 为结论在前或自然顺序，video_delivery 为 body、link 或 ask。"},
+              "evidence": {**string, "description": "本人本次发言的原文片段。"}}
     entry = {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
-    return schema("memory",
-        "只记本人明确授权的内容。address 仅本人确认的称呼，叫人做某事不算称呼。evidence 摘自原话，"
-        "value 取有依据的值。length 简短或详细，order 结论在前或自然顺序，"
-        "video_delivery 为 body、link 或 ask。自述 fact，玩笑 joke，未定 plan，授权群决议 decision。"
-        "更正、忘记先用 recall 取当轮 ref。整批最多 8 项。",
-        {"op": {"type": "string", "enum": ["save", "correct", "forget", "retract"]},
-             "entries": {"type": "array", "items": entry, "maxItems": 8}, "refs": {"type": "array", "items": string, "maxItems": 8}},
+    return schema("memory", "按本人明确授权保存、更正或遗忘记录，返回本批暂存结果。",
+        {"op": {"type": "string", "enum": ["save", "correct", "forget", "retract"], "description": "保存、更正、遗忘或撤回。"},
+         "entries": {"type": "array", "items": entry, "maxItems": 8, "description": "保存或更正的条目，每条一件事。"},
+         "refs": {"type": "array", "items": string, "maxItems": 8, "description": "更正或遗忘时使用本轮已取得的记录 ref。"}},
         optional=("entries", "refs"))
 
 
 def _claim(body, entry, actor):
     if not isinstance(entry, dict) or entry.keys() != {"slot", "value", "evidence"}:
-        raise Rejected("invalid_arguments")
+        raise Rejected("invalid_arguments", field="entries")
     slot, value, quote = (entry[k] for k in ("slot", "value", "evidence"))
     if slot not in SLOTS or not all(isinstance(x, str) and 0 < len(x) <= 160 and clean(x, 160) == x and
                                     egress.redact(x) == x and "[已隐藏]" not in x for x in (value, quote)):
@@ -40,7 +39,7 @@ def _claim(body, entry, actor):
         raise Rejected("memory_evidence")
     if slot in ledger.PREFERENCES:
         if value not in ledger.PREFERENCES[slot]:
-            raise Rejected("invalid_arguments")
+            raise Rejected("invalid_arguments", field="entries")
     elif value not in quote:
         # Keep a verifiable span instead of the model's inference. Never infer an alias.
         if slot in {"address", "decision"}:
@@ -75,7 +74,7 @@ def plan(db, run, args, now, pending=()):
             or not isinstance(entries, list) or not isinstance(refs, list) or not all(isinstance(r, str) for r in refs)
             or len(set(refs)) != len(refs) or deleting == bool(entries) or op == "save" and refs
             or op == "correct" and len(entries) != len(refs)):
-        raise Rejected("invalid_arguments")
+        raise Rejected("invalid_arguments", field="refs" if deleting or refs or op == "correct" else "entries")
     if max(len(entries), len(refs)) > 8:
         raise Rejected("batch_limit")
     if not deleting and (event["reply_to"] or share_review.denies(body) or Purpose.of(body).assessment or

@@ -61,7 +61,7 @@ class Search:
         spec = schema(
             "web_search",
             "用已验证的模型内置搜索查一次指定公开主题，只返回需要回读的候选来源。",
-            {"query": {"type": "string", "enum": [self.query]}},
+            {"query": {"type": "string", "enum": [self.query], "description": "已授权的公开查询词。"}},
         )
         yield Tool(
             spec,

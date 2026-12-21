@@ -178,7 +178,10 @@ def test_unknown_cursor_and_injected_query_id_cannot_broaden_history(trial):
         "找不到那条原话。",
     ]
     run(r)
-    assert all(result(r.model.calls[1], k) == {"safe_code": "invalid_arguments"} for k in ("bad", "wrong"))
+    for key in ("bad", "wrong"):
+        reply = result(r.model.calls[1], key)
+        assert reply["safe_code"] == "invalid_arguments" and "query" in reply["hint"]
+        assert "old" not in reply["hint"] and "earlier" not in reply["hint"]
     assert "验收旧版" not in str(r.model.calls)
 
 
@@ -274,6 +277,23 @@ def test_second_page_of_same_snapshot_does_not_rebuild_the_search_index(trial, m
     run(r)
     items = result(r.model.calls[1], "first")["items"] + result(r.model.calls[2], "page")["items"]
     assert len({i["text"] for i in items}) == 12 and len(counter) == 1
+
+
+@pytest.mark.parametrize("reject_last", [False, True])
+def test_unsuccessful_search_preserves_local_log_interpretation(trial, reject_last):
+    r = trial
+    r.app.receive(ROOM, Message("log", "bob", "报错 LibDemo 2.1 ReadTimeout", r.now[0] - 1000, author="群成员"))
+    analysis = "本群日志里的 ReadTimeout 表示读取超时。先检查客户端的超时时间。"
+    r.web.pages = [[], []]
+    r.model.replies = [
+        tools(("first", "web_search", {"query": "LibDemo 2.1 ReadTimeout documentation"})),
+        tools(("again", "web_search", {"query": "192.168.0.23" if reject_last else "LibDemo 读取超时"})), analysis,
+    ]
+    run(r, "分析刚才的报错，查一下官方文档")
+    text = deliver(r).text
+    assert text.startswith(analysis) and "外部资料未能核实" in text
+    if reject_last:
+        assert len(r.web.calls) == 1 and result(r.model.calls[-1], "again")["safe_code"] == "invalid_query"
 
 
 @pytest.mark.parametrize("destination_ok", [True, False])

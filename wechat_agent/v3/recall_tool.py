@@ -12,33 +12,36 @@ from .runtime import check_lease
 
 def _catalog(sources, allowed=("chat",)):
     fields = {
-        "query": {"type": "string", "minLength": 1, "maxLength": 64},
+        "query": {"type": "string", "minLength": 1, "maxLength": 64, "description": "本地关键词，可换词。"},
         "collections": {
             "type": "array",
             "items": {"type": "string", "enum": list(allowed)},
             "minItems": 1,
-            "maxItems": len(allowed),
+            "maxItems": 1,
+            "description": "选一个来源，默认群聊。",
             "uniqueItems": True,
         },
     }
     if "memory" in allowed:
-        fields["drawer"] = {"type": "string", "enum": ["fact", "tentative", "meme"]}
-        fields["slots"] = {"type": "array", "items": {"type": "string"}, "maxItems": 10}
+        fields["drawer"] = {"type": "string", "description": "仅查本人记录时用。玩笑只接梗，暂定需说明未确认。", "enum": ["fact", "tentative", "meme"]}
+        fields["slots"] = {"type": "array", "items": {"type": "string"}, "maxItems": 10, "description": "仅查本人记录时指定字段。"}
     if "chat" in allowed:
         fields.update(
             window={
                 "type": "object",
-                "properties": {name: {"type": "string", "maxLength": 10} for name in ("start", "end")},
+                "description": "群聊日期，北京时间 YYYY-MM-DD。",
+                "properties": {k: {"type": "string", "maxLength": 10, "description": label} for k, label in
+                               (("start", "起始日（含）。"), ("end", "结束日（含）。"))},
                 "additionalProperties": False,
             },
-            speaker={"type": "string", "maxLength": 36},
+            speaker={"type": "string", "maxLength": 36, "description": "发言人，可填我。"},
         )
         handles = [*sources.refs, *sources.pages]
         if handles:
-            fields["cursor"] = {"type": "string", "enum": handles}
+            fields["cursor"] = {"type": "string", "enum": handles, "description": "续页游标或回查原话的 ref，首次省略。"}
     return schema(
         "recall",
-        "memory 查本人记录与本轮暂存，slots 可选字段，decisions 查群决议。仅接梗可用玩笑，暂定需说明未确认。query 可改词，window 按北京时间起止日 YYYY-MM-DD，speaker 可填我。cursor 翻页或传结果 ref 回查原话。",
+        "查本会话历史或本人记录，返回原话、引用或游标。",
         fields,
         optional=tuple(fields)
         if "chat" not in allowed or "cursor" in fields or "memory" in allowed

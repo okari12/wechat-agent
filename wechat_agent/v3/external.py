@@ -83,7 +83,7 @@ def resolve(turn, run, source, query_key, cursor):
     if cursor is None:
         return 1, "", ""
     if not isinstance(cursor, str) or len(cursor) != 32:
-        raise Rejected("invalid_arguments")
+        raise Rejected("invalid_arguments", field="cursor")
     with turn.store.read() as db:
         check_lease(db, run, turn.clock())
         row = db.execute(
@@ -92,7 +92,7 @@ def resolve(turn, run, source, query_key, cursor):
             (run["s"], run["id"], run["revision"], cursor, source.name, query_key),
         ).fetchone()
         if not row or row["page"] > 3:
-            raise Rejected("invalid_arguments")
+            raise Rejected("invalid_arguments", field="cursor")
         return tuple(row)
 
 
@@ -187,18 +187,18 @@ class Routes:
         action = self.ports.identify(url, self.request) if self.ports else None
         if not action:
             if "cursor" in args:
-                raise Rejected("invalid_arguments")
+                raise Rejected("invalid_arguments", field="cursor")
             return None
         service = self.ports.read_port(action)
         if action.operation == "post":
             if "cursor" in args:
-                raise Rejected("invalid_arguments")
+                raise Rejected("invalid_arguments", field="cursor")
             value = self._execute(
                 service, ("post", action.value), lambda: service.post(action.value, timeout)
             )
             return service.name, value, ""
         if not direct:
-            raise Rejected("invalid_arguments")
+            raise Rejected("invalid_arguments", field="target")
         key = digest("timeline", action.value, args["ref"], self.ports.identity)
         page, token, owner = resolve(self.turn, self.run, service, key, args.get("cursor"))
         owner = owner or self.accounts.get(key)
@@ -228,13 +228,13 @@ class Routes:
     def search(self, query, args, timeout, *, media=False):
         scope = args.get("scope", self.scope)
         if scope not in self.options():
-            raise Rejected("invalid_arguments")
+            raise Rejected("invalid_arguments", field="scope")
         service = self.ports.channels(scope) if self.ports else None
         if not service:
             if scope != "web":
                 return "search", Result("service_unavailable"), ""
             if "cursor" in args:
-                raise Rejected("invalid_arguments")
+                raise Rejected("invalid_arguments", field="cursor")
             return None
         canonical = service.search_key(query, media=media).casefold()
         key = digest("search", scope, canonical, self.ports.identity)
@@ -245,10 +245,11 @@ class Routes:
         return service.name, value, issue(self.turn, self.run, service, key, page, value)
 
     def offer(self, invoke, egress):
-        fields = {"query": {"type": "string", "minLength": 1, "maxLength": 160},
-                      "scope": {"type": "string", "enum": self.options()}, "include_media": {"type": "boolean"},
-                      "cursor": {"type": "string", "maxLength": 32}}
-        spec = schema("web_search", "查公开资料，可翻译、补术语、换关键词。仅传公开实体和规格。",
+        fields = {"query": {"type": "string", "description": "仅公开词，可改写或翻译。", "minLength": 1, "maxLength": 160},
+                  "scope": {"type": "string", "enum": self.options(), "description": "检索渠道。"},
+                  "include_media": {"type": "boolean", "description": "同时取原图。"},
+                  "cursor": {"type": "string", "maxLength": 32, "description": "仅续页用上次游标，首次省略。"}}
+        spec = schema("web_search", "搜索公开资料，返回摘要、来源与媒体句柄。",
                       fields, optional=fields.keys() - {"query"})
         return Tool(spec, invoke, REMOTE_READ, partial(self.after_search, egress),
                     bind_choices=True, canonical=self.query_key)

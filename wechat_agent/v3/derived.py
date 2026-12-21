@@ -81,6 +81,10 @@ class Products:
         self._owners[kind] = producer
 
     @property
+    def capacity(self):
+        return len(self._owners) if self.audience.here else 0
+
+    @property
     def latest(self):
         return tuple(p.latest for p in self._owners.values() if p.latest)
 

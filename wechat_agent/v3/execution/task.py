@@ -14,7 +14,7 @@ from ..runtime import (
     renew_step,
     trace,
 )
-from .tools import LOCAL_CHANGE, STAGE, State, Tool, Toolset
+from .tools import LOCAL_CHANGE, STAGE, State, Tool, Toolset, argument_hint
 
 MAX_TOOLS = 10
 MAX_CHECKPOINT_BYTES = 512 * 1024
@@ -161,7 +161,8 @@ class Batch:
                 raise
             self.items.clear()
             self.error = str(exc)
-            return {"safe_code": self.error, "proposal": "discarded", "hint": "整批未执行，请修正后重新提交全部变更。"}
+            detail = argument_hint(self.plugins[name][0], args, exc.field) if exc.field or self.error == "invalid_arguments" else ""
+            return {"safe_code": self.error, "proposal": "discarded", "hint": detail + "整批未执行，请修正后重新提交全部变更。"}
         guide = self.plugins[name][3]
         extra = {"guide": guide(effects[0]["action"])} if guide else {}
         self.error = ""

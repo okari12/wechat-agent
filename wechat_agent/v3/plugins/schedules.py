@@ -6,7 +6,7 @@ from .. import egress, jobs, reminder_time, schedule_skip
 from .. import schedule_receipts as receipts
 from ..calendar import PERIODS, display, local
 from ..contracts import Rejected
-from ..execution.tools import schema
+from ..execution.tools import choice, record, schema
 from ..jobs import JOB_ACTIONS
 from ..reports import clean
 from ..skills import Handler, Skill
@@ -17,7 +17,7 @@ _GUIDE = Guide(1, (
     ("schedules.md", "cb0323254ba015ee34201aad177c3ad718da832a945e37e5ec89f3442095c01b"),
     ("rules.md", "a88cf1a3a7e991f144f2bcc24c919b9872082edc0708848754bcf5938504cf9d"),
     ("native.md", "46f3c139ad0826b36bf2f23a8cc4cfc05cb12046510f652c1a51d1383e82b940"),
-    ("create.md", "8874f3ae1df8469a2b173b6920b38af1b38bbc3536d1254613b2e1f7ba624714"),
+    ("create.md", "7c1fc5542a1b5ebca20f4acfe6e451580922d24070ca21edfb3a116a6dd484ae"),
     ("list.md", "bb4bbb8b58eaeaac126bdc6fe18bde68c3fe938637472a5e86516a34b7b59f1c"),
     ("change.md", "b2fbcb86bfba9ee489d5db88f4f160da03de661268b56142659696fcd1fb3341"),
 ))
@@ -54,27 +54,29 @@ def _schedule(db, run, args, now):
 
 def spec():
     string = {"type": "string", "minLength": 1, "maxLength": 200}
-    clock = {"type": "integer"}
-    delta = {"day": {"type": ["integer", "string"]}, "hour": clock, "minute": clock, "weekday": clock,
-           "after_minutes": clock, "minutes": clock, "local": string}
+    delta = {k: {"type": "integer", "description": label} for k, label in (
+        ("hour", "北京时间 0–23 时"), ("minute", "分钟 0–59"), ("weekday", "每周一至日为 1–7"),
+        ("after_minutes", "一次提醒，多少分钟后"), ("minutes", "固定间隔分钟数"))}
+    delta["day"] = {"type": ["integer", "string"], "description": "每月几号或 last（月末）。"}
+    delta["local"] = {**string, "description": "一次提醒的北京时间，YYYY-MM-DD HH:MM。"}
+    kind = choice("一次、每天、每周、每月或固定间隔。", ("at", "daily", "weekly", "monthly", "every"))
     fields = {
-        "op": {"enum": list(JOB_ACTIONS), "type": "string"},
-        "trigger": {"type": "object", "additionalProperties": False, "required": ["kind"],
-                   "properties": {"kind": {"type": "string", "enum": ["at", "daily", "weekly", "monthly", "every"]}, **delta}},
-        "execution": {"type": "string", "enum": ["notice", "agent", "report"]},
-        "text": string, "objective": string, "evidence": string,
-        "window": {"type": "string", "enum": sorted(PERIODS)},
-        "sources": {"type": "string", "enum": ["chat", "public", "both"]},
-        "output": {"type": "string", "enum": ["chart", "text"]},
-        "period": {"type": "string", "enum": sorted(PERIODS)},
-        "format": {"type": "string", "enum": ["text", "wordcloud", "image"]},
-        "target": string, "refs": {"type": "array", "items": string, "minItems": 1, "maxItems": 8},
-        "changes": {"type": "object", "additionalProperties": False, "properties": delta},
-        "occurrence": {"type": "string", "enum": ["pending", "next", "next_month"]},
+        "op": choice("查本人的定时任务或提醒只传 list。创建时 text、task、report 三选一。改期用 edit。", JOB_ACTIONS),
+        "trigger": record("仅创建时用，原文时间明确可省略。周期未定时刻默认 09:00。", {"kind": kind, **delta}, ["kind"]),
+        "text": {**string, "description": "固定提醒的原文事项，到点直接发送。"},
+        "task": record("到点需要重新取证或计算的委托。", {
+            "objective": {**string, "description": "用户原话中不含触发时间的任务全文。"},
+            "window": choice("取材时间窗。", sorted(PERIODS)), "sources": choice("信息来源。", ["chat", "public", "both"]),
+            "output": choice("交付图表或文本。", ["chart", "text"])}, ["objective"]),
+        "report": record("定期本群报告。", {"period": choice("统计周期。", sorted(PERIODS)),
+            "format": choice("输出形式。", ["text", "wordcloud", "image"])}, ["period"]),
+        "evidence": {**string, "description": "多项创建时逐项给出含时间和事项的原话片段。"},
+        "target": {**string, "description": "要变更的原名，与 refs 二选一。"},
+        "refs": {"type": "array", "items": string, "minItems": 1, "maxItems": 8, "description": "本轮 confirmed_schedule_refs 中的本人日程句柄。"},
+        "changes": record("仅改期时传变动字段。单次提醒改期给 local。", delta),
+        "occurrence": choice("仅跳过时指定待发、下次或下月。", ["pending", "next", "next_month"]),
     }
-    return schema("schedule", "本人日程。仅按本人当前授权操作。notice 的 text 是原文事项，agent 的 objective 是到期只读任务，"
-                  "window、sources、output 指到期取材和产物。report 用 period 和 format。北京时间，周期缺时刻为09:00。"
-                  "多项各给原文 evidence。修改用已确认 refs 或原名 target，changes 只传改动字段。暂存不代表完成。",
+    return schema("schedule", "查询或管理本人的提醒、定时委托和群报。返回暂存结果，最终以提交回执为准。",
                   fields, optional=fields.keys() - {"op"})
 
 
@@ -96,7 +98,8 @@ def create(run, body, args, prior=None):
         raise Rejected("missing_authorization")
     # Content under an explicit future mandate may itself contain a condition.
     # A condition on *whether to schedule* may never become an unconditional write.
-    objective = data.get("objective")
+    task = data.get("task")
+    objective = task.get("objective") if isinstance(task, dict) else None
     prefix = body.removesuffix(objective) if isinstance(objective, str) else body
     authority = prefix if prefix != body and reminder_time._intervals(prefix) else body
     notice = data.get("text")
@@ -105,38 +108,44 @@ def create(run, body, args, prior=None):
         raise Rejected("reminder_conditional")
     supplied = data.pop("trigger", None)
     anchor = run["anchor"]
-    when = reminder_time.verify(prior["body"] if prior else evidence, supplied,
-                              prior["anchor"] if prior else anchor, supplement=body if prior else "", current=anchor)
+    try:
+        when = reminder_time.verify(prior["body"] if prior else evidence, supplied,
+                                  prior["anchor"] if prior else anchor, supplement=body if prior else "", current=anchor)
+    except Rejected as exc:
+        raise Rejected(str(exc), field="trigger") from exc
     result = {"action": "create", "trigger": when}
-    kind = data.pop("execution", "report" if "period" in data else "notice")
-    if kind == "agent":
-        if data.keys() - {"objective", "sources", "window", "output"} or "objective" not in data:
-            raise Rejected("invalid_arguments")
-        if "sources" in data:
-            data["evidence"] = data.pop("sources")
-        if (not isinstance(data["objective"], str) or data["objective"] not in evidence
+    if "task" in data:
+        if (set(data) != {"task"} or not isinstance(task, dict) or not objective
+                or task.keys() - {"objective", "sources", "window", "output"}):
+            raise Rejected("invalid_arguments", field="task")
+        if (not isinstance(objective, str) or objective not in evidence
                 or "提醒我" in evidence or egress.redact(evidence) != evidence):
-            raise Rejected("missing_authorization")
-        return dict(result, task=dict(data, connection=run["read"]["connection"]))
-    if kind == "report":
-        if data.keys() - {"period", "format"} or "period" not in data or "提醒" in evidence:
-            raise Rejected("invalid_report")
+            raise Rejected("missing_authorization", field="task")
+        command = dict(task, connection=run["read"]["connection"])
+        if "sources" in command:
+            command["evidence"] = command.pop("sources")
+        return dict(result, task=command)
+    if "report" in data:
+        report = data["report"]
+        if (set(data) != {"report"} or not isinstance(report, dict) or report.keys() - {"period", "format"}
+                or "period" not in report or "提醒" in evidence):
+            raise Rejected("invalid_report", field="report")
         from .reports import publication
-        publication(evidence, data)
-        return dict(result, **data)
+        publication(evidence, report)
+        return dict(result, **report)
     if "自动发" in evidence:
         raise Rejected("reminder_intent_unclear")
-    if kind != "notice" or data.keys() - {"text"}:
-        raise Rejected("invalid_arguments")
+    if data.keys() - {"text"}:
+        raise Rejected("invalid_arguments", field="op")
     text = data.get("text")
     if not text:
-        raise Rejected("reminder_missing_text")
+        raise Rejected("reminder_missing_text", field="text")
     if prior and prior["reason"] == "reminder_missing_text" and not (prior["quoted"] or "提醒" in body):
         raise Rejected("reminder_missing_text")
     material = prior["body"] if prior and prior["reason"] == "reminder_missing_time" else evidence
     if (not isinstance(text, str) or clean(text, 200) != text or egress.redact(text) != text
             or not material.rstrip(" 。！!").endswith(text)):
-        raise Rejected("invalid_reminder")
+        raise Rejected("invalid_reminder", field="text")
     return dict(result, text=text)
 
 
@@ -181,7 +190,9 @@ def plan(db, run, event, now, args):
     """Resolve model-selected objects under the original issuer and the current generation."""
     body = event["body"].strip()
     op = args.get("op")
-    if (op not in JOB_ACTIONS or not body or egress.indirect_order(body) or egress.unquoted(body) != body
+    if op not in JOB_ACTIONS:
+        raise Rejected("invalid_arguments", field="op")
+    if (not body or egress.indirect_order(body) or egress.unquoted(body) != body
             or event.get("binding") or event.get("parts") or event.get("record")):
         raise Rejected("missing_authorization")
     if op not in ("list", "create") and (_WITHHELD.search(body) or "不要" in body or _CONDITION.search(body)):
@@ -193,9 +204,12 @@ def plan(db, run, event, now, args):
         raise Rejected("ambiguous_job")
     data = dict(args)
     data.pop("op")
+    for key, active in (("trigger", "create"), ("changes", "edit")):
+        if op != active and reminder_time.without_padding(data.get(key), {}) == {}:
+            data.pop(key)
     if op == "list":
         if data or event.get("reply_to"):
-            raise Rejected("invalid_arguments")
+            raise Rejected("invalid_arguments", field="op")
         return [{"action": op}]
     if op == "create":
         prior = receipts.supplement(db, run, event, now)
@@ -204,7 +218,7 @@ def plan(db, run, event, now, args):
         changes = [create(run, body, data, prior)]
     else:
         if data.keys() - {"target", "refs", *({"changes"} if op == "edit" else {"occurrence"} if op == "skip" else set())}:
-            raise Rejected("invalid_arguments")
+            raise Rejected("invalid_arguments", field="op")
         chosen = _targets(db, run, event, now, data)
         if len(chosen) > 1 and "refs" not in data:
             if op != "cancel":
@@ -214,7 +228,10 @@ def plan(db, run, event, now, args):
         for job in chosen:
             command = {"action": op, "ref": job.ref}
             if op == "edit":
-                command["changes"] = reminder_time.verify_change(body, job.rule["kind"], data.get("changes"), run["anchor"])
+                try:
+                    command["changes"] = reminder_time.verify_change(body, job.rule["kind"], data.get("changes"), run["anchor"])
+                except Rejected as exc:
+                    raise Rejected(str(exc), field="changes") from exc
             elif op == "skip":
                 which = data.get("occurrence")
                 if which == "pending":

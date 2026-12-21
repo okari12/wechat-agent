@@ -17,6 +17,8 @@ def tools(*calls, content="不要发送的草稿", continuation=()):
         if name == "schedule" and isinstance(args, dict) and "action" in args and "op" not in args:
             args = args.copy()
             args["op"] = args.pop("action")
+            if "period" in args:
+                args["report"] = {k: args.pop(k) for k in ("period", "format") if k in args}
         return args
 
     return LLMResponse(
@@ -26,6 +28,12 @@ def tools(*calls, content="不要发送的草稿", continuation=()):
 
 def names(call):
     return {t["function"]["name"] for t in call["tools"]}
+
+
+def attachment_choices(call):
+    """Only an issued handle listed here can actually be selected."""
+    return next((t["function"]["parameters"]["properties"]["asset_ids"]["items"].get("enum", [])
+                 for t in call["tools"] if t["function"]["name"] == "attach"), [])
 
 
 def attachment_limit(call):

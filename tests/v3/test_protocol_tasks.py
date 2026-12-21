@@ -158,7 +158,7 @@ def test_mixed_batch_is_a_no_op_then_replanned_in_budget(wire_task, reverse):
     assert "周五" in text and "发月报" in text and "周一" not in text
     assert not r.app.delivery.claim(ROOM, "desk")
     with r.app.store.read() as db:
-        assert db.execute("SELECT tools FROM read_runs WHERE run=?", (rid,)).fetchone()[0] == 4
+        assert db.execute("SELECT tools FROM read_runs WHERE run=?", (rid,)).fetchone()[0] == 2
         assert db.execute("SELECT count(*) FROM diagnostic_steps WHERE run=?", (rid,)).fetchone()[0] == 2
         assert (
             db.execute("SELECT count(*) FROM trace WHERE run=? AND code='split_required'", (rid,)).fetchone()[

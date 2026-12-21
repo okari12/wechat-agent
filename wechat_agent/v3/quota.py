@@ -50,7 +50,7 @@ def for_run(db, s, budget, run):
     return cfg
 
 
-def remaining(db, s, now, budget, used, *, run=None):
+def remaining(db, s, now, budget, used, *, run=None, planning=False):
     cfg = for_run(db, s, budget, run)
     left = cfg["max_calls"] - used
     if cfg["daily_calls"]:
@@ -59,12 +59,21 @@ def remaining(db, s, now, budget, used, *, run=None):
         day = window("today", now)[0]
         total = db.execute("SELECT coalesce(sum(calls),0) FROM daily_usage WHERE day=?", (day,)).fetchone()[0]
         left = min(left, budget.rates.global_daily_calls - total)
+    # Anticipate the last exchange without changing authorization, reservations or billing.
+    if planning and run and used and left > 1:
+        spent = _reserved(db, run)
+        if cfg["per_turn"] - spent < 2 * (spent / used):
+            return 1
     return left
 
 
-def headroom(db, run, budget):
+def _reserved(db, run):
     row = db.execute("SELECT reserved FROM run_budget WHERE s=? AND run=?", (run["s"], run["id"])).fetchone()
-    return for_run(db, run["s"], budget, run)["per_turn"] - (row[0] if row else 0)
+    return row[0] if row else 0
+
+
+def headroom(db, run, budget):
+    return for_run(db, run["s"], budget, run)["per_turn"] - _reserved(db, run)
 
 
 def can_review(db, run, now, budget, *, select=False, visual=False, units=None):

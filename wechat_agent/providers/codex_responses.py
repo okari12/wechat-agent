@@ -14,15 +14,17 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import httpx
 
 from wechat_agent.providers.base import retry_connection
 from wechat_agent.types import LLMResponse
-from .response_events import Events, HOSTED, chat_calls, function
+
+from .response_events import HOSTED, Events, chat_calls, function
 
 DEFAULT_CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -45,7 +47,7 @@ def _jwt_exp(token: str) -> float:
         payload = parts[1] + "=" * (-len(parts[1]) % 4)
         data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
         return float(data.get("exp") or 0.0)
-    except Exception:
+    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
         return 0.0
 
 
@@ -147,6 +149,7 @@ def _convert_tools_to_responses_tools(tools: Sequence[dict[str, Any]]) -> list[d
                 "name": str(fn.get("name") or ""),
                 "description": str(fn.get("description") or ""),
                 "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                **({"strict": fn["strict"]} if type(fn.get("strict")) is bool else {}),
             }
         )
     return converted

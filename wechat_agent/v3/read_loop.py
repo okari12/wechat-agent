@@ -80,27 +80,23 @@ class Loop:
         with self.turn.store.read() as db:
             now = self.turn.clock()
             used = check_lease(db, self.run, now)["model_calls"]
-            left = quota.remaining(db, self.run["s"], now, self.turn.budget, used, run=self.run)
+            left = quota.remaining(db, self.run["s"], now, self.turn.budget, used, run=self.run, planning=True)
         elapsed, state = now - task.started, task.state
-        closing = (session.batch.closing or left <= 1 or task.deadline - now < 6000
-                   or task.used >= MAX_TOOLS or state["stall"] >= 2)
-        offered = {} if closing else session.tools.current(task.observed)
-        if elapsed >= SOFT_MS:
-            offered = {n: t for n, t in offered.items() if t.policy is SELECT and not state.get("staged")}
-        note = ""
-        if closing or elapsed >= SOFT_MS:
-            note = "请收尾，说明已核实部分和缺口。提案仅暂存，提交结果由系统核实。"
-        elif used >= 5 or task.used >= SOFT_TOOLS:
-            note = "请优先收尾。只补查影响结论的关键缺口。"
+        closed = session.batch.closing or task.used >= MAX_TOOLS or state["stall"] >= 2 or task.deadline - now < 6000
+        offered = {} if closed else session.tools.current(task.observed)
+        note = "请优先收尾。只补查影响结论的关键缺口。" if used >= 5 or task.used >= SOFT_TOOLS else ""
+        if closing := closed or left <= 1 or elapsed >= SOFT_MS:
+            offered = {n: t for n, t in offered.items() if t.policy is SELECT and t.terminal}
+            note = "请收尾。需要交付已核实的附件时现在选定，否则回复已核实的结论和缺口。"
         response = self._exchange(
             session.context.instructions + note + state.pop("repair_note", ""), [t.spec for t in offered.values()],
             deep=bool(used or session.complex or elapsed >= FAST_MS),
-            reserve=3000 if elapsed >= SOFT_MS and offered else 0,
+            reserve=3000 if closing and offered and left > 1 else 0,
             serial=any(t.serial or state.get("split_once") and t.policy.exclusive for t in offered.values()))
         session.context.validate()
         previous = state.get("repair_coverage", -1)
-        gained = previous is not None and len(state["coverage"]) > previous
-        return response, offered, not closing and elapsed < SOFT_MS and gained
+        state["final_selection"] = left == 1 and bool(offered and getattr(response, "tool_calls", ()))
+        return response, offered, not closing and previous is not None and len(state["coverage"]) > previous
 
     def execute(self) -> CommitPlan:
         task, session = self.task, self.session
@@ -117,7 +113,7 @@ class Loop:
         if task.observed:
             session.context.data["previous_observations"] = list(task.observed)
         self.messages.append(session.context.first())
-        while True:
+        while not task.state.get("final_selection"):
             interrupts.check(self.turn, self.run)
             response, offered, can_retry = self._next()
             if getattr(response, "tool_calls", ()):
@@ -137,3 +133,4 @@ class Loop:
             earned = None if "repair_coverage" in task.state else len(task.state["coverage"])
             task.state.update(repair_note=result.prompt, repair_coverage=earned)
             task.save()
+        return session.resolve(task, "", can_retry=False)

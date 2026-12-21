@@ -45,7 +45,7 @@ def test_x07_edit_pair_by_verified_receipt(bench, conflict):  # noqa: F811
         refs = context(r)["confirmed_schedule_refs"]
         assert len(set(refs)) == 2
         return tools(
-            ("later", "schedule", {"op": "edit", "refs": refs, "changes": {"local": "2026-12-21 09:00"}})
+            ("later", "schedule", {"op": "edit", "refs": refs, "changes": {"local": "2026-12-21 09:00", "hour": 0, "day": 0}})
         )
 
     def finish():
@@ -84,11 +84,7 @@ def test_x07_edit_pair_by_verified_receipt(bench, conflict):  # noqa: F811
 OBJECTIVE = "看看上周群里讨论过的显卡，查一下现在公开售价，按预算画个对比图发群里。没确认的型号先别算。"
 ORDER = {
     "op": "create",
-    "execution": "agent",
-    "objective": OBJECTIVE,
-    "window": "previous_week",
-    "sources": "both",
-    "output": "chart",
+    "task": {"objective": OBJECTIVE, "window": "previous_week", "sources": "both", "output": "chart"},
     "trigger": {"kind": "weekly", "weekday": 1, "hour": 9},
 }
 
@@ -196,7 +192,7 @@ def test_new_grants_do_not_expand_a_scheduled_loop(bench):  # noqa: F811
     grants = {"schedule.agent", "schedule.repeat", "history.read"}
     r.app.grant(ROOM, ALICE, grants)
     objective = "给大家讲个科学小故事"
-    order = {"op": "create", "execution": "agent", "objective": objective, "trigger": ORDER["trigger"]}
+    order = {"op": "create", "task": {"objective": objective}, "trigger": ORDER["trigger"]}
     r.model.replies = [tools(("j", "schedule", order)), "等回执。"]
     run(r, "每周一早上九点，" + objective)
     (job,) = r.app.jobs(ROOM, ALICE)
@@ -254,7 +250,7 @@ def test_member_notices_are_free_and_rechecked_before_delivery(bench, late):  # 
 def test_literal_notice_preserves_punctuation_and_negation(bench, text):  # noqa: F811
     r = bench
     r.now[0] = day(20, 16)
-    args = {"op": "create", "text": text, "execution": "notice"}
+    args = {"op": "create", "text": text}
     r.model.replies = [tools(("n", "schedule", args)), "暂存。"]
     run(r, "明早九点提醒我" + text)
     assert text in deliver(r).text

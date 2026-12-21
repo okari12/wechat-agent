@@ -8,8 +8,10 @@ from . import diagnostics, share_review
 from .contracts import Rejected
 from .excerpts import excerpt
 
+_LOCAL_GAPS = diagnostics.TRANSIENT | {"empty_result", "access_wall", "invalid_query", "invalid_arguments"}
 
-def assess(public, observations):
+
+def assess(public, observations, *, local=False):
     """Return an actionable gap and a bounded fallback. Never hand model prose out as a receipt."""
     calls = [o for o in observations if o["tool"] in ("web_fetch", "web_search")
              and not o["result"].keys() & {"preview", "local", "data"}]
@@ -22,8 +24,10 @@ def assess(public, observations):
     codes = [r["safe_code"] for r in results]
     if public.blocked or "policy_denied" in codes:
         return "", share_review.DENIED
-    if not items and any(o["result"].get("items") for o in observations):
-        return "", ""
+    grounded = any(o["result"].get("items") or "value" in o["result"] for o in observations)
+    partial = grounded or (local and not public.must_fetch and set(codes) <= _LOCAL_GAPS)
+    if not items and codes and codes[-1] in ("invalid_arguments", "invalid_query"):
+        return results[-1].get("hint", "请修正读取参数。"), "" if partial else "读取参数有误，这次没能完成查证。"
     targets = {ref for ref in public.sources if ref.startswith("link")}
     if "result_unknown" in codes and not items:
         return "", diagnostics.WHY["result_unknown"] + "。"
@@ -53,24 +57,22 @@ def assess(public, observations):
                 why = diagnostics.WHY.get(reason, diagnostics.WHY["media_unavailable"])
                 source = next((i["citation"] for i in r.get("items", ()) if i.get("citation")), "")
                 return "", "视频没有发送，" + why + ("。原链接 " + source if source else "")
-        return "请用 web_fetch 的 include_media=true、focus=video 读取视频。", "没有取得可转发的视频，这次没有发送。"
+        return "请用 focus=video 读取已选来源。", "没有取得可转发的视频，这次没有发送。"
     searched = sum(o["tool"] == "web_search" for o in calls)
     if items:
-        if searched == 1 and codes[-1] == "access_wall" and all(i["coverage"] == "snippet" for i in items):
-            return "搜索结果受限，请用公开主题词换一种查询。仍打不开只引用摘要。", ""
-        return "", ""
+        blocked = searched == 1 and codes[-1] == "access_wall" and all(i["coverage"] == "snippet" for i in items)
+        return "搜索结果受限，请换一种查询。仍打不开只引用摘要。" if blocked else "", ""
     if searched and results[-1].get("alternate_search"):
-        return "请按 alternate_search 查同一主题。", "主渠道未取得结果，备用检索尚未完成。"
-    if searched == 1 and codes[-1] in ("empty_result", "invalid_query"):
-        return "搜索没有结果，请精简关键词再试。", "未找到能核实的公开材料。"
+        return "请按 alternate_search 查同一主题。", "" if partial else "主渠道未取得结果，备用检索尚未完成。"
+    retry = "搜索没有结果，请精简关键词再试。" if searched == 1 and codes[-1] == "empty_result" else ""
+    if retry or partial:
+        return retry, "" if partial else "未找到能核实的公开材料。"
     if "access_wall" in codes:
         return "请按 same_article 查同一篇的公开索引。" if public.retry else "", "原网页限制访问，没有读到正文。可以把正文或截图发来。"
-    for code in ("title_only", "read_timeout", "service_unavailable", "result_unknown", "permission_denied", "budget_exhausted"):
+    for code in ("title_only", "read_timeout", "service_unavailable", "permission_denied", "budget_exhausted"):
         if code in codes:
             return "", diagnostics.WHY[code] + "。"
-    if set(codes) & diagnostics.TRANSIENT:
-        return "", "读取服务暂时无响应，没拿到可核实的内容。"
-    return "", "这次没有找到可核实的公开材料。"
+    return "", "读取服务暂时无响应，没拿到可核实的内容。" if set(codes) & diagnostics.TRANSIENT else "这次没有找到可核实的公开材料。"
 
 
 def check_reply(public, observations, text):
@@ -85,7 +87,7 @@ _EXTRA_CITATION = re.compile(
 )
 
 
-def compose(public, observations, text, *, missing=""):
+def compose(public, observations, text, *, missing="", media=False):
     items = [
         i
         for o in observations
@@ -97,10 +99,13 @@ def compose(public, observations, text, *, missing=""):
         items = [i for i in items if i["ref"] == ref and i["coverage"] == "article"]
         if not items:
             raise Rejected("invalid_asset")
+    text = "\n".join(line for line in text.splitlines() if not _EXTRA_CITATION.fullmatch(line)).strip()
+    if media and not missing and not text.replace("[参考来源]", "").strip():
+        return ""
     if not items:
         if any(o["tool"] in ("web_search", "web_fetch") and o["result"]["safe_code"] != "ok" for o in observations):
-            return "外部资料未能核实。以下仅据本群材料。\n" + text[:1900]
-        return text
+            missing = "外部资料未能核实，以上仅据本群材料。" + missing
+        return text[:1999-len(missing)] + "\n" + missing if missing else text
     note = ""
     coverage = {i["coverage"] for i in items}
     if coverage == {"card"}:
@@ -137,8 +142,6 @@ def compose(public, observations, text, *, missing=""):
         # The first three posts on a timeline may be unrelated to the post actually opened.
         focused = {i["ref"] for i in expanded}
         items = expanded + [i for i in items if i["ref"] not in focused]
-    # The host appends the actual references. Remove only empty source-only placeholders.
-    text = "\n".join(line for line in text.splitlines() if not _EXTRA_CITATION.fullmatch(line)).strip()
     hosts = list(dict.fromkeys(i.get("citation", i["source"]) for i in items))
     sources = "\n参考来源 " + "\n".join(hosts[:3])
     if missing:

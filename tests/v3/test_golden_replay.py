@@ -38,7 +38,8 @@ def test_every_fixture_runs_offline_and_a_green_device_is_not_release_clearance(
     assert len(observed["E05"].originals) == 3
     assert len(observed["E16"].references) == 36
     assert len(observed["E14"].packets) == 1
-    assert observed["E14-before"].actions == ["list"]
+    for key in ("E14-before", "E14-after"):
+        assert observed[key].actions == ["list"] and "查下我的定时任务" in CASES[key].question
     assert rows["E13"]["status"] == "pass"
     assert rows["E15"]["status"] != "pass"
     assert observed["E15"].references == [

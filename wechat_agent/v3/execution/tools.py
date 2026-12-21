@@ -12,12 +12,22 @@ from ..runtime import NATIVE_LEASE_MS
 SINGLE_SEND_SECONDS = NATIVE_LEASE_MS // 1000 - 5
 
 
+def choice(description, values):
+    return {"type": "string", "enum": list(values), "description": description}
+
+
+def record(description, fields, required=()):
+    return {"type": "object", "description": description, "properties": fields,
+            "additionalProperties": False, "required": list(required)}
+
+
 def schema(name, description, fields, *, optional=()):
     return {
         "type": "function",
         "function": {
             "name": name,
             "description": description,
+            **({"strict": False} if optional else {}),
             "parameters": {
                 "type": "object",
                 "properties": fields,
@@ -26,6 +36,71 @@ def schema(name, description, fields, *, optional=()):
             },
         },
     }
+
+
+def normalize(value, spec):
+    """Drop unfilled *declared* options. Preserve unknown keys for rejection and explicit array resets."""
+    if isinstance(value, list) and "items" in spec:
+        return [normalize(v, spec["items"]) for v in value]
+    if not isinstance(value, dict) or "properties" not in spec:
+        return value
+    fields, required = spec["properties"], spec.get("required", ())
+    result = {}
+    for key, raw in value.items():
+        field = fields.get(key)
+        if field is None:
+            result[key] = raw
+            continue
+        v = normalize(raw, field)
+        if key not in required and (v is None or v == "" or v == [] and field.get("minItems") != 0
+                                    or v == {} and "properties" in field):
+            continue
+        result[key] = v
+    return result
+
+
+_TYPES = {"string": str, "integer": int, "array": list, "object": dict, "boolean": bool}
+
+
+def _issue(params, args, prefix=""):
+    """Check the offered shape without echoing values, arbitrary keys or dynamic choices."""
+    fields = params["properties"]
+    for key in params.get("required", ()):
+        if key not in args or args[key] is None:
+            return f"请补充必填字段 {prefix}{key}。"
+    if args.keys() - fields.keys():
+        return f"{prefix.rstrip('.')}含未声明字段，请仅传本次操作需要的参数。"
+    for key, value in args.items():
+        rule = fields[key]
+        name = prefix + key
+        kind = rule.get("type")
+        allowed = kind if isinstance(kind, list) else [kind]
+        if all(k in _TYPES and type(value) is not _TYPES[k] for k in allowed):
+            return f"请检查 {name} 的类型，应为 {'/'.join(allowed)}。"
+        if "enum" in rule and value not in rule["enum"]:
+            return f"请为 {name} 选择本轮允许的值。"
+        if isinstance(value, str) and not rule.get("minLength", 0) <= len(value) <= rule.get("maxLength", len(value)):
+            return f"请检查 {name} 的长度。"
+        if isinstance(value, list) and not rule.get("minItems", 0) <= len(value) <= rule.get("maxItems", len(value)):
+            return f"请检查 {name} 的项数。"
+        nested = rule.get("items", rule)
+        if "properties" in nested:
+            for item in value if isinstance(value, list) else [value]:
+                if not isinstance(item, dict):
+                    return f"请检查 {name} 的对象结构。"
+                if issue := _issue(nested, item, name + "."):
+                    return issue
+    return ""
+
+
+def argument_hint(spec, args, field=""):
+    params = spec["function"]["parameters"]
+    fields = params["properties"]
+    if issue := _issue(params, args):
+        return issue
+    if field in fields:
+        return f"请修正 {field}。{fields[field].get('description', '')}"
+    return "请核对字段组合并省略无关参数。"
 
 
 @dataclass(frozen=True)
@@ -72,6 +147,8 @@ class Tool:
     read_group: Callable[[dict], str] | None = None
     # Ask capable providers to serialize a turn with a required exclusive operation.
     serial: bool = False
+    # Eligible to close a run without a subsequent model exchange.
+    terminal: bool = False
     # Pure, local invalidation only. A refused mixed batch must not leave an older choice active.
     on_split: Callable[[], None] | None = None
     authority: str = ""
@@ -101,11 +178,7 @@ class Tool:
         return self.matches_offer(args)
 
     def matches_offer(self, args):
-        parameters = self.spec["function"]["parameters"]
-        fields = parameters["properties"]
-        return args.keys() >= set(parameters["required"]) and all(
-            k in fields and ("enum" not in fields[k] or v in fields[k]["enum"]) for k, v in args.items()
-        )
+        return not _issue(self.spec["function"]["parameters"], args)
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,7 @@ from wechat_agent.v3.hosted.image_port import ImageResult, VerifiedImage
 from wechat_agent.v3.metering import Rates
 from wechat_agent.v3.providers import NativeRead
 
-from .native_support import attachment_limit, names, run, tools
+from .native_support import attachment_choices, attachment_limit, names, run, tools
 from .support import ALICE, ROOM, deliver
 from .test_illustration import pick, preview
 
@@ -54,7 +54,7 @@ def test_paid_image_must_be_reviewed_then_previewed_and_attached(paid):
     run(r, ORDER)
     assert len(r.paid) == 1 and r.paid[0].prompt == "小猫插画"
     assert set(vars(r.paid[0])) == {"prompt", "request_id"}
-    assert attachment_limit(r.model.calls[0]) == 0
+    assert attachment_limit(r.model.calls[0]) > 0 and not attachment_choices(r.model.calls[0])
     assert {"create_image", "attach"} <= names(r.model.calls[0])
     assert "create_image" not in names(r.model.calls[2])
     with r.app.store.read() as db:

@@ -29,12 +29,12 @@ def prompt(r):
     return json.loads(r.model.calls[-1]["messages"][0]["content"])
 
 
-def test_slash_and_natural_requests_share_one_result_without_disclosing_the_reminder(native):
+def test_natural_schedule_lookup_is_visible_without_disclosing_the_reminder(native):
     r = native
     schedule(r)
     assert "已设置" in deliver(r).text
     r.model.replies = [tools(("list", "schedule", {"action": "list"})), "假的列表"]
-    listing = run(r, "/提醒", "list")
+    listing = run(r, "查下我的定时任务", "list")
     assert "发月报" in deliver(r).text
     before = len(r.model.calls)
     run(r, "你刚才做了什么？", "status")
@@ -43,10 +43,10 @@ def test_slash_and_natural_requests_share_one_result_without_disclosing_the_remi
     r.model.replies = ["我可以解释"]
     run(r, "具体解释一下刚才的处理", "detail")
     data = prompt(r)["last_activity"]
-    assert data["action"] == "查看日程" and data["source"] == "斜杠输入"
+    assert data["action"] == "查看日程" and data["source"] == "对话"
     assert data["outputs"] == [{"kind": "文字", "receipt": "微信已确认"}]
     assert "schedule" in data["tools"]
-    assert not any(x in encode(data) for x in ("发月报", "假的列表", listing, ALICE, "/提醒"))
+    assert not any(x in encode(data) for x in ("发月报", "假的列表", listing, ALICE, "查下我的定时任务"))
     assert len(r.app.jobs(ROOM, ALICE)) == 1
 
 
@@ -243,7 +243,7 @@ def test_receipt_and_issue_are_from_the_same_request_after_a_late_failure(native
     packet = r.app.delivery.claim(ROOM, "desk")
     assert r.app.delivery.begin(ROOM, "desk", packet.attempt)
     r.model.replies = [tools(("list", "schedule", {"action": "list"})), "不可信列表"]
-    run(r, "/提醒", "list")
+    run(r, "查下我的定时任务", "list")
     deliver(r)
     r.now[0] += 10
     r.app.delivery.receipt(ROOM, "desk", packet.attempt, "uncertain")

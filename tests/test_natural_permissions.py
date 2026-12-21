@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.session import SessionRuntime
@@ -143,7 +144,18 @@ def test_granted_group_mod_can_manage_group_but_cannot_redelegate_or_cross_group
 
 
 def test_member_reminders_limits_ownership_and_verbal_policy_update(tmp_path: Path) -> None:
-    rt, _ = _make_rt(tmp_path, [])
+    requests = [
+        {"action": "add", "when": "30分钟后", "content": "喝水"},
+        {"action": "add", "when": "40分钟后", "content": "跑步"},
+        {"action": "add", "when": "每天 09:00", "content": "打卡"},
+        {"action": "delete", "reminder_id": 1},
+        {"action": "delete", "reminder_id": 1},
+    ]
+    replies = []
+    for index, args in enumerate(requests):
+        replies.append(LLMResponse(tool_calls=(ToolCall(f"r{index}", "reminder", args),)))
+        replies.append(LLMResponse(content="收到"))
+    rt, _ = _make_rt(tmp_path, replies)
     rt.set_group_enabled("g1@chatroom", True, display_name="测试群")
 
     # Super-admin updates reminder_user_limit -> 1 via slash command
@@ -151,24 +163,24 @@ def test_member_reminders_limits_ownership_and_verbal_policy_update(tmp_path: Pa
     assert "1" in up.reply_text
 
     # Member 小张 sets 1st one-shot reminder -> succeeds
-    r1 = rt.handle_event(InboundEvent("rm-1", "g1@chatroom", True, "wxid_xz", "小张", "/提醒 30分钟后 喝水", True))
-    assert "已设定提醒 #1" in r1.reply_text
+    r1 = rt.handle_event(InboundEvent("rm-1", "g1@chatroom", True, "wxid_xz", "小张", "30分钟后提醒我喝水", True))
+    assert "已设定提醒 #1" in r1.tool_traces[0].result_summary
 
     # 2nd reminder hits dynamic limit (1)
-    r2 = rt.handle_event(InboundEvent("rm-2", "g1@chatroom", True, "wxid_xz", "小张", "/提醒 40分钟后 跑步", True))
-    assert "上限 1 条" in r2.reply_text
+    r2 = rt.handle_event(InboundEvent("rm-2", "g1@chatroom", True, "wxid_xz", "小张", "40分钟后提醒我跑步", True))
+    assert "上限 1 条" in r2.tool_traces[0].result_summary
 
     # Member cannot set daily repeat reminder
-    r_rep = rt.handle_event(InboundEvent("rm-3", "g1@chatroom", True, "wxid_xz", "小张", "/提醒 每天 09:00 打卡", True))
-    assert "一次性提醒" in r_rep.reply_text
+    r_rep = rt.handle_event(InboundEvent("rm-3", "g1@chatroom", True, "wxid_xz", "小张", "每天 09:00 提醒我打卡", True))
+    assert "一次性提醒" in r_rep.tool_traces[0].result_summary
 
     # Another member 小明 cannot delete 小张's reminder #1
-    del_other = rt.handle_event(InboundEvent("rm-4", "g1@chatroom", True, "wxid_xm", "小明", "/删提醒 1", True))
-    assert "只能取消你自己" in del_other.reply_text
+    del_other = rt.handle_event(InboundEvent("rm-4", "g1@chatroom", True, "wxid_xm", "小明", "取消第一个提醒", True))
+    assert "只能取消你自己" in del_other.tool_traces[0].result_summary
 
     # 小张 CAN cancel their own reminder #1
-    del_own = rt.handle_event(InboundEvent("rm-5", "g1@chatroom", True, "wxid_xz", "小张", "/删提醒 1", True))
-    assert "已取消提醒 #1" in del_own.reply_text
+    del_own = rt.handle_event(InboundEvent("rm-5", "g1@chatroom", True, "wxid_xz", "小张", "请取消我创建的编号1的提醒", True))
+    assert "已取消提醒 #1" in del_own.tool_traces[0].result_summary
 
 
 def test_dynamic_feature_toggle_and_auto_self_memory_cap(tmp_path: Path) -> None:
@@ -216,7 +228,10 @@ def test_dynamic_feature_toggle_and_auto_self_memory_cap(tmp_path: Path) -> None
 
 
 def test_wake_word_boundary_sticky_dialog_and_free_reply(tmp_path: Path) -> None:
-    from wechat_agent.core.session import build_dynamic_candidate_terms, matches_candidate_terms
+    from wechat_agent.core.session import (
+        build_dynamic_candidate_terms,
+        matches_candidate_terms,
+    )
     from wechat_agent.memory.context import load_persona_meta
 
     # Persona frontmatter drives dynamic aliases (zero hardcoded character names in Python!)

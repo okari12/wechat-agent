@@ -2,9 +2,10 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
-
 from test_feature_boundaries import ROOM, SCOPE, ask, grant, member_call, ungrant
-from test_session_hooks import make, message
+from test_session_hooks import make as make  # noqa: PLC0414 - exported fixture
+from test_session_hooks import message
+
 from wechat_agent.core.scheduler import fire_due_reminders
 from wechat_agent.tools.schedule_tools import parse_reminder_spec
 from wechat_agent.types import LLMResponse, ToolCall
@@ -45,7 +46,7 @@ def test_invalid_cannot_turn_into_a_default_time_with_the_bad_time_in_the_body(r
 def test_natural_monthly_tool_and_group_lifecycle(make):
     rt = make()
     rt.set_group_enabled(ROOM, True)
-    args = dict(action="add", when="每个月4号", content="发月报")
+    args = {"action": "add", "when": "每个月4号", "content": "发月报"}
     phrase = "每个月4号提醒发月报"
     denied = member_call(rt, "reminder", args, prompt=phrase, key="no")
     assert denied.tool_traces[0].error == "repeat_forbidden"
@@ -57,7 +58,8 @@ def test_natural_monthly_tool_and_group_lifecycle(make):
     ]
     result = ask(rt, "make", phrase)
     assert all(r.ok and "每月4号" in r.result_summary and "09:00" in r.result_summary for r in result.tool_traces)
-    assert "每月4号" in ask(rt, "list", "/提醒列表").reply_text
+    listing = member_call(rt, "reminder", {"action": "list"}, key="list", prompt="查看我的定时任务")
+    assert "每月4号" in listing.tool_traces[0].result_summary
     with rt.db.read() as c:
         rows = c.execute("SELECT * FROM reminders").fetchall()
     assert len(rows) == 1
@@ -70,7 +72,8 @@ def test_natural_monthly_tool_and_group_lifecycle(make):
     grant(rt, "repeat_reminder")
     assert len(fire_due_reminders(rt.db, now=due)) == 1
     assert not fire_due_reminders(rt.db, now=due)
-    assert "已取消" in ask(rt, "cancel", "/删提醒 1").reply_text
+    cancelled = member_call(rt, "reminder", {"action": "delete", "reminder_id": 1}, key="cancel", prompt="取消一号提醒")
+    assert "已取消" in cancelled.tool_traces[0].result_summary
     assert not fire_due_reminders(rt.db, now=due + 366 * 86400)
 
 
@@ -82,8 +85,12 @@ def test_natural_monthly_tool_and_group_lifecycle(make):
 ])
 def test_missed_runs_send_once_and_keep_calendar_time(make, when, first, after, next_date):
     rt = make()
-    result = rt.handle_event(message("create", f"/提醒 {when} 15:30 检查"))
-    assert "已设定" in result.reply_text
+    args = {"action": "add", "when": f"{when} 15:30", "content": "检查"}
+    rt.provider.chat.side_effect = [
+        LLMResponse(tool_calls=(ToolCall("plan", "reminder", args),)), LLMResponse(content="好"),
+    ]
+    result = rt.handle_event(message("create", f"{when} 15:30提醒我检查"))
+    assert result.tool_traces[0].ok
     with rt.db.transaction() as c:
         c.execute("UPDATE reminders SET trigger_at=?", (local(first + " 15:30").timestamp(),))
     now = local(after + " 16:00").timestamp()

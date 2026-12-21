@@ -30,7 +30,7 @@ def test_request_keeps_constraints_after_url_without_tracking_data(punct):
 
 
 def test_tail_mention_requires_a_single_addressee():
-    assert _address("/提醒\u2005@助手", {"助手"}) == (True, "/提醒")
+    assert _address("查下我的定时任务\u2005@助手", {"助手"}) == (True, "查下我的定时任务")
     for text in ("@甲 帮我下 @助手", "邮件 alice@助手", "示例 “@助手”", "@助手 问 @乙"):
         assert not _address(text, {"助手"})[0]
 

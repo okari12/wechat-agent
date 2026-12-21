@@ -7,7 +7,7 @@ from .history import LIVE_MS
 from .storage import policy, trace, valid
 
 RUN_LIMIT = 3
-MODEL_LIMIT = 8
+MODEL_LIMIT = 12
 LEASE_MS = 120_000
 # A native worker can disappear between steps. Reclaim it within the original 90 s budget.
 NATIVE_LEASE_MS = 45_000

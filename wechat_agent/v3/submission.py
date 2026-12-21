@@ -9,6 +9,12 @@ from .contracts import Rejected
 
 
 @dataclass(frozen=True)
+class Partial:
+    """A missing deliverable. Keep independently verified material and append this explanation."""
+    notice: str
+
+
+@dataclass(frozen=True)
 class Reply:
     text: str = ""
     asset: str = ""
@@ -28,9 +34,9 @@ class Route:
 
     def check(self, rows):
         if self.layout not in ("auto", "direct", "bundle") or len(self.mentions) > 3:
-            raise Rejected("invalid_arguments")
+            raise Rejected("invalid_arguments", field="mention_user_ids" if len(self.mentions) > 3 else "layout")
         if self.reply_to not in ("", "none") and not any(r["reply_to"] == self.reply_to for r in rows):
-            raise Rejected("invalid_arguments")
+            raise Rejected("invalid_arguments", field="reply_to")
         if set(self.mentions) - {r["member"] for r in rows if "member" in r}:
             raise Rejected("permission_denied")
 

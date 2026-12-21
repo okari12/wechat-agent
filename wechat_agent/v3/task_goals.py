@@ -11,7 +11,7 @@ from .goal_commit import Outcome, record
 from .job_tasks import unmet
 from .knowledge.purpose import Purpose
 from .public_values import unsupported
-from .submission import CommitPlan, Repair, Reply
+from .submission import CommitPlan, Partial, Repair, Reply
 
 
 def outcomes(observed, stop):
@@ -67,11 +67,14 @@ class Session:
             if can_retry:
                 return Repair(issue)
             raise Rejected("incomplete_material")
-        for check in (partial(public_reply.assess, self.public), *self.checks):
+        notice = ""
+        for check in (partial(public_reply.assess, self.public, local=bool(data.get("nearby"))), *self.checks):
             repair, fallback = check(obs)
             if repair and can_retry:
                 return Repair(repair)
-            if fallback:
+            if isinstance(fallback, Partial):
+                notice = fallback.notice
+            elif fallback:
                 return self.stop(task, Purpose.of(data["request"]).missing(fallback), missing="incomplete_material")
         if data.get("quote_unavailable") and not obs:
             return self.stop(task, "引用的内容现在无法读取，请把需要处理的材料再发一次。")
@@ -79,15 +82,16 @@ class Session:
             return self.stop(task, self.history.render(obs))
         if not selected and space.products.latest and can_retry:
             return Repair("尚未选择附件，请用 attach 指明要交付的产物。")
-        silent = space.access.audience.only or space.access.clip or not content.strip() and not space.products.latest
-        only = bool(selected and not active and silent)
-        text = "" if only and not content.strip() else conversation.wechat_text(content)
-        if self.disclose:
-            text = self.disclose(text, can_retry, obs)
-            if isinstance(text, Repair):
-                return text
+        media = bool(selected and not notice and (not active or task.state.get("final_selection")))
+        silent = space.access.audience.only or space.access.clip or not space.products.latest or task.state.get("final_selection")
+        text = "" if media and silent and not content.strip() else conversation.wechat_text(content)
+        text = self.disclose(text, can_retry, obs) if self.disclose else text
+        if isinstance(text, Repair):
+            return text
         if selected and self.caption:
             text = self.caption() or text
+        elif notice or (not selected and space.products.latest):
+            text = reply_claims.analysis(text, data["request"])
         public_reply.check_reply(self.public, obs, text)
         if unsupported(self.public, obs, text):
             if can_retry:
@@ -107,8 +111,9 @@ class Session:
                 return Repair("还没有可核实的操作回执。核对工具和授权，不能口头代替执行。")
             elif not obs:
                 reply_claims.require_receipt(task, data["request"], content)
-        checked = "" if only else public_reply.compose(self.public, obs, checked)
-        return self.stop(task, checked, selected, only=only)
+        text = public_reply.compose(self.public, obs, checked, missing=notice, media=media)
+        only = media and (space.access.audience.only or space.access.clip or not text)
+        return self.stop(task, "" if only else text, selected, only=only, missing="incomplete_material" if notice else "")
 
     def stop(self, task, text, selected=(), *, gap="", missing="", only=False):
         gap = gap or self.batch.error

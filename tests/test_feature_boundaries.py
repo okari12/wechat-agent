@@ -5,8 +5,9 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
+from test_session_hooks import make as make  # noqa: PLC0414 - exported fixture
+from test_session_hooks import message
 
-from test_session_hooks import make, message
 from wechat_agent.core.scheduler import fire_due_reminders
 from wechat_agent.types import LLMResponse, ToolCall
 
@@ -19,7 +20,7 @@ def ask(rt, key, prompt, who="bob", room=ROOM):
     return rt.handle_event(replace(event, conversation_id=room))
 
 
-def member_call(rt, name, args, *, prompt="请处理", key="natural", before=None):
+def member_call(rt, name, args, *, prompt="请处理", key="natural", before=None, who="bob", room=ROOM):
     replies = iter([LLMResponse(tool_calls=(ToolCall(key, name, args),)), LLMResponse(content="好")])
 
     def respond(**kwargs):
@@ -29,7 +30,12 @@ def member_call(rt, name, args, *, prompt="请处理", key="natural", before=Non
         return response
 
     rt.provider.chat.side_effect = respond
-    return ask(rt, key, prompt)
+    return ask(rt, key, prompt, who=who, room=room)
+
+
+def reminder_call(rt, key, when, content, **options):
+    args = {"action": "add", "when": when, "content": content}
+    return member_call(rt, "reminder", args, prompt=f"{when}提醒我{content}", key=key, **options).tool_traces[0]
 
 
 def disabled(rt, *features):
@@ -72,18 +78,17 @@ def test_one_disabled_query_per_ordinary_turn(make, feature, expected):
 
 
 @pytest.mark.parametrize("legacy", ["reminder", "add_reminder"])
-def test_reminder_commands_and_model_share_gate_but_existing_items_are_manageable(make, legacy):
+def test_reminders_use_the_model_and_existing_items_remain_manageable(make, legacy):
     rt = make()
     rt.set_group_enabled(ROOM, True)
     rt.set_group_enabled("b@chatroom", True)
-    assert "已设定" in ask(rt, "old", "/提醒 5分钟后 开会").reply_text
-    disabled(rt, legacy)
-    for i, cmd in enumerate(["/提醒", "/remind"]):
-        assert "已关闭" in ask(rt, f"no-{i}", cmd + " 5分钟后 喝水").reply_text
     menu = ask(rt, "help", "/帮助").reply_text
-    assert "/提醒 <" not in menu and "/提醒列表" in menu and "/删提醒" in menu
-    assert "已设定" in ask(rt, "other", "/remind 5分钟后 喝水", room="b@chatroom").reply_text
     assert not rt.provider.chat.called
+    for cmd in ("/提醒", "/remind", "/提醒列表", "/reminders", "/删提醒", "/delremind"):
+        assert rt.registry.match_command(cmd + " 5分钟后 喝水") is None and cmd not in menu
+    assert reminder_call(rt, "old", "5分钟后", "开会").ok
+    disabled(rt, legacy)
+    assert reminder_call(rt, "other", "5分钟后", "喝水", room="b@chatroom").ok
     result = member_call(rt, "reminder", {"action": "add", "when": "5分钟后", "content": "喝水"})
     trace = result.tool_traces[0]
     assert not trace.executed and "已关闭" in trace.deny_reason
@@ -91,12 +96,14 @@ def test_reminder_commands_and_model_share_gate_but_existing_items_are_manageabl
     assert tools["reminder"]["parameters"]["properties"]["action"]["enum"] == ["list", "delete"]
     assert count(rt) == 1
     assert member_call(rt, "reminder", {"action": "list"}, key="show", prompt="我有哪些提醒").tool_traces[0].ok
-    assert "只能取消" in ask(rt, "no", "/删提醒 1", who="charlie").reply_text
+    refused = member_call(rt, "reminder", {"action": "delete", "reminder_id": 1}, key="no",
+                          prompt="取消一号", who="charlie").tool_traces[0]
+    assert not refused.ok and "只能取消" in refused.result_summary
     assert member_call(rt, "reminder", {"action": "delete", "reminder_id": 1}, key="del",
-                       prompt="取消一号").tool_traces[0].ok
-    assert "已设定" in ask(rt, "yes", "/提醒 3分钟后 喝水", who="alice").reply_text
+                       prompt="请取消我创建的编号1的提醒").tool_traces[0].ok
+    assert reminder_call(rt, "yes", "3分钟后", "喝水", who="alice").ok
     grant(rt, "tool:reminder")
-    assert "已设定" in ask(rt, "granted", "/remind 1小时后 出门").reply_text
+    assert reminder_call(rt, "granted", "1小时后", "出门").ok
 
 
 @pytest.mark.parametrize("alias", ["/摘要", "/tldr", "/总结卡片"])
@@ -168,7 +175,7 @@ def test_duplicate_model_call_and_group_disabled_before_due(make):
 def test_due_group_reminder_pauses_while_group_is_disabled_and_resumes_once(make):
     rt = make()
     rt.set_group_enabled(ROOM, True)
-    ask(rt, "one", "/提醒 3分钟后 喝水")
+    assert reminder_call(rt, "one", "3分钟后", "喝水").ok
     due = time.time() + 600
     rt.set_group_enabled(ROOM, False)
     assert not fire_due_reminders(rt.db, now=due)
@@ -181,7 +188,7 @@ def test_repeating_reminders_require_current_grant_at_delivery(make):
     rt = make()
     rt.set_group_enabled(ROOM, True)
     grant(rt, "repeat_reminder")
-    ask(rt, "daily", "/提醒 每天 09:00 集合")
+    assert reminder_call(rt, "daily", "每天 09:00", "集合").ok
     ungrant(rt)
     with rt.db.transaction() as c:
         c.execute("UPDATE reminders SET trigger_at=100")

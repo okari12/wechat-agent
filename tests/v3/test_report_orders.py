@@ -71,7 +71,9 @@ def test_calendar_orders_are_typed_and_do_not_publish_now(publisher, text, trigg
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "create"
     assert "schedule" in names(r.model.calls[0])
     tool = next(t["function"] for t in r.model.calls[0]["tools"] if t["function"]["name"] == "schedule")
-    assert {"op", "period", "format", "execution", "trigger"} <= tool["parameters"]["properties"].keys()
+    fields = tool["parameters"]["properties"]
+    assert {"op", "report", "trigger"} <= fields.keys()
+    assert set(fields["report"]["properties"]) == {"period", "format"}
     (job,) = r.app.jobs(ROOM, ALICE)
     assert not job.text and job.period == period and job.format == fmt
     assert job.rule == {"minute": 0, **trigger}

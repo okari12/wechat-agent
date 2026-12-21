@@ -21,7 +21,7 @@ def fixture(tmp_path):
             when = now - 1 - days_ago * 86400
             c.execute("INSERT INTO scopes(scope_id,scope_type,conversation_id,enabled,updated_at)"
                       " VALUES(?,?,?,?,?)", (scope, kind, peer, enabled, when))
-            for j, payload in enumerate([{"is_command": True, "text": "/提醒 3分钟后 private-text"},
+            for j, payload in enumerate([{"is_command": True, "text": "/帮助 private-text"},
                                          {"is_command": False, "text": "/提醒 not-a-command"},
                                          {"auto_url": "private-url"}, {"planner_trigger": "ambient_bubble"},
                                          {"planner_trigger": "group_repeater"}, {"planner_trigger": "private-name"}]):
@@ -46,14 +46,14 @@ def fixture(tmp_path):
 
 def test_reports_only_authorized_anonymous_aggregates(fixture):
     from wechat_agent.observability.feature_usage import report
-    cfg, db = fixture
+    cfg, _db = fixture
     result = report(cfg, days=7)
     assert result["groups"] == 2 and result["coverage"]["inbound"] == 6
     assert result["coverage"]["turns"] == 1 and result["coverage"]["tasks"] == 6
     assert result["coverage"]["with_trace_id"] == 0
     features = result["features"]
-    assert features["reminder"]["commands"] == 1
-    assert features["reminder"]["background"] == 1
+    assert features["help"]["commands"] == 1
+    assert features["reminder"]["commands"] == 0 and features["reminder"]["background"] == 1
     assert features["read_url"]["tools"] == 2 and features["read_url"]["background"] == 1
     assert features["read_url"]["tools_ok"] == 1
     assert features["proactive"]["background"] == 2
@@ -68,10 +68,10 @@ def test_ignores_uncommitted_disabled_or_bad_rows(fixture):
     cfg, db = fixture
     with db.transaction() as c:
         c.execute("UPDATE inbox_tasks SET payload_json='bad'")
-        assert report(cfg, days=7)["features"]["reminder"]["commands"] == 1
+        assert report(cfg, days=7)["features"]["help"]["commands"] == 1
     result = report(cfg, days=7)
     assert result["coverage"]["invalid_rows"] == 6
-    assert result["features"]["reminder"]["commands"] == 0
+    assert result["features"]["help"]["commands"] == 0
     with db.transaction() as c:
         c.execute("UPDATE scopes SET enabled=0")
     assert report(cfg, days=7)["groups"] == 0
@@ -82,7 +82,7 @@ def test_ignores_uncommitted_disabled_or_bad_rows(fixture):
 
 def test_anonymous_cli(fixture, capsys, tmp_path):
     from scripts.feature_usage import main
-    cfg, db = fixture
+    cfg, _db = fixture
     assert main(["--data-dir", str(cfg.data_dir), "--days", "7"]) == 0
     result = capsys.readouterr().out
     assert "private" not in result and json.loads(result)["coverage"]["tasks"] == 6

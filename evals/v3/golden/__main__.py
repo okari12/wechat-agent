@@ -136,7 +136,7 @@ def run(
         results,
         revision=revision,
         live=candidate is not None,
-        independent=judge is not None,
+        independent=judge is not None and not (model_name and model_name == judge_name),
         field=field,
         comparison=comparison,
         fixed=fixed,

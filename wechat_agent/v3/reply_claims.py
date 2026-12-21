@@ -45,6 +45,16 @@ def honest(text, request, *, has_attachments=False, recalled=False):
     return text
 
 
+def analysis(text, request):
+    """For a partial answer, drop unverified receipt sentences without losing the calculation."""
+    lines = []
+    for line in text.splitlines():
+        pieces = [part for part in line.split("。") if honest(part, request) == part]
+        if clean := "。".join(pieces).strip():
+            lines.append(clean)
+    return "\n".join(lines)
+
+
 def require_receipt(task, request, draft):
     """Only diagnose a claimed schedule operation. This never offers or executes one."""
     from . import features, reminder_time, schedule_policy

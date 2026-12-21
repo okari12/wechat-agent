@@ -7,9 +7,19 @@ from threading import Barrier
 
 import pytest
 
+from wechat_agent.providers.codex_responses import _convert_tools_to_responses_tools
 from wechat_agent.v3 import assets
 
-from .native_support import ARTICLE, LINK, attachment_limit, names, result, run, tools
+from .native_support import (
+    ARTICLE,
+    LINK,
+    attachment_choices,
+    attachment_limit,
+    names,
+    result,
+    run,
+    tools,
+)
 from .support import ALICE, ROOM, deliver
 from .test_media import picture
 from .test_shares import ALLOW, DENY
@@ -66,12 +76,24 @@ def load(r, n=3):
     r.model.replies = [FETCH, *([json.dumps(ALLOW)] * n)]
 
 
+@pytest.mark.parametrize("caption", ["", "[参考来源]", "来源：[已隐藏]"])
+def test_media_only_bundle_has_no_standalone_citation(gallery, caption):
+    r = gallery
+    load(r)
+    r.model.replies.extend([approved(r, (0, 1, 2)), caption])
+    run(r, "把这三张原图按原顺序合并转发 " + LINK)
+    packet, state = confirm(r)
+    assert packet.kind == "forward_bundle" and len(packet.parts) == 3 and state == "confirmed"
+    assert not r.app.delivery.claim(ROOM, "desk")
+
+
 def test_same_scope_second_original_exact_bytes_and_no_preview_substitution(gallery):
     r = gallery
     load(r)
     r.model.replies.extend([approved(r), "第二张在这里"])
     rid = run(r, "把网页里的第二张原图发一下 " + LINK)
-    assert attachment_limit(r.model.calls[0]) == 0 and "attach" in names(r.model.calls[-2])
+    assert attachment_limit(r.model.calls[0]) > 0 and not attachment_choices(r.model.calls[0])
+    assert "attach" in names(r.model.calls[-2])
     assert "第二" in deliver(r).text
     packet, state = confirm(r)
     assert state == "confirmed" and packet.kind == "image" and len(packet.parts) == 1
@@ -253,6 +275,54 @@ def test_latest_attachment_selection_wins_even_when_it_matches_the_first(gallery
     )
 
 
+def test_empty_asset_list_explicitly_clears_previous_selection(gallery):
+    r = gallery
+    load(r, 1)
+    r.model.replies.extend([approved(r, (0,)), tools(("clear", "attach", {"asset_ids": [], "reply_to": ""})), "周五见。"])
+    run(r, MEDIA)
+    assert result(r.model.calls[-1], "clear") == {"safe_code": "ok", "staged": []}
+    assert deliver(r).kind == "text" and not r.app.delivery.claim(ROOM, "desk")
+
+
+def test_empty_options_on_first_search_and_read_reach_the_reader(gallery):
+    r = gallery
+    page = replace(ARTICLE, url="https://example.org/sky")
+    r.web.pages = [[page], page]
+    r.model.replies = [
+        tools(("one", "web_search", {"query": "行星 北京", "scope": "", "cursor": "", "include_media": False})),
+        tools(("two", "web_fetch", {"target": "hit1", "range": [], "focus": "", "cursor": None, "include_media": False})),
+        "周五能看到行星。",
+    ]
+    run(r, "搜一下北京行星观察，读原文")
+    assert [a for a, *_ in r.web.calls] == ["search", "read"]
+    assert result(r.model.calls[2], "two")["safe_code"] == "ok"
+    offers = {f["name"]: f for f in _convert_tools_to_responses_tools(r.model.calls[0]["tools"])}
+    assert {"web_search", "web_fetch", "attach"} <= offers.keys()
+    for name, offer in offers.items():
+        fields = offer["parameters"]["properties"]
+        if fields.keys() - set(offer["parameters"]["required"]):
+            assert offer["strict"] is False
+        descriptions = [offer["description"], *(v["description"] for v in fields.values())]
+        assert all(descriptions) and all(other not in d for other in offers.keys() - {name} for d in descriptions)
+
+
+@pytest.mark.parametrize("bad,field", [
+    ({}, "target"), ({"target": "not-an-issued-source"}, "target"),
+    ({"target": "link1", "include_media": "not-a-boolean"}, "include_media"),
+    ({"target": "link1", "range": [3]}, "range"),
+    ({"target": "link1", "untrusted-extra": None}, "未声明"),
+])
+def test_malformed_fetch_suggests_only_public_fields_and_accepts_repair(gallery, bad, field):
+    r = gallery
+    r.web.pages = [ARTICLE]
+    r.model.replies = [tools(("bad", "web_fetch", bad)), tools(("good", "web_fetch", {"target": "link1"})), "周五。"]
+    run(r, "读一下 " + LINK)
+    failure = result(r.model.calls[1], "bad")
+    assert failure["safe_code"] == "invalid_arguments" and field in failure["hint"]
+    assert all(secret not in failure["hint"] for secret in ("not-an-issued-source", "not-a-boolean", "untrusted-extra", LINK))
+    assert len(r.web.calls) == 1 and result(r.model.calls[-1], "good")["safe_code"] == "ok"
+
+
 def test_unconfirmed_newer_album_prevents_fallthrough_to_old_confirmed_album(gallery):
     r = gallery
     for i in (0, 1):
@@ -270,7 +340,7 @@ def test_unconfirmed_newer_album_prevents_fallthrough_to_old_confirmed_album(gal
     r.model.replies = ["没有设备确认的原图。"]
     run(r, "把第二张原图发给我", key="later")
     assert "previous_originals" not in str(r.model.calls[-1])
-    assert attachment_limit(r.model.calls[-1]) == 0
+    assert not attachment_choices(r.model.calls[-1])
     assert deliver(r).kind == "text" and not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -543,7 +613,8 @@ def test_fresh_search_ordinal_never_selects_previous_attachment(gallery):
     ]
     run(r, "搜 聊天截图，发给我第二张原图", key="again")
     first = r.model.calls[start]
-    assert "web_search" in names(first) and attachment_limit(first) == 0
+    assert {"web_search", "web_fetch", "attach"} <= names(first)
+    assert attachment_limit(first) > 0 and not attachment_choices(first)
     assert "asset_id" not in str(json.loads(first["messages"][0]["content"]).get("previous_originals"))
     assert [c[0] for c in r.web.calls] == ["read", "search"]
     deliver(r)
@@ -573,7 +644,7 @@ def test_indirect_requests_do_not_reissue_previous_original(gallery, text):
     r.model.replies = ["明白了"]
     run(r, text, key="follow")
     first = r.model.calls[start]
-    assert attachment_limit(first) == 0
+    assert not attachment_choices(first)
     with r.app.store.read() as db:
         assert db.execute("SELECT count(*) FROM read_handles h JOIN runs r ON r.id=h.run "
                           "WHERE r.through_seq=(SELECT max(through_seq) FROM runs)").fetchone()[0] == 0
@@ -943,12 +1014,19 @@ def _search_clip(r, page, *, attempts=()):
 
 
 @pytest.mark.parametrize("question", ["搜一个 B 站视频并直接把视频本体发到群里", "去 B 站找个短片，把成片贴到这里"])
-def test_search_hit_to_reviewed_video_and_single_outbox_item(gallery, movies, question):
+@pytest.mark.parametrize("media", [
+    {"include_media": True}, {"focus": "video"}, {"focus": "video", "include_media": False},
+    {"focus": "video", "include_media": True},
+])
+def test_search_hit_to_reviewed_video_and_single_outbox_item(gallery, movies, question, media):
     r = gallery
     _search_clip(r, replace(ARTICLE, video=MOVIE))
+    r.model.replies[1] = tools(("media", "web_fetch", {"target": "hit2", "cursor": "", "range": [], **media}))
     r.web.files[MOVIE] = movies[0].read_bytes()
     r.model.replies.extend([json.dumps(ALLOW), approved(r, (0,)), "发给你了"])
     run(r, question)
+    assert {"web_fetch", "attach"} <= names(r.model.calls[0])
+    assert attachment_limit(r.model.calls[0]) > 0 and not attachment_choices(r.model.calls[0])
     assert r.web.downloads == [MOVIE]
     assert r.web.calls[-1][1] == "https://example.org/watch/1"
     assert result(r.model.calls[3], "media")["assets"][0]["mime"] == "video/mp4"
@@ -957,13 +1035,16 @@ def test_search_hit_to_reviewed_video_and_single_outbox_item(gallery, movies, qu
 
 
 @pytest.mark.parametrize("blocked", ["permission", "disabled", "declined", "duration"])
-def test_search_hit_video_rechecks_consent_and_limits_before_download(gallery, blocked):
+@pytest.mark.parametrize("auto", [True, False])
+def test_search_hit_video_rechecks_consent_and_limits_before_download(gallery, blocked, auto):
     r = gallery
     if blocked == "permission":
         r.app.grant(ROOM, ALICE, {"history.read", "links.read", "web.search"})
     if blocked == "disabled":
         r.app.set_video(ROOM, enabled=False)
     _search_clip(r, replace(ARTICLE, video=MOVIE, duration=100_000 if blocked == "duration" else 5))
+    if auto:
+        r.model.replies[1] = tools(("media", "web_fetch", {"target": "hit2", "include_media": True}))
     r.model.replies.extend(["这是搜索结果。", "没有视频。"])
     run(r, "搜个 B 站视频，" + ("只看介绍，不要发送" if blocked == "declined" else "直接发给我"))
     packet = deliver(r)

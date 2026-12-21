@@ -102,8 +102,8 @@ class HostedImage(Draft):
             return
         spec = schema(
             "create_image",
-            "仅按指定原文生成一张图，不可重试。先用 web_fetch 预览，再用 attach 选图。不要自行推断费用。",
-            {"prompt": {"type": "string", "minLength": 2, "maxLength": 320,
+            "按授权生成一张图并返回待预览的图片句柄。不可重试或推断费用。",
+            {"prompt": {"type": "string", "minLength": 2, "maxLength": 320, "description": "本轮授权的绘图描述，付费时严格使用指定原文。",
                         **({"enum": [self.prompt]} if self.port.billing == "fixed" else {})}},
         )
         yield Tool(spec, self.create, _POLICY, after=self.after, version=3, bind_choices=True, serial=True)

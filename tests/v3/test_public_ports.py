@@ -265,13 +265,14 @@ def screenshot(r, handles, values=None):
     return calls, received
 
 
-def test_corroborated_public_account_profile_uses_current_photo_and_one_account(trial):
+@pytest.mark.parametrize("next_target", ["https://x.com/Alice", "link1"])
+def test_corroborated_public_account_profile_uses_current_photo_and_one_account(trial, next_target):
     r = trial
     calls, ocr = screenshot(r, ["Alice"])
 
     def more():
         cursor = result(r.model.calls[-1], "page1")["cursor"]
-        return tools(("page2", "web_fetch", {"target": "https://x.com/Alice", "cursor": cursor}))
+        return tools(("page2", "web_fetch", {"target": next_target, "cursor": cursor}))
 
     r.model.replies = [tools(("page1", "web_fetch", {"target": "https://x.com/alice"})), more, "两次更新"]
     run(r, PROFILE, reply_to="photo")
@@ -284,6 +285,21 @@ def test_corroborated_public_account_profile_uses_current_photo_and_one_account(
         "/2/users/123/tweets",
     ]
     assert all(not request.content and "data:image" not in str(request.url) for request in calls)
+
+
+@pytest.mark.parametrize("target", ["link1", "link2", "https://x.com/Bob"])
+def test_profile_page_rejects_unissued_cursor_or_another_account(trial, target):
+    r = trial
+    calls, _ = screenshot(r, ["Alice"])
+
+    def bad_page():
+        cursor = result(r.model.calls[-1], "page1")["cursor"]
+        return tools(("page2", "web_fetch", {"target": target, "cursor": "f" * 32 if target == "link1" else cursor}))
+
+    r.model.replies = [tools(("page1", "web_fetch", {"target": "https://x.com/alice"})), bad_page, "只有第一页"]
+    run(r, PROFILE, reply_to="photo")
+    assert len(calls) == 2 and not r.web.calls
+    assert "第二条" not in deliver(r).text
 
 
 @pytest.mark.parametrize("handles", [[], ["alice", "bob"], ["bob"], ["wxid_example"], ["a/b"], ["settings"]])
@@ -306,7 +322,10 @@ def test_identifying_local_content_never_grants_public_profile_lookup(trial, mes
     calls, ocr = screenshot(r, ["alice"])
     r.model.replies = ["仅看图片"]
     run(r, message, reply_to="photo")
-    assert not ocr and not calls and not r.web.calls and "web_fetch" not in names(r.model.calls[0])
+    assert not ocr and not calls and not r.web.calls
+    if "别联网" in message:
+        assert "web_fetch" not in names(r.model.calls[0])
+    assert "https://x.com/alice" not in str(r.model.calls[0])
 
 
 def paired_sources(r, values):

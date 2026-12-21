@@ -29,6 +29,35 @@ def plan(data=MONTH):
 REQUEST = "每个月4号提醒发月报"
 
 
+@pytest.mark.parametrize("unused", [[], None, "", {"hour": 0, "day": 0, "minute": 0}])
+def test_schedule_absent_fields_and_clock_padding_do_not_change_the_mandate(native, unused):
+    r = native
+    args = {"op": "create", "text": "发月报", "target": "", "task": None, "evidence": "",
+            "trigger": {"kind": "monthly", "day": 4, "hour": 0, "minute": 0, "local": "", "minutes": 0},
+            "refs": [], "changes": unused, "occurrence": None}
+    r.model.replies = [plan(args), "好的"]
+    run(r, REQUEST)
+    job, = r.app.jobs(ROOM, ALICE)
+    assert job.rule["day"] == 4 and job.rule["hour"] == 9
+    assert result(r.model.calls[-1], "change")["safe_code"] == "ok"
+    assert args["refs"] == [] and "minutes" in args["trigger"]
+
+
+def test_bad_trigger_has_a_field_hint_and_can_be_corrected_before_commit(native):
+    r = native
+    r.model.replies = [
+        plan({"op": "create", "trigger": {"kind": "monthly", "day": 5}, "text": "发月报"}),
+        tools(("corrected", "schedule", {"op": "create", "text": "发月报"})),
+        "好的",
+    ]
+    run(r, REQUEST)
+    reason = result(r.model.calls[1], "change")
+    assert reason["safe_code"] == "invalid_schedule"
+    assert "trigger" in reason["hint"] and "发月报" not in reason["hint"]
+    job, = r.app.jobs(ROOM, ALICE)
+    assert job.rule["day"] == 4
+
+
 @pytest.mark.parametrize(
     "message,args,hour",
     [
@@ -498,7 +527,7 @@ def test_search_in_a_reminder_lookup_is_never_exposed_to_the_web(native):
 
 
 @pytest.mark.parametrize(
-    "request_text", ["/提醒", "查看我的提醒", "我有哪些定时任务？"]
+    "request_text", ["查下我的定时任务", "查看我的提醒", "我有哪些定时任务？"]
 )
 def test_explicit_listing_only_offers_owned_read_and_never_a_write_payload(
     native, request_text
