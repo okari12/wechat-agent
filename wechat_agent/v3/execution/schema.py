@@ -19,11 +19,12 @@ CREATE TABLE IF NOT EXISTS read_runs(
 CREATE TABLE IF NOT EXISTS task_work(
  s TEXT NOT NULL, run TEXT NOT NULL, cutoff INTEGER NOT NULL,
  phase TEXT NOT NULL DEFAULT 'light' CHECK(phase IN ('light','waiting','held','done')),
- stage TEXT NOT NULL DEFAULT '', quiet INTEGER NOT NULL DEFAULT 0, notice TEXT,
+ stage TEXT NOT NULL DEFAULT '',
+ -- Read old notice links only to suppress undelivered legacy notifications.
+ quiet INTEGER NOT NULL DEFAULT 1, notice TEXT,
  PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES read_runs(s,run) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_heavy_per_group ON task_work(s) WHERE phase='held';
-CREATE INDEX IF NOT EXISTS work_notices ON task_work(s,notice) WHERE notice IS NOT NULL;
 CREATE TRIGGER IF NOT EXISTS close_work AFTER UPDATE OF state,revision ON runs
  WHEN (NEW.state NOT IN ('queued','running') OR NEW.revision!=OLD.revision)
  AND EXISTS(SELECT 1 FROM task_work WHERE s=NEW.s AND run=NEW.id) BEGIN

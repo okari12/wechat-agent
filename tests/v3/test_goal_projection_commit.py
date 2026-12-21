@@ -4,8 +4,7 @@ import json
 
 import pytest
 
-from wechat_agent.v3 import diagnostics
-from wechat_agent.v3.activity import projection
+from wechat_agent.v3.activity import diagnostics, projection
 from wechat_agent.v3.contracts import Scope, encode
 
 from .native_support import ARTICLE, SEARCH, run

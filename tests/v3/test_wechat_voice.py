@@ -9,7 +9,7 @@ from adapters.windows_wechat.v3.desktop import Desktop
 from adapters.windows_wechat.v3.messages import source_key
 from adapters.windows_wechat.voice import RecordingUnresolved
 from evals.v3.desktop_fixture import ROOM, Chat, Window, row
-from wechat_agent.v3.device import Confirmation, Device, Payload
+from wechat_agent.v3.delivery.device import Confirmation, Device, Payload
 
 from .http_support import running_gateway
 from .test_speech import Speech, wav

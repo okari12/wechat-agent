@@ -29,8 +29,8 @@ def movies(tmp_path_factory):
 
 
 def test_independent_limits_are_scoped_dynamic_and_do_not_mutate_defaults(rig):
+    from wechat_agent.v3.media.video import Limits, MiB
     from wechat_agent.v3.sites import configured
-    from wechat_agent.v3.video import Limits, MiB
 
     from .test_shares import OTHER
     rig.app.configure(OTHER, enabled=True)
@@ -69,7 +69,7 @@ def test_invalid_limits_fail_as_a_single_change(rig, bad):
 def test_real_frames_and_safe_output_compatible_or_transcoded(movies, i, tmp_path):
     from PIL import Image
 
-    from wechat_agent.v3 import video
+    from wechat_agent.v3.media import video
     source = movies[i]
     original = source.read_bytes()
     assert b"synthetic-private-tag" in original
@@ -91,7 +91,7 @@ def test_real_frames_and_safe_output_compatible_or_transcoded(movies, i, tmp_pat
 
 
 def test_forbidden_inputs_never_opened_and_no_partial_video(movies, tmp_path, monkeypatch):
-    from wechat_agent.v3 import video
+    from wechat_agent.v3.media import video
     fake = tmp_path/"broken.mp4"
     fake.write_bytes(b"#EXTM3U\nhttps://example.org/video")
     with pytest.raises(Rejected, match="video_invalid"):
@@ -112,7 +112,7 @@ def test_forbidden_inputs_never_opened_and_no_partial_video(movies, tmp_path, mo
 
 
 def test_zero_target_does_not_override_send_limit(movies, tmp_path):
-    from wechat_agent.v3 import video
+    from wechat_agent.v3.media import video
     end = time.monotonic()+5
     source = tmp_path/"padded.mp4"
     source.write_bytes(movies[0].read_bytes()+bytes(video.MiB))

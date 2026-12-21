@@ -4,8 +4,8 @@ import json
 import pytest
 
 from evals.v3.scenarios import MONDAY
-from wechat_agent.v3.calendar import DAY, stamp
 from wechat_agent.v3.contracts import Message, Rejected, Scope
+from wechat_agent.v3.scheduling.calendar import DAY, stamp
 
 from .support import ALICE, ROOM, ask, bind, deliver, failed_delivery
 

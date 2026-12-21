@@ -1,8 +1,8 @@
 """C17. Scope limits may constrain the server ceiling without invalidating existing facts."""
 import pytest
 
-from wechat_agent.v3.calendar import DAY
 from wechat_agent.v3.contracts import Message, Rejected
+from wechat_agent.v3.scheduling.calendar import DAY
 
 from .support import ALICE, ROOM, ask, deliver, failed_delivery
 from .test_operator_commands import OTHER

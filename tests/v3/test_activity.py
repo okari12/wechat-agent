@@ -246,7 +246,7 @@ def test_receipt_and_issue_are_from_the_same_request_after_a_late_failure(native
 
 
 def test_public_quote_can_only_confirm_the_exact_item(native):
-    from wechat_agent.v3.delivery import enqueue
+    from wechat_agent.v3.delivery.outbox import enqueue
 
     r = native
     r.app.grant(ROOM, "bob", {"history.read"})

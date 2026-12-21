@@ -4,9 +4,10 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .. import access, backup
+from .. import backup
 from ..contracts import Rejected, Scope
-from ..storage import Store
+from ..persistence.storage import Store
+from ..policy import access
 from . import attachments, dispatch, evidence, history, permissions, plans, settings
 from .source import Transfer, binding, initialize, snapshot
 

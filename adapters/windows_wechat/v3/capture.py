@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.media import MAX_BATCH, MAX_BYTES
+from wechat_agent.v3.media.library import MAX_BATCH, MAX_BYTES
 
 from ..managed import RecordFiles, _redirect, message_anchors
 from . import documents, records

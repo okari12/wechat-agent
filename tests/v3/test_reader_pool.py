@@ -7,7 +7,7 @@ from threading import Barrier
 
 import pytest
 
-from wechat_agent.v3.storage import Store
+from wechat_agent.v3.persistence.storage import Store
 
 
 @pytest.fixture
@@ -111,10 +111,9 @@ def test_two_threads_do_not_share_a_snapshot_and_can_exchange_idle_connections(r
     ],
 )
 def test_a_reader_cannot_leave_connection_state_for_the_next_request(readers, statement):
-    store, opened = readers
-    with store.read() as reader:
-        with pytest.raises(sqlite3.DatabaseError):
-            reader.execute(statement)
+    store, _opened = readers
+    with store.read() as reader, pytest.raises(sqlite3.DatabaseError):
+        reader.execute(statement)
     with store.read() as reader:
         assert reader.execute("PRAGMA foreign_keys").fetchone()[0]
         assert reader.execute("PRAGMA query_only").fetchone()[0]

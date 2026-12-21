@@ -7,8 +7,8 @@ import httpx
 import pytest
 
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.egress import Site
-from wechat_agent.v3.excerpts import ARTICLE_CHARS
+from wechat_agent.v3.context.excerpts import ARTICLE_CHARS
+from wechat_agent.v3.policy.egress import Site
 
 from .native_support import ARTICLE, FETCH, LINK, WALL, names, result, run, tools
 from .support import ALICE, ROOM, deliver

@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from wechat_agent.v3.calendar import DAY
 from wechat_agent.v3.contracts import Message, Rejected
+from wechat_agent.v3.scheduling.calendar import DAY
 
 from .support import ALICE, ROOM, ask, deliver
 from .test_media import images, offer, picture, put

@@ -8,10 +8,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wechat_agent.v3.app import Application
-from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.providers import provider_for
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.hosted.providers import provider_for
+from wechat_agent.v3.scheduling.calendar import stamp
+from wechat_agent.v3.web.reader import Page
 
 from .desktop_fixture import ROOM
 from .replay import profile

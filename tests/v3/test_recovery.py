@@ -6,8 +6,8 @@ import pytest
 
 from evals.v3.scenarios import MONDAY, MONTHLY
 from wechat_agent.v3.app import Message, Scope
-from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .support import ALICE, ANALYSIS, MONTH, ROOM, ask, bind, deliver, failed_delivery
 
@@ -175,7 +175,7 @@ def test_exclusion_fences_queued_report_and_cached_render(rig):
 
 
 def test_no_implicit_foreign_db_upgrade(tmp_path):
-    from wechat_agent.v3.storage import Store
+    from wechat_agent.v3.persistence.storage import Store
     path = tmp_path / "v3.sqlite3"
     with sqlite3.connect(path) as conn:
         conn.execute("CREATE TABLE legacy(id)")
@@ -186,7 +186,7 @@ def test_no_implicit_foreign_db_upgrade(tmp_path):
 
 
 def test_generation_recovery_budget_includes_abandoned_claims(rig):
-    from wechat_agent.v3.runtime import claim_run
+    from wechat_agent.v3.persistence.runtime import claim_run
 
     key = rig.app.receive(ROOM, Message("in", ALICE, MONTHLY, rig.now[0], True))
     for i in range(1, 4):

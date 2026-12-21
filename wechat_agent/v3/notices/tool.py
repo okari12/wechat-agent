@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from functools import partial
 
-from .. import diagnostics, share_review
+from ..activity import diagnostics
 from ..contracts import MissingCapability, Rejected
 from ..execution.tools import Policy, Tool, schema
-from ..illustration.draft import Draft
-from ..storage import trace
+from ..persistence.storage import trace
+from ..web import screening as share_review
+from ..workspace.draft import Draft
 from . import render, source
 
 _POLICY = Policy(exclusive=True, external=True, max_chars=512, timeout_s=6)

@@ -7,7 +7,7 @@ import json
 import pytest
 
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.web.reader import Page
 
 from .native_support import FETCH, LINK, SEARCH, WALL, result, run, tools
 from .support import ALICE, ROOM, deliver

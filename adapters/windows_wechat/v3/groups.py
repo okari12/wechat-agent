@@ -9,10 +9,10 @@ from contextlib import closing
 
 import httpx
 
-from wechat_agent.v3 import transfer
 from wechat_agent.v3.contracts import Rejected, Scope, digest, identifier, identity
-from wechat_agent.v3.device import Device, acknowledge, receipt_body
-from wechat_agent.v3.directory import snapshot
+from wechat_agent.v3.delivery import transfer
+from wechat_agent.v3.delivery.device import Device, acknowledge, receipt_body
+from wechat_agent.v3.delivery.directory import snapshot
 
 from .bridge import Bridge, Loop
 from .inbound import check_account

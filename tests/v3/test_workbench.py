@@ -7,11 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from wechat_agent.v3 import assets, charts, diagnostics, render
+from wechat_agent.v3.activity import diagnostics
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.reporting import charts, render
+from wechat_agent.v3.web.reader import Page
 from wechat_agent.v3.workbench import plot, values
 from wechat_agent.v3.workbench.backend import MontyBackend
+from wechat_agent.v3.workspace import assets
 
 from .native_support import attachment_choices, names, receive, result, run, tools
 from .support import ALICE, MONTH, ROOM, deliver
@@ -192,8 +194,8 @@ def test_gate_rechecked_after_computation_before_any_figure_is_published(drawing
 
 @pytest.mark.parametrize("limit", ["calls", "units"])
 def test_final_model_exchange_can_select_an_existing_preview_without_an_extra_call(drawing, limit):
-    from wechat_agent.v3 import quota
-    from wechat_agent.v3.budget import Budget
+    from wechat_agent.v3.policy import quota
+    from wechat_agent.v3.policy.budget import Budget
 
     r = drawing
     if limit == "units":
@@ -387,7 +389,7 @@ def test_failed_redraw_followed_by_plain_calculation_never_sends_old_draft(drawi
 
 
 def test_public_terms_may_expand_but_private_cells_cannot_leave_the_workspace():
-    from wechat_agent.v3.egress import Egress
+    from wechat_agent.v3.policy.egress import Egress
 
     gate = Egress.bind("核对票价", rows=[["门店", "客户", "采购价"], ["白鹭馆", "小刘", 35]])
     for query in ["白鹭馆 周六 成人票 官网", "白鹭馆 admission fee", "成人票 票价"]:
@@ -427,7 +429,7 @@ def test_computing_a_difference_can_keep_a_verified_comparison(drawing):
 
 def test_reclaim_during_local_preview_does_not_repeat_computation(drawing, monkeypatch):
     from wechat_agent.v3.execution import steps
-    from wechat_agent.v3.runtime import NATIVE_LEASE_MS
+    from wechat_agent.v3.persistence.runtime import NATIVE_LEASE_MS
 
     from .test_task_runtime import Crash
 
@@ -795,7 +797,7 @@ def test_retired_chart_cannot_be_reopened_as_public_or_local_input(drawing):
 
 @pytest.mark.parametrize("limit", [5, 6])
 def test_x03_selection_at_budget_edge_keeps_checked_totals_sources_and_one_receipt(drawing, limit):
-    from wechat_agent.v3 import quota
+    from wechat_agent.v3.policy import quota
 
     r = drawing
     with r.app.store.write() as db:

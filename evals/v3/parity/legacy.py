@@ -18,13 +18,13 @@ class Script(Provider):
     def response(self, case, i):
         kind = case.kind
         requests = {
-            "tools": ("reminder", dict(action="add", when=f"每个月{case.day}号", content="发月报")),
+            "tools": ("reminder", {"action": "add", "when": f"每个月{case.day}号", "content": "发月报"}),
             "reports": ("group_report", {"period": "今日"}),
             "links": ("read_url", {"url": case.url}),
         }
         if i == 1 and kind in requests:
             name, params = requests[kind]
-            return LLMResponse(tool_calls=(ToolCall("pick", name, params),)), encode(dict(name=name, arguments=params))
+            return LLMResponse(tool_calls=(ToolCall("pick", name, params),)), encode({"name": name, "arguments": params})
         if kind == "reports" and i == 2:
             reply = encode(SUMMARY)
         elif kind == "links" and i == 2:
@@ -143,8 +143,8 @@ class Session(ExitStack):
                 )
             ]
         confirmed = bool(parts) and states == ["sent"] * len(parts)
-        return confirmed, dict(
-            fetch=self.fetches == 1,
-            tools_ok=all(t.ok for t in self.outcome.tool_traces),
-            job=tasks == [("发月报", case.due / 1000, f"monthly:{case.day}")],
-        )
+        return confirmed, {
+            "fetch": self.fetches == 1,
+            "tools_ok": all(t.ok for t in self.outcome.tool_traces),
+            "job": tasks == [("发月报", case.due / 1000, f"monthly:{case.day}")],
+        }

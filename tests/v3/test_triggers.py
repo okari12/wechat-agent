@@ -1,8 +1,8 @@
 """Human scheduling intents use a trusted anchor and the same policy as the console."""
 import pytest
 
-from wechat_agent.v3.calendar import DAY, display
 from wechat_agent.v3.contracts import Message, Rejected
+from wechat_agent.v3.scheduling.calendar import DAY, display
 
 from .support import ALICE, MONTH, ROOM, bind, deliver, failed_delivery
 

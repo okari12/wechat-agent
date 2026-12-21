@@ -1,9 +1,9 @@
 """Rebuild only grounded, authorized facts and explicitly linked quotations."""
 
-from .. import quota
 from ..contracts import Rejected, digest
-from ..reports import clean
-from ..storage import capabilities
+from ..persistence.storage import capabilities
+from ..policy import quota
+from ..reporting.reports import clean
 from .history import millis
 
 

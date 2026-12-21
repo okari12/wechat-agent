@@ -8,9 +8,9 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
+from ..context.excerpts import ARTICLE_CHARS
 from ..contracts import MAX_SHARE_IMAGES, MAX_VIDEO_CANDIDATES
-from ..excerpts import ARTICLE_CHARS
-from ..public_http import Unsafe, public_url, redact, target
+from ..web.http import Unsafe, public_url, redact, target
 from .requests import MediaScope, Request, RequestProfile
 
 

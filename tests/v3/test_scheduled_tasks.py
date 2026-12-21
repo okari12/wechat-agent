@@ -4,8 +4,8 @@ from datetime import datetime
 
 import pytest
 
-from wechat_agent.v3.calendar import CN, DAY, stamp, window
 from wechat_agent.v3.contracts import Message, Rejected, Scope
+from wechat_agent.v3.scheduling.calendar import CN, DAY, stamp, window
 
 from .support import ALICE, ANALYSIS, ROOM, WEEK, ask, deliver
 

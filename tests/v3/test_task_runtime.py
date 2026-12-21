@@ -5,10 +5,11 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3 import catalog, quota
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.execution.tools import REMOTE_READ, State, Tool, Toolset, schema
-from wechat_agent.v3.runtime import NATIVE_LEASE_MS, check_lease, claim_run
+from wechat_agent.v3.host import catalog
+from wechat_agent.v3.persistence.runtime import NATIVE_LEASE_MS, check_lease, claim_run
+from wechat_agent.v3.policy import quota
 
 from .native_support import ARTICLE, FETCH, LINK, names, receive, run, tools
 from .support import ALICE, ROOM, deliver, failed_delivery

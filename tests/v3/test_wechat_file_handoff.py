@@ -14,7 +14,7 @@ from adapters.windows_wechat.v3.inbound import Inbox, origin
 from adapters.windows_wechat.v3.messages import row_key
 from evals.v3.desktop_fixture import ROOM, row
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.device import Confirmation, Device, Payload
+from wechat_agent.v3.delivery.device import Confirmation, Device, Payload
 
 from .file_support import GRANTS, docx, info, pdf, xlsx
 from .http_support import running_gateway

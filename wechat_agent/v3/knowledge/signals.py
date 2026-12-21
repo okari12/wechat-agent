@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from ..excerpts import clean
+from ..context.excerpts import clean
 from .purpose import assessment_language
 
 _PLAY = re.compile(r"玩笑|说着玩|闹着玩|起哄|反话|反讽|纯属|才怪|别当真|开涮|[哈笑嘻]{2,}|[😂🤣😏]|[~～]{2,}")

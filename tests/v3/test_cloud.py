@@ -4,11 +4,11 @@ from pathlib import Path
 import pytest
 
 from evals.v3.scenarios import MONDAY
-from wechat_agent.v3 import cloud
-from wechat_agent.v3.assets import load_image
-from wechat_agent.v3.calendar import DAY, stamp
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.render import FONTS
+from wechat_agent.v3.reporting import cloud
+from wechat_agent.v3.reporting.render import FONTS
+from wechat_agent.v3.scheduling.calendar import DAY, stamp
+from wechat_agent.v3.workspace.assets import load_image
 
 from .support import ALICE, ROOM, ask, deliver
 

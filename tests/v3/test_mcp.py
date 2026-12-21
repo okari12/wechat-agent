@@ -10,14 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Application, Message, Scope
-from wechat_agent.v3.egress import Egress
+from wechat_agent.v3.hosted.providers import NativeRead
 from wechat_agent.v3.mcp import Mount, client, transport
-from wechat_agent.v3.providers import NativeRead
+from wechat_agent.v3.policy.egress import Egress
+from wechat_agent.v3.workspace import assets
 
 from .native_support import Model, attachment_choices, names, result, run, tools
-from .support import ALICE, ROOM, deliver
+from .support import ALICE, ROOM, SYNTHETIC_KEY, SYNTHETIC_MEMBER, deliver
 from .test_media import picture
 
 READ = "mcp_campus__notices"
@@ -194,7 +194,7 @@ def test_closed_projection_and_diagnostics(connect, query):
 
 
 @pytest.mark.parametrize("query", [
-    "wxid_group12345", "13800138000", "someone@example.org", "sk-" + "n" * 32, SENTINEL,
+    SYNTHETIC_MEMBER, "13800138000", "someone@example.org", SYNTHETIC_KEY, SENTINEL,
     "https://example.org/", "/Users/hidden/.env", "%77xid_test001", "192.168.1.98", "个人偏好", "a"*32,
 ])
 def test_egress_before_process_start(connect, query):

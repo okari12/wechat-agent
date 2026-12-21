@@ -2,10 +2,10 @@ from datetime import datetime
 
 import pytest
 
-from wechat_agent.v3 import reminder_time
-from wechat_agent.v3.calendar import CN, stamp
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.plugins import schedules
+from wechat_agent.v3.scheduling import reminder_time
+from wechat_agent.v3.scheduling.calendar import CN, stamp
 
 from .native_support import run
 from .support import ALICE, ROOM, deliver

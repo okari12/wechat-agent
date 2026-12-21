@@ -182,8 +182,8 @@ def test_every_member_is_reachable_by_identity_without_enumerating_another_room(
 
 
 def test_video_controls_only_take_profiles_advertised_by_the_reading_extension(panel):
-    from wechat_agent.v3.public_reader import PublicReader
     from wechat_agent.v3.sites import Adapter, Registry
+    from wechat_agent.v3.web.reader import PublicReader
     r, client = panel, panel.mac
     r.app.web = PublicReader()
     assert client.show()["data"]["services"]["web"]["durations"] == {}

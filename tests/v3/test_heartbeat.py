@@ -4,7 +4,7 @@ import json
 import pytest
 
 from evals.v3.scenarios import MONTHLY
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 
 from .http_support import event, running_gateway
 from .support import ALICE, MONTH, ROOM, ask
@@ -89,10 +89,12 @@ def test_rejects_unbounded_incompatible_or_private_metadata(rig, changes):
 
 
 def test_device_can_register_without_an_existing_session(rig, tmp_path):
-    with running_gateway(rig.app, register=False) as client:
-        with Device(tmp_path, client, ROOM, "desk") as device:
-            device.heartbeat(read="ok", desktop="ready", rejected=0)
-            device.heartbeat(read="ok", desktop="unfocused", rejected=1)
-            data = rig.app.device_status(ROOM, "desk")
-            assert data["rejected"] == 1 and data["desktop"] == "unfocused"
-            assert device.poll(lambda: True, lambda p: pytest.fail("unexpected send")) is None
+    with (
+        running_gateway(rig.app, register=False) as client,
+        Device(tmp_path, client, ROOM, "desk") as device,
+    ):
+        device.heartbeat(read="ok", desktop="ready", rejected=0)
+        device.heartbeat(read="ok", desktop="unfocused", rejected=1)
+        data = rig.app.device_status(ROOM, "desk")
+        assert data["rejected"] == 1 and data["desktop"] == "unfocused"
+        assert device.poll(lambda: True, lambda p: pytest.fail("unexpected send")) is None

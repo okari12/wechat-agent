@@ -9,7 +9,7 @@ from adapters.windows_wechat.v3.desktop import Desktop
 from evals.v3.desktop_fixture import ROOM as DESKTOP
 from evals.v3.desktop_fixture import Chat, Window
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.device import Device, Payload, _payload
+from wechat_agent.v3.delivery.device import Device, Payload, _payload
 
 from .http_support import running_gateway
 from .native_support import run

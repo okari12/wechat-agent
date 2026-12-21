@@ -10,9 +10,9 @@ from adapters.windows_wechat.v3.messages import source_key
 from evals.v3.scenarios import FRIDAY
 from wechat_agent.storage.db import Database
 from wechat_agent.v3 import backup
-from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Rejected, Scope
-from wechat_agent.v3.storage import Store
+from wechat_agent.v3.persistence.storage import Store
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .support import ALICE, ROOM
 
@@ -82,7 +82,7 @@ def legacy(tmp_path):
 def imported(legacy, *, scopes=(ROOM,), name="review", **kw):
     from wechat_agent.v3.handoff import prepare
 
-    old, source = legacy
+    old, _source = legacy
     path = old.parent / name
     receipt = prepare(old, path, scopes=scopes, now=T, **kw)
     assert not (path / "v3.sqlite3").exists()
@@ -139,7 +139,7 @@ def test_mixed_accounts_or_unverified_identity_cannot_be_bound_by_name(legacy):
 
 
 def test_no_text_dedup_or_silent_substitution_of_unverified_quotes(legacy):
-    old, source = legacy
+    _old, source = legacy
     with source.transaction() as db:
         add(db, "equal", "112", "好的", actor="bob")
         add(db, "bad", "", "缺失可靠来源")
@@ -153,7 +153,7 @@ def test_no_text_dedup_or_silent_substitution_of_unverified_quotes(legacy):
 
 
 def test_reference_to_later_insert_and_raw_only_message_in_read_only_history(legacy):
-    old, source = legacy
+    _old, source = legacy
     with source.transaction() as db:
         add(db, "reply", "114", "引用已接收但稍后落库的消息", ref="115")
         add(db, "late", "115", "旧原文")
@@ -168,7 +168,7 @@ def test_reference_to_later_insert_and_raw_only_message_in_read_only_history(leg
             (OLD, SEC),
         )
         db.execute("UPDATE scopes SET enabled=0 WHERE scope_id=?", (OLD,))
-    with imported(legacy) as (db, receipt):
+    with imported(legacy) as (db, _receipt):
         assert rows(db, "SELECT reply_to FROM events WHERE key=?", (source_key("114"),)) == [(source_key("115"),)]
         assert rows(db, "SELECT body,origin FROM events WHERE key=?", (source_key("123"),)) == [("补录", "history")]
         assert rows(db, "SELECT enabled FROM scopes") == [(0,)]
@@ -191,7 +191,7 @@ def test_any_forgotten_alias_is_excluded_before_learning_and_conflicts_abort(leg
 
 
 def test_excluded_sources_with_only_a_raw_stable_id_cover_aliases(legacy):
-    old, source = legacy
+    _old, source = legacy
     with source.transaction() as db:
         db.execute(
             "INSERT INTO inbound_events(event_id,scope_id,received_at,account_id,server_msg_id)"
@@ -205,7 +205,7 @@ def test_excluded_sources_with_only_a_raw_stable_id_cover_aliases(legacy):
 
 
 def test_only_grounded_and_authorized_group_notes_survive(legacy):
-    old, source = legacy
+    _old, source = legacy
     with source.transaction() as db:
         add(db, "note", "111", "记一下每周出刊")
         db.execute(
@@ -227,9 +227,9 @@ def test_only_grounded_and_authorized_group_notes_survive(legacy):
 
 
 def test_paused_evolution_and_removed_games_stay_only_in_the_old_archive(legacy):
-    from wechat_agent.v3.actions import Registry
+    from wechat_agent.v3.host.actions import Registry
 
-    old, source = legacy
+    _old, source = legacy
     with source.transaction() as db:
         db.execute(
             "INSERT INTO soup_games(scope_id,title,surface,truth,hint,started_at,updated_at) VALUES(?,?,?,?,?,?,?)",

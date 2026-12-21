@@ -5,8 +5,8 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3 import memory
 from wechat_agent.v3.app import Message
+from wechat_agent.v3.knowledge import memory
 
 from .native_support import names, receive, result, run, tools
 from .support import ALICE, MONTH, ROOM, deliver
@@ -410,7 +410,7 @@ def test_speech_accepts_generated_words_only_for_authorized_safe_output(
 
 
 def test_recovered_staged_voice_after_crash_cannot_pay_twice(native, monkeypatch):
-    from wechat_agent.v3 import interrupts
+    from wechat_agent.v3.intake import interrupts
 
     from .test_speech import Speech
 

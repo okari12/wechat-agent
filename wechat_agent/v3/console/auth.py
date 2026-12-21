@@ -1,13 +1,14 @@
 """Bind the existing SSH ticket and private mobile login to an auditable device session."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import time
+from dataclasses import dataclass
 
-from wechat_agent.console.access import Access, IDLE_TTL, _hash
+from wechat_agent.console.access import IDLE_TTL, Access, _hash
+
 from ..contracts import Rejected, encode, identity
-from ..storage import capabilities
+from ..persistence.storage import capabilities
 
 LIMITED = frozenset({"observe", "history", "settings", "voice", "persona", "stickers", "schedule", "simulate"})
 

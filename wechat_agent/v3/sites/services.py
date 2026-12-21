@@ -13,12 +13,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .. import diagnostics
+from ..activity import diagnostics
+from ..context.excerpts import article as article_text
 from ..contracts import Rejected
-from ..excerpts import article as article_text
-from ..external import Result
-from ..public_http import Unsafe, public_url, trace_event_only
-from ..public_reader import Page
+from ..web.external import Result
+from ..web.http import Unsafe, public_url, trace_event_only
+from ..web.reader import Page
 from . import twitterapi
 
 

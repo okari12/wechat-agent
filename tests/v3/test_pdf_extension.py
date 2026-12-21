@@ -5,10 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from wechat_agent.v3 import assets, catalog
 from wechat_agent.v3.app import Scope
 from wechat_agent.v3.documents import library
+from wechat_agent.v3.host import catalog
 from wechat_agent.v3.plugins.pdf_page import Page
+from wechat_agent.v3.workspace import assets
 
 from .file_support import GRANTS, info, ingest, pdf, ready
 from .native_support import attachment_choices, names, result, run, tools
@@ -24,10 +25,12 @@ def page(r, n=2, key="render"):
 
 
 def test_plugin_contract_guards_against_pdf_dispatch_in_core():
-    root = Path(catalog.__file__).parent
+    root = Path(catalog.__file__).resolve().parents[1]
     assert Page in catalog.FILE_PLUGINS
-    for name in ("read_loop", "runner", "workspace", "catalog", "delivery", "public_passages",
-                 "read_assets", "workbench/tool", "workbench/files", "workbench/container", "task_goals", "device", "gateway", "execution/steps"):
+    for name in ("execution/loop", "runner", "workspace/session", "host/catalog", "delivery/outbox",
+                 "web/passages", "workspace/selection", "workbench/tool", "workbench/files",
+                 "workbench/container", "host/task_goals", "delivery/device", "delivery/gateway",
+                 "execution/steps"):
         tree = ast.parse((root / (name + ".py")).read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value,str):

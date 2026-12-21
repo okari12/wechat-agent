@@ -9,7 +9,7 @@ import pytest
 from evals.v3.scenarios import MONTHLY
 from wechat_agent.providers import base
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.providers import NativeRead, provider_for
+from wechat_agent.v3.hosted.providers import NativeRead, provider_for
 
 from .support import ALICE, ANALYSIS, MONTH, NATIVE_MONTH, ROOM, deliver
 from .test_media import photos as photos  # noqa: PLC0414 - shared pytest fixture

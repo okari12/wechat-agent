@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, fields
 
+from ..context.excerpts import clean
 from ..contracts import Rejected
-from ..derived import deliverable
-from ..egress import indirect_order, redact
-from ..excerpts import clean
+from ..policy.egress import indirect_order, redact
+from ..workspace.derived import deliverable
 
 ANIMALS = ("panda", "rabbit", "dog", "bear", "cat", "fox")
 POSES = ("sleeping", "cheering", "surprised", "concentrating", "smiling", "teary")

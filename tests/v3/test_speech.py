@@ -266,7 +266,7 @@ def test_revoking_voice_during_asr_discards_transcript_and_opt_in(audio):
 
 
 def test_audio_left_by_quota_or_crash_expires_without_a_worker(audio):
-    from wechat_agent.v3 import voice
+    from wechat_agent.v3.media import voice
     r = audio
     record(r, direct=True)
     upload(r)

@@ -7,7 +7,7 @@ import pytest
 
 from wechat_agent.v3.app import Message, Scope
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 from wechat_agent.v3.documents import formats, library
 
 from .file_support import GRANTS, docx, info, ingest, pdf, ready, xlsx

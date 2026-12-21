@@ -6,10 +6,10 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 
-from ..calendar import CN, DAY, stamp
+from ..context.excerpts import clean
 from ..contracts import Rejected
-from ..excerpts import clean
 from ..knowledge import aliases, schema
+from ..scheduling.calendar import CN, DAY, stamp
 
 # The reader's own reset applies separately through Timeline.reset. A publisher's reset
 # closes their older testimony even to other readers and to previously issued references.

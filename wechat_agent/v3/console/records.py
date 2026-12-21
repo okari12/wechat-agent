@@ -1,10 +1,12 @@
 """Read bounded projections. No raw payload, model output, URL, attempt, lease or actor in traces."""
 from __future__ import annotations
 
-from .. import devices, metering, runtime
 from ..activity.projection import agent_action
-from ..calendar import window
 from ..contracts import Rejected
+from ..delivery import devices
+from ..persistence import runtime
+from ..policy import metering
+from ..scheduling.calendar import window
 
 PAGE = 30
 MAX_ROW = 2**63-1

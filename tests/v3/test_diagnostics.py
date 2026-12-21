@@ -2,7 +2,7 @@
 
 import json
 
-from wechat_agent.v3 import diagnostics
+from wechat_agent.v3.activity import diagnostics
 from wechat_agent.v3.app import Message, Scope
 
 from .native_support import (

@@ -6,8 +6,8 @@ import csv
 from io import StringIO
 from math import isfinite
 
+from ..context.excerpts import clean, mask_fields, structured
 from ..contracts import Rejected, encode
-from ..excerpts import clean, mask_fields, structured
 
 MAX_VALUE_BYTES = 8192
 MAX_INPUT_BYTES = 32768

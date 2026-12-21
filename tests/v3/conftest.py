@@ -1,7 +1,7 @@
 import pytest
 
-from .support import build
 from .native_support import build_trial
+from .support import build
 
 
 @pytest.fixture

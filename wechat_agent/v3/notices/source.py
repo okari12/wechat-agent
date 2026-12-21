@@ -5,8 +5,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ..context.excerpts import clean
 from ..contracts import Rejected, digest
-from ..excerpts import clean
 from ..recollection.terms import tokens
 
 _UNCERTAIN = re.compile(r"有待核实|未经证实|尚待核实|以另行通知为准|暂未确定|仍在核实|非最终版|草拟稿")

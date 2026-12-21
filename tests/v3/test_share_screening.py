@@ -1,6 +1,6 @@
 import pytest
 
-from wechat_agent.v3 import share_review
+from wechat_agent.v3.web import screening as share_review
 
 
 @pytest.mark.parametrize(

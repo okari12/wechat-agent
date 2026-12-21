@@ -189,7 +189,7 @@ def test_acknowledge_already_sent_after_disable_and_restart_without_reopening(ca
 def test_closed_group_replays_the_same_receipt_without_resubmission(tmp_path, mode):
     from hashlib import sha256
 
-    from wechat_agent.v3.device import Confirmation, Device, Payload
+    from wechat_agent.v3.delivery.device import Confirmation, Device, Payload
 
     sent = []
 

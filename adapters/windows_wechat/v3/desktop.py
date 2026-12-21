@@ -9,10 +9,10 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wechat_agent.v3 import audio, video
 from wechat_agent.v3.contracts import Rejected, identifier, native_media
-from wechat_agent.v3.device import Confirmation, Payload
-from wechat_agent.v3.media import inspect_bytes
+from wechat_agent.v3.delivery.device import Confirmation, Payload
+from wechat_agent.v3.media import audio, video
+from wechat_agent.v3.media.library import inspect_bytes
 
 from ..delivery import submit_group_text
 from ..voice import RecordingUnresolved

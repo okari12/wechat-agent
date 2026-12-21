@@ -8,9 +8,9 @@ import pytest
 
 from evals.v3.scenarios import MONDAY, MONTHLY
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.gateway import LocalGateway
-from wechat_agent.v3.render import FONTS
+from wechat_agent.v3.delivery.gateway import LocalGateway
+from wechat_agent.v3.reporting.render import FONTS
+from wechat_agent.v3.scheduling.calendar import stamp
 from wechat_agent.v3.service import workers
 
 from .http_support import event, running_gateway

@@ -1,0 +1,207 @@
+"""Bounded device-side image work. Never journal original bytes, filenames or upload tickets."""
+from __future__ import annotations
+
+from hashlib import sha256
+
+import httpx
+
+from ..contracts import Rejected, digest, identifier
+from ..documents import formats
+from ..media import audio, video
+from ..media.library import MAX_BATCH, MAX_BYTES
+
+LIMIT = 3
+
+
+def accepted(device, message, result):
+    source = message["key"]
+    files = message["kind"] == "file"
+    rows = result.get("files" if files else "media", [])
+    allowed = ["1"] if message["kind"] == "image" else message.get("images", [])
+    if files:
+        allowed = [str(n+1) for n in range(len(message["files"]))]
+    if (not isinstance(rows, list) or len(rows) > len(allowed)
+            or any(not isinstance(r, dict) or r.get("part") not in allowed for r in rows)):
+        raise Rejected("invalid_ticket")
+    db, binding = device.db, device.binding
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        retry = result.get("retry_photo")
+        if (message["kind"] == "text" and message.get("addressed") and not message["text"].strip()
+                and retry and isinstance(retry, str)):
+            # The gateway cannot ask a device for a new source, another sender or a different part.
+            mark = digest(device.generation, message["actor"], retry)
+            if db.execute("DELETE FROM photo_origins WHERE b=? AND fingerprint=? AND at BETWEEN ? AND ?",
+                          (binding, mark, message["at"] - 180_000, message["at"])).rowcount:
+                db.execute("INSERT OR IGNORE INTO media_uploads(b,source,part) VALUES(?,?,'1')", (binding, retry))
+        if rows:
+            if message["kind"] == "image":
+                db.execute("DELETE FROM photo_origins WHERE b=? AND at<?", (binding, message["at"]-180_000))
+                db.execute("INSERT OR IGNORE INTO photo_origins VALUES(?,?,?)",
+                           (binding, digest(device.generation, message["actor"], source), message["at"]))
+            # Only retain the positions that the native source actually contained.
+            queue = "file_uploads" if files else "media_uploads"
+            db.executemany(f"INSERT OR IGNORE INTO {queue}(b,source,part) VALUES(?,?,?)",
+                           ((binding, source, r["part"]) for r in rows))
+        db.execute("DELETE FROM uploads WHERE b=? AND source=?", (binding, source))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
+def _send(device, ticket, data, channel="media"):
+    try:
+        if data:
+            headers = {**device.headers(), "Content-Type": "application/octet-stream",
+                       "X-V3-Ticket": ticket, "X-V3-SHA256": sha256(data).hexdigest()}
+            result = device.http.post(channel, content=data, headers=headers)
+            result.raise_for_status()
+            if result.json().get("state") != "ready":
+                raise Rejected("missing_ack")
+        else:
+            state = device.post(channel + "/unavailable", {"ticket": ticket}).get("state")
+            if state not in ("ready", "unavailable"):
+                raise Rejected("missing_ack")
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in (400, 409, 413):
+            raise
+        error = exc.response.json().get("error")
+        if error in ("invalid_ticket", "media_conflict"):
+            return
+        if data and error in ("invalid_media", "invalid_audio", "media_limit", "too_large", "policy_denied"):
+            return _send(device, ticket, None, channel)
+        raise
+
+
+def _source(device, *, documents, probe=False):
+    """A UI probe can prune stale tickets but must not consume a native export attempt."""
+    db, b = device.db, device.binding
+    channel, queue = ("files", "file_uploads") if documents else ("media", "media_uploads")
+    row = db.execute(
+        f"SELECT source,max(attempts) FROM {queue} WHERE b=? GROUP BY source "
+        "ORDER BY max(attempts),min(rowid) LIMIT 1", (b,),
+    ).fetchone()
+    if not row:
+        return
+    key, attempts = row
+    if attempts > LIMIT:
+        db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
+        return
+    if not probe:
+        db.execute(f"UPDATE {queue} SET attempts=attempts+1 WHERE b=? AND source=?", (b, key))
+    check = device.post(channel + "/pending", {"source": key})[channel]
+    allowed = {r[0] for r in db.execute(f"SELECT part FROM {queue} WHERE b=? AND source=?", (b, key))}
+    if not isinstance(check, list) or len(check) > 24:
+        raise Rejected("invalid_ticket")
+    tickets = {r["part"]: identifier(r["ticket"]) for r in check if r["part"] in allowed}
+    if not tickets:
+        db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
+        return
+    return channel, queue, key, attempts, tickets
+
+
+def preview_pending(device):
+    documents = bool(device.files_pending())
+    source = _source(device, documents=documents, probe=True)
+    if not source:
+        return False
+    if source[3] >= LIMIT:
+        # A crashed last attempt only needs reconciliation, never a window.
+        step(device, None, documents=documents)
+        return False
+    return True
+
+
+def step(device, export, *, documents=False):
+    """Reconcile one source. None allows a retry, a mapping is a final set of verified parts."""
+    source = _source(device, documents=documents)
+    if not source:
+        return
+    channel, queue, key, attempts, tickets = source
+    db, b = device.db, device.binding
+    per_file, batch = (formats.MAX_BYTES, formats.MAX_BATCH) if documents else (MAX_BYTES, MAX_BATCH)
+    try:
+        files = export(key, tuple(tickets)) if attempts < LIMIT and export else {}
+    except (OSError, ValueError, RuntimeError):
+        files = None
+    if files is None and attempts + 1 < LIMIT:
+        return
+    if not isinstance(files, dict):
+        files = {}
+    total = 0
+    for path, ticket in tickets.items():
+        data = files.get(path)
+        if not isinstance(data, bytes) or not 0 < len(data) <= per_file or total + len(data) > batch:
+            data = None
+        if data:
+            total += len(data)
+        _send(device, ticket, data, channel)
+        db.execute(f"DELETE FROM {queue} WHERE b=? AND source=? AND part=?", (b, key, path))
+    db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
+
+
+def voice_step(device, export):
+    """Poll again before exporting. A lost ACK must not cause a second download."""
+    db, b = device.db, device.binding
+    rows = device.post("voice/pending", {}).get("voice")
+    if (not isinstance(rows, list) or len(rows) > 8
+            or any(not isinstance(r, dict) or set(r) != {"event", "actor", "ticket"} for r in rows)):
+        raise Rejected("invalid_ticket")
+    if not rows:
+        db.execute("DELETE FROM voice_exports WHERE b=?", (b,))
+        return False
+    counts = dict(db.execute("SELECT fingerprint,attempts FROM voice_exports WHERE b=?", (b,)))
+    candidates = [(identifier(r["event"]), identifier(r["actor"]), identifier(r["ticket"])) for r in rows]
+    event, actor, ticket = min(candidates, key=lambda r: counts.get(digest(r[2]), 0))
+    key = digest(ticket)
+    attempts = counts.get(key, 0)
+    db.execute("INSERT INTO voice_exports VALUES(?,?,1) ON CONFLICT(b,fingerprint) "
+               "DO UPDATE SET attempts=attempts+1", (b, key))
+    data = None
+    if export and attempts < LIMIT:
+        try:
+            data = export(event, actor)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        if data is None and attempts + 1 < LIMIT:
+            return True
+    if not isinstance(data, bytes) or not 44 <= len(data) <= audio.MAX_WAV:
+        data = None
+    _send(device, ticket, data, "voice")
+    db.execute("DELETE FROM voice_exports WHERE b=? AND fingerprint=?", (b, key))
+    return True
+
+
+def receive_video(device, packet, folder):
+    size, checksum = packet["size"], packet["sha256"]
+    if (type(size) is not int or not 16 <= size <= video.MAX_SIZE
+            or not isinstance(checksum, str) or len(checksum) != 64):
+        raise Rejected("invalid_video")
+    path = folder / "clip.mp4"
+    value = sha256()
+    with path.open("xb") as out:
+        for offset in range(0, size, video.CHUNK):
+            request = {"attempt": identifier(packet["attempt"]), "offset": offset}
+            expected = min(video.CHUNK, size-offset)
+            with device.http.stream("POST", "outbox/chunk", json=request, headers=device.headers()) as response:
+                response.raise_for_status()
+                if (response.headers.get("content-type") != "application/octet-stream"
+                        or response.headers.get("content-encoding", "identity") != "identity"
+                        or response.headers.get("content-length") != str(expected)):
+                    raise Rejected("invalid_chunk")
+                count = 0
+                for chunk in response.iter_bytes():
+                    count += len(chunk)
+                    if count > expected:
+                        raise Rejected("invalid_chunk")
+                    value.update(chunk)
+                    out.write(chunk)
+                if count != expected:
+                    raise OSError("video_incomplete")
+    if value.hexdigest() != checksum or path.stat().st_size != size:
+        raise Rejected("invalid_checksum")
+    with path.open("rb") as f:
+        if f.read(12)[4:8] != b"ftyp":
+            raise Rejected("invalid_video")
+    return path

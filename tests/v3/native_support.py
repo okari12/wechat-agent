@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 from wechat_agent.types import LLMResponse, ToolCall
 from wechat_agent.v3.app import Application, Message
-from wechat_agent.v3.providers import NativeRead
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.web.reader import Page
 
 from .support import ALICE, ROOM
 

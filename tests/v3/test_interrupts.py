@@ -2,8 +2,8 @@
 import json
 from dataclasses import replace
 
-from wechat_agent.v3 import cloud
 from wechat_agent.v3.contracts import Message
+from wechat_agent.v3.reporting import cloud
 
 from .native_support import tools
 from .support import ALICE, ANALYSIS, MONTH, ROOM, bind, deliver

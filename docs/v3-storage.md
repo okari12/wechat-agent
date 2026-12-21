@@ -47,7 +47,7 @@
 
 ### 原生循环增加的记录
 
-以下名称对应当前 [SQLite 建表语句](../wechat_agent/v3/storage.py)，与上面的目标模型分开。恢复时先查运行、有效修订和主体权限。
+以下名称对应当前 [SQLite 建表语句](../wechat_agent/v3/persistence/storage.py)，与上面的目标模型分开。恢复时先查运行、有效修订和主体权限。
 
 | 记录 | 写入及失效规则 |
 |---|---|
@@ -55,7 +55,7 @@
 | `read_runs`、`read_cursors` | 固定连接、首次领取、累计调用、下个队列和检查点。游标仅授权同群、同任务、同修订、同目标及同查询。换修订和终态清除检查点及游标，已用预算不重置。服务商推理续接项仅在同进程本轮使用 |
 | `external_attempts` | 每次付费来源调用前登记操作摘要、次数、日期和待定结果。按来源、群和运行扣额度，限流等待跨午夜。未知结果禁止自动重发 |
 | `diagnostic_steps`、`diagnostic_refs` | 只向用户和模型投影安全枚举。异常追问使用原任务引用，不复制查询词、外部响应或堆栈。五分钟是查询有效窗口，不代表已物理删除审计行 |
-| `artifacts`、`media_reads`、`read_handles`、`presentations` | 原件、预览、短期访问柄与实际展示顺序独立。原件可重取窗口 15 分钟，跨轮重新核权并签发。修订或终态清除运行句柄。清理时保留待投递、投递中和结果不确定的素材，详见 [sweep](../wechat_agent/v3/assets.py) |
+| `artifacts`、`media_reads`、`read_handles`、`presentations` | 原件、预览、短期访问柄与实际展示顺序独立。原件可重取窗口 15 分钟，跨轮重新核权并签发。修订或终态清除运行句柄。清理时保留待投递、投递中和结果不确定的素材，详见 [sweep](../wechat_agent/v3/workspace/assets.py) |
 | `schedule_views`、`report_requests`、`current_report_requests` | 序号指向当时看到的任务版本。等价公共群报只共用生成和投递，保留独立请求。查询视图校验双方修订，撤销或更正时解除失效关联 |
 
 这些运行表与长期记忆分开。进入试用前需单列检查点体积、诊断和账本保留期、过期文件回收及数据库增长。任何文件清理只涉及本服务管理的派生产物。
@@ -77,7 +77,7 @@
 
 ### 记忆表预留
 
-[基础记忆表](../wechat_agent/v3/memory_schema.py) 和 [证据与失效表](../wechat_agent/v3/knowledge/schema.py) 随 [Store 初始化](../wechat_agent/v3/storage.py) 在同一事务内幂等创建。全新环境默认不开启四层记忆。只有单群显式开启后，才为相应新消息收集身份和话题线索并接受已授权提案。不回填旧资料，不向旧 `facts` 双写。见[四层记忆试用边界](v3-memory.md#一期与二期的边界)和[结构测试](../tests/v3/test_memory_schema.py)。
+[基础记忆表](../wechat_agent/v3/knowledge/schema.py) 和 [证据与失效表](../wechat_agent/v3/knowledge/schema.py) 随 [Store 初始化](../wechat_agent/v3/persistence/storage.py) 在同一事务内幂等创建。全新环境默认不开启四层记忆。只有单群显式开启后，才为相应新消息收集身份和话题线索并接受已授权提案。不回填旧资料，不向旧 `facts` 双写。见[四层记忆试用边界](v3-memory.md#一期与二期的边界)和[结构测试](../tests/v3/test_memory_schema.py)。
 
 | 层 | 预留表 | 数据约束 |
 |---|---|---|
@@ -160,7 +160,7 @@ UPDATE runs
 
 ## 只读连接
 
-[读连接管理](../wechat_agent/v3/readers.py)在每个 Store 最多保留两个空闲连接。并发或嵌套读另开快照，写连接继续独立提交。只读 URI 和 `query_only` 限制写入，禁止挂接其他库和改变连接配置。离开读事务即关闭遗留游标并结束快照，下一次访问重新检查授权和数据版本。取消、异常或关闭中的连接不回池。实际运行中连接数量还包括活跃的读取任务。
+[读连接管理](../wechat_agent/v3/persistence/readers.py)在每个 Store 最多保留两个空闲连接。并发或嵌套读另开快照，写连接继续独立提交。只读 URI 和 `query_only` 限制写入，禁止挂接其他库和改变连接配置。离开读事务即关闭遗留游标并结束快照，下一次访问重新检查授权和数据版本。取消、异常或关闭中的连接不回池。实际运行中连接数量还包括活跃的读取任务。
 
 [并发和撤销用例](../tests/v3/test_reader_pool.py)覆盖同一连接跨线程复用、事务期间的撤销、游标过期、异常退出、日志截断和关闭。需要回退此项时可单独恢复每次连接、使用后立即关闭的行为，数据结构不变。
 

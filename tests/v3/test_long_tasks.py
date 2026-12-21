@@ -5,8 +5,8 @@ from dataclasses import replace
 import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected
-from wechat_agent.v3.delivery import enqueue
-from wechat_agent.v3.runtime import (
+from wechat_agent.v3.delivery.outbox import enqueue
+from wechat_agent.v3.persistence.runtime import (
     NATIVE_LEASE_MS,
     claim_run,
     read_deadline,
@@ -27,7 +27,7 @@ ANSWER = "甲文是周五，乙文是周六。"
 def row(r, rid):
     with r.app.store.read() as db:
         return dict(db.execute(
-            "SELECT r.*,w.phase,w.cutoff,w.stage,w.notice,w.quiet,n.tools,n.started,n.checkpoint "
+            "SELECT r.*,w.phase,w.cutoff,w.stage,n.tools,n.started,n.checkpoint "
             "FROM runs r JOIN read_runs n ON r.s=n.s AND r.id=n.run LEFT JOIN task_work w USING(s,run) "
             "WHERE r.s=? AND r.id=?", (ROOM.key, rid),
         ).fetchone())
@@ -153,16 +153,15 @@ def test_slots_across_workers_keep_chat_lane_free_and_waiting_costs_time(trial):
     assert row(r, first)["phase"] == "done" and row(r, second)["phase"] == "held"
 
 
-@pytest.mark.parametrize("stage", ["computed", "prepared", "previewed", "material"])
-def test_timers_and_restart_stay_quiet_until_final_delivery(trial, stage):
+def test_timers_restart_and_redelivery_stay_quiet_until_final_result(trial):
     r = trial
+    duplicate = Message("request", ALICE, REQUEST, r.now[0], True)
     rid = parked(r)
-    with r.app.store.write() as db:
-        db.execute("UPDATE task_work SET stage=? WHERE run=?", (stage, rid))
     for delta in (10_999, 1, 30_000):
         r.now[0] += delta
         tick(r)
-        assert not row(r, rid)["notice"] and not r.app.delivery.claim(ROOM, "desk")
+        assert not r.app.delivery.claim(ROOM, "desk")
+        assert r.app.receive(ROOM, duplicate) == rid
     r.app.close()
     r.app = r.reopen()
     tick(r)
@@ -228,19 +227,11 @@ def test_late_stop_reports_exact_delivery_state(trial, mode):
         assert "取消" in reply and packets(r, rid)[0]["state"] == "cancelled"
 
 
-@pytest.mark.parametrize("prefix", ["event:", "join:", "auto-share:", "follow:", "ambient:"])
-def test_silent_without_material_or_explicit_request(trial, prefix):
-    r = trial
-    rid = handoff(r)
-    r.now[0] += 12_000
-    tick(r)
-    assert not row(r, rid)["notice"]
-    if prefix != "event:":
-        with r.app.store.write() as db:
-            db.execute("UPDATE runs SET request_key=? WHERE id=?", (prefix + "other", rid))
-            db.execute("UPDATE task_work SET stage='material' WHERE run=?", (rid,))
-    tick(r)
-    assert not row(r, rid)["notice"] and not r.app.delivery.claim(ROOM, "desk")
+def test_handoff_does_not_queue_a_message_without_verified_material(trial):
+    rid = handoff(trial)
+    trial.now[0] += 12_000
+    tick(trial)
+    assert not packets(trial, rid) and not trial.app.delivery.claim(ROOM, "desk")
 
 
 def test_foreign_quoted_request_cannot_cancel_own_or_others_task(trial):
@@ -269,7 +260,7 @@ def test_cancel_during_external_call_blocks_next_operation_and_final(trial):
     assert "停止" in deliver(r).text and not packets(r, rid)
 
 
-def test_explicit_authority_change_while_parked_discards_work_and_notice(trial):
+def test_explicit_authority_change_while_parked_discards_work(trial):
     r = trial
     rid = parked(r)
     r.now[0] += 11_000
@@ -310,7 +301,7 @@ def test_late_evidence_and_timer_use_real_workers(trial, monkeypatch):
     rid = handoff(r)
     r.now[0] += 12_000
     tick(r)
-    assert not row(r, rid)["notice"]
+    assert not packets(r, rid)
     r.web.pages += [ARTICLE, LATER]
     assert r.app.work_one(lane="share") == rid
     checked = Event()
@@ -323,7 +314,7 @@ def test_late_evidence_and_timer_use_real_workers(trial, monkeypatch):
     monkeypatch.setattr(r.app.delivery, "recover", check)
     with workers(r.app, ROOM, interval=0.02):
         assert checked.wait(timeout=3)
-    assert not row(r, rid)["notice"] and not r.app.delivery.claim(ROOM, "desk")
+    assert not r.app.delivery.claim(ROOM, "desk")
     assert len(r.model.calls) == 1 and len(r.web.calls) == 2
 
 
@@ -331,7 +322,7 @@ def test_late_evidence_and_timer_use_real_workers(trial, monkeypatch):
 def test_resume_refuses_changed_binding_spent_budget_or_stale_selection_before_io(trial, failure):
     import json
 
-    from wechat_agent.v3 import quota
+    from wechat_agent.v3.policy import quota
 
     r = trial
     rid = parked(r)
@@ -388,7 +379,7 @@ def test_revision_resets_verified_stage_and_stays_quiet(trial):
     assert r.app.work_one(lane="share") == rid
     assert row(r, rid)["stage"] == "material"
     tick(r)
-    assert not row(r, rid)["notice"] and not packets(r, rid)
+    assert not packets(r, rid)
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -429,12 +420,12 @@ def test_manual_status_before_upgrade_stays_quiet_after_promotion(trial):
     assert r.app.work_one(lane="share") == rid
     r.now[0] += 11_000
     tick(r)
-    assert not row(r, rid)["notice"]
+    assert not packets(r, rid)
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
 def test_scheduled_work_never_announces_progress(trial):
-    from wechat_agent.v3.runtime import reserve_work
+    from wechat_agent.v3.persistence.runtime import reserve_work
 
     from .test_job_tasks import CAPS, change, current, request
 
@@ -446,13 +437,12 @@ def test_scheduled_work_never_announces_progress(trial):
     with r.app.store.write() as db:
         lease = claim_run(db, r.now[0])
         assert lease["job"] and reserve_work(db, lease, r.now[0], 300_000)
-        db.execute("UPDATE task_work SET stage='computed', quiet=0 WHERE run=?", (lease["id"],))
     r.now[0] += 11_000
     tick(r)
-    assert not row(r, lease["id"])["notice"] and not r.app.delivery.claim(ROOM, "desk")
+    assert not r.app.delivery.claim(ROOM, "desk")
 
 
-def test_concurrent_timer_writers_cannot_emit_duplicate_notices(trial):
+def test_concurrent_recovery_does_not_publish_unfinished_work(trial):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
@@ -469,7 +459,7 @@ def test_concurrent_timer_writers_cannot_emit_duplicate_notices(trial):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(issue, (r.app, other)))
-    assert not row(r, rid)["notice"] and not packets(r, rid)
+    assert not packets(r, rid)
     assert not other.delivery.claim(ROOM, "desk")
 
 
@@ -498,19 +488,8 @@ def test_final_before_first_timer_does_not_enqueue_progress(trial):
     finish(r, rid)
     r.now[0] += 1
     tick(r)
-    assert row(r, rid)["notice"] is None
+    assert len(packets(r, rid)) == 1
     assert "周六" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
-
-
-def test_replayed_input_returns_parent_and_not_the_progress_child(trial):
-    r = trial
-    accepted = r.now[0]
-    rid = parked(r)
-    r.now[0] += 11_000
-    tick(r)
-    duplicate = Message("request", ALICE, REQUEST, accepted, True)
-    assert r.app.receive(ROOM, duplicate) == rid and not row(r, rid)["notice"]
-    assert len(r.model.calls) == 1
 
 
 def test_lost_worker_rechecks_latest_authorized_deadline(trial):

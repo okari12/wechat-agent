@@ -3,8 +3,8 @@
 import pytest
 
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.egress import Egress, destination
-from wechat_agent.v3.public_http import Unsafe
+from wechat_agent.v3.policy.egress import Egress, destination
+from wechat_agent.v3.web.http import Unsafe
 
 from .native_support import ARTICLE, result, run, tools
 from .support import deliver

@@ -3,9 +3,9 @@ import json
 
 import pytest
 
-from wechat_agent.v3.burst import HARD_MS, QUIET_MS
 from wechat_agent.v3.contracts import Message, Rejected, Scope
-from wechat_agent.v3.runtime import inputs
+from wechat_agent.v3.intake.burst import HARD_MS, QUIET_MS
+from wechat_agent.v3.persistence.runtime import inputs
 
 from .support import ALICE, ROOM, bind, deliver
 

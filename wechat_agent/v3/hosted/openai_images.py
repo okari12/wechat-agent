@@ -140,10 +140,10 @@ class OpenAIImages:
             "Accept-Encoding": "identity",
         }
         deadline = monotonic() + timeout
-        with httpx.Client(
-            timeout=timeout, follow_redirects=False, trust_env=False, transport=self.transport
-        ) as client:
-            with client.stream("POST", url, json=body, headers=headers) as response:
-                data = _read(response, deadline)
+        with (
+            httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False, transport=self.transport) as client,
+            client.stream("POST", url, json=body, headers=headers) as response,
+        ):
+            data = _read(response, deadline)
         image = _generated(data, self.primary_model) if self.primary_model else _independent(data)
         return ImageResult(request.request_id, self.verification, "image/png", image)

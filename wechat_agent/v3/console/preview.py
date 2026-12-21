@@ -5,10 +5,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from .. import conversation, features, management, metering, quota
 from ..app import Application
+from ..context import conversation
 from ..contracts import Message, Rejected, Scope, digest
-from ..providers import failure_code
+from ..hosted.providers import failure_code
+from ..policy import features, metering, quota
+from . import management
 from .panel import Stale
 
 _ALLOWED = ("dialogue", "memory", "grounded_memory", "schedules", "fortune")

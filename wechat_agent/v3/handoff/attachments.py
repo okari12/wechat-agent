@@ -6,8 +6,9 @@ import stat
 from hashlib import sha256
 from pathlib import Path
 
-from .. import backup, media
+from .. import backup
 from ..contracts import Rejected, digest
+from ..media import library as media
 
 
 def _directory(path):

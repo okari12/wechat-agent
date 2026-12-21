@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from .. import goal_projection
-from ..calendar import display
-from ..diagnostic_codes import DELIVERY_CAUSES, TOOLS, WHY
-from ..report_sharing import delivery_owner
+from ..reporting.sharing import delivery_owner
+from ..scheduling.calendar import display
+from . import goal_projection
+from .diagnostic_codes import DELIVERY_CAUSES, TOOLS, WHY
 
 _ACTIONS = {
     "answer": "准备答复",

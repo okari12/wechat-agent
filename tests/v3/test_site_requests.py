@@ -11,11 +11,14 @@ from io import BytesIO
 import httpx
 import pytest
 
-from wechat_agent.v3 import public_browser, public_http, public_media, share_sources
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.egress import Egress
-from wechat_agent.v3.public_reader import PublicReader, Unsafe
+from wechat_agent.v3.policy.egress import Egress
 from wechat_agent.v3.sites import configured
+from wechat_agent.v3.web import browser as public_browser
+from wechat_agent.v3.web import http as public_http
+from wechat_agent.v3.web import media as public_media
+from wechat_agent.v3.web import sources as share_sources
+from wechat_agent.v3.web.reader import PublicReader, Unsafe
 
 from .native_support import FETCH, result, run
 from .support import deliver

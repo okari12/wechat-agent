@@ -8,12 +8,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from wechat_agent.v3 import clues
 from wechat_agent.v3.app import Application, Message
-from wechat_agent.v3.archive import Archive
-from wechat_agent.v3.providers import provider_for
-from wechat_agent.v3.runtime import claim_run, finish_run
-from wechat_agent.v3.turn import Turn
+from wechat_agent.v3.host.turn import Turn
+from wechat_agent.v3.hosted.providers import provider_for
+from wechat_agent.v3.persistence.runtime import claim_run, finish_run
+from wechat_agent.v3.recollection import clues
+from wechat_agent.v3.recollection.archive import Archive
 
 from .retrieval import ACTOR, LABELS, NOW, SCOPE, seed_app
 
@@ -48,19 +48,19 @@ VALIDATION = (
 
 def evaluate(provider, *, validation=False):
     labels = VALIDATION if validation else LABELS
-    result = dict(
-        queries=len(labels),
-        validation=validation,
-        hit_at_5=0,
-        top_one=0,
-        incorrect=0,
-        foreign=0,
-        missed=[],
-        calls=0,
-        input_tokens=0,
-        output_tokens=0,
-        unavailable=0,
-    )
+    result = {
+        "queries": len(labels),
+        "validation": validation,
+        "hit_at_5": 0,
+        "top_one": 0,
+        "incorrect": 0,
+        "foreign": 0,
+        "missed": [],
+        "calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "unavailable": 0,
+    }
     times = []
     with (
         TemporaryDirectory() as root,

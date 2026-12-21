@@ -6,7 +6,7 @@ import pytest
 from evals.v3 import desktop
 from evals.v3.desktop import evaluate
 from evals.v3.replay import TOPICS, Script
-from wechat_agent.v3.render import FONTS
+from wechat_agent.v3.reporting.render import FONTS
 
 from .support import service_inputs
 

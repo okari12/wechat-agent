@@ -2,8 +2,9 @@
 
 from collections import defaultdict
 
-from .. import access, conversation
+from ..context import conversation
 from ..contracts import Rejected, encode, identifier
+from ..policy import access
 
 GRANTS = {
     "repeat_reminder": {"schedule.repeat"},

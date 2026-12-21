@@ -2,56 +2,27 @@
 
 import re
 
-from .. import charts, cloud, evidence, reminder_time
-from ..assets import render_image
-from ..calendar import PERIODS
+from ..context import evidence
 from ..contracts import Rejected
+from ..execution.submission import Reply
 from ..execution.tools import choice, schema
-from ..report_sharing import check_shared
-from ..reporting import build_report, require_source
-from ..reports import as_text
-from ..skills import Handler, Skill
-from ..storage import trace
-from ..submission import Reply
+from ..host.skills import Handler, Skill
+from ..persistence.storage import trace
+from ..reporting import charts, cloud
+from ..reporting.reports import as_text
+from ..reporting.service import build_report, require_source
+from ..reporting.sharing import check_shared
+from ..scheduling import reminder_time
+from ..scheduling.calendar import PERIODS
+from ..workspace.assets import render_image
 
-REPORTS = Skill(
-    "group_insights",
-    "按时间范围复盘群聊、提取待办或把已有报告做成长图。只处理本次请求。",
-    ("report", "render"),
-    '总结本群时用 {"action":"report","period":"previous_week","format":"text"}。'
-    "period 选 today、yesterday、this_week、previous_week、rolling_week、this_month、previous_month，format 选 text 或 image。"
-    '指定最近若干条用 period=recent 加 count（1 到 1000），要求列出待办加 "focus":"tasks"。'
-    '复用刚才的报告做长图用 {"action":"render","theme":"paper"}。'
-    "上周为完整自然周，本周为从周一到现在，近七天为滚动七天。"
-    "只换样式时用 render，可选 paper 或 ink。请求重新统计时用 report。"
-    "用户要求定期发群报时不能用一次报告代替。",
-)
+REPORTS = Skill("group_insights", "群报与待办", ("report", "render"))
 
 
-ARCHIVE = Skill(
-    "archive",
-    "查本群原话、讨论经过与结论，或做词云、统计和发言画像。",
-    ("history", "recall", "stats", "profile", "wordcloud"),
-    '查本群具体原话、谁提过某词用 {"action":"history","keyword":"原文词语"}，'
-    '问旧事的原因、结论与变化用 {"action":"recall","keyword":"原文词语","related":["相关说法"]}。'
-    '指定日期的词云用 {"action":"wordcloud","period":"today"}。按刚才群报再做词云用 {"action":"wordcloud","source":"report"}。'
-    '群活跃榜用 {"action":"stats"}，发言画像用 {"action":"profile","member":"昵称"}。'
-    "时间同群报，还可指定 previous_month、all 或 date 为 YYYY-MM-DD。"
-    "history 与 recall 可以加 member 限定成员。keyword 只填问题中出现的短词。"
-    "引用消息查原话时用 history，可不填 keyword，系统只查被引用的消息。"
-    "related 是最多三个同义线索。date 和 period 二选一。画像只分析群内表现，不记成偏好。",
-)
+ARCHIVE = Skill("archive", "群聊历史与统计", ("history", "recall", "stats", "profile", "wordcloud"))
 
 
-CHARTS = Skill(
-    "charts",
-    "用当前消息里的成对数据画条形图或折线图。参数见详情。",
-    ("chart",),
-    '仅用当前消息自带的数值画新图用 {"action":"chart","kind":"bar","points":[["周一",8],["周二",3]]}。'
-    "折线图用 line。可选 title 和 unit 必须逐字来自请求。群报、群统计和已有总结转长图另走群报。"
-    "按原文顺序提取 2 至 12 对名称和数值。每对的名称紧挨数值之前。保留正负号，百分比设置 unit 为 %。"
-    "无法确定数据或单位时先询问，不编造数字、代码、文件名和目标。",
-)
+CHARTS = Skill("charts", "图表", ("chart",))
 
 
 def _illustration(app, draw, text, *, chart=False, report_id=""):

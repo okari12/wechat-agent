@@ -13,10 +13,10 @@ from threading import Thread
 from adapters.windows_wechat.v3.bridge import Bridge, client_for
 from adapters.windows_wechat.v3.desktop import Desktop
 from wechat_agent.v3.app import Application
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.device import Device
-from wechat_agent.v3.gateway import LocalGateway
-from wechat_agent.v3.providers import provider_for
+from wechat_agent.v3.delivery.device import Device
+from wechat_agent.v3.delivery.gateway import LocalGateway
+from wechat_agent.v3.hosted.providers import provider_for
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .desktop_fixture import ROOM, Chat, Window, row
 from .replay import profile

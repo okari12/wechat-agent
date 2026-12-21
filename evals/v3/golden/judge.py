@@ -6,7 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 
 from wechat_agent.v3.contracts import encode, parse
-from wechat_agent.v3.vision import image_part
+from wechat_agent.v3.media.vision import image_part
 
 from .catalog import GATES, decision_metrics
 

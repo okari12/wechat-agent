@@ -2,20 +2,19 @@
 
 import re
 
-from .. import egress, jobs, reminder_time, schedule_skip
-from .. import schedule_receipts as receipts
-from ..calendar import PERIODS, display, local
 from ..contracts import Rejected
+from ..execution.submission import Reply
 from ..execution.tools import choice, normalize, record, schema
-from ..jobs import JOB_ACTIONS
-from ..reports import clean
-from ..skills import Handler, Skill
-from ..submission import Reply
+from ..host.skills import Handler, Skill
+from ..policy import egress
+from ..reporting.reports import clean
+from ..scheduling import jobs, receipts, reminder_time
+from ..scheduling import skip as schedule_skip
+from ..scheduling.calendar import PERIODS, local
+from ..scheduling.jobs import JOB_ACTIONS
 from .material import Guide
 
 _GUIDE = Guide(1, (
-    ("schedules.md", "cb0323254ba015ee34201aad177c3ad718da832a945e37e5ec89f3442095c01b"),
-    ("rules.md", "a88cf1a3a7e991f144f2bcc24c919b9872082edc0708848754bcf5938504cf9d"),
     ("native.md", "46f3c139ad0826b36bf2f23a8cc4cfc05cb12046510f652c1a51d1383e82b940"),
     ("create.md", "7c1fc5542a1b5ebca20f4acfe6e451580922d24070ca21edfb3a116a6dd484ae"),
     ("list.md", "bb4bbb8b58eaeaac126bdc6fe18bde68c3fe938637472a5e86516a34b7b59f1c"),
@@ -38,13 +37,7 @@ def native_guidance(visible, action):
     return _GUIDE.load({"create": "create.md", "list": "list.md"}.get(action, "change.md"))
 
 
-SCHEDULES = Skill(
-    "schedules",
-    "管理本人日程。创建时分开指定触发时间和执行内容。",
-    JOB_ACTIONS,
-    lambda: _GUIDE.load("schedules.md"),
-    material_fingerprint,
-)
+SCHEDULES = Skill("schedules", "本人日程", JOB_ACTIONS)
 
 
 def _schedule(db, run, args, now):
@@ -258,56 +251,6 @@ def plan(db, run, event, now, args):
     return changes
 
 
-def validate(value, requests, material):
-    """Restrict edits to refs shown this turn. jobs.change checks ownership and revision again."""
-    trigger = value.get("trigger")
-    if (
-        value["action"] == "create"
-        and isinstance(trigger, dict)
-        and trigger.get("kind") == "event"
-    ):
-        topic = trigger.get("topic")
-        if not isinstance(topic, str) or not any(
-            topic in source for source in requests
-        ):
-            raise Rejected("invalid_topic")
-    if value["action"] == "create" and "text" in value:
-        body = value["text"]
-        if (
-            not isinstance(body, str)
-            or clean(body, 200) != body
-            or not any(body in source for source in requests)
-        ):
-            raise Rejected("invalid_reminder")
-    if "ref" in value and not any(row["ref"] == value["ref"] for row in material or ()):
-        raise Rejected("stale_job")
-
-
-def has_jobs(db, run):
-    return (
-        db.execute(
-            "SELECT 1 FROM open_jobs WHERE s=? AND owner=? LIMIT 1",
-            (run["s"], run["actor"]),
-        ).fetchone()
-        is not None
-    )
-
-
-def candidates(db, run):
-    return [
-        {
-            "ref": j.ref,
-            "task": clean(j.text) or j.period or j.rule.get("topic"),
-            "rule": j.rule,
-            "focus": j.focus,
-            "format": j.format,
-            "next": display(j.next_at) if j.next_at > 0 else None,
-            "state": j.state,
-        }
-        for j in jobs.owned(db, run["s"], run["actor"])
-    ]
-
-
 def examples(visible, grants):
     if "schedule.repeat" in grants:
         yield "每个月4号提醒发月报"
@@ -328,8 +271,6 @@ def clarify(db, run, args, now):
 SCHEDULES_HANDLER = Handler(
     SCHEDULES,
     change=_schedule,
-    expand=candidates,
-    validate=validate,
     more_examples=examples,
     examples=("半小时后提醒我发月报", "看看我的日程"),
 )

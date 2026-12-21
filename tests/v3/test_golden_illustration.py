@@ -8,7 +8,7 @@ from evals.v3.golden.__main__ import main
 from evals.v3.golden.audit import load, verify
 from evals.v3.golden.release import fixed_checks
 from evals.v3.golden.source import fingerprint
-from wechat_agent.v3 import render
+from wechat_agent.v3.reporting import render
 
 
 def test_local_fingerprint_tracks_untracked_files_content_and_deleted_sources(tmp_path):

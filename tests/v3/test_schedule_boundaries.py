@@ -7,7 +7,7 @@ from threading import Barrier
 import pytest
 
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.calendar import display
+from wechat_agent.v3.scheduling.calendar import display
 
 from .native_support import last_tool, receive, run, tools
 from .support import ALICE, MONTH, ROOM, deliver

@@ -1,7 +1,7 @@
 """Backfill stable source keys, monotonic exclusions and only still-valid grants."""
 
 from ..contracts import digest, encode
-from ..storage import capabilities
+from ..persistence.storage import capabilities
 from .permissions import GRANTS
 
 

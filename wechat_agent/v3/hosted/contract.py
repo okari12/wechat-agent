@@ -7,11 +7,11 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from ..contracts import Rejected
-from ..egress import Egress, Site, public_text, unquoted
-from ..egress import query as public_query
-from ..provider_capabilities import SEARCH_OUTPUT_LIMIT
-from ..public_http import Unsafe, public_url
+from ..policy.egress import Egress, Site, public_text, unquoted
+from ..policy.egress import query as public_query
 from ..sites.services import excludes_x
+from ..web.http import Unsafe, public_url
+from .capabilities import SEARCH_OUTPUT_LIMIT
 
 
 def hosted_requested(request):

@@ -158,9 +158,9 @@ def test_initial_grants_and_scope_are_one_transaction(tmp_path):
     import sqlite3
     from contextlib import closing
 
-    from wechat_agent.v3.access import bind_local
     from wechat_agent.v3.app import Application
-    from wechat_agent.v3.storage import capabilities
+    from wechat_agent.v3.persistence.storage import capabilities
+    from wechat_agent.v3.policy.access import bind_local
 
     scope = Scope("sample", "group", "workshop")
     with closing(Application(tmp_path, provider=None)) as app:

@@ -18,8 +18,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ..egress import destination
-from ..public_http import PublicHTTP, remaining
+from ..policy.egress import destination
+from ..web.http import PublicHTTP, remaining
 
 MAX_BODY = 6 << 20
 MAX_META = 128 << 10

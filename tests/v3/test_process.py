@@ -7,8 +7,8 @@ import pytest
 
 from evals.v3.scenarios import MONDAY, MONTHLY
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.render import FONTS
+from wechat_agent.v3.reporting.render import FONTS
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .support import ALICE, MONTH, ROOM, ask, deliver, enable_tools
 
@@ -16,10 +16,10 @@ CHILD = """
 import os
 from pathlib import Path
 import sys
-from tests.v3.support import Model\nfrom tests.v3.native_support import tools\nfrom wechat_agent.v3.providers import NativeRead
+from tests.v3.support import Model\nfrom tests.v3.native_support import tools\nfrom wechat_agent.v3.hosted.providers import NativeRead
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.contracts import Scope
-from wechat_agent.v3.runtime import claim_run
+from wechat_agent.v3.persistence.runtime import claim_run
 
 path, clock, step = sys.argv[1:]
 model = Model()

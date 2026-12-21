@@ -10,12 +10,12 @@ from pathlib import Path
 
 import pytest
 
-from wechat_agent.v3 import assets
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 from wechat_agent.v3.documents import session
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.web.reader import Page
 from wechat_agent.v3.workbench import container
+from wechat_agent.v3.workspace import assets
 
 from .file_support import GRANTS, info, ingest, ready, xlsx
 from .http_support import running_gateway

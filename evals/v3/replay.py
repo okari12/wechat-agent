@@ -9,14 +9,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from wechat_agent.v3 import egress, reminder_time
 from wechat_agent.v3.app import Application, Message, Scope
-from wechat_agent.v3.calendar import display, stamp
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.providers import NativeRead
-from wechat_agent.v3.reports import Evidence, select
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.persistence.runtime import check_lease, inputs
+from wechat_agent.v3.policy import egress
+from wechat_agent.v3.reporting.reports import Evidence, clean, select
 from wechat_agent.v3.runner import Runner
-from wechat_agent.v3.runtime import check_lease, inputs
+from wechat_agent.v3.scheduling import jobs, reminder_time
+from wechat_agent.v3.scheduling.calendar import display, stamp
 
 from .baseline import measure
 from .scenarios import DATA, FRIDAY, MONDAY, MONTHLY, WEEKLY, history
@@ -51,7 +52,8 @@ def _check_order(run, event, order):
         raise Rejected("missing_authorization")
     rule = order.get("trigger", {})
     if rule.get("kind") == "event":
-        if rule.get("topic") not in body or "提醒" not in body:
+        topic = rule.get("topic")
+        if not isinstance(topic, str) or topic not in body or "提醒" not in body:
             raise Rejected("invalid_topic")
     elif rule.get("kind") == "condition":
         if str(rule.get("messages_gt")) not in body or ("今天" in body) != bool(rule.get("today_only")):
@@ -85,10 +87,14 @@ class ServiceRunner(Runner):
                 raise Rejected("clarify")
             if action == "create":
                 _check_order(run, events[-1], args)
-            handler = self.actions.actions.get(action)
-            if handler and handler.validate:
-                material = handler.expand(db, run) if handler.expand else None
-                handler.validate(args, tuple(e["body"] for e in events), material)
+                if "text" in args:
+                    text = args["text"]
+                    if not isinstance(text, str) or clean(text, 200) != text or not any(text in e["body"] for e in events):
+                        raise Rejected("invalid_reminder")
+            if action in jobs.JOB_ACTIONS and "ref" in args and not any(
+                job.ref == args["ref"] for job in jobs.owned(db, run["s"], run["actor"])
+            ):
+                raise Rejected("stale_job")
             return dict(args)
 
 

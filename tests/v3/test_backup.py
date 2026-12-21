@@ -1,13 +1,14 @@
 """O04. Point-in-time recovery remains offline until later changes have been reconciled."""
-from hashlib import sha256
 import os
 import sqlite3
+from hashlib import sha256
 
 import pytest
 
-from wechat_agent.v3 import media
 from wechat_agent.v3.contracts import Message, Rejected
-from wechat_agent.v3.storage import Store
+from wechat_agent.v3.media import library as media
+from wechat_agent.v3.persistence.storage import Store
+
 from .support import ALICE, MONTH, ROOM, ask, deliver
 from .test_media import OTHER, offer, picture, put
 from .test_memory import remember
@@ -137,7 +138,9 @@ def test_never_initialize_a_source_or_follow_an_invalid_output_name(rig):
 
 
 def test_pending_generated_media_preserves_relative_names_and_content_without_sending(rig):
-    from wechat_agent.v3 import assets, backup
+    from wechat_agent.v3 import backup
+    from wechat_agent.v3.workspace import assets
+
     from .test_speech import wav
 
     app, root = rig.app, rig.app.store.root

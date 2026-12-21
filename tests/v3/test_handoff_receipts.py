@@ -9,15 +9,15 @@ from adapters.windows_wechat.v3.desktop import Desktop
 from adapters.windows_wechat.v3.messages import source_key
 from evals.v3.desktop_fixture import Window
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 
 from .http_support import running_gateway
 from .test_handoff import OLD, ROOM, SEC, T, rows
-from .test_handoff import legacy as legacy
+from .test_handoff import legacy as legacy  # noqa: PLC0414 - shared pytest fixture
 from .test_handoff_device import Reader, native
 from .test_handoff_jobs import add_job
 from .test_handoff_return import freeze, returned, switched
-from .test_video import movies as movies
+from .test_video import movies as movies  # noqa: PLC0414 - shared pytest fixture
 
 
 def ready(dev):
@@ -73,7 +73,7 @@ def disconnected(legacy, *, confirmed=True, lost="request"):
 @pytest.mark.parametrize("lost", ["request", "response"])
 def test_old_and_new_sender_do_not_overlap_and_late_confirmation_is_accounted_once(legacy, lost):
     old, _ = legacy
-    with disconnected(legacy, lost=lost) as (app, second, chat, desktop, window):
+    with disconnected(legacy, lost=lost) as (app, second, _chat, desktop, window):
         previous = freeze(app, "before-receipt")
         assert second.poll(desktop.ready, desktop.submit) is None
         assert second.poll(desktop.ready, desktop.submit) is None
@@ -91,7 +91,7 @@ def test_old_and_new_sender_do_not_overlap_and_late_confirmation_is_accounted_on
 
 
 def test_no_native_evidence_no_second_submission_after_restart_or_return(legacy):
-    with disconnected(legacy, confirmed=False) as (app, second, chat, desktop, window):
+    with disconnected(legacy, confirmed=False) as (app, second, _chat, desktop, window):
         assert second.poll(desktop.ready, desktop.submit) is None
         assert window.count == 1
         snapshot = freeze(app)
@@ -104,7 +104,7 @@ def test_no_native_evidence_no_second_submission_after_restart_or_return(legacy)
 def test_drained_journal_matches_frozen_attempt_and_original_message(legacy, confirmed):
     from wechat_agent.v3.handoff.device_receipts import audit
 
-    with disconnected(legacy, confirmed=confirmed) as (app, second, chat, desktop, window):
+    with disconnected(legacy, confirmed=confirmed) as (app, second, chat, _desktop, window):
         snap, seal = freeze(app, "not-finished")
         with pytest.raises(Rejected, match="device_not_drained"):
             audit(snap, second, chat, expected=seal)
@@ -132,7 +132,7 @@ def test_drained_journal_matches_frozen_attempt_and_original_message(legacy, con
 def test_server_status_alone_is_not_device_evidence(legacy, fault):
     from wechat_agent.v3.handoff.device_receipts import audit
 
-    with disconnected(legacy) as (app, second, chat, desktop, window):
+    with disconnected(legacy) as (app, second, chat, _desktop, window):
         previous = freeze(app, "previous")
         second.reconcile()
         snap, seal = freeze(app)
@@ -163,9 +163,9 @@ def test_server_status_alone_is_not_device_evidence(legacy, fault):
 def test_offline_native_audit_checks_the_sealed_asset_and_its_in_chat_type(rig, tmp_path, request, kind, match):
     from shutil import copyfile
 
-    from wechat_agent.v3 import assets
-    from wechat_agent.v3.device import Confirmation
+    from wechat_agent.v3.delivery.device import Confirmation
     from wechat_agent.v3.handoff.device_receipts import audit
+    from wechat_agent.v3.workspace import assets
 
     from .support import MONTH, ask
     from .test_media import picture

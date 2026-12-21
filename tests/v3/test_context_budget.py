@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from wechat_agent.v3.budget import Budget
 from wechat_agent.v3.contracts import Message, Rejected
+from wechat_agent.v3.policy.budget import Budget
 
 from .support import ALICE, ROOM, deliver, failed_delivery
 

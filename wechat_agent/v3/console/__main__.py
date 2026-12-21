@@ -1,14 +1,15 @@
 """Use the existing SSH attach, phone pairing and revocation flow with an isolated V3 store."""
 import argparse
-from contextlib import contextmanager, closing
 import json
-from pathlib import Path
 import select
 import sys
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 from wechat_agent.console.__main__ import attach, pair
 from wechat_agent.console.hosting import _config
-from ..storage import Store
+
+from ..persistence.storage import Store
 from .auth import Sessions
 
 

@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from wechat_agent.v3 import media
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.media import library as media
 
 from .support import ALICE, ROOM
 from .test_media import OTHER, offer, picture, put
@@ -155,7 +155,7 @@ def test_backfill_yields_to_a_foreground_transaction_and_can_resume(photos):
 
 
 def test_index_rechecks_space_after_decoding_and_commits_only_completed_work(photos, monkeypatch):
-    from wechat_agent.v3 import image_index
+    from wechat_agent.v3.media import image_index
 
     rig = photos
     for i, color in enumerate(["blue", "green", "red"]):

@@ -300,7 +300,7 @@ def test_unsuccessful_search_preserves_local_log_interpretation(trial, reject_la
 @pytest.mark.parametrize("destination_ok", [True, False])
 def test_x09_same_room_log_recall_and_documentation_egress(trial, destination_ok):
     from wechat_agent.v3.contracts import Scope
-    from wechat_agent.v3.public_reader import Page
+    from wechat_agent.v3.web.reader import Page
 
     r = trial
     other = Scope(ROOM.account, "group", "elsewhere")

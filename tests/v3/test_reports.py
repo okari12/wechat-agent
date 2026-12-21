@@ -3,7 +3,7 @@ from datetime import timedelta
 import pytest
 
 from evals.v3.scenarios import MONDAY, history
-from wechat_agent.v3.reports import Evidence, select, interpret, as_text
+from wechat_agent.v3.reporting.reports import Evidence, as_text, interpret, select
 
 
 @pytest.mark.parametrize("skewed,days", [(False, 7), (True, 6)])

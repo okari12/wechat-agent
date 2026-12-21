@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from wechat_agent.v3 import render
 from wechat_agent.v3.app import Message, Scope
-from wechat_agent.v3.assets import load_image
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.reporting import render
+from wechat_agent.v3.workspace.assets import load_image
 
 from .support import ALICE, ANALYSIS, ROOM, ask, bind, deliver, visible
 
@@ -55,7 +55,7 @@ def test_unsupported_fields_or_unverified_pairs_are_not_drawn(charts, changed):
 
 @pytest.mark.parametrize("kind", ["bar", "line"])
 def test_data_rendering_preserves_mixed_sign_precision_labels_and_extremes(kind, monkeypatch):
-    from wechat_agent.v3 import charts
+    from wechat_agent.v3.reporting import charts
     image = pytest.importorskip("PIL.Image")
     from PIL import ImageDraw
     if not any(Path(f).is_file() for f in render.FONTS):
@@ -80,7 +80,7 @@ def test_data_rendering_preserves_mixed_sign_precision_labels_and_extremes(kind,
 
 
 def test_number_matching_does_not_merge_digits_from_labels_decimal_or_ranges():
-    from wechat_agent.v3 import charts
+    from wechat_agent.v3.reporting import charts
 
     args = {"action": "chart", "kind": "bar", "points": [["设备1", 23], ["设备2", -3.5]]}
     data = charts.validate("设备1 为 23，设备2 为 -3.50", args)
@@ -92,7 +92,7 @@ def test_number_matching_does_not_merge_digits_from_labels_decimal_or_ranges():
 
 
 def test_missing_font_uses_verified_table_without_changing_data(charts, monkeypatch):
-    from wechat_agent.v3 import charts as drawing
+    from wechat_agent.v3.reporting import charts as drawing
     monkeypatch.setattr(drawing, "draw", lambda *_: (_ for _ in ()).throw(OSError("missing_font")))
     run = ask(charts, "table", INPUT, CHART)
     row = deliver(charts)
@@ -130,7 +130,7 @@ def test_new_chart_and_report_do_not_exchange_titles_artifacts_or_targets(charts
 
 
 def test_permission_revoked_during_drawing_cancels_artifact(charts, monkeypatch):
-    from wechat_agent.v3 import charts as drawing
+    from wechat_agent.v3.reporting import charts as drawing
     original = drawing.draw
 
     def revoke(*a):
@@ -144,7 +144,7 @@ def test_permission_revoked_during_drawing_cancels_artifact(charts, monkeypatch)
 
 
 def test_plot_includes_short_names_and_numbers_above_the_table(monkeypatch):
-    from wechat_agent.v3 import charts
+    from wechat_agent.v3.reporting import charts
     if not any(Path(f).is_file() for f in render.FONTS):
         pytest.skip("CJK font")
     from PIL import ImageDraw
@@ -164,7 +164,7 @@ def test_plot_includes_short_names_and_numbers_above_the_table(monkeypatch):
 @pytest.mark.parametrize("source", ["苹果 8 个，香蕉 3 斤", "苹果 8 万个，香蕉 3 个",
                                     "苹果 8 个，香蕉 3 个，西瓜 2 个", "苹果 8-12 个，香蕉 3 个"])
 def test_no_silent_mixed_units_ranges_or_dropped_rows(source):
-    from wechat_agent.v3 import charts
+    from wechat_agent.v3.reporting import charts
     with pytest.raises(Rejected):
         charts.validate(
             source, {"action": "chart", "kind": "bar", "unit": "个", "points": [["苹果", 8], ["香蕉", 3]]}

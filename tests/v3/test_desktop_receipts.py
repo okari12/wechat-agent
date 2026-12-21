@@ -10,7 +10,7 @@ from adapters.windows_wechat.v3 import native
 from adapters.windows_wechat.v3.desktop import Desktop
 from adapters.windows_wechat.v3.messages import source_key
 from evals.v3.desktop_fixture import ROOM, Chat, Window, row
-from wechat_agent.v3.device import Confirmation, Payload
+from wechat_agent.v3.delivery.device import Confirmation, Payload
 
 from .test_wechat_addressing import Editor, packet
 

@@ -6,7 +6,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from wechat_agent.v3.public_reader import Unsafe
+from wechat_agent.v3.web.reader import Unsafe
 
 from .native_support import FETCH, result, run, tools
 from .support import ALICE, ROOM, deliver
@@ -297,7 +297,7 @@ def test_twelve_reviewed_images_pass_device_and_gateway_only_in_order(
 ):
     from hashlib import sha256
 
-    from wechat_agent.v3.device import Confirmation, Device
+    from wechat_agent.v3.delivery.device import Confirmation, Device
 
     from .http_support import running_gateway
     from .test_read_assets import approved
@@ -351,9 +351,9 @@ def test_thirteenth_original_and_oversize_batch_are_rejected(monkeypatch):
     from base64 import b64encode
     from hashlib import sha256
 
-    from wechat_agent.v3 import media
     from wechat_agent.v3.contracts import Rejected
-    from wechat_agent.v3.device import _payload
+    from wechat_agent.v3.delivery.device import _payload
+    from wechat_agent.v3.media import library as media
 
     data = picture()
     part = {

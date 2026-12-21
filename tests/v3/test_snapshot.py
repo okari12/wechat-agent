@@ -1,7 +1,7 @@
 from evals.v3.scenarios import MONDAY, history
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.reports import Evidence, as_text, interpret, select
+from wechat_agent.v3.reporting.reports import Evidence, as_text, interpret, select
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .support import ALICE, ROOM, bind
 
@@ -43,7 +43,7 @@ def test_worksheet_topic_uses_actual_dates_and_wechat_plain_text():
 
 
 def test_positional_selection_fetches_only_picked_rows_once():
-    from wechat_agent.v3.reports import select_index
+    from wechat_agent.v3.reporting.reports import select_index
     rows = [Evidence(*row) for row in history(True)]
     called = []
 
@@ -90,9 +90,9 @@ def test_long_url_that_collapses_to_a_few_characters_never_becomes_a_quote(rig):
 
 
 def test_escaped_text_preserves_last_day_and_stays_inside_the_request_budget():
-    from wechat_agent.v3.budget import Budget
-    from wechat_agent.v3.reports import material
-    from wechat_agent.v3.skills import ANALYZE
+    from wechat_agent.v3.host.skills import ANALYZE
+    from wechat_agent.v3.policy.budget import Budget
+    from wechat_agent.v3.reporting.reports import material
 
     rows = [Evidence(str(i), "a", '"\\' * 180 + "改为周一", stamp(MONDAY) + i) for i in range(240)]
     actual = material(select(rows, 240))

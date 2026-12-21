@@ -1,17 +1,11 @@
 """Daily entertainment, opt-in per scope."""
 
-from ..calendar import local
 from ..contracts import Rejected, digest
-from ..skills import Handler, Skill
-from ..submission import Reply
+from ..execution.submission import Reply
+from ..host.skills import Handler, Skill
+from ..scheduling.calendar import local
 
-FORTUNE = Skill(
-    "fortune",
-    "当天个人运势，仅供娱乐。",
-    ("fortune",),
-    '仅供娱乐的今日运势，用 {"action":"fortune"}，同一人当天重复询问的结果一致。'
-    "不可用于真实预测，不填写他人身份或其它参数。",
-)
+FORTUNE = Skill("fortune", "每日运势", ("fortune",))
 
 
 def _fortune(db, run, args, now):

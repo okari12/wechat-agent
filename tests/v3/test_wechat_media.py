@@ -5,7 +5,7 @@ import pytest
 from adapters.windows_wechat.v3.inbound import Inbox
 from adapters.windows_wechat.v3.messages import Directory, decode, source_key
 from evals.v3.desktop_fixture import ROOM, Chat, row
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 
 from .test_inbound import pending
 from .test_media import picture

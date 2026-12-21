@@ -6,10 +6,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from io import BytesIO
 
-from ..calendar import window
 from ..contracts import Rejected, digest, identity
-from ..metering import Rates
-from ..provider_capabilities import ProviderCapability
+from ..policy.metering import Rates
+from ..scheduling.calendar import window
+from .capabilities import ProviderCapability
 
 MAX_BYTES = 4 * 1024 * 1024
 
@@ -159,7 +159,7 @@ def checked_png(result):
     """Reject animation, decompression bombs and mislabeled payloads before decoding; remove metadata."""
     from PIL import Image
 
-    from ..vision import normalized_png
+    from ..media.vision import normalized_png
 
     raw = result.data
     if (

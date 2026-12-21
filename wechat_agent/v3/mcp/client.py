@@ -9,11 +9,11 @@ from dataclasses import dataclass
 
 import httpx
 
-from .. import egress
 from ..contracts import Rejected, encode, parse
 from ..documents import formats
 from ..execution.tools import _issue
-from ..public_http import Unsafe, remaining
+from ..policy import egress
+from ..web.http import Unsafe, remaining
 from .transport import MAX_BODY, MAX_META, Fault, connection
 
 VERSION = "2025-06-18"

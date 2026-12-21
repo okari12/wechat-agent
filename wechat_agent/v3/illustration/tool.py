@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from .. import diagnostics, share_review
+from ..activity import diagnostics
 from ..contracts import Rejected, encode
 from ..execution.tools import Policy, Tool, schema
-from .draft import Draft
+from ..web import screening as share_review
+from ..workspace.draft import Draft
 from .scene import Brief, eligible
 
 _POLICY = Policy(exclusive=True, external=True, max_chars=1024, timeout_s=6)

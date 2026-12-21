@@ -6,8 +6,8 @@ from io import BytesIO
 import pytest
 
 from wechat_agent.v3.hosted.image_port import ImageResult, VerifiedImage
-from wechat_agent.v3.metering import Rates
-from wechat_agent.v3.providers import NativeRead
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.policy.metering import Rates
 
 from .native_support import (
     attachment_choices,
@@ -184,7 +184,7 @@ def test_absent_capability_or_consent_never_spends(paid, mode):
 
 
 def test_crash_cannot_replay_paid_generation(paid):
-    from wechat_agent.v3.runtime import NATIVE_LEASE_MS
+    from wechat_agent.v3.persistence.runtime import NATIVE_LEASE_MS
 
     from .native_support import receive
     from .test_task_runtime import Crash
@@ -285,7 +285,7 @@ def test_settled_but_invalid_response_is_not_a_local_font_failure(paid):
 def test_retry_after_image_outbox_rollback_reuses_original_charge_and_original_caption(paid, monkeypatch):
     import sqlite3
 
-    from wechat_agent.v3 import delivery
+    from wechat_agent.v3.delivery import outbox as delivery
 
     r = paid
     r.model.replies = [DRAW, ALLOW, preview(r), pick(r), "毛茸茸的，像不像你家的？"]

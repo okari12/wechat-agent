@@ -2,23 +2,23 @@
 from __future__ import annotations
 
 import argparse
+import json
+import tracemalloc
 from contextlib import closing
 from datetime import timedelta
-import json
 from math import ceil
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
-import tracemalloc
 from unittest.mock import patch
 
 from wechat_agent.storage.db import Database
 from wechat_agent.storage.group_history import GroupHistory
 from wechat_agent.v3.app import Application, Message
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.history import timeline, selected
-from wechat_agent.v3.reports import Evidence, select_index
+from wechat_agent.v3.context.history import selected, timeline
+from wechat_agent.v3.reporting.reports import Evidence, select_index
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .replay import ACTOR, SCOPE, Script
 from .scenarios import FRIDAY, MONDAY, history

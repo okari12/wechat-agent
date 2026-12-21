@@ -6,45 +6,30 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from . import (
-    access,
-    burst,
-    clues,
-    conversation,
-    devices,
-    evidence,
-    features,
-    follow_up,
-    image_index,
-    jobs,
-    media,
-    memory,
-    participation,
-    schedule_policy,
-    schedule_receipts,
-    share_sources,
-    sharing,
-    signals,
-    speech,
-    stickers,
-    triggers,
-    video,
-    voice,
-    watches,
-)
-from .actions import HANDLERS, Registry
-from .budget import Budget
-from .catalog import assemble
+from .context import conversation, evidence
 from .contracts import Message, Rejected, Scope, identifier
-from .delivery import Delivery
+from .delivery import devices
+from .delivery.outbox import Delivery
 from .documents.library import Library as FileLibrary
-from .hooks import DEFAULT_HOOKS, ContextHooks
-from .intake import Intake
-from .recollection import indexing
-from .render import image_bytes
+from .host.actions import HANDLERS, Registry
+from .host.catalog import assemble
+from .host.hooks import DEFAULT_HOOKS, ContextHooks
+from .host.turn import Turn
+from .intake import burst, participation
+from .intake.events import Intake
+from .knowledge import memory, sharing
+from .media import image_index, speech, stickers, video, voice
+from .media import library as media
+from .persistence.storage import Store, policy
+from .policy import access, features
+from .policy.budget import Budget
+from .recollection import clues, indexing
+from .reporting.render import image_bytes
 from .runner import Runner
-from .storage import Store, policy
-from .turn import Turn
+from .scheduling import follow_up, jobs, signals, triggers, watches
+from .scheduling import policy as schedule_policy
+from .scheduling import receipts as schedule_receipts
+from .web import sources as share_sources
 
 __all__ = ["Application", "Message", "Scope", "clock_ms"]
 _DEFAULT_BUDGET = Budget()

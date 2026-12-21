@@ -9,8 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from wechat_agent.v3.egress import Egress
 from wechat_agent.v3.mcp import Mount, client, transport
+from wechat_agent.v3.policy.egress import Egress
 
 from .support import ROOM
 from .test_mcp import SENTINEL, STEPS, declaration

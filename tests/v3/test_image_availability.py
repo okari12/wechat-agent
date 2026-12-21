@@ -4,8 +4,8 @@ from hashlib import sha256
 
 import pytest
 
-from wechat_agent.v3 import media
 from wechat_agent.v3.contracts import Message, Rejected
+from wechat_agent.v3.media import library as media
 
 from .support import ALICE, ROOM, ask, deliver, failed_delivery
 from .test_media import OTHER, inspect, offer, picture, put

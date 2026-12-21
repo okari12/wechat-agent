@@ -93,8 +93,8 @@ def test_midnight_recovery_uses_the_intake_time_and_never_reschedules(trial, mon
     from datetime import datetime
 
     from wechat_agent.v3 import runner
-    from wechat_agent.v3.calendar import CN, stamp
-    from wechat_agent.v3.runtime import NATIVE_LEASE_MS
+    from wechat_agent.v3.persistence.runtime import NATIVE_LEASE_MS
+    from wechat_agent.v3.scheduling.calendar import CN, stamp
 
     from .test_task_runtime import Crash, crash
 

@@ -5,13 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from wechat_agent.v3 import assets, render
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.egress import Egress
 from wechat_agent.v3.illustration.render import Illustrator
 from wechat_agent.v3.notices import source
 from wechat_agent.v3.notices.render import draw, layout
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.policy.egress import Egress
+from wechat_agent.v3.reporting import render
+from wechat_agent.v3.web.reader import Page
+from wechat_agent.v3.workspace import assets
 
 from .native_support import last_tool, names, result, run, tools
 from .support import ALICE, ROOM, deliver
@@ -245,7 +246,7 @@ def test_wrong_organization_with_same_dates_may_not_supply_a_card(host):
 
 
 def test_semantic_footer_correction_survives_html_to_selected_image(host):
-    from wechat_agent.v3.public_reader import _resolve
+    from wechat_agent.v3.web.reader import _resolve
 
     r = host
     html = (
@@ -266,7 +267,7 @@ def test_semantic_footer_correction_survives_html_to_selected_image(host):
 @pytest.mark.parametrize("mode", ["repeat", "invalid", "mixed", "mixed_restart", "new_selection"])
 def test_a_failed_redraw_or_reselection_never_commits_the_old_attachment(host, mode, monkeypatch):
     from wechat_agent.v3.execution.task import Task
-    from wechat_agent.v3.runtime import NATIVE_LEASE_MS
+    from wechat_agent.v3.persistence.runtime import NATIVE_LEASE_MS
 
     from .native_support import receive
     from .test_task_runtime import Crash

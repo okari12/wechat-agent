@@ -69,7 +69,7 @@ def build(baseline, candidate, *, rng=None):
 
 
 def _counter():
-    return dict(wins=0, ties=0, losses=0)
+    return {"wins": 0, "ties": 0, "losses": 0}
 
 
 def _category():

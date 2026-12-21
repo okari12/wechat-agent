@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from wechat_agent.v3 import metering
-from wechat_agent.v3.budget import Budget
 from wechat_agent.v3.contracts import Message
+from wechat_agent.v3.policy import metering
+from wechat_agent.v3.policy.budget import Budget
 
 from .support import ALICE, MONTH, ROOM, ask, deliver, failed_delivery
 from .test_operator_commands import OTHER

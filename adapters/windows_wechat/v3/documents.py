@@ -85,7 +85,7 @@ def download(desktop, stop, source, row, full, verified, *, timeout=4):
     """Request the selected native attachment once. Never open a document or follow a card URL."""
     import time
 
-    from wechat_agent.v3.addressing import source_id
+    from wechat_agent.v3.delivery.addressing import source_id
 
     from . import locate, records
     from .inbound import check_account

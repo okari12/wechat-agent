@@ -7,9 +7,9 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 
-from ..calendar import DAY
-from ..excerpts import clean
+from ..context.excerpts import clean
 from ..knowledge import signals
+from ..scheduling.calendar import DAY
 from . import semantic
 from .terms import probes, tokens
 

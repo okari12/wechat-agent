@@ -8,7 +8,7 @@ import pytest
 
 from evals.v3.scenarios import MONTHLY
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.providers import NativeRead, provider_for
+from wechat_agent.v3.hosted.providers import NativeRead, provider_for
 
 from .support import ALICE, MONTH, NATIVE_MONTH, ROOM, deliver
 

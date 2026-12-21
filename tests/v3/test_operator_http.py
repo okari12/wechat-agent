@@ -2,12 +2,13 @@
 from contextlib import contextmanager
 
 import httpx
-import pytest
 
 from wechat_agent.console.hosting import Hosting
 from wechat_agent.console.server import make_server
+
 from .support import ALICE, ROOM
-from .test_operator_commands import OTHER, panel
+from .test_operator_commands import OTHER
+from .test_operator_commands import panel as panel  # noqa: PLC0414 - shared pytest fixture
 
 PATH = "/v3/scopes/" + ROOM.key
 
@@ -48,7 +49,7 @@ def test_rest_and_private_relay_share_the_same_scope_revision(panel):
         assert state.status_code == 200 and state.headers["cache-control"] == "no-store"
         assert "access-control-allow-origin" not in state.headers
         rev = state.json()["revision"]
-        args = dict(request_id="update", revision=rev, section="persona", values={"name":"角色甲"})
+        args = {"request_id": "update", "revision": rev, "section": "persona", "values": {"name":"角色甲"}}
         assert mac.patch(PATH, json=args, headers={"Origin":"null"}).status_code == 403
         response = mac.patch(PATH, json=args)
         assert response.status_code == 200 and response.json()["request_id"] == "update"

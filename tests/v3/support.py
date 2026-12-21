@@ -7,11 +7,14 @@ from evals.v3.replay import ServiceRunner, bind
 from evals.v3.scenarios import FRIDAY
 from wechat_agent.types import LLMResponse
 from wechat_agent.v3.app import Application, Message, Scope
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.providers import NativeRead
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.scheduling.calendar import stamp
 
 ROOM = Scope("account", "group", "a")
 ALICE = "alice"
+# Deliberately synthetic identifiers for redaction tests. Never use deployment samples.
+SYNTHETIC_MEMBER = f"wxid_synthetic{1:03d}"
+SYNTHETIC_KEY = "sk-" + "n" * 32
 MONTH = {"action": "create", "trigger": {"kind": "monthly", "day": 4}, "text": "发月报"}
 NATIVE_MONTH = {"op": "create", "trigger": MONTH["trigger"], "text": MONTH["text"]}
 WEEK = {

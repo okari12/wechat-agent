@@ -6,7 +6,7 @@ import pytest
 
 from wechat_agent.types import HostedCall, LLMResponse
 from wechat_agent.v3.app import Message, Scope
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.web.reader import Page
 
 from .native_support import (
     ARTICLE,
@@ -812,7 +812,7 @@ def test_two_empty_local_batches_allow_only_a_public_lookup_and_one_refinement(t
 
 @pytest.mark.parametrize("reason", ["duplicate", "invalid", "revoked", "仅查群内", "只查本群", "不要联网", "budget"])
 def test_stall_does_not_extend_bad_or_local_only_lookups(trial, reason):
-    from wechat_agent.v3 import quota
+    from wechat_agent.v3.policy import quota
 
     r = trial
     first, second = _empty_local()

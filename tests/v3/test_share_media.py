@@ -4,8 +4,8 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Message
+from wechat_agent.v3.workspace import assets
 
 from .native_support import attachment_choices, result, tools
 from .support import ALICE, ROOM, deliver
@@ -257,8 +257,8 @@ def test_media_hints_stop_large_video_before_downloading(visual, field):
 
 
 def test_new_install_explicit_defaults_and_disabled_runtime_never_fetches_media(tmp_path):
-    from wechat_agent.v3.access import bind_local
     from wechat_agent.v3.app import Application
+    from wechat_agent.v3.policy.access import bind_local
 
     from .support import Model
     from .test_shares import Reader
@@ -268,7 +268,7 @@ def test_new_install_explicit_defaults_and_disabled_runtime_never_fetches_media(
     reader = Reader()
     reader.allow_media = False
     reader.response = replace(reader.response, images=PICTURES)
-    from wechat_agent.v3.providers import NativeRead
+    from wechat_agent.v3.hosted.providers import NativeRead
 
     app = Application(
         tmp_path, native_read=NativeRead("responses", "sample", True), provider=model, web=reader, merge_ms=0

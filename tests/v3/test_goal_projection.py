@@ -4,8 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3 import diagnostics
-from wechat_agent.v3.activity import projection, view
+from wechat_agent.v3.activity import diagnostics, projection, view
 from wechat_agent.v3.contracts import encode
 
 from .native_support import run

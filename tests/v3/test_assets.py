@@ -4,9 +4,9 @@ import pytest
 
 from evals.v3.scenarios import MONDAY
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.assets import load_image, render_image, sweep
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.render import FONTS
+from wechat_agent.v3.reporting.render import FONTS
+from wechat_agent.v3.scheduling.calendar import stamp
+from wechat_agent.v3.workspace.assets import load_image, render_image, sweep
 
 from .support import ALICE, ROOM, bind, deliver
 
@@ -16,8 +16,8 @@ def png():
     pytest.importorskip("PIL.Image")
     if not any(Path(p).is_file() for p in FONTS):
         pytest.skip("CJK font required")
-    from wechat_agent.v3.render import image_bytes
-    from wechat_agent.v3.reports import Evidence, interpret, select
+    from wechat_agent.v3.reporting.render import image_bytes
+    from wechat_agent.v3.reporting.reports import Evidence, interpret, select
     now = stamp(MONDAY)
     row = Evidence("id", "author", "校对", now)
     return image_bytes(interpret(select([row]), now, now + 1, {}))

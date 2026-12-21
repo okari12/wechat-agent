@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from wechat_agent.v3.app import Application
-from wechat_agent.v3.providers import NativeRead, provider_for
+from wechat_agent.v3.hosted.providers import NativeRead, provider_for
 
 from .native_support import ARTICLE, Reader, receive, run, tools
 from .support import ALICE, MONTH, ROOM, deliver
@@ -183,7 +183,7 @@ def test_duplicate_id_inside_an_unbroken_transcript_is_invalid(trial, same_batch
 
 @pytest.mark.parametrize("duplicate", [False, True])
 def test_large_rebuilt_history_resets_pairing_but_keeps_operation_signatures(trial, duplicate):
-    from wechat_agent.v3.budget import Budget
+    from wechat_agent.v3.policy.budget import Budget
 
     from .native_support import result
 

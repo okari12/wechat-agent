@@ -5,7 +5,7 @@ from threading import Event
 import pytest
 
 from wechat_agent.v3.app import Application
-from wechat_agent.v3.hooks import ContextHooks, Hint, Hook
+from wechat_agent.v3.host.hooks import ContextHooks, Hint, Hook
 
 from .support import ALICE, ROOM, ask, deliver
 

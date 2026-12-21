@@ -9,13 +9,13 @@ import httpx
 import pytest
 
 from wechat_agent.types import HostedCall, LLMResponse
-from wechat_agent.v3 import quota
 from wechat_agent.v3.app import Message
 from wechat_agent.v3.hosted.port import VerifiedSearch
-from wechat_agent.v3.metering import Rates
-from wechat_agent.v3.providers import provider_for
-from wechat_agent.v3.public_reader import Page
-from wechat_agent.v3.runtime import NATIVE_LEASE_MS
+from wechat_agent.v3.hosted.providers import provider_for
+from wechat_agent.v3.persistence.runtime import NATIVE_LEASE_MS
+from wechat_agent.v3.policy import quota
+from wechat_agent.v3.policy.metering import Rates
+from wechat_agent.v3.web.reader import Page
 
 from .native_support import attachment_limit, names, receive, result, run, tools
 from .support import ALICE, ROOM, deliver, failed_delivery

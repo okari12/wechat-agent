@@ -9,7 +9,7 @@ from adapters.windows_wechat.v3.capture import Capture
 from adapters.windows_wechat.v3.desktop import Desktop
 from adapters.windows_wechat.v3.messages import Directory, decode
 from evals.v3.desktop_fixture import ROOM, Chat, Window, row
-from wechat_agent.v3.device import Confirmation, Payload
+from wechat_agent.v3.delivery.device import Confirmation, Payload
 
 RAW = b"city,items\nShanghai,2\n"
 TYPE = "文件/链接/卡片"

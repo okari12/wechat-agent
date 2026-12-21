@@ -1,12 +1,13 @@
-from contextlib import contextmanager
 import secrets
+from contextlib import contextmanager
 from threading import Thread
 
 import httpx
 
 from evals.v3.scenarios import MONTHLY
 from wechat_agent.v3.contracts import digest
-from wechat_agent.v3.gateway import LocalGateway
+from wechat_agent.v3.delivery.gateway import LocalGateway
+
 from .support import ALICE, ROOM
 
 

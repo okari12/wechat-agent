@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from wechat_agent.v3.app import Application, Message, Scope
-from wechat_agent.v3.calendar import stamp
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .replay import bind
 from .scenarios import FRIDAY, MONTHLY

@@ -3,7 +3,7 @@ import json
 import pytest
 
 from .test_handoff import OLD, ROOM
-from .test_handoff import legacy as legacy
+from .test_handoff import legacy as legacy  # noqa: PLC0414 - shared pytest fixture
 from .test_handoff_jobs import seed_deliveries
 
 

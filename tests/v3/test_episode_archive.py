@@ -20,7 +20,7 @@ from wechat_agent.v3.recollection.terms import probes
 from wechat_agent.v3.service import workers
 
 from .native_support import receive
-from .support import ALICE, ROOM, deliver
+from .support import ALICE, ROOM, SYNTHETIC_MEMBER, deliver
 from .test_delegated_loop import day
 from .test_grounded_memory import save
 from .test_grounded_topics import build, query, say
@@ -511,7 +511,7 @@ def test_old_database_update_only_reindexes_already_opted_in_nodes(room):
 
 
 def test_missing_fts5_falls_back_to_originals_without_authority_changes(room, monkeypatch):
-    from wechat_agent.v3.readers import Snapshot
+    from wechat_agent.v3.persistence.readers import Snapshot
 
     r = room
     say(r, "src", "长风展览改期到周二")
@@ -531,10 +531,10 @@ def test_missing_fts5_falls_back_to_originals_without_authority_changes(room, mo
 
 def test_scope_and_redaction_of_postings(room):
     r = room
-    say(r, "src", "春季活动确认在周末，联系 wxid_synthetic123 或 13800138000")
+    say(r, "src", f"春季活动确认在周末，联系 {SYNTHETIC_MEMBER} 或 13800138000")
     build(r)
     with r.app.store.read() as db:
-        for term in ["wxid_synthetic123", "13800138000", "春季活动"]:
+        for term in [SYNTHETIC_MEMBER, "13800138000", "春季活动"]:
             found = db.execute(
                 "SELECT EXISTS(SELECT 1 FROM topic_fts WHERE topic_fts MATCH ? AND s=?)",
                 (probes(ROOM.key, term), ROOM.key),

@@ -5,9 +5,10 @@ import sqlite3
 
 import pytest
 
-from wechat_agent.v3 import delivery, scene
+from wechat_agent.v3.context import scene
 from wechat_agent.v3.contracts import Message, Rejected
-from wechat_agent.v3.storage import Store
+from wechat_agent.v3.delivery import outbox as delivery
+from wechat_agent.v3.persistence.storage import Store
 
 from .native_support import names, result, run, tools
 from .support import ALICE, ROOM, deliver
@@ -262,7 +263,7 @@ def test_device_fallback_keeps_requested_handles_and_tracks_actual_text_receipt(
 
 
 def test_delivery_and_reuse_handles_with_numeric_runs_survive_redaction():
-    from wechat_agent.v3.egress import redact
+    from wechat_agent.v3.policy.egress import redact
 
     handle = "a" + "0" * 18 + "b"
     ref = handle + "c" * 12
@@ -273,7 +274,7 @@ def test_delivery_and_reuse_handles_with_numeric_runs_survive_redaction():
 
 
 def test_numeric_portions_of_opaque_handles_are_not_redacted_as_phones():
-    from wechat_agent.v3.egress import redact
+    from wechat_agent.v3.policy.egress import redact
 
     handle = "a13800000000bbbbbbbb"
     fields = {"ref": "g-" + handle, "refs": [handle], "target": handle, "member": handle, "reply_to": handle}
@@ -284,7 +285,7 @@ def test_numeric_portions_of_opaque_handles_are_not_redacted_as_phones():
 @pytest.mark.parametrize("extended", [False, True])
 @pytest.mark.parametrize("network", [False, True])
 def test_compact_first_turn_has_only_authorized_inline_addresses(trial, extended, network):
-    from wechat_agent.v3.read_context import INSTRUCTIONS
+    from wechat_agent.v3.context.prompt import INSTRUCTIONS
 
     r = trial
     grants = {"chat.mention", "history.read", "media.read"}

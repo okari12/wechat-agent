@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 from time import thread_time
 
-from ..calendar import DAY
+from ..context.excerpts import clean
 from ..contracts import Rejected, encode
-from ..excerpts import clean
 from ..recollection.terms import postings, probes, tokens
+from ..scheduling.calendar import DAY
 from . import signals
 
 MIN_FREE = 512 << 20

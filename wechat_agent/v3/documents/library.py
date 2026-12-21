@@ -4,10 +4,10 @@ from __future__ import annotations
 import json
 from hashlib import sha256
 
-from .. import features
 from ..contracts import Rejected, encode, identifier, identity
-from ..runtime import finish_run
-from ..storage import capabilities, grant_version, policy
+from ..persistence.runtime import finish_run
+from ..persistence.storage import capabilities, grant_version, policy
+from ..policy import features
 from . import formats
 
 TTL = 900_000

@@ -6,7 +6,8 @@ import json
 from io import BytesIO
 from random import Random
 
-from wechat_agent.v3 import image_index, media
+from wechat_agent.v3.media import image_index
+from wechat_agent.v3.media import library as media
 
 
 def fixture(kind, seed):
@@ -97,7 +98,7 @@ def measure(kind, mode, feature, distance, *, size=24, absent=False):
         first += int(bool(hits) and hits[0][1] == i)
         found += int(any(j == i for d, j in hits[:5]))
         incorrect += sum(j != i for d, j in hits[:5])
-    return dict(samples=size, first=first, found=found, false_hits=incorrect)
+    return {"samples": size, "first": first, "found": found, "false_hits": incorrect}
 
 
 def current(data):

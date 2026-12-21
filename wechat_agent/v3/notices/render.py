@@ -5,7 +5,7 @@ from __future__ import annotations
 from io import BytesIO
 
 from ..contracts import Rejected
-from ..render import typeface, wrap_lines
+from ..reporting.render import typeface, wrap_lines
 from .source import UPDATED
 
 PALETTES = {

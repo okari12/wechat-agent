@@ -5,10 +5,10 @@ import json
 import pytest
 
 from wechat_agent.v3.contracts import Message, Scope
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.web.reader import Page
 
 from .native_support import FETCH, names, result, tools
-from .support import ALICE, ROOM, deliver, enable_tools
+from .support import ALICE, ROOM, SYNTHETIC_KEY, deliver, enable_tools
 
 OTHER = Scope("account", "group", "another")
 URL = "https://reading.example/post"
@@ -216,7 +216,7 @@ def test_auto_caption_cannot_introduce_a_prohibited_source_before_loading(web):
 
 def test_no_raw_credential_in_auto_card_model_reply_or_material_cache(web):
     web.app.set_web(ROOM, enabled=True, auto=True)
-    credential = "sk-FAKE-ONLY-H12-fixture"
+    credential = SYNTHETIC_KEY
     web.reader.response = Page("ok", URL, "新版功能", f"今天发布的升级包含修正。密钥 {credential}")
     web.model.replies = [f"改进了排队，密钥 {credential} 不用记。"]
     rid = card(web, "synthetic", text=f"文案 {credential}")
@@ -239,9 +239,9 @@ def test_revoke_during_model_call_cancels_delivery(web):
 
 
 def test_new_store_web_settings_are_explicit_and_reopening_cannot_grant_new_capabilities(tmp_path):
-    from wechat_agent.v3.access import bind_local
-    from wechat_agent.v3.share_sources import settings
-    from wechat_agent.v3.storage import Store, capabilities
+    from wechat_agent.v3.persistence.storage import Store, capabilities
+    from wechat_agent.v3.policy.access import bind_local
+    from wechat_agent.v3.web.sources import settings
 
     db = Store(tmp_path / "web")
     try:

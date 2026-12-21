@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
-from typing import Protocol
 
 from ..contracts import Rejected
 
@@ -41,12 +40,6 @@ class Result:
     error: str = ""
     line: int = 0
     outputs: tuple[bytes, ...] = ()
-
-
-class Backend(Protocol):
-    identity: str
-
-    def compute(self, code: str, inputs: dict, *, anchor: int, timeout: float) -> Result: ...
 
 
 def _failure(exc):

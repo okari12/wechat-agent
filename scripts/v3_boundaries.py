@@ -4,20 +4,15 @@ from __future__ import annotations
 
 import ast
 import re
+from graphlib import CycleError, TopologicalSorter
 from importlib.util import resolve_name
 from pathlib import Path
 
 PACKAGE = "wechat_agent.v3"
 ROOT = Path(__file__).resolve().parents[1] / "wechat_agent" / "v3"
 _CORE = {
-    "contracts",
-    "diagnostics",
-    "diagnostic_codes",
-    "execution",
-    "interrupts",
-    "quota",
-    "runtime",
-    "submission",
+    "contracts", "execution", "activity.diagnostics", "activity.diagnostic_codes",
+    "intake.interrupts", "policy.quota", "persistence.runtime",
 }
 _SPECS = {
     "web_search",
@@ -34,14 +29,13 @@ _SPECS = {
     "render_card",
     "chart",
 }
-_SHARED = {"workspace", "egress"}
-_PRODUCERS = {"public_tools", "workbench", "recall_tool", "read_assets", "notices", "illustration"}
-_TOOL_MODULES = _SHARED | {
-    "catalog",
-    "task_goals",
-    "recall_tool",
-    "scene",
-    "reminder_time",
+_SHARED = {"workspace.session", "workspace.draft", "policy.egress"}
+_PRODUCERS = {"web.tools", "workbench", "recollection.recall", "workspace.selection", "notices", "illustration"}
+_READING = {"web", "sites", "mcp"}
+_TOOL_MODULES = _SHARED | _PRODUCERS | _READING | {
+    "host.catalog", "host.task_goals", "context.scene", "context.material", "context.prompt",
+    "context.projection", "scheduling.reminder_time", "plugins.media", "plugins.reports",
+    "activity", "documents",
 }
 _COMMIT = re.compile(
     r"\b(?:insert(?: or \w+)? into|update|delete from|replace into)\s+(?:outbox|jobs|facts|commands)\b",
@@ -51,65 +45,72 @@ _RETIRED = {"shares", "share_media", "reply_claims", "progress", "failures"}
 _INNER = {"view", "basket", "previews", "operations", "observed", "proposals"}
 
 
-def imports(node, package):
+def _module(path):
+    return ".".join((path.parent if path.stem == "__init__" else path.with_suffix("")).parts)
+
+
+def _owner(name, boundaries):
+    return next((area for area in boundaries if name == area or name.startswith(area + ".")), None)
+
+
+def _imports(node, package):
     if isinstance(node, ast.Import):
-        return [n.name for n in node.names]
-    if not isinstance(node, ast.ImportFrom):
-        return []
-    base = resolve_name("." * node.level + (node.module or ""), package)
-    return [base + "." + n.name for n in node.names]
+        for item in node.names:
+            yield item.name, item.name
+    elif isinstance(node, ast.ImportFrom):
+        base = resolve_name("." * node.level + (node.module or ""), package)
+        for item in node.names:
+            yield base, base + "." + item.name
 
 
-def violations(relative, source):
-    """A deliberately small direct-import check. Runtime tests cover transitive effects."""
+def violations(relative, source, *, graph=None):
+    """Check lazy imports too. Only immediate imports participate in startup cycles."""
     path = Path(relative)
-    module = path.stem
     package = ".".join((PACKAGE, *path.parent.parts))
-    core = module in {"read_loop", "submission"} or "execution" in path.parts
-    tool = (
-        module in _TOOL_MODULES
-        or path.as_posix() in {"plugins/media.py", "plugins/reports.py"}
-        or module.startswith(("read_", "public_"))
-        or bool({"workbench", "notices", "illustration", "activity"} & set(path.parts))
-    )
-    if path.parent == Path(".") and module in _RETIRED:
+    module = _module(path)
+    core = path.parts[0] == "execution"
+    producer = _owner(module, _PRODUCERS)
+    tool = _owner(module, _TOOL_MODULES)
+    reading = _owner(module, _READING)
+    if _RETIRED.intersection(module.split(".")):
         yield 1, "已移除的分享、话术或自动通知旁路不能重新注册。"
-    reading = module.startswith(("public_", "share_")) or path.parts[0] in {"sites", "mcp"}
     tree = ast.parse(source, filename=str(path))
+    eager = set(tree.body)
     for node in ast.walk(tree):
-        for name in imports(node, package):
-            if not name.startswith("wechat_agent."):
-                continue
-            top = name.removeprefix(PACKAGE + ".").split(".")[0]
-            if top in _RETIRED and name.startswith(PACKAGE + "."):
+        for base, name in _imports(node, package):
+            internal = name.startswith(PACKAGE + ".")
+            target = name.removeprefix(PACKAGE + ".")
+            if internal and graph is not None:
+                imported = target if target in graph or base == PACKAGE else base.removeprefix(PACKAGE + ".")
+                if imported not in graph:
+                    yield node.lineno, f"找不到模块 {imported}。"
+                elif node in eager and imported != module:
+                    graph[module].add(imported)
+            if internal and _RETIRED.intersection(target.split(".")):
                 yield node.lineno, "禁止依赖已移除的宿主旁路。"
-            elif core and top not in _CORE:
+            elif core and name.startswith(("wechat_agent.", "adapters.")) and not _owner(target, _CORE):
                 yield node.lineno, f"执行内核不应依赖 {name}。在宿主组装工具或校验器。"
-            elif top in _PRODUCERS and (
-                module in _SHARED
-                or (path.parts[0] == "workbench" and top != "workbench")
-                or (module in {"read_assets", "recall_tool", "public_tools"} and top != module)
+            elif internal and _owner(target, _PRODUCERS) and (
+                module in _SHARED or producer and not _owner(target, {producer})
             ):
                 yield node.lineno, f"工具应通过工作区交换材料，不能依赖 {name}。"
-            elif tool and top == "delivery":
+            elif tool and (_owner(target, {"delivery"}) or name.startswith("adapters.")):
                 yield node.lineno, "工具不能依赖微信投递模块，请提交候选材料。"
         if core and isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in _SPECS:
             yield node.lineno, f"执行内核不能按 {node.value} 分派业务。"
         if (
-            module in {"catalog", "task_goals", "read_context", "read_loop"}
+            module in {"host.catalog", "host.task_goals", "context.prompt", "execution.loop"}
             and isinstance(node, ast.Attribute)
             and node.attr in {"comparison", "bind_sources"}
         ):
             yield node.lineno, "宿主不能在工具之间直接传递内部状态。"
         if module == "runner" and isinstance(node, ast.Attribute) and node.attr in _INNER:
             yield node.lineno, f"Runner 应用提交计划，不能读取循环内部的 {node.attr}。"
-        if reading and isinstance(node, ast.Call):
+        if isinstance(node, ast.Call):
             target = getattr(node.func, "attr", getattr(node.func, "id", None))
-            if target in {"infer", "chat", "review"}:
+            if reading and target in {"infer", "chat", "review"}:
                 yield node.lineno, "取证与媒体层不能独立调用模型做审核或摘要。"
-        if tool and isinstance(node, ast.Call):
-            name = getattr(node.func, "attr", getattr(node.func, "id", None))
-            if name in {"commit", "enqueue", "present", "change"}:
+            if tool and target in {"commit", "enqueue", "present", "change"}:
                 yield node.lineno, "工具禁止直接提交业务写入或投递。"
         if (
             tool
@@ -120,11 +121,51 @@ def violations(relative, source):
             yield node.lineno, "工具不能直接修改已提交的业务数据。"
 
 
+def client_imports(source, modules):
+    """Validate V3 targets in consumers without importing them or running embedded Python."""
+    trees = [ast.parse(source)]
+    for node in ast.walk(trees[0]):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and (
+            "\n" in node.value and "import " in node.value and PACKAGE in node.value
+        ):
+            try:
+                trees.append(ast.increment_lineno(ast.parse(node.value), node.lineno - 1))
+            except SyntaxError:
+                continue  # A string fragment, not a complete child program.
+    for tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level:
+                continue
+            for base, name in _imports(node, ""):
+                if name.startswith(PACKAGE + "."):
+                    key = (name if base == PACKAGE else base).removeprefix(PACKAGE + ".")
+                    if key not in modules:
+                        yield node.lineno, f"找不到模块 {key}。"
+
+
+def clients(root, modules):
+    repo = root.parents[1]
+    for name in ("adapters/windows_wechat/v3", "evals/v3", "tests/v3", "scripts"):
+        for path in sorted((repo / name).glob("v3_*.py" if name == "scripts" else "**/*.py")):
+            text = path.read_text(encoding="utf-8")
+            if PACKAGE in text:
+                for line, message in client_imports(text, modules):
+                    yield f"{path.relative_to(repo)}:{line} {message}"
+
+
 def audit(root=ROOT):
-    for source in sorted(root.rglob("*.py")):
-        rel = source.relative_to(root)
-        for line, message in violations(rel, source.read_text(encoding="utf-8")):
+    modules = {_module(p.relative_to(root)): p for p in sorted(root.rglob("*.py"))}
+    graph = {name: set() for name in modules}
+    if root == ROOT:
+        yield from clients(root, modules)
+    for path in modules.values():
+        rel = path.relative_to(root)
+        for line, message in violations(rel, path.read_text(encoding="utf-8"), graph=graph):
             yield f"{rel}:{line} {message}"
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError as error:
+        yield "启动导入成环 " + " → ".join(reversed(error.args[1]))
 
 
 def review(root=ROOT, threshold=400):
@@ -152,43 +193,44 @@ def review(root=ROOT, threshold=400):
 _ORCHESTRATION = {
     **dict.fromkeys(
         [
-            "task_goals",
+            "host/task_goals",
             "runner",
-            "read_loop",
-            "catalog",
-            "read_context",
-            "read_assets",
-            "workspace",
-            "egress",
+            "execution/loop",
+            "host/catalog",
+            "context/prompt",
+            "workspace/selection",
+            "workspace/session",
+            "policy/egress",
         ],
         "*",
     ),
-    "actions": "Registry.explain_missing",
+    "workspace/assets": "_expire_handles",
+    "host/actions": "Registry.explain_missing",
     "contracts": "_fields parse",
-    "conversation": "prompt",
-    "delivery": "_resolve_route _prefix submit",
+    "context/conversation": "prompt",
+    "delivery/outbox": "_resolve_route _prefix submit",
     "execution/task": "Batch",
-    "external": "Routes.parallel_key Routes.query_key Routes.options Routes.offer",
+    "web/external": "Routes.parallel_key Routes.query_key Routes.options Routes.offer",
     "hosted/contract": "hosted_requested requested_query",
-    "job_tasks": "unmet",
+    "scheduling/job_tasks": "unmet",
     "knowledge/transaction": "spec _claim plan",
     "knowledge/view": "bind",
-    "participation": "prompt",
+    "intake/participation": "prompt",
     "plugins/media": "voice_requested voice_spec voice_proposal sticker_spec sticker_proposal",
     "plugins/reports": "publication spec output",
     "plugins/schedules": "spec",
-    "public_passages": "bounds slice_reply local offer _read_group",
-    "public_reply": "assess",
-    "public_tools": " ".join(
+    "web/passages": "bounds slice_reply local offer _read_group",
+    "web/reply": "assess",
+    "web/tools": " ".join(
         "PublicTools." + name
         for name in ["__init__", "_check", "hints", "run_one", "offer", "identify", "tracking", "initial"]
     ),
-    "read_projection": "albums",
-    "recall_tool": "_selection",
-    "scene": "_token reply_targets project_targets",
+    "context/projection": "albums",
+    "recollection/recall": "_selection",
+    "context/scene": "_token reply_targets project_targets",
     "sites/services": "Sources.web_access",
-    "skills": "Skill",
-    "submission": "Route",
+    "host/skills": "Skill",
+    "execution/submission": "Route",
     "workbench/tool": "enabled",
 }
 # Frozen admission labels, by declaration rather than unstable line number. A new
@@ -197,29 +239,29 @@ _ADMISSION = {
     **dict.fromkeys(
         [
             "activity/view",
-            "derived",
-            "intake",
-            "interrupts",
+            "workspace/derived",
+            "intake/events",
+            "intake/interrupts",
             "knowledge/purpose",
             "knowledge/signals",
             "plugins/reports",
             "plugins/schedules",
-            "quotes",
-            "read_assets",
-            "revision",
-            "schedule_receipts",
+            "knowledge/quotes",
+            "workspace/selection",
+            "intake/revision",
+            "scheduling/receipts",
             "workbench/plot",
             "workbench/sheets",
             "workbench/tool",
         ],
         "*",
     ),
-    "egress": "_PRIVATE _NO_EXPORT _NO_NETWORK _NO_SEARCH _INDIRECT _LOCAL_CLAUSE _OFFLINE indirect_order Site",
+    "policy/egress": "_PRIVATE _NO_EXPORT _NO_NETWORK _NO_SEARCH _INDIRECT _LOCAL_CLAUSE _OFFLINE indirect_order Site",
     "hosted/contract": "hosted_requested requested_query mandate",
     "illustration/mandate": "_PAID",
     "illustration/scene": "_OMIT",
     "notices/source": "Article.matches",
-    "read_material": "_NO_IMAGE _PICTURE _RECORD",
+    "context/material": "_NO_IMAGE _PICTURE _RECORD",
     "sites/profiles": "requested",
     "sites/services": "Sources.plan Sources.web_access Sources.identify excludes_x",
 }
@@ -248,13 +290,14 @@ def _ranges(declarations, names, size):
 
 def metrics(root=ROOT):
     """Report raw scope, legacy semantic admission sites and physical orchestration lines."""
-    result = {"files": 0, "lines": 0, "regex_total": 0, "admission": 0, "orchestration": 0}
+    result = {"root_files": 0, "files": 0, "lines": 0, "regex_total": 0, "admission": 0, "orchestration": 0}
     for path in root.rglob("*.py"):
         key = path.relative_to(root).with_suffix("").as_posix()
         text = path.read_text(encoding="utf-8")
         tree, size = ast.parse(text), len(text.splitlines())
         declarations = dict(_definitions(tree))
         result["files"] += 1
+        result["root_files"] += int(path.parent == root)
         result["lines"] += size
         result["orchestration"] += len(_ranges(declarations, _ORCHESTRATION.get(key, ""), size))
         marked = _ranges(declarations, _ADMISSION.get(key, ""), size)
@@ -272,8 +315,8 @@ def metrics(root=ROOT):
             # Mixed bodies: count request semantics, skip address syntax, durations and output formatting.
             if (
                 node.lineno in marked
-                or (key, node.func.attr) in {("burst", "match"), ("scene", "search")}
-                or key == "read_material"
+                or (key, node.func.attr) in {("intake/burst", "match"), ("context/scene", "search")}
+                or key == "context/material"
                 and len(node.args) >= 2
                 and isinstance(node.args[1], ast.Name)
                 and node.args[1].id == "request"
@@ -282,14 +325,22 @@ def metrics(root=ROOT):
     return result
 
 
-if __name__ == "__main__":
-    import sys
-
-    problems = list(audit())
-    if "--metrics" in sys.argv:
-        print(" ".join(f"{k}={v}" for k, v in metrics().items()), f"violations={len(problems)}")
-    for message in review():
+def check(root=ROOT):
+    result = metrics(root)
+    problems = list(audit(root))
+    paths = {p.relative_to(root).with_suffix("").as_posix() for p in root.rglob("*.py")}
+    for key in sorted((_ORCHESTRATION.keys() | _ADMISSION.keys()) - paths):
+        problems.append(f"统计范围缺少模块 {key}，请同步迁移计数声明。")
+    for key, limit in (("root_files", 10), ("admission", 82), ("orchestration", 2104)):
+        if result[key] > limit:
+            problems.append(f"{key}={result[key]} 超过上限 {limit}。")
+    print(" ".join(f"{k}={v}" for k, v in result.items()), f"violations={len(problems)}")
+    for message in review(root):
         print("::warning::" + message)
     for problem in problems:
         print(problem)
-    raise SystemExit(int(bool(problems)))
+    return int(bool(problems))
+
+
+if __name__ == "__main__":
+    raise SystemExit(check())

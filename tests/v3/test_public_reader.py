@@ -4,14 +4,14 @@ import socket
 import httpx
 import pytest
 
-from wechat_agent.v3.public_reader import (
+from wechat_agent.v3.sites import configured
+from wechat_agent.v3.web.reader import (
     PublicReader,
     Unsafe,
     public_url,
     redact,
     target,
 )
-from wechat_agent.v3.sites import configured
 
 BROWSER_SITES = configured(('weibo', 'xiaohongshu'))
 
@@ -170,7 +170,8 @@ def test_browser_worker_uses_active_venv_when_dedicated_environment_is_absent(mo
 def test_one_slow_search_transport_cannot_spend_the_fallback_deadline(monkeypatch, budget):
     from types import SimpleNamespace
 
-    from wechat_agent.v3 import public_http, public_reader
+    from wechat_agent.v3.web import http as public_http
+    from wechat_agent.v3.web import reader as public_reader
 
     now = [100.0]
     clock = SimpleNamespace(monotonic=lambda: now[0])
@@ -224,7 +225,7 @@ def test_article_with_only_a_public_picture_is_partial_material():
 
 @pytest.mark.parametrize("suffix", ["?q=Acme+Labs", "?q=35.00", "?q=%2533%2535"])
 def test_private_table_fields_are_checked_again_before_each_hop(suffix):
-    from wechat_agent.v3.egress import Egress
+    from wechat_agent.v3.policy.egress import Egress
 
     requests = []
 
@@ -246,7 +247,7 @@ def test_private_table_fields_are_checked_again_before_each_hop(suffix):
 
 def test_quantity_and_row_numbers_do_not_veto_product_queries_or_pagination():
     from wechat_agent.v3.contracts import Rejected
-    from wechat_agent.v3.egress import Egress
+    from wechat_agent.v3.policy.egress import Egress
 
     bound = Egress.bind("核价", handles=["fedcba9876543210abcd"], rows=[["型号", "数量", "序号", "供应商", "客户", "内价", "备注"],
                                      ["RTX 5090", 2.0, 1, "甲工厂", "乙客户", 35, "特供批次"]])

@@ -1,8 +1,9 @@
 from datetime import datetime
+
 import pytest
 
 from evals.v3.scenarios import CN, FRIDAY
-from wechat_agent.v3.calendar import Rule, window
+from wechat_agent.v3.scheduling.calendar import Rule, window
 
 
 def stamp(text):

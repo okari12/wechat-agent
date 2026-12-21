@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from wechat_agent.v3 import render
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.illustration.render import Illustrator
 from wechat_agent.v3.illustration.scene import Brief, Scene, eligible
+from wechat_agent.v3.reporting import render
 
 from .native_support import (
     attachment_choices,

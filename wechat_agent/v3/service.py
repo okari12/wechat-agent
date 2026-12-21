@@ -6,10 +6,11 @@ import sqlite3
 from contextlib import contextmanager
 from threading import Condition, Event, Thread
 
-from . import dispatch, voice
-from .calendar import DAY
+from .activity import dispatch
 from .contracts import Rejected, Scope
-from .workspace import Workspace
+from .media import voice
+from .scheduling.calendar import DAY
+from .workspace import assets
 
 _LOG = logging.getLogger(__name__)
 
@@ -120,7 +121,7 @@ def workers(app, scope, chat_workers=2, connection_limit=None, *, interval=0.5):
     try:
         with app.store.write() as db:
             db.execute("DELETE FROM group_files WHERE expires<=?", (app.clock(),))
-        Workspace.collect(app.store, before_ms=app.clock() - 30 * DAY)
+        assets.sweep(app.store, before_ms=app.clock() - 30 * DAY)
     except (OSError, sqlite3.Error):
         _LOG.warning("v3_cache_sweep_failed")
     threads = [Thread(target=generate, args=("chat",), name=f"v3-worker-{i}")

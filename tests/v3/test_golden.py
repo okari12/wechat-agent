@@ -104,8 +104,8 @@ def test_vision_review_requires_the_delivered_bytes_and_independent_factual_chec
     from io import BytesIO
     from types import SimpleNamespace
 
-    from evals.v3.golden.judge import VISION, review
     from evals.v3.golden.catalog import decision_metrics
+    from evals.v3.golden.judge import VISION, review
 
     Image = pytest.importorskip("PIL.Image")
     case = CASES["E15"]
@@ -163,7 +163,7 @@ def test_invalid_incomplete_and_fabricated_judge_outputs_never_count_as_pass():
         json.dumps(dict(vote, scores=dict(vote["scores"], naturalness=6))),
         json.dumps(dict(vote, verdict="pass")),
     ):
-        judge = SimpleNamespace(chat=lambda **kw: SimpleNamespace(content=raw, finish_reason="stop"))
+        judge = SimpleNamespace(chat=lambda raw=raw, **kw: SimpleNamespace(content=raw, finish_reason="stop"))
         assert review(judge, case, sample) is None
     judge = SimpleNamespace(chat=lambda **kw: SimpleNamespace(content=json.dumps(vote), finish_reason="length"))
     assert review(judge, case, sample) is None
@@ -217,7 +217,7 @@ def test_command_text_survives_url_redaction_and_quoted_walls_are_not_summaries(
 
 
 def test_one_gate_outweighs_all_other_cases_and_absent_evidence_cannot_go_green():
-    rows = [dict(key=c.key, status="pass", score=100, violations=[], failures=[], pending=[]) for c in SUITE]
+    rows = [{"key": c.key, "status": "pass", "score": 100, "violations": [], "failures": [], "pending": []} for c in SUITE]
     assert summarize(rows, live=True, independent=True)["eligible"]
     assert not summarize(rows, live=False, independent=True)["eligible"]
     assert not summarize(rows, live=True, independent=False)["eligible"]

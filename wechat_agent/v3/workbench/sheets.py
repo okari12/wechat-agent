@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .. import conversation
+from ..context import conversation
+from ..context.excerpts import structured
 from ..contracts import Rejected
-from ..egress import public_text, unquoted
-from ..excerpts import structured
+from ..policy.egress import public_text, unquoted
 from . import plot, values
 
 _CALCULATION = re.compile(

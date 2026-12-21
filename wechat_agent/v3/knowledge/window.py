@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from .. import image_index, image_notes
 from ..activity import assistant
-from ..calendar import display
-from ..excerpts import excerpt
+from ..context.excerpts import excerpt
+from ..media import image_index, image_notes
 from ..recollection.scope import PUBLISHED, Timeline
+from ..scheduling.calendar import display
 from . import aliases, signals
 
 LIMIT = 20

@@ -10,12 +10,13 @@ import pytest
 
 from adapters.windows_wechat.v3.bridge import Bridge
 from evals.v3.desktop_fixture import ROOM, Chat, row
-from wechat_agent.v3 import access, directory
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.console.panel import Panel, Stale
 from wechat_agent.v3.contracts import Rejected, Scope, digest
-from wechat_agent.v3.device import Device
-from wechat_agent.v3.gateway import LocalGateway
+from wechat_agent.v3.delivery import directory
+from wechat_agent.v3.delivery.device import Device
+from wechat_agent.v3.delivery.gateway import LocalGateway
+from wechat_agent.v3.policy import access
 from wechat_agent.v3.service import workers
 
 from .http_support import event, running_gateway
@@ -24,7 +25,7 @@ from .test_operator_access import login, owner
 from .test_operator_commands import Client
 
 SECOND = Scope(ROOM.account, "group", "other@chatroom")
-GROUPS = [dict(peer=g.peer, name="同一群名") for g in (ROOM, SECOND)]
+GROUPS = [{"peer": g.peer, "name": "同一群名"} for g in (ROOM, SECOND)]
 
 
 @pytest.fixture

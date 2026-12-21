@@ -11,7 +11,7 @@ from adapters.windows_wechat.v3.controls import NativeControls
 from adapters.windows_wechat.v3.desktop import Desktop
 from adapters.windows_wechat.v3.staging import HELPER
 from wechat_agent.v3.contracts import native_media
-from wechat_agent.v3.device import Payload
+from wechat_agent.v3.delivery.device import Payload
 
 from .support import ROOM
 from .test_forward_staging import Client, card

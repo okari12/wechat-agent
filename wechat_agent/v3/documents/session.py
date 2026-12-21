@@ -4,12 +4,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from hashlib import sha256
 
-from .. import artifacts, derived, media, share_review, vision
 from ..contracts import Rejected, digest, encode
 from ..execution.tools import State
-from ..runtime import check_lease
-from ..skills import Handler, Skill
-from ..storage import capabilities
+from ..host.skills import Handler, Skill
+from ..media import library as media
+from ..media import vision
+from ..persistence.runtime import check_lease
+from ..persistence.storage import capabilities
+from ..web import screening as share_review
+from ..workspace import artifacts, derived
 from . import formats, library
 
 HANDLER = Handler(Skill("files", "群文件", ("read_file",)), requires=("files.read",),

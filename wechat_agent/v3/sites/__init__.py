@@ -2,7 +2,7 @@
 from .registry import Adapter, Registry
 from .social import RULES
 
-__all__ = ["Adapter", "Registry", "NAMES", "configured"]
+__all__ = ["NAMES", "Adapter", "Registry", "configured"]
 NAMES = tuple(sorted(RULES))
 
 

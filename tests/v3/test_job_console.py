@@ -2,11 +2,11 @@
 
 import pytest
 
-from wechat_agent.v3 import job_tasks, jobs
 from wechat_agent.v3.activity import projection
 from wechat_agent.v3.contracts import Message, Rejected
-from wechat_agent.v3.delivery import enqueue
-from wechat_agent.v3.providers import NativeRead
+from wechat_agent.v3.delivery.outbox import enqueue
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.scheduling import job_tasks, jobs
 
 from .support import ALICE, MONTH, ROOM, deliver
 from .test_operator_commands import panel  # noqa: F401

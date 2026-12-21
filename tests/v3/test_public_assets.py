@@ -4,7 +4,8 @@ from io import BytesIO
 import httpx
 import pytest
 
-from wechat_agent.v3.public_http import Unsafe
+from wechat_agent.v3.web.http import Unsafe
+
 from .test_public_reader import BODY, HOST, reader
 
 

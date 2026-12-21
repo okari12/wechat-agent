@@ -64,7 +64,7 @@ def bindings(path):
         for key, role in roles.items()
     ):
         raise Rejected("invalid_binding")
-    return dict(scopes=scopes, personas=roles, quotes=quotes, media_roots=roots)
+    return {"scopes": scopes, "personas": roles, "quotes": quotes, "media_roots": roots}
 
 
 def main(argv=None):
@@ -94,11 +94,11 @@ def main(argv=None):
             result = rollback.reconcile(args.source, args.snapshot, args.target, expected=args.expected)
         else:
             with rollback.inspect(args.target, expected=args.expected) as db:
-                result = dict(
-                    scopes=db.execute("SELECT count(*) FROM scopes").fetchone()[0],
-                    parent=db.execute("SELECT seal FROM handoff_parent").fetchone()[0],
-                    seal=args.expected,
-                )
+                result = {
+                    "scopes": db.execute("SELECT count(*) FROM scopes").fetchone()[0],
+                    "parent": db.execute("SELECT seal FROM handoff_parent").fetchone()[0],
+                    "seal": args.expected,
+                }
     except (OSError, ValueError, sqlite3.Error, OverflowError) as exc:
         print(encode({"error": str(exc) if isinstance(exc, Rejected) else "handoff_failed"}), file=sys.stderr)
         return 1

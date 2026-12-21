@@ -1,8 +1,8 @@
 """Business dates, exact live counts, isolation, recovery and revalidation."""
 import pytest
 
-from wechat_agent.v3.calendar import DAY, window
 from wechat_agent.v3.contracts import Message, Rejected, Scope
+from wechat_agent.v3.scheduling.calendar import DAY, window
 
 from .support import ALICE, ANALYSIS, ROOM, ask, deliver
 

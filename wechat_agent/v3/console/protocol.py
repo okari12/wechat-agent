@@ -79,7 +79,7 @@ def serve(handler, panel, access, audience):
             error["revision"] = exc.revision
     except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
         error["code"] = "invalid_request"
-    except Exception:
+    except Exception:  # noqa: BLE001 - Never expose provider or database errors to the client.
         error["code"] = "busy"
     else:
         return handler.reply(result)

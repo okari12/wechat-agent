@@ -28,7 +28,7 @@ INPUT_CHARS = 100_000
 
 
 def _relay(process, provider):
-    stats = dict(calls=0, inputs=0, outputs=0, tokens_in=0, tokens_out=0)
+    stats = {"calls": 0, "inputs": 0, "outputs": 0, "tokens_in": 0, "tokens_out": 0}
     while True:
         line = process.stdout.readline(16_000_000)
         if not line or not line.endswith("\n"):
@@ -46,7 +46,7 @@ def _relay(process, provider):
             raise RuntimeError("comparison_budget")
         try:
             answer = provider.chat(**msg["model"], timeout_s=TIMEOUT)
-        except Exception:
+        except Exception:  # noqa: BLE001 - Keep provider details out of the worker stream.
             raise RuntimeError("provider_failed") from None
         data = asdict(answer)
         if data.get("usage_reported") and stats["tokens_in"] is not None:

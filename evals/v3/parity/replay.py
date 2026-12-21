@@ -69,6 +69,7 @@ def execute(variant, count):
             text=True,
             capture_output=True,
             timeout=420,
+            check=False,
             encoding="utf8",
         )
         if result.returncode:

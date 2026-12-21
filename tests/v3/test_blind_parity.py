@@ -93,7 +93,7 @@ def can_run(variant):
 
     from evals.v3.parity import BASELINE
     from evals.v3.parity.replay import ROOT
-    from wechat_agent.v3.render import FONTS
+    from wechat_agent.v3.reporting.render import FONTS
 
     pytest.importorskip("PIL")
     if not any(Path(p).is_file() for p in FONTS):

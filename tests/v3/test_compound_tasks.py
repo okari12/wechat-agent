@@ -5,9 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3 import delivery, runner
+from wechat_agent.v3 import runner
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.runtime import NATIVE_LEASE_MS
+from wechat_agent.v3.delivery import outbox as delivery
+from wechat_agent.v3.persistence.runtime import NATIVE_LEASE_MS
 
 from .native_support import ARTICLE, SEARCH, names, receive, result, run, tools
 from .support import ALICE, MONTH, ROOM, deliver

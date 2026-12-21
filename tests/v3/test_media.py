@@ -228,7 +228,7 @@ def test_model_may_only_select_a_bounded_position(photos, args):
 
 
 def test_digest_rechecked_no_substitution_after_loss(photos):
-    from wechat_agent.v3.media import _path
+    from wechat_agent.v3.media.library import _path
     rig = photos
     red = picture()
     put(rig, offer(rig, "a"), red)

@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from wechat_agent.v3 import devices, diagnostics
-from wechat_agent.v3.activity import projection
+from wechat_agent.v3.activity import diagnostics, projection
 from wechat_agent.v3.contracts import encode
-from wechat_agent.v3.gateway import _Channel
+from wechat_agent.v3.delivery import devices
+from wechat_agent.v3.delivery.gateway import _Channel
 
 from .native_support import run
 from .support import ROOM, deliver

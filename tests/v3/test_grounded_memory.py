@@ -436,8 +436,8 @@ def test_irony_is_not_a_preference(book, body):
 
 
 def test_rename_and_reuse_with_date_window_and_ambiguous_without_window(book):
-    from wechat_agent.v3.calendar import DAY, display
     from wechat_agent.v3.recollection.scope import Timeline
+    from wechat_agent.v3.scheduling.calendar import DAY, display
 
     r = book
     for offset, who, card in (
@@ -671,7 +671,7 @@ def test_retracted_personal_style_stops_dependent_delivery_and_does_not_become_d
 def test_decision_and_unconfirmed_change_stay_distinct_without_personal_drawer(
     book, source
 ):
-    from wechat_agent.v3.calendar import DAY
+    from wechat_agent.v3.scheduling.calendar import DAY
 
     r = book
     r.app.grant(ROOM, ALICE, {"history.read", "memory.manage"})
@@ -728,7 +728,7 @@ def test_plural_reference_does_not_read_self_facts(book, request_text):
 def test_decision_reader_can_look_up_historical_statements_without_any_saved_decision(
     book,
 ):
-    from wechat_agent.v3.calendar import DAY
+    from wechat_agent.v3.scheduling.calendar import DAY
 
     r = book
     r.app.receive(

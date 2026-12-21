@@ -3,7 +3,7 @@
 from adapters.windows_wechat.v3.messages import numeric, source_key, timestamp
 
 from ..contracts import Message, Rejected
-from ..intake import _accept
+from ..intake.events import _accept
 
 
 def millis(value):

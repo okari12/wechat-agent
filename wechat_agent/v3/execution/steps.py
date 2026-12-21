@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from .. import diagnostics, interrupts
+from ..activity import diagnostics
 from ..contracts import MissingCapability, Rejected, encode
-from ..runtime import claim_inline_share
+from ..intake import interrupts
+from ..persistence.runtime import claim_inline_share
 from .task import MAX_TOOLS, Task
 from .tools import LOCAL_CHANGE, Tool, argument_hint, normalize
 

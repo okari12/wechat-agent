@@ -8,11 +8,11 @@ from adapters.windows_wechat.v3.messages import _address
 from evals.v3.golden.measure import _retried
 from evals.v3.golden.observation import Attempt, Observation
 from wechat_agent.core.links import extract_urls
-from wechat_agent.v3 import runtime
-from wechat_agent.v3.burst import QUIET_MS
+from wechat_agent.v3.context.excerpts import clean
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.excerpts import clean
-from wechat_agent.v3.public_reader import PublicReader
+from wechat_agent.v3.intake.burst import QUIET_MS
+from wechat_agent.v3.persistence import runtime
+from wechat_agent.v3.web.reader import PublicReader
 
 from .support import ALICE, ROOM, bind, deliver
 from .test_media import images, offer, picture, put
@@ -236,7 +236,7 @@ def test_multiple_waiters_require_an_explicit_target_and_release_the_other_after
     "value", ["sk-" + "a" * 25, "wxid_anon", "0" * 8 + "@chatroom", "192.0.2.44", "Bearer demo-token-only"]
 )
 def test_adjacent_chinese_prose_does_not_hide_the_boundary_of_sensitive_fields(value):
-    from wechat_agent.v3.excerpts import clean, excerpt
+    from wechat_agent.v3.context.excerpts import clean, excerpt
 
     text = "不要公开" + value + "也不要联网"
     assert clean(text, None) == "不要公开[已隐藏]也不要联网"

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ..egress import public_text, unquoted
+from ..policy.egress import public_text, unquoted
 
 _ASSESS = re.compile(
     r"评价|评估|能力|人品|性格|品行|道德|水平|值不值|打分|排名|优劣|胜任|职业|岗位|技能|简历|绩效|产出|工作表现|我.{0,6}工作"

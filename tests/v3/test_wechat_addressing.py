@@ -11,9 +11,9 @@ from adapters.windows_wechat.v3 import messages, records
 from adapters.windows_wechat.v3.controls import NativeControls
 from adapters.windows_wechat.v3.desktop import Desktop
 from evals.v3.desktop_fixture import ROOM, Chat, Window, row
-from wechat_agent.v3 import addressing
 from wechat_agent.v3.contracts import Message, Rejected
-from wechat_agent.v3.device import Device, Payload
+from wechat_agent.v3.delivery import addressing
+from wechat_agent.v3.delivery.device import Device, Payload
 
 from .http_support import running_gateway
 from .native_support import tools

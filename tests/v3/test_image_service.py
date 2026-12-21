@@ -13,14 +13,14 @@ from pathlib import Path
 import httpx
 import pytest
 
-from wechat_agent.v3 import metering
 from wechat_agent.v3.contracts import Rejected, digest
 from wechat_agent.v3.execution.tools import SINGLE_SEND_SECONDS, Policy
 from wechat_agent.v3.hosted import image_setup
 from wechat_agent.v3.hosted.image_port import VerifiedImage
 from wechat_agent.v3.hosted.openai_images import BASE, MAX_RESPONSE
+from wechat_agent.v3.hosted.providers import NativeRead
 from wechat_agent.v3.illustration.mandate import brief
-from wechat_agent.v3.providers import NativeRead
+from wechat_agent.v3.policy import metering
 
 from . import test_cli
 from .native_support import last_tool, names, run, tools

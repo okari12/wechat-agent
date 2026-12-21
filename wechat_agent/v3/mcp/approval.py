@@ -5,8 +5,8 @@ from __future__ import annotations
 from secrets import token_hex
 
 from ..contracts import Rejected, encode, parse
-from ..skills import Handler, Skill
-from ..submission import Reply
+from ..execution.submission import Reply
+from ..host.skills import Handler, Skill
 from .client import outgoing
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS mcp_pending(

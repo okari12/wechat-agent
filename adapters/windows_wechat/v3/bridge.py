@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.devices import READ_STATES
+from wechat_agent.v3.delivery.devices import READ_STATES
 
 from ..managed import CacheRetention
 from .inbound import Inbox, check_account

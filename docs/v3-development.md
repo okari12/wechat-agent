@@ -18,7 +18,7 @@
 
 ## 在仓库根目录重跑
 
-使用 Python 3.10 及以上和项目开发依赖。生成图片需要 Pillow 和一款 [渲染器识别的中文字体](../wechat_agent/v3/render.py)。Linux 可使用 Noto Sans CJK、文泉驿微米黑或文泉驿正黑。群报、图表和词云共用字体探测，自动选择时会跳过损坏的字体文件。已在 Linux 临时目录用系统现有的文泉驿正黑生成 1080 × 1796 的中文日报，无需改动服务。仅运行文字版可省略图片依赖。图片无法生成时，执行轨迹区分缺少字体、缺少绘图组件、排版超限和其他失败，保留文字版的真实投递状态。
+使用 Python 3.10 及以上和项目开发依赖。生成图片需要 Pillow 和一款 [渲染器识别的中文字体](../wechat_agent/v3/reporting/render.py)。Linux 可使用 Noto Sans CJK、文泉驿微米黑或文泉驿正黑。群报、图表和词云共用字体探测，自动选择时会跳过损坏的字体文件。已在 Linux 临时目录用系统现有的文泉驿正黑生成 1080 × 1796 的中文日报，无需改动服务。仅运行文字版可省略图片依赖。图片无法生成时，执行轨迹区分缺少字体、缺少绘图组件、排版超限和其他失败，保留文字版的真实投递状态。
 
 ```bash
 python -m pip install -e '.[dev]' 'Pillow>=10'
@@ -66,7 +66,7 @@ V3 只执行明确完成的模型响应。Chat Completions 需要 `finish_reason
 
 ## 普通对话和记忆
 
-[动作注册表](../wechat_agent/v3/actions.py)把耗时准备和事务提交分开。模型只能看见本次可用的 Skill。一般对话先选 `answer`，再合成微信纯文本。角色配置由受信任宿主按会话调用 `set_persona`。群名、音色标识与其他群的人设不会随个人偏好进入回答。切换角色会拦住旧角色尚未提交的回复。[语音合成与原生发送](v3-windows.md#语音问答和引用转写)已接入隔离流程，实际账号的合成和原生投递仍待确认。
+[动作注册表](../wechat_agent/v3/host/actions.py)把耗时准备和事务提交分开。模型只能看见本次可用的 Skill。一般对话先选 `answer`，再合成微信纯文本。角色配置由受信任宿主按会话调用 `set_persona`。群名、音色标识与其他群的人设不会随个人偏好进入回答。切换角色会拦住旧角色尚未提交的回复。[语音合成与原生发送](v3-windows.md#语音问答和引用转写)已接入隔离流程，实际账号的合成和原生投递仍待确认。
 
 | 用户输入 | 程序约束与证据 |
 |---|---|
@@ -127,7 +127,7 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 
 如果要从控制台发现并单独启用多个群，按[群目录模式](v3-windows.md#群目录)另建测试库。服务端和设备端都启用 `--group-directory` 后，`POST /v3/groups` 才可同步目录。每个群的请求还要携带当前 `X-V3-Generation`，关群前的发送回执可单独补齐。
 
-[设备端口](../wechat_agent/v3/device.py)接受绑定到上述端点的 `httpx.Client`，`base_url` 为启动地址加 `/v3/`，使用 `Authorization: Bearer` 加同一适配器令牌，关闭环境代理。`Device` 自动附带 `X-V3-Binding`，校验账号、会话类型、目标和设备的一致性。服务端从启动参数绑定目标。首次使用需登记设备实例并定期续约。调用 `Device.heartbeat` 后客户端会携带 `X-V3-Lease`。Windows 端只连本机回环或经证书验证的 HTTPS。参见 [Windows 接入与设备状态](v3-windows.md)。
+[设备端口](../wechat_agent/v3/delivery/device.py)接受绑定到上述端点的 `httpx.Client`，`base_url` 为启动地址加 `/v3/`，使用 `Authorization: Bearer` 加同一适配器令牌，关闭环境代理。`Device` 自动附带 `X-V3-Binding`，校验账号、会话类型、目标和设备的一致性。服务端从启动参数绑定目标。首次使用需登记设备实例并定期续约。调用 `Device.heartbeat` 后客户端会携带 `X-V3-Lease`。Windows 端只连本机回环或经证书验证的 HTTPS。参见 [Windows 接入与设备状态](v3-windows.md)。
 
 | POST 路径 | 请求内容 | 结果 |
 |---|---|---|
@@ -144,11 +144,26 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 
 ## 代码入口与边界
 
-- [应用入口](../wechat_agent/v3/app.py)组合服务。[运行时](../wechat_agent/v3/runtime.py)负责去重、领取、修订和停止，[存储](../wechat_agent/v3/storage.py)维护隔离、权限版本和轨迹。投递与执行分别最多三次，计数跨重启保留。
-- [单次决策](../wechat_agent/v3/agent.py)处理受限 JSON 和按需展开的 [Skill](v3-extensions.md#skill-目录)。[原生循环](../wechat_agent/v3/read_loop.py)使用工具调用。[目录](../wechat_agent/v3/catalog.py)装配[业务插件](../wechat_agent/v3/plugins/)，授权和写入由程序检查。[上下文 Hook](../wechat_agent/v3/hooks.py)只选择已授权的提示。单项最多等 50 ms，合计最多 100 ms。仅注册受信的本地代码。
-- [群报](../wechat_agent/v3/reporting.py)把时间窗、入库位置和授权版本绑定到一次任务。话题有可追溯编号，无法据此自动判定语义正确。模型分析异常时保留统计。启动清理只处理本服务生成、超过 30 天且没有待投或待查引用的缓存。
-- [日程](../wechat_agent/v3/jobs.py)支持单次、固定间隔、每天、每周、每月及每月最后一天。短月没有指定日期时跳过。管理入口 `Application.preview` 和 `manage` 与聊天共用规则和版本检查。[双端控制台](v3-console.md)复用这些业务命令，支持定时文字、长图和词云。
-- [发送](../wechat_agent/v3/delivery.py)和[设备日志](../wechat_agent/v3/device.py)分别记录服务端许可与设备端尝试。两侧分别使用 `v3.sqlite3` 和 `v3-device.sqlite3`。生成结果与微信确认分开统计。
+两个启动入口仍是 `python -m wechat_agent.v3` 和 `python -m adapters.windows_wechat.v3`，部署参数不变。应用内部直接导入职责包中的模块，原来的扁平文件名不再用作兼容入口。
+
+| 工作 | 目录 |
+|---|---|
+| 收消息、构造上下文、读取对话与回执 | `intake/`、`context/`、`activity/` |
+| 组装能力、执行循环、提供模型连接 | `host/`、`execution/`、`hosted/` |
+| 权限、预算、外发、持久化 | `policy/`、`persistence/` |
+| 网页读取、站点适配与外部工具 | `web/`、`sites/`、`mcp/` |
+| 附件、媒体、文件解析与计算 | `workspace/`、`media/`、`documents/`、`workbench/` |
+| 插件、任务与成品 | `plugins/`、`scheduling/`、`reporting/`、`illustration/`、`notices/` |
+| 记忆写入、事件归档与检索 | `knowledge/`、`recollection/` |
+| 投递、管理与版本交接 | `delivery/`、`console/`、`handoff/` |
+
+在仓库根目录运行 `python scripts/v3_boundaries.py`。它检查启动时的循环导入、执行内核对工具的依赖、提交归属和外部调用方的模块路径。统计包含包初始化文件，`lines` 和 `orchestration` 均按物理行计。`admission` 沿用 Slice 0 的语义准入范围，搬移模块时要同步维护声明。四站实链检查[单独手动执行](v3-shares.md#手动检查四站公开链接)。
+
+- [应用入口](../wechat_agent/v3/app.py)组合服务。[运行时](../wechat_agent/v3/persistence/runtime.py)负责去重、领取、修订和停止，[存储](../wechat_agent/v3/persistence/storage.py)维护隔离、权限版本和轨迹。投递与执行分别最多三次，计数跨重启保留。
+- [原生循环](../wechat_agent/v3/execution/loop.py)统一处理群聊、主动接话和自动分享。[目录](../wechat_agent/v3/host/catalog.py)装配[业务插件](../wechat_agent/v3/plugins/)，授权和写入由程序检查。[上下文 Hook](../wechat_agent/v3/host/hooks.py)只选择已授权的提示。单项最多等 50 ms，合计最多 100 ms。仅注册受信的本地代码。
+- [群报](../wechat_agent/v3/reporting/service.py)把时间窗、入库位置和授权版本绑定到一次任务。话题有可追溯编号，无法据此自动判定语义正确。模型分析异常时保留统计。启动清理只处理本服务生成、超过 30 天且没有待投或待查引用的缓存。
+- [日程](../wechat_agent/v3/scheduling/jobs.py)支持单次、固定间隔、每天、每周、每月及每月最后一天。短月没有指定日期时跳过。管理入口 `Application.preview` 和 `manage` 与聊天共用规则和版本检查。[双端控制台](v3-console.md)复用这些业务命令，支持定时文字、长图和词云。
+- [发送](../wechat_agent/v3/delivery/outbox.py)和[设备日志](../wechat_agent/v3/delivery/device.py)分别记录服务端许可与设备端尝试。两侧分别使用 `v3.sqlite3` 和 `v3-device.sqlite3`。生成结果与微信确认分开统计。
 
 ## 切换前的缺口
 
@@ -205,9 +220,9 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 
 ## 能力注册与执行边界
 
-在[注册表](../wechat_agent/v3/actions.py)声明 `Handler`，`requires` 约束授权项，`group_only` 约束会话类型，`enabled_with` 约束依赖的开关，`when` 检查本地状态。`examples` 同步出现在获准用户的帮助里。服务可通过 `Application(extra_handlers=(... ,))` 注册受信的本地代码。能力名和动作名冲突时在打开数据库前失败。不会根据聊天消息加载程序。
+在[注册表](../wechat_agent/v3/host/actions.py)声明 `Handler`，`requires` 约束授权项，`group_only` 约束会话类型，`enabled_with` 约束依赖的开关，`when` 检查本地状态。`examples` 同步出现在获准用户的帮助里。服务可通过 `Application(extra_handlers=(... ,))` 注册受信的本地代码。能力名和动作名冲突时在打开数据库前失败。不会根据聊天消息加载程序。
 
-[决策](../wechat_agent/v3/planning.py)准备本次获准材料和最小候选。[Turn](../wechat_agent/v3/turn.py)统一核算模型输入、费用预算与调用次数。耗时准备只收到本轮依赖，没有应用层的授权和微信发送方法。受信业务代码可使用数据库，执行环境没有进程隔离。[Runner](../wechat_agent/v3/runner.py)负责调度准备与提交，写入时再查权限、能力开关和运行版本。模型不拥有数据库连接或直接投递接口。[新增能力测试](../tests/v3/test_registry.py)不修改内核或决策器。
+[工具装配](../wechat_agent/v3/host/catalog.py)准备本次获准材料和最小候选。[Turn](../wechat_agent/v3/host/turn.py)统一核算模型输入、费用预算与调用次数。耗时准备只收到本轮依赖，没有应用层的授权和微信发送方法。受信业务代码可使用数据库，执行环境没有进程隔离。[Runner](../wechat_agent/v3/runner.py)负责调度准备与提交，写入时再查权限、能力开关和运行版本。模型不拥有数据库连接或直接投递接口。[新增能力测试](../tests/v3/test_registry.py)不修改内核或决策器。
 
 
 ## 语音
@@ -221,7 +236,7 @@ python -m wechat_agent.v3 --data ./data/v3-rehearsal \
 
 群报、换主题、词云继续从本群有权限的报告和消息快照生成。`--charts` 只给新演练库的测试成员 `charts.draw`，已有群通过成员授权和 `charts` 技能开关控制。可以说“画一张折线图，标题用净增人数。周一 -12 人，周二 0 人，周三 43 人”。
 
-[绘图工具](../wechat_agent/v3/charts.py)接收当前请求里 2 到 12 组顺序一致的名称与数值，支持条形图和折线图。先逐对校验，再用本机中文字体绘制 PNG。长标签完整换行，缺少绘图依赖时发送文字表。单位混用、数据缺失或标签无法回查时请用户补充。外部文件、任意代码和模型给出的路径不参与绘制。
+[绘图工具](../wechat_agent/v3/reporting/charts.py)接收当前请求里 2 到 12 组顺序一致的名称与数值，支持条形图和折线图。先逐对校验，再用本机中文字体绘制 PNG。长标签完整换行，缺少绘图依赖时发送文字表。单位混用、数据缺失或标签无法回查时请用户补充。外部文件、任意代码和模型给出的路径不参与绘制。
 
 `python -m evals.v3.creation --live --model "$MODEL" --base-url "$MODEL_BASE_URL"` 用虚构数据验证绘图、群报复用、引用转写和语音问答的能力选择。只会实际调用语言模型，模拟语音和送达。输出各项通过情况、动作、模型调用和用量。
 

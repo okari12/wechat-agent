@@ -3,16 +3,18 @@
 import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected
+
 from .support import ALICE, MONTH, ROOM, WEEK, ask, deliver
-from .test_operator_commands import panel, OTHER
+from .test_operator_commands import OTHER
+from .test_operator_commands import panel as panel  # noqa: PLC0414 - shared pytest fixture
 from .test_operator_records import scoped
 
 PATH = "/v3/jobs/"+ROOM.key
 
 
 def post(client, change, actor=ALICE, key="jobs"):
-    return client.request("POST", PATH+"/changes", dict(request_id=key, revision=client.show()["revision"],
-                                                        actor=actor, change=change))
+    return client.request("POST", PATH+"/changes", {"request_id": key, "revision": client.show()["revision"],
+                                                        "actor": actor, "change": change})
 
 
 def test_jobs_share_identity_with_chat_and_guard_against_stale_time_and_duplicates(panel):
@@ -23,19 +25,19 @@ def test_jobs_share_identity_with_chat_and_guard_against_stale_time_and_duplicat
         post(r.phone, WEEK)
     initial, = r.mac.request("GET", PATH)["data"]["items"]
     assert initial["ref"] == r.app.jobs(ROOM, ALICE)[0].ref
-    update = dict(action="edit", ref=initial["ref"], changes={"hour":22})
+    update = {"action": "edit", "ref": initial["ref"], "changes": {"hour":22}}
     assert post(r.mac, update) == post(r.mac, update)
     with pytest.raises(Rejected, match="stale_job"):
         post(r.phone, {"action": "pause", "ref": initial["ref"]})
     current, = r.phone.request("GET", PATH)["data"]["items"]
     assert current["rule"]["hour"] == 22 and current["format"] == "image"
-    post(r.phone, dict(action="run_now", ref=current["ref"]), key="try")
-    post(r.phone, dict(action="run_now", ref=current["ref"]), key="try")
+    post(r.phone, {"action": "run_now", "ref": current["ref"]}, key="try")
+    post(r.phone, {"action": "run_now", "ref": current["ref"]}, key="try")
     runs = r.mac.request("GET", "/v3/runs/"+ROOM.key)["data"]["items"]
     assert sum(item["scheduled"] for item in runs) == 1
-    post(r.phone, dict(action="pause", ref=current["ref"]), key="hold")
+    post(r.phone, {"action": "pause", "ref": current["ref"]}, key="hold")
     assert not r.app.work_one()
-    post(r.mac, dict(action="create", trigger=WEEK["trigger"], period="today", format="wordcloud"), key="cloud")
+    post(r.mac, {"action": "create", "trigger": WEEK["trigger"], "period": "today", "format": "wordcloud"}, key="cloud")
     assert {j.format: j.state for j in r.app.jobs(ROOM, ALICE)} == {"image":"paused","wordcloud":"active"}
 
 

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from wechat_agent.v3.providers import NativeRead, provider_for
+from wechat_agent.v3.hosted.providers import NativeRead, provider_for
 
 from .audit import load, verify
 from .catalog import CASES, SUITE

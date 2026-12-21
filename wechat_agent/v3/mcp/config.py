@@ -7,9 +7,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from .. import egress
 from ..contracts import Scope, digest, encode, parse
 from ..execution.tools import schema
+from ..policy import egress
 from .transport import check_url
 
 MAX_CONFIG = 64 << 10

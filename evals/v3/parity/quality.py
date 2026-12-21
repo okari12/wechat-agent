@@ -62,21 +62,21 @@ def generate(provider, output, model, *, kinds=KINDS, count=1):
         for path in sorted(folder.glob("*.png")):
             (public / path.name).write_bytes(path.read_bytes())
     _write(public / "cases.json", pairs)
-    _write(public / "ratings.json", {cid: dict(ratings=[""] * len(DIMENSIONS), critical=[], note="") for cid in pairs})
+    _write(public / "ratings.json", {cid: {"ratings": [""] * len(DIMENSIONS), "critical": [], "note": ""} for cid in pairs})
     _write(
         output / "private.json",
-        dict(
-            key=key,
-            baseline_rev=BASELINE,
-            candidate_rev=head,
-            fixture_rev=FIXTURE,
-            model_rev=model,
-            policy_rev=f"synthetic,simulated_device,calls={LIMIT},seconds_per_call={TIMEOUT},chars={INPUT_CHARS}",
-            environment=dict(python=platform.python_version(), platform=platform.system()),
-            metrics={
+        {
+            "key": key,
+            "baseline_rev": BASELINE,
+            "candidate_rev": head,
+            "fixture_rev": FIXTURE,
+            "model_rev": model,
+            "policy_rev": f"synthetic,simulated_device,calls={LIMIT},seconds_per_call={TIMEOUT},chars={INPUT_CHARS}",
+            "environment": {"python": platform.python_version(), "platform": platform.system()},
+            "metrics": {
                 v: [{k: value for k, value in r.items() if k != "messages"} for r in turns] for v, turns in rows.items()
             },
-        ),
+        },
     )
 
 
@@ -120,7 +120,7 @@ def main():
         return
     if not args.model or not (args.base_url or args.codex_auth):
         parser.error("select a model and endpoint for the live trial")
-    from wechat_agent.v3.providers import provider_for
+    from wechat_agent.v3.hosted.providers import provider_for
 
     with closing(provider_for(args)) as provider:
         generate(provider, args.output, args.model, kinds=args.kinds, count=args.count)

@@ -6,12 +6,12 @@ import logging
 import shutil
 import sqlite3
 
-from .. import features
+from ..context.excerpts import clean
 from ..contracts import Rejected, identity
-from ..excerpts import clean
 from ..knowledge import indexing as topics
 from ..knowledge.schema import PUBLISHED
-from ..storage import policy
+from ..persistence.storage import policy
+from ..policy import features
 
 MIN_FREE = 512 << 20
 _LOG = logging.getLogger(__name__)

@@ -9,7 +9,7 @@ import pytest
 
 from evals.v3.hosted import SearchProbe
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.providers import NativeRead, provider_for
+from wechat_agent.v3.hosted.providers import NativeRead, provider_for
 
 from .native_support import names, run
 from .support import failed_delivery

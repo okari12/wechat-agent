@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from wechat_agent.v3.burst import QUIET_MS
+from wechat_agent.v3.intake.burst import QUIET_MS
 
 from .native_support import run
 from .support import ALICE, ROOM, deliver

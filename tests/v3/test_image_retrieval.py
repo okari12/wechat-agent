@@ -3,8 +3,8 @@
 import pytest
 
 from evals.v3 import image_retrieval as evaluation
-from wechat_agent.v3 import image_index as index
-from wechat_agent.v3 import media
+from wechat_agent.v3.media import image_index as index
+from wechat_agent.v3.media import library as media
 
 from .test_media import picture
 
@@ -40,7 +40,7 @@ def test_independent_layouts_and_absent_source_queries(kind):
 def test_invisible_rgb_and_exif_orientation_match_the_frame_used_for_vision():
     from io import BytesIO
 
-    from wechat_agent.v3.vision import normalized_png
+    from wechat_agent.v3.media.vision import normalized_png
 
     Image = pytest.importorskip("PIL.Image")
     raw = BytesIO()

@@ -7,9 +7,10 @@ from adapters.windows_wechat.v3.desktop import _matches_payload, _own
 from adapters.windows_wechat.v3.inbound import check_account
 from adapters.windows_wechat.v3.messages import numeric, source_key
 
-from .. import assets, backup
+from .. import backup
 from ..contracts import Rejected, digest
-from ..device import Payload
+from ..delivery.device import Payload
+from ..workspace import assets
 from .device_log import _drained
 
 

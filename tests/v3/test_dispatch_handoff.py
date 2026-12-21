@@ -3,7 +3,11 @@
 import pytest
 
 from wechat_agent.v3.app import Message, Scope
-from wechat_agent.v3.runtime import claim_inline_share, claim_run, finish_run
+from wechat_agent.v3.persistence.runtime import (
+    claim_inline_share,
+    claim_run,
+    finish_run,
+)
 
 from .native_support import ARTICLE, FETCH, LINK
 from .support import ALICE, ROOM

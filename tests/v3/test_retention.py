@@ -1,11 +1,12 @@
 """W08. The only candidate files ever touched here are in a disposable fake profile."""
-from hashlib import sha256
 import json
-from pathlib import Path
 import time
+from hashlib import sha256
+from pathlib import Path
 
 from adapters.windows_wechat.managed import CacheRetention
-from .test_bridge import scenario, ROOM
+
+from .test_bridge import ROOM, scenario
 
 
 def profile(tmp_path, monkeypatch):
@@ -77,7 +78,7 @@ def test_retention_yields_to_media_and_never_breaks_the_device_loop(rig, tmp_pat
         raise OSError("a private path")
 
     monkeypatch.setattr(CacheRetention, "step", broken)
-    with scenario(rig, tmp_path) as (bridge, window, chat):
+    with scenario(rig, tmp_path) as (bridge, _window, chat):
         chat.account_dir = tmp_path
         enable(bridge.device)
         assert bridge.tick()["uploaded"] == 1 and not calls
@@ -95,7 +96,7 @@ def test_receive_only_never_runs_cache_maintenance(rig, tmp_path, monkeypatch):
     root, _, _ = profile(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(CacheRetention, "step", lambda *args: calls.append(1))
-    with scenario(rig, tmp_path, send=False) as (bridge, window, chat):
+    with scenario(rig, tmp_path, send=False) as (bridge, _window, chat):
         chat.account_dir = root
         enable(bridge.device)
         bridge.tick()

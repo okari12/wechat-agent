@@ -4,10 +4,10 @@ import json
 
 import pytest
 
-from wechat_agent.v3 import conversation, scene
 from wechat_agent.v3.activity import assistant
+from wechat_agent.v3.context import conversation, scene
 from wechat_agent.v3.contracts import Message, Rejected
-from wechat_agent.v3.device import Confirmation, Device
+from wechat_agent.v3.delivery.device import Confirmation, Device
 from wechat_agent.v3.recollection.scope import Timeline
 
 from .http_support import running_gateway
@@ -272,7 +272,7 @@ def test_acks_order_different_runs_and_reopening_keeps_the_order(trial):
 @pytest.mark.parametrize("state", ["uncertain", "confirmed"])
 def test_multipart_uses_only_confirmed_parts_and_no_fallback_text(trial, monkeypatch, state):
     from wechat_agent.v3 import runner
-    from wechat_agent.v3.delivery import enqueue
+    from wechat_agent.v3.delivery.outbox import enqueue
 
     r = trial
     r.app.grant(ROOM, BOB, {"history.read"})
@@ -387,7 +387,7 @@ def test_admin_and_execution_diagnostics_stay_out_of_the_public_window(trial):
 
 
 def test_plain_bot_context_drops_before_member_history_when_prompt_is_full():
-    from wechat_agent.v3.budget import Budget
+    from wechat_agent.v3.policy.budget import Budget
 
     data = {"request": "问题", "turns": [{"answer": "本人历史"}], "nearby": [{"text": "旧" * 200}]}
     payload, _ = Budget(window=4500).fit("answer", "", data)

@@ -2,8 +2,10 @@
 
 import pytest
 
-from wechat_agent.v3 import delivery, job_tasks, jobs, runtime
 from wechat_agent.v3.contracts import Rejected, Scope
+from wechat_agent.v3.delivery import outbox as delivery
+from wechat_agent.v3.persistence import runtime
+from wechat_agent.v3.scheduling import job_tasks, jobs
 
 from .support import ALICE, ROOM, deliver
 

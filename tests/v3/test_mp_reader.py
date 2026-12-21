@@ -6,9 +6,9 @@ import time
 import httpx
 import pytest
 
-from wechat_agent.v3.public_browser import Broker, Stop
-from wechat_agent.v3.public_http import LIMIT, Unsafe
 from wechat_agent.v3.sites import configured
+from wechat_agent.v3.web.browser import Broker, Stop
+from wechat_agent.v3.web.http import LIMIT, Unsafe
 
 from .native_support import FETCH, result, run
 from .support import deliver

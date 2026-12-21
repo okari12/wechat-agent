@@ -2,8 +2,9 @@
 
 import pytest
 
-from wechat_agent.v3 import delivery, runtime
 from wechat_agent.v3.app import Message, Scope
+from wechat_agent.v3.delivery import outbox as delivery
+from wechat_agent.v3.persistence import runtime
 
 from .native_support import run, tools
 from .support import ALICE, MONTH, ROOM, deliver

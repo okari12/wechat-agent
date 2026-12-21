@@ -3,10 +3,9 @@ import pytest
 
 from adapters.windows_wechat.v3.desktop import Desktop
 from adapters.windows_wechat.v3.messages import source_key
+from evals.v3.desktop_fixture import DM, ROOM, Chat, Window, row
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.device import Confirmation, Payload
-
-from evals.v3.desktop_fixture import Chat, DM, ROOM, Window, row
+from wechat_agent.v3.delivery.device import Confirmation, Payload
 
 TEXT = Payload(ROOM, "item", "小组小结\n一处改动", b"")
 IMAGE = Payload(ROOM, "item", "", b"\x89PNG\r\n\x1a\nfixture")

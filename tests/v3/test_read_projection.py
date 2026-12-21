@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3.budget import Budget
+from wechat_agent.v3.policy.budget import Budget
 
 from .native_support import ARTICLE, FETCH, LINK, names, result, run, tools
 from .support import ALICE, ROOM, deliver

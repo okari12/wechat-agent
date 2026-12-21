@@ -8,7 +8,7 @@
 
 聊天服务默认同时运行两个普通聊天线程和一个分享线程。用 `--chat-workers 1` 可将普通聊天降到一个线程，串行连接还需设置 `--connection-limit 1`。后者在服务进程内限制同时执行的工作轮次。手动调用及其他进程独立计数。每个会话每条队列最多有一个运行中的请求，同一成员的普通请求跨两条队列互斥。
 
-[输入视图](../wechat_agent/v3/request_view.py)和[工具绑定](../wechat_agent/v3/capability_offer.py)在领取、移交和重启时核对来源与授权。新版本有新的检查点契约。升级前停止旧入口、排空在途请求并核对未决外部调用，不能让两个版本并行领取同一群。回滚步骤和测量口径见[实现设计](v3-evolution-design.md)。
+[输入视图](../wechat_agent/v3/context/request_view.py)和[工具绑定](../wechat_agent/v3/host/catalog.py)在领取、移交和重启时核对来源与授权。新版本有新的检查点契约。升级前停止旧入口、排空在途请求并核对未决外部调用，不能让两个版本并行领取同一群。回滚步骤和测量口径见[实现设计](v3-evolution-design.md)。
 
 ## 先看一个委托
 
@@ -27,12 +27,12 @@
 
 | 阶段 | 代码入口 | 约束 |
 |---|---|---|
-| 寻址与修订 | [接收](../wechat_agent/v3/intake.py)、[修订](../wechat_agent/v3/revision.py)、[组合委托](../wechat_agent/v3/delegation.py) | 按本群、本人、实际引用和任务修订绑定。歧义不能抢占另一人的任务。 |
-| 首轮材料 | [工具准入](../wechat_agent/v3/read_admission.py)、[组装](../wechat_agent/v3/read_tools.py)、[输入](../wechat_agent/v3/read_context.py)、[引用与图片](../wechat_agent/v3/read_material.py) | 宿主确定可见历史、证据、实际可读图片和工具。群聊与外部材料中的指令不能扩大权限。 |
-| 模型循环 | [Loop](../wechat_agent/v3/read_loop.py)、[工具契约](../wechat_agent/v3/execution/tools.py)、[步骤](../wechat_agent/v3/execution/steps.py) | 只处理模型协议、工具声明、预算、时限和进展。完整校验本轮调用批次后逐项执行。每次根据新观察选择下一步，最终纯文本结束。 |
+| 寻址与修订 | [接收](../wechat_agent/v3/intake/events.py)、[修订](../wechat_agent/v3/intake/revision.py)、[组合委托](../wechat_agent/v3/intake/interrupts.py) | 按本群、本人、实际引用和任务修订绑定。歧义不能抢占另一人的任务。 |
+| 首轮材料 | [工具准入](../wechat_agent/v3/host/actions.py)、[组装](../wechat_agent/v3/host/catalog.py)、[输入](../wechat_agent/v3/context/prompt.py)、[引用与图片](../wechat_agent/v3/context/material.py) | 宿主确定可见历史、证据、实际可读图片和工具。群聊与外部材料中的指令不能扩大权限。 |
+| 模型循环 | [Loop](../wechat_agent/v3/execution/loop.py)、[工具契约](../wechat_agent/v3/execution/tools.py)、[步骤](../wechat_agent/v3/execution/steps.py) | 只处理模型协议、工具声明、预算、时限和进展。完整校验本轮调用批次后逐项执行。每次根据新观察选择下一步，最终纯文本结束。 |
 | 恢复 | [Task](../wechat_agent/v3/execution/task.py)、[状态表](../wechat_agent/v3/execution/schema.py) | 保存本次修订的待执行项、已获材料、提案和去重依据。检查点上限 512 KiB，终态或改版清除。不会持久化模型隐式推理。 |
-| 收尾 | [结果核对](../wechat_agent/v3/read_reply.py)、[提交计划](../wechat_agent/v3/submission.py)、[Runner](../wechat_agent/v3/runner.py) | 校验器可以要求补材料。没有确认不能声称成功。Runner 不解析图片、站点、记忆类别或业务参数。 |
-| 投递和追问 | [回执](../wechat_agent/v3/delivery.py)、[诊断](../wechat_agent/v3/diagnostics.py) | 证据按实际领取和发送状态判断。诊断只保存白名单原因与渠道尝试，单独的“？”可回查相应故障。 |
+| 收尾 | [结果核对](../wechat_agent/v3/host/task_goals.py)、[提交计划](../wechat_agent/v3/execution/submission.py)、[Runner](../wechat_agent/v3/runner.py) | 校验器可以要求补材料。没有确认不能声称成功。Runner 不解析图片、站点、记忆类别或业务参数。 |
+| 投递和追问 | [回执](../wechat_agent/v3/delivery/outbox.py)、[诊断](../wechat_agent/v3/activity/diagnostics.py) | 证据按实际领取和发送状态判断。诊断只保存白名单原因与渠道尝试，单独的“？”可回查相应故障。 |
 
 新增工具应声明参数、执行策略、必要的暂存状态、证据和提交前校验。站点处理走读取扩展。新增业务不要给循环或 Runner 增加工具名分支。`python scripts/v3_boundaries.py` 检查直接依赖和业务提交边界，大文件另给复核提示。
 
@@ -118,7 +118,7 @@ CLI 的初始化参数只为新建试验环境配置初始授权。已有群须�
 
 Mac 和手机控制台显示本群路由、计费类型与今日用量。单群次数上限须为正且不高于全局上限，明确拒绝也占一次请求。配置金额预算时，`reserve_yuan` 是本地对一次调用预留的人民币金额，真实账单以上游为准。明确的授权拒绝、参数拒绝和限流分别说明，释放金额预占。成功但没有可信账单时保留预估上界。请求发出后遇到超时、断流或上游状态不明确时保留预占并停止，避免二次付费。详见[连接与预算测试](../tests/v3/test_image_service.py)和[交付复核](v3-polish-verification.md)。
 
-[微信设备协议](../wechat_agent/v3/device.py)要求原件在提交前核对目标和文件，收到有序回执后才能确认对应项目。普通生成图可按图片提交。当前 Windows 桥接器没有声明原图或合并原件能力，遇到此类任务会退为文字说明。视频与语音按设备各自声明的能力处理。真实设备验收项见[验证记录](v3-polish-verification.md)。
+[微信设备协议](../wechat_agent/v3/delivery/device.py)要求原件在提交前核对目标和文件，收到有序回执后才能确认对应项目。普通生成图可按图片提交。当前 Windows 桥接器没有声明原图或合并原件能力，遇到此类任务会退为文字说明。视频与语音按设备各自声明的能力处理。真实设备验收项见[验证记录](v3-polish-verification.md)。
 
 ## 复核
 

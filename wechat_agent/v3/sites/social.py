@@ -8,9 +8,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from ..context.excerpts import article
 from ..contracts import MAX_SHARE_IMAGES, MAX_VIDEO_CANDIDATES
-from ..excerpts import article
-from ..public_http import Unsafe, public_url
+from ..web.http import Unsafe, public_url
 from .registry import Adapter
 from .requests import MOBILE, RequestProfile
 

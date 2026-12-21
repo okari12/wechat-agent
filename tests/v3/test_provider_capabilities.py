@@ -5,8 +5,8 @@ from dataclasses import replace
 import pytest
 
 from wechat_agent.v3.hosted.port import VerifiedSearch
-from wechat_agent.v3.metering import Rates
-from wechat_agent.v3.providers import NativeRead
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.policy.metering import Rates
 
 from . import test_hosted_search as hosted_cases
 from .native_support import receive, run

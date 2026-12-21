@@ -8,8 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 
-from wechat_agent.v3 import video
 from wechat_agent.v3.contracts import Rejected, Scope
+from wechat_agent.v3.media import video
 
 from ..delivery import submit_group_text
 from ..managed import _app_message, _record_xml

@@ -75,7 +75,7 @@ def test_e05_requires_distinct_known_sources_and_uses_display_order():
 
     from evals.v3.golden.ports import fixture_image
     from evals.v3.golden.replay import approved_order
-    from wechat_agent.v3.vision import normalized_png
+    from wechat_agent.v3.media.vision import normalized_png
     files = [fixture_image(n) for n in range(3)]
     hashes = [sha256(raw).hexdigest() for raw in files]
     preview = sha256(normalized_png(files[2],limit=1080)).hexdigest()
@@ -86,7 +86,7 @@ def test_e05_requires_distinct_known_sources_and_uses_display_order():
         approved_order(files, [*hashes[:2],"unknown"])
 
 def test_native_replay_is_offline_and_machine_evidence_cannot_pass_an_unjudged_case(monkeypatch):
-    from wechat_agent.v3.providers import NativeRead
+    from wechat_agent.v3.hosted.providers import NativeRead
     pytest.importorskip("PIL")
 
     def blocked(*a, **kw):

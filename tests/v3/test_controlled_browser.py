@@ -9,10 +9,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-from wechat_agent.v3 import assets
-from wechat_agent.v3 import public_browser as port
-from wechat_agent.v3.egress import Egress
-from wechat_agent.v3.public_http import Unsafe
+from wechat_agent.v3.policy.egress import Egress
+from wechat_agent.v3.web import browser as port
+from wechat_agent.v3.web.http import Unsafe
+from wechat_agent.v3.workspace import assets
 
 from .native_support import attachment_choices, result, run, tools
 from .support import ALICE, ROOM, deliver
@@ -308,7 +308,7 @@ def test_slot_is_nonblocking_across_threads_processes_and_released_after_an_erro
     with pytest.raises(RuntimeError, match="release"), port._slot(), ThreadPoolExecutor(max_workers=1) as pool:
         assert pool.submit(web.browse, HOST).result(timeout=1).status == "browser_busy"
         code = """
-from wechat_agent.v3 import public_browser as port
+from wechat_agent.v3.web import browser as port
 try:
     with port._slot():
         print("held")

@@ -2,9 +2,9 @@
 
 import pytest
 
-from wechat_agent.v3.calendar import DAY
 from wechat_agent.v3.knowledge.signals import stage
 from wechat_agent.v3.recollection.search import ranked
+from wechat_agent.v3.scheduling.calendar import DAY
 
 
 def test_changes_survive_late_import_and_daily_echoes():

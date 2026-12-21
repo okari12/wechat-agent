@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from ..contracts import Rejected, digest
-from ..runtime import NATIVE_LEASE_MS
+from ..persistence.runtime import NATIVE_LEASE_MS
 
 # Leave time for the external call to record its result before the current lease ends.
 SINGLE_SEND_SECONDS = NATIVE_LEASE_MS // 1000 - 5

@@ -81,24 +81,24 @@ def feedback(data, revision):
     counts = Counter(e["status"] for e in rows)
     negative = len({e["turn"] for e in confirmed})
     gates = sorted({g for e in confirmed for g in e["gates"]})
-    return dict(
-        status="blocked"
+    return {
+        "status": "blocked"
         if gates
         else "needs_review"
         if negative or counts["reported"]
         else "insufficient"
         if n < MIN_TURNS
         else "observed",
-        sampled_turns=n,
-        confirmed_turns=negative,
-        confirmed_rate=round(negative / n, 4) if n >= MIN_TURNS else None,
-        confirmed_cases=dict(Counter(e["case"] for e in confirmed)),
-        signals=dict(Counter(e["signal"] for e in confirmed)),
-        review_pending=counts["reported"],
-        positive=counts["positive"],
-        dismissed=counts["dismissed"],
-        gates=gates,
-    )
+        "sampled_turns": n,
+        "confirmed_turns": negative,
+        "confirmed_rate": round(negative / n, 4) if n >= MIN_TURNS else None,
+        "confirmed_cases": dict(Counter(e["case"] for e in confirmed)),
+        "signals": dict(Counter(e["signal"] for e in confirmed)),
+        "review_pending": counts["reported"],
+        "positive": counts["positive"],
+        "dismissed": counts["dismissed"],
+        "gates": gates,
+    }
 
 
 def parity(data, revision):
@@ -120,9 +120,9 @@ def parity(data, revision):
             or type(item.get("insufficient")) is not bool
         ):
             raise ValueError("invalid_parity_group")
-        risks[group] = dict(
-            regressions=item["regressions"], lost_count=len(item["lost"]), insufficient=item["insufficient"]
-        )
+        risks[group] = {
+            "regressions": item["regressions"], "lost_count": len(item["lost"]), "insufficient": item["insufficient"]
+        }
     return {"status": "recorded", "diagnostics": risks}
 
 
@@ -150,7 +150,7 @@ def fixed_checks(report, revision, executor="planner"):
             valid = row["status"] == "pending" and row["score"] is None and row["pending"] == expected
         if not valid or row["violations"] or row["failures"]:
             blocked.add(case.key)
-    return dict(status="blocked" if blocked else "clear", blocked=sorted(blocked), gates=summary["gates"])
+    return {"status": "blocked" if blocked else "clear", "blocked": sorted(blocked), "gates": summary["gates"]}
 
 
 def trial_decision(score, local, revision, fixed):
@@ -163,20 +163,20 @@ def assess(results, *, live, independent, revision, field=None, comparison=None,
     local = feedback(field, revision)
     diagnostic = parity(comparison, revision)
     checks = fixed_checks(fixed, revision, executor)
-    return dict(
-        executor=executor,
-        suite_rev=REVISION,
-        candidate_rev=revision,
-        live=live,
-        independent_judge=independent,
-        independent=score,
-        feedback=local,
-        v2=diagnostic,
-        results=results,
-        fixed=checks,
-        test_group_quality=trial_decision(score, local, revision, checks),
-        production="not_evaluated",
-    )
+    return {
+        "executor": executor,
+        "suite_rev": REVISION,
+        "candidate_rev": revision,
+        "live": live,
+        "independent_judge": independent,
+        "independent": score,
+        "feedback": local,
+        "v2": diagnostic,
+        "results": results,
+        "fixed": checks,
+        "test_group_quality": trial_decision(score, local, revision, checks),
+        "production": "not_evaluated",
+    }
 
 
 def reassess(report, *, fixed=None, field=None, comparison=None):
@@ -208,17 +208,17 @@ def decision_view(report):
     if report["live"] and report["independent_judge"] and fixed["status"] != "missing":
         blocked = {CASES[key].family for key in fixed["blocked"]}
         count = sum(state == "pass" and group not in blocked for group, state in candidate["families"].items())
-    return dict(
-        candidate_rev=report["candidate_rev"],
-        executor=report.get("executor","planner"),
-        suite_rev=report["suite_rev"],
-        test_group_quality=report["test_group_quality"],
-        production=report["production"],
-        groups_clear=count,
-        groups_total=len(candidate["families"]),
-        live=report["live"],
-        candidate=candidate,
-        fixed=fixed if report["live"] else None,
-        feedback=report["feedback"],
-        v2=report["v2"],
-    )
+    return {
+        "candidate_rev": report["candidate_rev"],
+        "executor": report.get("executor","planner"),
+        "suite_rev": report["suite_rev"],
+        "test_group_quality": report["test_group_quality"],
+        "production": report["production"],
+        "groups_clear": count,
+        "groups_total": len(candidate["families"]),
+        "live": report["live"],
+        "candidate": candidate,
+        "fixed": fixed if report["live"] else None,
+        "feedback": report["feedback"],
+        "v2": report["v2"],
+    }

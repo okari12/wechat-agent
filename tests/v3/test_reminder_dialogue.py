@@ -3,7 +3,7 @@
 import pytest
 
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.schedule_receipts import TTL_MS
+from wechat_agent.v3.scheduling.receipts import TTL_MS
 
 from .native_support import names, receive, run
 from .support import ALICE, MONTH, ROOM, deliver

@@ -42,8 +42,8 @@ def test_changed_guide_invalidates_decision_after_expansion(rig, monkeypatch):
 
     old = schedules.material_fingerprint()
     enable_tools(rig)
-    rig.model.replies = [change]
-    run = ask(rig, "open", "查看我的提醒", "好")
+    run = ask(rig, "open", "查看我的提醒", change)
+    assert len(rig.model.calls) == 1
     assert old != schedules.material_fingerprint()
     assert rig.app.status(ROOM, ALICE, run)["reason"] == "invalid_skill"
 
@@ -129,17 +129,6 @@ def test_native_schedule_entry_and_commit_revalidation(trial, monkeypatch, mode)
         assert status["reason"] == "invalid_skill"
     else:
         assert status["reason"] == "create"
-
-
-def test_legacy_catalog_revision_cannot_open_replaced_material(rig, monkeypatch):
-    def change():
-        monkeypatch.setattr(schedules, "_GUIDE", replace(schedules._GUIDE, version=2))
-        return tools(("list", "schedule", {"action": "list"}))
-
-    enable_tools(rig)
-    rid = ask(rig, "open", "查看我的提醒", change)
-    assert len(rig.model.calls) == 1
-    assert rig.app.status(ROOM, ALICE, rid)["reason"] == "invalid_skill"
 
 
 @pytest.mark.parametrize("child", ["[循环](main.md)", "[下一级](more.md)", "x" * 8100])

@@ -11,13 +11,16 @@ from .test_public_reader import BODY, HOST, reader
 def test_agent_runner_and_generic_network_stack_do_not_select_specific_sites():
     root = Path(__file__).resolve().parents[2] / "wechat_agent" / "v3"
     identifiers = ("weibo.com", "xiaohongshu.com", "rednote.com", "bilibili.com", "b23.tv", "xhscdn.",
-                   "bilivideo.com", "bing.com", "duckduckgo.com")
-    for path in root.glob("*.py"):
+                   "bilivideo.com", "douyin.com", "mp.weixin.qq.com", "bing.com", "duckduckgo.com")
+    for path in root.rglob("*.py"):
+        if path.is_relative_to(root / "sites"):
+            continue
         code = path.read_text("utf8").lower()
         assert not any(v in code for v in identifiers), path.name
-    for item in ("read_loop", "runner", "runtime", "scheduled", "turn", "jobs", "workspace"):
+    for item in ("execution/loop", "runner", "persistence/runtime", "scheduling/dispatch",
+                 "host/turn", "scheduling/jobs", "workspace/session"):
         src = (root / (item+".py")).read_text("utf8")
-        assert all(word not in src for word in ("import sites", ".sites import", "public_reader", "public_http"))
+        assert all(word not in src for word in ("import sites", ".sites import", ".web.reader", ".web.http", "from ..web import"))
 
 
 def test_trusted_extension_can_add_evidence_but_cannot_change_origin_or_override_a_wall():
@@ -171,7 +174,7 @@ def test_metadata_has_a_fixed_origin_and_cannot_redirect_or_retry_indefinitely()
 
 def test_no_site_specific_references_in_general_reading_or_video_configuration():
     root = Path(__file__).resolve().parents[2] / "wechat_agent" / "v3"
-    for name in ("public_reader", "public_http", "public_media", "video", "share_sources", "__main__"):
+    for name in ("web/reader", "web/http", "web/media", "media/video", "web/sources", "__main__"):
         src = (root / (name+".py")).read_text("utf8")
         assert all(fragment not in src for fragment in (
             ".sites.social", "bilibili", "xiaohongshu", "weibo", "social_sources",

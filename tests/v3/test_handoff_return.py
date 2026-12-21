@@ -10,7 +10,7 @@ from wechat_agent.v3 import backup
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.contracts import Message, Rejected
 from wechat_agent.v3.handoff import _load
-from wechat_agent.v3.storage import Store
+from wechat_agent.v3.persistence.storage import Store
 
 from .support import Model
 from .test_handoff import ALICE, OLD, ROOM, SEC, T, rows

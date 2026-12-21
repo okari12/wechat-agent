@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from .. import features
 from ..activity import assistant
-from ..calendar import display
+from ..context.excerpts import clean, clip
 from ..contracts import Rejected, digest
-from ..excerpts import clean, clip
 from ..knowledge import episodes, signals
-from ..storage import capabilities, policy
+from ..persistence.storage import capabilities, policy
+from ..policy import features
+from ..scheduling.calendar import display
 from . import search
 from .scope import Timeline
 

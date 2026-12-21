@@ -9,14 +9,17 @@ import httpx
 from wechat_agent.core.decisions import InvalidDecision
 from wechat_agent.core.share_review import ReviewDecision, output_contract
 
-from .. import diagnostics, quota, share_review, vision
+from ..activity import diagnostics
 from ..contracts import MissingCapability, Rejected, digest
 from ..execution.tools import SINGLE_SEND_SECONDS, Policy, Tool, schema
 from ..hosted import billing
 from ..hosted.image_port import checked_png, refusal
-from ..runtime import check_lease, read_deadline, renew_step
-from ..storage import trace
-from .draft import Draft
+from ..media import vision
+from ..persistence.runtime import check_lease, read_deadline, renew_step
+from ..persistence.storage import trace
+from ..policy import quota
+from ..web import screening as share_review
+from ..workspace.draft import Draft
 from .mandate import brief, checked
 
 _STAGE = "hosted_image"

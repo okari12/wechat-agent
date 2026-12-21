@@ -12,8 +12,8 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from wechat_agent.v3 import scene
 from wechat_agent.v3.app import Application, Message
+from wechat_agent.v3.context import scene
 from wechat_agent.v3.recollection import indexing
 from wechat_agent.v3.recollection.sources import Sources
 

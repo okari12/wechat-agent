@@ -8,19 +8,19 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from . import metering
-from .access import bind_local
 from .app import Application
-from .budget import Budget
 from .console import start as console
 from .contracts import Scope, encode, identifier
-from .gateway import LocalGateway
-from .providers import NativeRead, provider_for, speech_for
-from .public_reader import PublicReader
+from .delivery.gateway import LocalGateway
+from .hosted.providers import NativeRead, provider_for, speech_for
+from .policy import metering
+from .policy.access import bind_local
+from .policy.budget import Budget
 from .service import workers
 from .sites import NAMES, configured
 from .sites.profiles import LocalRecognizer
 from .sites.services import Sources
+from .web.reader import PublicReader
 
 
 def verified_devices(args):
@@ -115,7 +115,7 @@ def main():
         if not (args.native_actions and args.native_read):
             parser.error("--illustrations requires --native-read --native-actions")
         from .illustration.render import Illustrator
-        from .render import typeface
+        from .reporting.render import typeface
         try:
             typeface()(20)
         except (ImportError, ValueError, OSError):

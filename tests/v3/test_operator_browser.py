@@ -8,11 +8,11 @@ import pytest
 from wechat_agent.console.access import mobile_code
 from wechat_agent.console.hosting import Hosting
 from wechat_agent.console.server import make_server
-from wechat_agent.v3 import devices
 from wechat_agent.v3.console import protocol
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.public_reader import PublicReader
+from wechat_agent.v3.delivery import devices
 from wechat_agent.v3.sites import Adapter, Registry
+from wechat_agent.v3.web.reader import PublicReader
 
 from .support import ALICE, MONTH, ROOM, ask, deliver
 from .test_directory import GROUPS, SECOND

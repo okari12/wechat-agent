@@ -5,11 +5,11 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .. import share_review
+from ..context.excerpts import clean
 from ..contracts import Rejected
-from ..derived import deliverable
-from ..egress import SENSITIVE
-from ..excerpts import clean
+from ..policy.egress import SENSITIVE
+from ..web import screening as share_review
+from ..workspace.derived import deliverable
 
 _PREFIX = r"(?:请|帮我|给我|请帮我|麻烦|麻烦帮我)?\s*"
 _PAID = re.compile(

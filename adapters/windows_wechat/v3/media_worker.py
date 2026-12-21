@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from threading import Event
 
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 
 
 class MediaPump:

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from wechat_agent.v3.providers import NativeRead, provider_for
+from wechat_agent.v3.hosted.providers import NativeRead, provider_for
 
 TOOLS = [{"type": "function", "function": {"name": "web_fetch", "parameters": {"type": "object"}}}]
 CALL = {
@@ -206,7 +206,7 @@ def test_interleaved_continuation_uses_authoritative_item_order(wire):
     from wechat_agent.providers.codex_responses import (
         _convert_messages_to_responses_input as convert,
     )
-    from wechat_agent.v3.read_loop import _assistant
+    from wechat_agent.v3.execution.loop import _assistant
 
     reason = {"type": "reasoning", "id": "r", "encrypted_content": "opaque", "summary": []}
     call2 = dict(CALL, id="f2", call_id="two")

@@ -6,7 +6,7 @@ import pytest
 
 from evals.v3.scenarios import MONTHLY
 from wechat_agent.v3.contracts import Message, Scope
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 
 from .http_support import event, running_gateway
 from .support import ALICE, MONTH, ROOM, ask, bind
@@ -130,8 +130,8 @@ def test_manual_report_flows_through_device_to_verified_png(rig, tmp_path):
     from pathlib import Path
 
     from evals.v3.scenarios import MONDAY
-    from wechat_agent.v3.calendar import stamp
-    from wechat_agent.v3.render import FONTS
+    from wechat_agent.v3.reporting.render import FONTS
+    from wechat_agent.v3.scheduling.calendar import stamp
     pytest.importorskip("PIL.Image")
     if not any(Path(p).is_file() for p in FONTS):
         pytest.skip("CJK font required")
@@ -156,7 +156,7 @@ def test_manual_report_flows_through_device_to_verified_png(rig, tmp_path):
 
 
 def test_confirmed_native_reply_mapping_is_persistent_and_account_bound(rig, tmp_path):
-    from wechat_agent.v3.device import Confirmation
+    from wechat_agent.v3.delivery.device import Confirmation
     run = ask(rig, "m", MONTHLY, MONTH)
     journal = tmp_path / "desktop"
     with running_gateway(rig.app) as http:
@@ -177,7 +177,7 @@ def test_confirmed_native_reply_mapping_is_persistent_and_account_bound(rig, tmp
 
 
 def test_one_native_message_cannot_confirm_two_outbound_items(rig, tmp_path):
-    from wechat_agent.v3.device import Confirmation
+    from wechat_agent.v3.delivery.device import Confirmation
     ask(rig, "m", MONTHLY, MONTH)
     ask(rig, "other", "列表", {"action": "list"})
     with running_gateway(rig.app) as http, Device(tmp_path / "desktop", http, ROOM, "desk") as device:

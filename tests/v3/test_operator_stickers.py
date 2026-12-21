@@ -3,8 +3,8 @@ from base64 import b64decode
 
 import pytest
 
-from wechat_agent.v3 import media
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.media import library as media
 
 from .support import ALICE, ROOM
 from .test_media import first_pixel, offer, picture, put

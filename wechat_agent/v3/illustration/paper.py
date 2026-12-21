@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from math import cos, pi, sin
 
-from ..render import typeface, wrap_lines
+from ..reporting.render import typeface, wrap_lines
 
 INK = "#34283B"
 CREAM = "#FFF9EB"

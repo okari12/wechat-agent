@@ -10,12 +10,12 @@ from adapters.windows_wechat.v3.inbound import Inbox
 from adapters.windows_wechat.v3.messages import row_key, source_key
 from evals.v3.desktop_fixture import Chat, row
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 from wechat_agent.v3.handoff import rollback
 
 from .http_support import running_gateway
 from .test_handoff import ROOM, SEC, rows
-from .test_handoff import legacy as legacy
+from .test_handoff import legacy as legacy  # noqa: PLC0414 - shared pytest fixture
 from .test_handoff_return import freeze, switched
 
 
@@ -56,23 +56,24 @@ def buffered(root):
 def drained(legacy):
     root = legacy[0].parent / "journal"
     chat, keys = buffered(root)
-    with switched(legacy) as (app, now), running_gateway(app, register=False) as http:
-        with Device(root, http, ROOM, "desk") as device:
-            device.heartbeat(read="ok", desktop="receive_only", rejected=0)
-            assert Inbox(device, chat).scan() == 0
-            post = device.post
-
-            def lose_response(path, body):
-                post(path, body)
-                raise httpx.ReadTimeout("ack lost")
-
-            device.post = lose_response
-            with pytest.raises(httpx.ReadTimeout):
-                device.upload()
-            device.post = post
-            assert device.upload() == 2 and not device.counters()["pending"]
-            assert not app.work_one()
-            yield app, device, chat, keys
+    with (
+        switched(legacy) as (app, _now),
+        running_gateway(app, register=False) as http,
+        Device(root, http, ROOM, "desk") as device,
+    ):
+        device.heartbeat(read="ok", desktop="receive_only", rejected=0)
+        assert Inbox(device, chat).scan() == 0
+        post = device.post
+        def lose_response(path, body):
+            post(path, body)
+            raise httpx.ReadTimeout("ack lost")
+        device.post = lose_response
+        with pytest.raises(httpx.ReadTimeout):
+            device.upload()
+        device.post = post
+        assert device.upload() == 2 and not device.counters()["pending"]
+        assert not app.work_one()
+        yield app, device, chat, keys
 
 
 def test_device_delta_survives_restart_and_lost_response_with_legacy_identity(legacy):
@@ -124,7 +125,7 @@ def test_no_native_keys_taken_from_an_undrained_or_wrong_device(tmp_path):
 def test_incomplete_or_changed_device_cannot_produce_any_proof(legacy, fault):
     from wechat_agent.v3.handoff.device_log import capture
 
-    with drained(legacy) as (app, device, chat, keys):
+    with drained(legacy) as (_app, device, chat, keys):
         if fault == "missing_server":
             chat.rows[1]["server_id"] = 0
         elif fault == "wrong_alias":
@@ -151,7 +152,7 @@ def test_incomplete_or_changed_device_cannot_produce_any_proof(legacy, fault):
 def test_native_records_are_rechecked_against_frozen_scope_and_legacy_id(legacy, fault):
     from wechat_agent.v3.handoff.device_log import capture
 
-    old, source = legacy
+    old, _source = legacy
     with drained(legacy) as (app, device, chat, keys):
         a, b = capture(device, chat, keys)
         snap, seal = freeze(app)
@@ -210,7 +211,7 @@ def test_requested_identifiers_come_only_from_the_bound_frozen_scope(legacy):
 
     from .test_handoff import OTHER
 
-    with drained(legacy) as (app, device, chat, keys):
+    with drained(legacy) as (app, _device, _chat, keys):
         snap, seal = freeze(app)
         assert set(requested(snap, ROOM, expected=seal)) == set(keys)
         with pytest.raises(Rejected):
@@ -223,7 +224,7 @@ def test_device_which_resumed_uploads_during_inspection_is_not_frozen(legacy):
     from wechat_agent.v3.contracts import Message
     from wechat_agent.v3.handoff.device_log import capture
 
-    with drained(legacy) as (app, device, chat, keys):
+    with drained(legacy) as (_app, device, chat, keys):
         read = chat.get_messages
 
         def enqueue(*args, **kw):

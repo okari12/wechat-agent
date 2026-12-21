@@ -2,8 +2,8 @@ from io import BytesIO
 
 import pytest
 
-from wechat_agent.v3.assets import load_image
 from wechat_agent.v3.contracts import Message, Rejected
+from wechat_agent.v3.workspace.assets import load_image
 
 from .support import ALICE, ROOM, ask, deliver, enable_tools
 from .test_media import OTHER, offer, picture, put

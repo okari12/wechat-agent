@@ -12,11 +12,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from adapters.windows_wechat.v3.messages import Directory, decode
-from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Application, Message
-from wechat_agent.v3.calendar import display, stamp
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.providers import NativeRead
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.scheduling.calendar import display, stamp
+from wechat_agent.v3.workspace import assets
 
 from ..creation import Speech
 from ..desktop_fixture import ROOM, row
@@ -54,7 +54,7 @@ class Audio(Speech):
 
 def approved_order(files, shown):
     """Map displayed originals or known previews to their sources. Never infer identity from count."""
-    from wechat_agent.v3.vision import normalized_png
+    from wechat_agent.v3.media.vision import normalized_png
     mapping = {}
     for raw in files:
         original = sha256(raw).hexdigest()

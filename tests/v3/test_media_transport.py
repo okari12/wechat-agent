@@ -6,13 +6,14 @@ import httpx
 import pytest
 
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.device import Device
-from wechat_agent.v3.devices import FRESH_MS
-from wechat_agent.v3.media import MAX_BYTES
+from wechat_agent.v3.delivery.device import Device
+from wechat_agent.v3.delivery.devices import FRESH_MS
+from wechat_agent.v3.media.library import MAX_BYTES
 
 from .http_support import running_gateway
 from .support import ALICE, ROOM
-from .test_media import photos, picture
+from .test_media import photos as photos  # noqa: PLC0414 - shared pytest fixture
+from .test_media import picture
 
 
 def incoming(rig, key="photo"):
@@ -54,7 +55,7 @@ def test_metadata_then_authenticated_raw_upload_and_no_device_control_of_path(ph
 
 
 def test_lease_expires_during_validation(photos, monkeypatch):
-    from wechat_agent.v3 import media
+    from wechat_agent.v3.media import library as media
     rig = photos
     original = media.inspect_bytes
 

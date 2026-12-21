@@ -5,7 +5,7 @@ import pytest
 
 from wechat_agent.v3.app import Message, Scope
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.runtime import check_lease, claim_run, finish_run
+from wechat_agent.v3.persistence.runtime import check_lease, claim_run, finish_run
 from wechat_agent.v3.service import workers
 
 from .support import ALICE, ROOM, deliver
@@ -146,7 +146,7 @@ def test_two_writers_cannot_claim_the_same_group_slot(trial):
 
 
 def test_latency_summary_excludes_missing_stages_and_legacy_statuses():
-    from wechat_agent.v3.dispatch import summarize
+    from wechat_agent.v3.activity.dispatch import summarize
 
     statuses = [{"timings_ms": {"queue": n}} for n in range(20, 0, -1)]
     statuses.extend([{}, {"timings_ms": {"delivery": 0}}])

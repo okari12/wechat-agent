@@ -1,26 +1,13 @@
 """Collecting and deleting a quote require different capabilities."""
 
-from .. import quotes
-from ..skills import Handler, Skill
-from ..submission import Reply
+from ..execution.submission import Reply
+from ..host.skills import Handler, Skill
+from ..knowledge import quotes
 
-QUOTES = Skill(
-    "quotes",
-    "收藏原话、找群金句或查看贡献榜。",
-    ("collect", "quotes", "quote_rank"),
-    '收藏引用或上一条原话用 {"action":"collect"}，自定义文案才额外给 text。'
-    '找金句用 {"action":"quotes","keyword":"关键词"}，关键词可省略。贡献榜用 {"action":"quote_rank"}。'
-    "引用对象由系统定位，不猜作者或来源。自定义文案必须逐字摘自本次委托。",
-)
+QUOTES = Skill("quotes", "群金句", ("collect", "quotes", "quote_rank"))
 
 
-QUOTE_MANAGEMENT = Skill(
-    "quote_management",
-    "按明确的编号删除群金句。",
-    ("remove_quote",),
-    '按明确编号删除本群金句用 {"action":"remove_quote","number":12}。'
-    "没有明确数字编号时先澄清。",
-)
+QUOTE_MANAGEMENT = Skill("quote_management", "管理群金句", ("remove_quote",))
 
 
 def _quotes(db, run, args, now):

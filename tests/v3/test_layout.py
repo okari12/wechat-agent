@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 
 from evals.v3.scenarios import MONDAY
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.render import FONTS, image_bytes
-from wechat_agent.v3.reports import Evidence, as_text, interpret, select
+from wechat_agent.v3.reporting.render import FONTS, image_bytes
+from wechat_agent.v3.reporting.reports import Evidence, as_text, interpret, select
+from wechat_agent.v3.scheduling.calendar import stamp
 
 
 def sample():
@@ -41,7 +41,7 @@ def test_dense_chinese_report_fits_one_canvas():
 
 @pytest.mark.parametrize("value", ["我们已经修好了。", "只要完成了，这就够了。", "前往「资料目录」进行检查。"])
 def test_wrapping_preserves_text_without_orphan_punctuation(value):
-    from wechat_agent.v3.render import wrap_lines
+    from wechat_agent.v3.reporting.render import wrap_lines
     for width in range(5, 9):
         lines = wrap_lines(value, width, len)
         assert all(len(line) <= width for line in lines)
@@ -51,14 +51,14 @@ def test_wrapping_preserves_text_without_orphan_punctuation(value):
 
 @pytest.mark.parametrize("title", ["待办：补齐说明", "待办: 补齐说明", "待办 · 补齐说明", "【待办】补齐说明"])
 def test_model_label_is_not_duplicated_by_text_or_png(title):
-    from wechat_agent.v3.reports import topic_title
+    from wechat_agent.v3.reporting.reports import topic_title
     assert topic_title({"kind": "todo", "title": title}) == "待办 · 补齐说明"
     assert topic_title({"kind": "todo", "title": "待办事项列表"}) == "待办 · 待办事项列表"
 
 
 @pytest.mark.parametrize("token", ["24", "12月", "18:20", "Windows", "3.12", "SDK"])
 def test_numbers_and_short_english_words_stay_together(token):
-    from wechat_agent.v3.render import wrap_lines
+    from wechat_agent.v3.reporting.render import wrap_lines
     value = "这次我们导出了" + token + "份文件，需要继续确认。"
     lines = wrap_lines(value, 8, len)
     assert "".join(lines) == value and all(len(line) <= 8 for line in lines)
@@ -66,7 +66,7 @@ def test_numbers_and_short_english_words_stay_together(token):
 
 
 def test_ascii_word_longer_than_the_line_can_still_be_split():
-    from wechat_agent.v3.render import wrap_lines
+    from wechat_agent.v3.reporting.render import wrap_lines
     lines = wrap_lines("a" * 80, 7, len)
     assert "".join(lines) == "a" * 80 and max(map(len, lines)) <= 7
 
@@ -125,7 +125,7 @@ def test_hourly_figure_shows_counts_and_does_not_clip_timestamps_or_author_names
 ])
 def test_linux_cjk_discovery_when_only_one_common_font_exists(monkeypatch, available):
     font_api = pytest.importorskip("PIL.ImageFont")
-    from wechat_agent.v3 import cloud, render
+    from wechat_agent.v3.reporting import cloud, render
 
     monkeypatch.setattr(Path, "is_file", lambda path: path.as_posix() == available)
     monkeypatch.setattr(font_api, "truetype", lambda path, size, **kwargs: (path, size))
@@ -135,7 +135,7 @@ def test_linux_cjk_discovery_when_only_one_common_font_exists(monkeypatch, avail
 
 def test_damaged_installed_font_falls_through_without_masking_explicit_path(monkeypatch, tmp_path):
     pytest.importorskip("PIL.ImageFont")
-    from wechat_agent.v3 import render
+    from wechat_agent.v3.reporting import render
 
     working = next((p for p in FONTS if Path(p).is_file()), "")
     if not working:

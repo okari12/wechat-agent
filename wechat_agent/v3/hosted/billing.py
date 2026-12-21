@@ -6,11 +6,11 @@ from dataclasses import replace
 
 import httpx
 
-from .. import metering, quota
-from ..calendar import window
 from ..contracts import Rejected, digest, encode
-from ..runtime import check_lease, read_deadline, renew_step
-from ..storage import trace
+from ..persistence.runtime import check_lease, read_deadline, renew_step
+from ..persistence.storage import trace
+from ..policy import metering, quota
+from ..scheduling.calendar import window
 
 STAGE = "hosted_search"
 

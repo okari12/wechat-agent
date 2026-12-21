@@ -2,9 +2,12 @@
 from base64 import b64encode
 from io import BytesIO
 
-from .. import conversation, management, media, stickers
+from ..context import conversation
 from ..contracts import Rejected, digest
-from ..storage import capabilities
+from ..media import library as media
+from ..media import stickers
+from ..persistence.storage import capabilities
+from . import management
 
 
 def can_add(db, operator, s):

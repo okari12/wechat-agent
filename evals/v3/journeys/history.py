@@ -2,8 +2,8 @@
 
 from datetime import datetime
 
-from wechat_agent.v3.calendar import CN, stamp
 from wechat_agent.v3.contracts import Message, Scope
+from wechat_agent.v3.scheduling.calendar import CN, stamp
 
 REQUEST = "我记得当时说周四验收，后来谁改成周五的？把前后两句原话找出来。"
 FOLLOW_CHAIN = "当时春桥说周四验收，后来是谁提的改期，谁拍的板？把原话和时间给我。"

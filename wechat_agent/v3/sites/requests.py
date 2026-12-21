@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from urllib.parse import unquote, unquote_plus, urlsplit
 
-from ..public_http import Unsafe, public_url, target
+from ..web.http import Unsafe, public_url, target
 
 MOBILE = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "

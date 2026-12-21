@@ -8,7 +8,7 @@ from ..contracts import Rejected, digest, encode
 def proof(row):
     """Fields that must not change when a receipt arrives after the freeze."""
     return digest(
-        {key: row[key] for key in row.keys() if key not in {"status", "updated_at", "last_error", "lease_until"}}
+        {key: value for key, value in dict(row).items() if key not in {"status", "updated_at", "last_error", "lease_until"}}
     )
 
 

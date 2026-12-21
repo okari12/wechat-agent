@@ -4,8 +4,8 @@ import pytest
 
 from evals.v3.scenarios import MONDAY, MONTHLY
 from wechat_agent.v3.app import Message, Scope
-from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Rejected, parse
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .support import ALICE, MONTH, ROOM, ask, bind, deliver
 
@@ -91,7 +91,7 @@ def test_real_png_and_confirmed_report_theme_change(rig):
     image = pytest.importorskip("PIL.Image")
     from pathlib import Path
 
-    from wechat_agent.v3.render import FONTS
+    from wechat_agent.v3.reporting.render import FONTS
 
     if not any(Path(p).is_file() for p in FONTS):
         pytest.skip("CJK font required")

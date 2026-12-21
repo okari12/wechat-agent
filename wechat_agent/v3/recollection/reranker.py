@@ -6,7 +6,7 @@ import math
 from threading import Lock
 from time import monotonic
 
-from ..excerpts import clip
+from ..context.excerpts import clip
 from .encoder import _session
 
 # onnx-community/bge-reranker-v2-m3-ONNX, revision 6f5ff65298512715a1e669753bc754d2bc8f367b.
@@ -45,8 +45,7 @@ class LocalReranker:
             }
             try:
                 logits = self._session.run(["logits"], inputs)[0]
-            except Exception:
-                # ORT uses several native exception types. Fail back to the first pass.
+            except Exception:  # noqa: BLE001 - ORT reports several native errors. Fall back to retrieval.
                 raise ValueError("scoring_failed") from None
             if logits.shape != (len(batch), 1):
                 raise ValueError("invalid_scores")

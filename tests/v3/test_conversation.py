@@ -157,7 +157,7 @@ def test_no_special_grants_still_advertise_personal_actions_and_empty_lookup(rig
 
 
 def test_recent_text_and_voice_skip_expired_history_without_scanning_it(rig):
-    from wechat_agent.v3.conversation import DIALOGUE_MS, _turns
+    from wechat_agent.v3.context.conversation import DIALOGUE_MS, _turns
 
     for key in ("voice", "text"):
         chat(rig, key, key, key + " answer")
@@ -218,8 +218,8 @@ def test_native_length_repair_is_style_aware_has_no_tools_and_never_persists_a_d
 
 @pytest.mark.parametrize("cause", ["last_call", "no_room", "again", "no_punctuation"])
 def test_length_fallback_is_bounded_even_if_rewrite_is_not_available(trial, cause):
-    from wechat_agent.v3 import quota
-    from wechat_agent.v3.budget import Budget
+    from wechat_agent.v3.policy import quota
+    from wechat_agent.v3.policy.budget import Budget
 
     from .native_support import run
 
@@ -245,7 +245,7 @@ def test_length_fallback_is_bounded_even_if_rewrite_is_not_available(trial, caus
     "```json\n" + LONG + "\n```", "```python\n" + LONG + "\n```",
 ], ids=["nul", "object", "array", "fenced-json", "fenced-code"])
 def test_invalid_envelopes_are_rejected_before_length_repair(bad):
-    from wechat_agent.v3.conversation import wechat_text
+    from wechat_agent.v3.context.conversation import wechat_text
 
     for retry in (False, True):
         with pytest.raises(Rejected, match="invalid_output"):
@@ -253,7 +253,7 @@ def test_invalid_envelopes_are_rejected_before_length_repair(bad):
 
 
 def test_exact_length_and_credential_across_cut():
-    from wechat_agent.v3.conversation import wechat_text
+    from wechat_agent.v3.context.conversation import wechat_text
 
     assert wechat_text("字" * 2000, can_retry=True) == "字" * 2000
     text = wechat_text("好" * 1185 + " wxid_private_member " + "好" * 1000)

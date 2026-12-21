@@ -3,9 +3,9 @@
 import json
 
 from evals.v3.scenarios import MONDAY
-from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Message
-from wechat_agent.v3.reports import Evidence, select
+from wechat_agent.v3.reporting.reports import Evidence, select
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .support import ALICE, ROOM, bind
 
@@ -79,7 +79,7 @@ def test_late_edge_cannot_influence_an_already_frozen_request(rig):
 
 
 def test_corrected_hour_has_material_even_when_fewer_slots_than_hours():
-    from wechat_agent.v3.reports import material, select_index
+    from wechat_agent.v3.reporting.reports import material, select_index
 
     start = stamp(MONDAY)
     entries = [Evidence(str(i), "a", "提示", start + i * 3_600_000) for i in range(24)]
@@ -116,7 +116,7 @@ def test_group_counts_do_not_include_outgoing_plain_text_even_if_adapter_did_not
 
 
 def test_long_recent_window_never_forces_an_unallocated_day_or_exposes_its_relationship():
-    from wechat_agent.v3.reports import select_index
+    from wechat_agent.v3.reporting.reports import select_index
 
     entries = [Evidence(str(i), "a", "事宜", stamp(MONDAY) + i * 86_400_000) for i in range(16)]
     sample = select_index(

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
+from ..context.excerpts import article as article_text
 from ..contracts import MAX_VIDEO_CANDIDATES
-from ..excerpts import article as article_text
-from ..external import Result
-from ..public_http import public_url
-from ..public_reader import Page
+from ..web.external import Result
+from ..web.http import public_url
+from ..web.reader import Page
 from .requests import MediaScope
 
 

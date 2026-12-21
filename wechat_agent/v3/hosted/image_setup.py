@@ -8,8 +8,8 @@ import re
 from dataclasses import replace
 from decimal import Decimal
 
-from .. import metering
 from ..contracts import digest
+from ..policy import metering
 from .image_port import VerifiedImage
 from .openai_images import BASE, OpenAIImages
 

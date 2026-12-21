@@ -6,7 +6,7 @@ import pytest
 from adapters.windows_wechat.v3.inbound import Inbox
 from evals.v3.desktop_fixture import ROOM, Chat, row
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 
 
 def pending(device):

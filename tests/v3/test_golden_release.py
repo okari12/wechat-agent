@@ -98,7 +98,7 @@ def test_release_detects_stale_or_replaced_visual_evidence(tmp_path):
     from pathlib import Path
 
     from evals.v3.golden.audit import verify
-    from wechat_agent.v3.render import FONTS
+    from wechat_agent.v3.reporting.render import FONTS
 
     pytest.importorskip("PIL")
     if not any(Path(p).is_file() for p in FONTS):

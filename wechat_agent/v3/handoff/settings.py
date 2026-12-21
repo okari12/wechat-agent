@@ -4,10 +4,11 @@ import json
 
 from wechat_agent.features import canonical
 
-from .. import features, quota, schedule_policy
-from ..actions import Registry
-from ..budget import Budget
 from ..contracts import Rejected, encode
+from ..host.actions import Registry
+from ..policy import features, quota
+from ..policy.budget import Budget
+from ..scheduling import policy as schedule_policy
 
 SWITCHES = {
     "reminder": ("schedules",),

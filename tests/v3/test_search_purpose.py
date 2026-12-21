@@ -6,8 +6,8 @@ import pytest
 
 from evals.v3.golden.catalog import CASES
 from evals.v3.golden.replay import exercise
-from wechat_agent.v3.providers import NativeRead
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.web.reader import Page
 
 from .native_support import FETCH, LINK, WALL, last_tool, run, tools
 from .support import deliver

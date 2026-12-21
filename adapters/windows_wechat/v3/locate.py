@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from wechat_agent.v3.addressing import member_id, source_id
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.delivery.addressing import member_id, source_id
 
 from ..managed import RecordViewer, _aligned_row, _compact, message_anchors
 from . import documents, records

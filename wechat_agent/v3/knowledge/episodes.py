@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import chain
 
+from ..context.excerpts import clean
 from ..contracts import digest, encode
-from ..excerpts import clean
 from ..recollection.scope import PUBLISHED
 from . import aliases, indexing, signals
 

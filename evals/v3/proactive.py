@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from wechat_agent.v3.app import Application, Message, Scope
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.providers import provider_for
+from wechat_agent.v3.hosted.providers import provider_for
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .notices import POSITIVE, TOPIC, batches
 from .scenarios import CN, FRIDAY
@@ -40,21 +40,21 @@ class Reference:
 
 def monthly():
     clock = stamp(FRIDAY)
-    stats = dict(
-        planned=120,
-        on_time=0,
-        recovered=0,
-        skipped=0,
-        expired=0,
-        uncertain=0,
-        registered=0,
-        attempts=0,
-        confirmed=0,
-        duplicates=0,
-        missing=0,
-        early=0,
-        model_calls=0,
-    )
+    stats = {
+        "planned": 120,
+        "on_time": 0,
+        "recovered": 0,
+        "skipped": 0,
+        "expired": 0,
+        "uncertain": 0,
+        "registered": 0,
+        "attempts": 0,
+        "confirmed": 0,
+        "duplicates": 0,
+        "missing": 0,
+        "early": 0,
+        "model_calls": 0,
+    }
     with TemporaryDirectory() as folder:
 
         def open_service():
@@ -113,24 +113,24 @@ def monthly():
 
 def evaluate(provider):
     clock = stamp(FRIDAY)
-    stats = dict(
-        cases=0,
-        expected=0,
-        batches=0,
-        calls=0,
-        packets=0,
-        correct_notices=0,
-        misses=0,
-        false_positives=0,
-        failed_batches=0,
-        silent_batches=0,
-        duplicates=0,
-        idle_calls=0,
-        unexpected_packets=0,
-        errors=[],
-        tokens_in=0,
-        tokens_out=0,
-    )
+    stats = {
+        "cases": 0,
+        "expected": 0,
+        "batches": 0,
+        "calls": 0,
+        "packets": 0,
+        "correct_notices": 0,
+        "misses": 0,
+        "false_positives": 0,
+        "failed_batches": 0,
+        "silent_batches": 0,
+        "duplicates": 0,
+        "idle_calls": 0,
+        "unexpected_packets": 0,
+        "errors": [],
+        "tokens_in": 0,
+        "tokens_out": 0,
+    }
     with (
         TemporaryDirectory() as folder,
         closing(Application(Path(folder), provider=provider, merge_ms=0, clock=lambda: clock)) as app,

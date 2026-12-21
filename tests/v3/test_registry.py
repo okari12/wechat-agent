@@ -2,10 +2,10 @@ from contextlib import closing
 
 import pytest
 
-from wechat_agent.v3.actions import Handler, Reply
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.contracts import Message, Scope
-from wechat_agent.v3.skills import Skill
+from wechat_agent.v3.host.actions import Handler, Reply
+from wechat_agent.v3.host.skills import Skill
 
 from .support import ALICE, ROOM, Model, bind, visible
 
@@ -25,7 +25,7 @@ def test_registered_skill_uses_one_gate_for_discovery_help_and_execution(tmp_pat
     def read(turn, request, args):
         calls.append((hasattr(turn, "grant"), hasattr(turn, "delivery"), hasattr(turn, "infer")))
         return Reply(text="已核验", derived=True)
-    extra = Handler(Skill("proof", "查验", ("proofread",), "核对本群事例。"),
+    extra = Handler(Skill("proof", "查验", ("proofread",)),
                     prepare=read, requires=("history.read",), group_only=True, examples=("核对事例",))
     cmd, help_request = {"action": "proofread"}, {"action": "help"}
     with closing(Application(tmp_path, provider=model, extra_handlers=(extra,), merge_ms=0)) as app:
@@ -50,7 +50,7 @@ def test_registered_skill_uses_one_gate_for_discovery_help_and_execution(tmp_pat
 
 
 def test_duplicate_handlers_fail_before_creating_a_database(tmp_path):
-    extra = Handler(Skill("second", "冲突", ("answer",), ""), prepare=lambda *_: None)
+    extra = Handler(Skill("second", "冲突", ("answer",)), prepare=lambda *_: None)
     with pytest.raises(ValueError, match="ambiguous_catalog"):
         Application(tmp_path, provider=Model(), extra_handlers=(extra,))
     assert not (tmp_path / "v3.sqlite3").exists()

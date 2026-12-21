@@ -6,11 +6,11 @@ from hashlib import sha256
 
 import pytest
 
-from wechat_agent.v3 import media
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.media import library as media
 
 from .test_handoff import OLD, OTHER, ROOM, SEC, add, imported, rows
-from .test_handoff import legacy as legacy
+from .test_handoff import legacy as legacy  # noqa: PLC0414 - shared pytest fixture
 from .test_media import picture
 
 

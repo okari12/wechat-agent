@@ -4,11 +4,11 @@ from contextlib import ExitStack
 from hashlib import sha256
 
 from wechat_agent.types import LLMResponse, ToolCall
-from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Application
 from wechat_agent.v3.contracts import Message, Scope
-from wechat_agent.v3.providers import NativeRead
-from wechat_agent.v3.public_reader import PublicReader
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.web.reader import PublicReader
+from wechat_agent.v3.workspace import assets
 
 from .fixed import HTML, NOW, STYLE, SUMMARY, Provider, encode, photo
 

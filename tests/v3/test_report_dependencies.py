@@ -3,9 +3,9 @@ import json
 import pytest
 
 from evals.v3.scenarios import MONDAY
-from wechat_agent.v3 import cloud
-from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Message
+from wechat_agent.v3.reporting import cloud
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .support import ALICE, ANALYSIS, ROOM, ask, bind, deliver, failed_delivery
 

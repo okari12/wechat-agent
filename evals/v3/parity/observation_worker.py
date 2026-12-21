@@ -20,14 +20,14 @@ def _send(kind, value):
 def measure(session, case):
     from wechat_agent.types import LLMResponse, ToolCall
 
-    checks = dict(history=False, page=False, picture=False, review=False)
+    checks = {"history": False, "page": False, "picture": False, "review": False}
 
     def chat(*, instructions, messages, tools=(), **ignored):
         payload, images = DATA.subn("[image]", encode((instructions, messages)))
         checks["history"] |= "校对进度第" in payload
         checks["page"] |= "按日期分组" in payload
         checks["picture"] |= images > 0
-        _send("model", dict(instructions=instructions, messages=messages, tools=tools))
+        _send("model", {"instructions": instructions, "messages": messages, "tools": tools})
         raw = json.loads(sys.stdin.readline())
         raw["tool_calls"] = tuple(ToolCall(**t) for t in raw.get("tool_calls", ()))
         # The archived build predates cached-token metering. Full accounting stays in the parent.
@@ -58,10 +58,10 @@ def measure(session, case):
     messages = []
     for kind, text, ok in parts:
         if ok and kind == "text":
-            messages.append(dict(kind=kind, text=text))
+            messages.append({"kind": kind, "text": text})
         elif ok and kind == "image":
-            messages.append(dict(kind=kind, sha256=attachments.pop(0)))
-    return dict(case_id=case.id, confirmed=verified, checks=checks, messages=messages, images=images)
+            messages.append({"kind": kind, "sha256": attachments.pop(0)})
+    return {"case_id": case.id, "confirmed": verified, "checks": checks, "messages": messages, "images": images}
 
 
 def main(variant, source, folder, kind, number):

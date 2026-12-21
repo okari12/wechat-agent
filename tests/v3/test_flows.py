@@ -3,7 +3,7 @@ from datetime import timedelta
 
 from evals.v3.scenarios import FRIDAY, MONDAY, MONTHLY, WEEKLY, history
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.calendar import display, stamp
+from wechat_agent.v3.scheduling.calendar import display, stamp
 
 from .support import ALICE, ANALYSIS, MONTH, ROOM, WEEK, ask, bind, deliver
 

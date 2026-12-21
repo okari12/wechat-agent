@@ -5,7 +5,7 @@ from datetime import datetime
 
 import pytest
 
-from wechat_agent.v3.calendar import CN, display, stamp
+from wechat_agent.v3.scheduling.calendar import CN, display, stamp
 
 from .native_support import last_tool, names, run, tools
 from .support import ALICE, MONTH, ROOM, ask, deliver

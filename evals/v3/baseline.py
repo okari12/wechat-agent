@@ -1,8 +1,8 @@
 """Run with python -m evals.v3.baseline. No production paths or outbound connections."""
-from datetime import datetime, timedelta
 import json
-from pathlib import Path
 import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 from wechat_agent.core.scheduler import claim_due_digests

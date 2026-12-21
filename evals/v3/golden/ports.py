@@ -7,7 +7,7 @@ from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
 
-from wechat_agent.v3.public_reader import Page, PublicReader
+from wechat_agent.v3.web.reader import Page, PublicReader
 
 from .catalog import ARTICLE, DECISIONS, POST, SOURCE, WALL
 from .observation import Attempt

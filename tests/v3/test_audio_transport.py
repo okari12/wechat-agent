@@ -5,10 +5,10 @@ from hashlib import sha256
 import httpx
 import pytest
 
-from wechat_agent.v3 import audio as pcm
 from wechat_agent.v3.contracts import Message, Rejected
-from wechat_agent.v3.device import Confirmation, Device, _payload
-from wechat_agent.v3.devices import FRESH_MS
+from wechat_agent.v3.delivery.device import Confirmation, Device, _payload
+from wechat_agent.v3.delivery.devices import FRESH_MS
+from wechat_agent.v3.media import audio as pcm
 
 from .http_support import running_gateway
 from .support import ALICE, ROOM, bind

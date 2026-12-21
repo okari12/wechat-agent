@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from wechat_agent.v3 import request_view
-from wechat_agent.v3.burst import QUIET_MS
+from wechat_agent.v3.context import request_view
 from wechat_agent.v3.contracts import Message
+from wechat_agent.v3.intake.burst import QUIET_MS
 
 from .native_support import FETCH, LINK, receive
 from .support import ALICE, ROOM, deliver

@@ -15,7 +15,7 @@ from adapters.windows_wechat.v3.messages import source_key
 from evals.v3.desktop_fixture import Window, row
 from wechat_agent.v3.__main__ import verified_devices
 from wechat_agent.v3.contracts import Rejected, native_media
-from wechat_agent.v3.device import Confirmation, Device, Payload
+from wechat_agent.v3.delivery.device import Confirmation, Device, Payload
 
 from .http_support import handshake, running_gateway
 from .native_support import ARTICLE, LINK, result, run, tools
@@ -448,7 +448,7 @@ def test_hidden_frames_never_travel_as_original_images():
 
     from PIL import Image
 
-    from wechat_agent.v3.public_media import original_image
+    from wechat_agent.v3.web.media import original_image
 
     data = BytesIO()
     with (
@@ -605,7 +605,7 @@ def test_periodic_fence_extends_only_active_live_transfer(visual, tmp_path):
 
 
 def test_periodic_fence_keeps_group_directory_fresh(visual, tmp_path):
-    from wechat_agent.v3 import directory
+    from wechat_agent.v3.delivery import directory
 
     with visual.app.store.write() as db:
         db.execute("INSERT INTO directory_host(id,account,device,instance,seen,checksum) VALUES(1,?,?,?,?,?)",
@@ -674,6 +674,7 @@ def test_unapproved_helper_or_device_must_not_switch(desk, fail):
 
 def test_forward_ui_matches_wechat_4x_refer_bubble_with_duration():
     from types import SimpleNamespace
+
     from adapters.windows_wechat.v3 import forward_ui
 
     assert forward_ui._matches(

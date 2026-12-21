@@ -9,7 +9,7 @@ import pytest
 
 from adapters.windows_wechat.v3.messages import Directory, decode
 from evals.v3.desktop_fixture import row
-from wechat_agent.v3 import diagnostics
+from wechat_agent.v3.activity import diagnostics
 from wechat_agent.v3.app import Message
 
 from .native_support import names, run

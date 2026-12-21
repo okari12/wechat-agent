@@ -8,8 +8,8 @@ DM = Scope(ROOM.account, "dm", "alice")
 
 
 def row(text, **kw):
-    data = dict(sender_username="alice", type="文本", create_time=1797580800,
-                local_id=100, server_id="890", sort_seq=1234, content=text)
+    data = {"sender_username": "alice", "type": "文本", "create_time": 1797580800,
+                "local_id": 100, "server_id": "890", "sort_seq": 1234, "content": text}
     return {**data, **kw}
 
 

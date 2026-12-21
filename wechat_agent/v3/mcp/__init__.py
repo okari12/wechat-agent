@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from functools import partial
 
-from .. import diagnostics, egress, share_review
+from ..activity import diagnostics
 from ..contracts import Rejected, digest, encode
 from ..documents import formats
 from ..execution.tools import Policy, State, Tool, schema
-from ..runtime import check_lease
-from ..storage import capabilities
+from ..persistence.runtime import check_lease
+from ..persistence.storage import capabilities
+from ..policy import egress
+from ..web import screening as share_review
 from . import approval, client
 from .config import load_config
 from .transport import Fault

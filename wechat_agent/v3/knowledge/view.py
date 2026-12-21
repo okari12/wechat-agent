@@ -6,13 +6,13 @@ import json
 import re
 from dataclasses import dataclass
 
-from .. import features
-from ..calendar import display
+from ..context.excerpts import clean
 from ..contracts import MissingCapability, Rejected
-from ..excerpts import clean
+from ..persistence.runtime import check_lease
+from ..persistence.storage import policy
+from ..policy import features
 from ..recollection.scope import Timeline
-from ..runtime import check_lease
-from ..storage import policy
+from ..scheduling.calendar import display
 from . import aliases, ledger
 from .purpose import Purpose
 

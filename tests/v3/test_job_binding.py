@@ -4,8 +4,8 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3 import job_tasks, jobs
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.scheduling import job_tasks, jobs
 
 from .native_support import receive
 from .support import ALICE, ROOM, deliver

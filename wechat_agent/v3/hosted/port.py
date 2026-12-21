@@ -6,8 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from ..contracts import digest
-from ..metering import Rates
-from ..provider_capabilities import SEARCH_OUTPUT_LIMIT, ProviderCapability
+from ..policy.metering import Rates
+from .capabilities import SEARCH_OUTPUT_LIMIT, ProviderCapability
 
 
 @dataclass(frozen=True)

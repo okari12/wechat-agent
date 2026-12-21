@@ -3,6 +3,7 @@
 
 def start(app):
     from wechat_agent.console.hosting import serve
+
     from . import protocol
 
     def build():

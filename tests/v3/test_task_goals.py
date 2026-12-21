@@ -245,8 +245,8 @@ def test_a_plain_answer_is_not_an_execution_receipt(combined):
 def test_goal_write_crash_rolls_back_business_change_outbox_and_receipt(
     combined, monkeypatch
 ):
-    from wechat_agent.v3 import task_goals
-    from wechat_agent.v3.runtime import NATIVE_LEASE_MS
+    from wechat_agent.v3.host import task_goals
+    from wechat_agent.v3.persistence.runtime import NATIVE_LEASE_MS
 
     from .test_task_runtime import Crash
 

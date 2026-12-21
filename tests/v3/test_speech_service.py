@@ -4,9 +4,9 @@ import json
 import httpx
 import pytest
 
-from wechat_agent.v3.access import bind_local
 from wechat_agent.v3.app import Application
-from wechat_agent.v3.storage import capabilities
+from wechat_agent.v3.persistence.storage import capabilities
+from wechat_agent.v3.policy.access import bind_local
 
 from .support import ALICE, ROOM, deliver
 from .test_speech import record, upload, wav
@@ -30,7 +30,7 @@ def test_create_once_with_input_does_not_regrant_or_enable_all_on_restart(tmp_pa
 
 
 def test_service_requires_explicit_provider_and_server_key(rig, monkeypatch):
-    from wechat_agent.v3.providers import speech_for
+    from wechat_agent.v3.hosted.providers import speech_for
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
     with speech_for(False, False) as speech:
         assert speech is None
@@ -47,7 +47,7 @@ def test_service_requires_explicit_provider_and_server_key(rig, monkeypatch):
 
 
 def test_beijing_voice_binding_and_untrusted_result_uses_text(rig, monkeypatch):
-    from wechat_agent.v3.providers import speech_for
+    from wechat_agent.v3.hosted.providers import speech_for
     calls = []
     monkeypatch.setenv("DASHSCOPE_API_KEY", "dummy")
 

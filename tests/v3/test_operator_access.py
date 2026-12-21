@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from wechat_agent.console.access import mobile_code, IDLE_TTL
+from wechat_agent.console.access import IDLE_TTL, mobile_code
 from wechat_agent.v3.contracts import Rejected
+
 from .support import ALICE, ROOM
 
 

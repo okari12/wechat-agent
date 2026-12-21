@@ -5,10 +5,11 @@ from datetime import datetime
 
 import pytest
 
-from wechat_agent.v3 import assets, scene
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.calendar import CN, stamp
-from wechat_agent.v3.public_reader import Page
+from wechat_agent.v3.context import scene
+from wechat_agent.v3.scheduling.calendar import CN, stamp
+from wechat_agent.v3.web.reader import Page
+from wechat_agent.v3.workspace import assets
 
 from .native_support import names, result, run, tools
 from .support import ALICE, ROOM, deliver

@@ -1,15 +1,16 @@
 """Export an exact local voice clip. Only the SDK voice API writes into this temporary directory."""
 from __future__ import annotations
 
-from io import BytesIO
 import os
-from pathlib import Path
 import stat
-from tempfile import TemporaryDirectory
 import wave
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from wechat_agent.v3 import audio
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.media import audio
+
 from ..managed import _redirect
 from .inbound import check_account, directory
 from .messages import decode, numeric, row_key

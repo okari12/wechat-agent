@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from ..calendar import DAY
-from ..storage import capabilities, valid
+from ..persistence.storage import capabilities, valid
+from ..scheduling.calendar import DAY
 
 PROMPT_MS = 300_000
 HISTORY_MS = 7 * DAY

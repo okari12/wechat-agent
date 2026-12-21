@@ -10,11 +10,11 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Application, Message, Scope
-from wechat_agent.v3.calendar import stamp
-from wechat_agent.v3.providers import provider_for
+from wechat_agent.v3.hosted.providers import provider_for
+from wechat_agent.v3.scheduling.calendar import stamp
 from wechat_agent.v3.workbench.backend import MontyBackend
+from wechat_agent.v3.workspace import assets
 
 from .replay import profile
 from .scenarios import FRIDAY

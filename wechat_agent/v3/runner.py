@@ -4,18 +4,19 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from . import diagnostics, interrupts, participation, runtime, scene
-from .actions import Registry
-from .activity import assistant
+from .activity import assistant, diagnostics
+from .context import scene
 from .contracts import MissingCapability, Rejected
-from .delivery import enqueue, submit
-from .job_tasks import connection_failure
-from .read_loop import Loop
-from .runtime import Deferred, check_lease, finish_run
-from .scheduled import request as scheduled_request
-from .storage import trace
-from .submission import Reply
-from .turn import Turn
+from .delivery.outbox import enqueue, submit
+from .execution.loop import Loop
+from .execution.submission import Reply
+from .host.actions import Registry
+from .host.turn import Turn
+from .intake import interrupts
+from .persistence import runtime
+from .persistence.storage import trace
+from .scheduling.dispatch import request as scheduled_request
+from .scheduling.job_tasks import connection_failure
 
 _RECOVERABLE = {"stale_fact", "memory_full", "duplicate_change", "duplicate_job", "schedule_limit", "stale_job"}
 
@@ -34,22 +35,22 @@ class Runner:
         if run.get("read") or not run["job"]:
             return None
         with turn.store.read() as db:
-            check_lease(db, run, turn.clock())
+            runtime.check_lease(db, run, turn.clock())
             return scheduled_request(db, run)
 
     def _execute(self, turn, run, lane):
         key, s = run["request_key"], run["s"]
-        candidate = participation.candidate(run)
+        candidate = scene.candidate(run)
         resumed = run.get("resumed_from") if interrupts.interruptible(run) else None
         if resumed:
             interrupts.check(turn, run)
         if resumed or candidate:
             with turn.store.write() as db:
-                row = check_lease(db, run, now := turn.clock())
+                row = runtime.check_lease(db, run, now := turn.clock())
                 if resumed and row["ready"] > now:
-                    return finish_run(db, run, "queued", resumed, now)
+                    return runtime.finish_run(db, run, "queued", resumed, now)
                 if candidate and scene.overtaken(db, run):
-                    return finish_run(db, run, "silent", "skipped", now)
+                    return runtime.finish_run(db, run, "silent", "skipped", now)
         if (source := self.sources.get(key.partition(":")[0])) and source(turn, run):
             return
         args, plan = self._command(turn, run), None
@@ -63,13 +64,13 @@ class Runner:
             if run["job"] and action in self.delegates:
                 return self.delegates[action](turn, run, args)
             with turn.store.read() as db:
-                check_lease(db, run, turn.clock())
+                runtime.check_lease(db, run, turn.clock())
                 self.actions.require(db, run, action)
             prepared = self.actions.prepare(turn, run, args)
         try:
             with interrupts.submission(turn, run) as (db, now):
                 if candidate and (not prepared or scene.overtaken(db, run)):
-                    return finish_run(db, run, "silent", "skipped", now)
+                    return runtime.finish_run(db, run, "silent", "skipped", now)
                 # Only independent, already evidenced results can survive a late write conflict.
                 preserve = plan and plan.summary and plan.change and not prepared
                 if preserve:
@@ -92,7 +93,7 @@ class Runner:
                 if plan and plan.record_results:
                     plan.record_results(db, run, action)
                 outcome = "interject" if candidate else plan.failure if plan and plan.failure else action
-                finish_run(db, run, "committed", outcome, now)
+                runtime.finish_run(db, run, "committed", outcome, now)
                 assistant.publish(db, run, outcome)
         except BaseException:
             if prepared and prepared.asset:
@@ -103,28 +104,28 @@ class Runner:
         with turn.store.write() as db:
             now = turn.clock()
             try:
-                check_lease(db, run, now)
+                runtime.check_lease(db, run, now)
             except Rejected as exc:
                 if str(exc) == "access_changed":
-                    finish_run(db, run, "cancelled", "access_changed", now)
+                    runtime.finish_run(db, run, "cancelled", "access_changed", now)
                 return
             if retry and run["attempts"] < runtime.RUN_LIMIT:
-                finish_run(db, run, "queued", code, now)
+                runtime.finish_run(db, run, "queued", code, now)
                 db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?",
                            (now + 1000 * run["attempts"], run["s"], run["id"]))
             elif code == "policy_denied" and run["request_key"].startswith("auto-share:"):
-                finish_run(db, run, "silent", code, now)
-            elif run["job"] or participation.candidate(run) or run["request_key"].startswith("ambient:"):
+                runtime.finish_run(db, run, "silent", code, now)
+            elif run["job"] or scene.candidate(run) or run["request_key"].startswith("ambient:"):
                 if code == "service_unavailable" and run["job"] and run.get("read"):
                     key = turn.native_read.key if turn.native_read else ""
                     code = connection_failure(db, run, key)
-                finish_run(db, run, "failed", code, now)
+                runtime.finish_run(db, run, "failed", code, now)
             else:
                 message = "这条内容有转发限制。" if code == "policy_denied" else "这次没能完成，稍后再试吧。"
                 if feature in diagnostics.FEATURES:
                     trace(db, run["s"], run["id"], "requirement", feature, now)
                 enqueue(db, run["s"], run["id"], now, message)
-                finish_run(db, run, "committed", code, now)
+                runtime.finish_run(db, run, "committed", code, now)
 
     def step(self, turn: Turn, *, lane=None):
         with turn.store.write() as db:
@@ -133,7 +134,7 @@ class Runner:
             return None
         try:
             self._execute(turn, run, lane)
-        except Deferred:
+        except runtime.Deferred:
             pass
         except Rejected as exc:
             self._error(turn, run, str(exc), feature=exc.feature if isinstance(exc, MissingCapability) else "")

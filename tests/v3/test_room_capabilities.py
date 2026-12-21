@@ -5,10 +5,16 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3 import features, management
 from wechat_agent.v3.app import Message, Scope
+from wechat_agent.v3.console import management
 from wechat_agent.v3.contracts import Rejected
-from wechat_agent.v3.storage import capabilities, grant_version, overrides, policy
+from wechat_agent.v3.persistence.storage import (
+    capabilities,
+    grant_version,
+    overrides,
+    policy,
+)
+from wechat_agent.v3.policy import features
 
 from .native_support import names, tools
 from .support import ALICE, MONTH, ROOM, deliver

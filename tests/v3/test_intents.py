@@ -5,7 +5,7 @@ import pytest
 
 from evals.v3.scenarios import MONDAY
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.calendar import stamp
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .support import ALICE, MONTH, ROOM, ask, bind, deliver
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass
 
-from wechat_agent.v3 import addressing
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.delivery import addressing
 
 from . import locate, records
 from .inbound import check_account, directory

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import re
 
-from .. import diagnostics
 from ..contracts import Rejected, encode
-from ..storage import trace
-from . import lookup, projection
+from ..persistence.storage import trace
+from . import diagnostics, lookup, projection
 
 GUIDE = (
     "last_activity 只说明本人上次请求的处理结果。区分业务执行与每项微信回执，"

@@ -7,8 +7,8 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3 import scene
 from wechat_agent.v3.app import Message
+from wechat_agent.v3.context import scene
 from wechat_agent.v3.knowledge import window
 
 from .native_support import names, run

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .. import features, quota
-from ..calendar import DAY
 from ..contracts import Rejected, digest, identity
-from ..storage import capabilities, invalidate, policy
+from ..persistence.storage import capabilities, invalidate, policy
+from ..policy import features, quota
+from ..scheduling.calendar import DAY
 from . import aliases, evidence
 from .evidence import records
 

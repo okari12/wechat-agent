@@ -6,13 +6,16 @@ from tempfile import TemporaryDirectory
 import httpx
 import pytest
 
-from wechat_agent.v3 import assets, video
-from wechat_agent.v3.delivery import enqueue
-from wechat_agent.v3.device import Device, Confirmation, Payload
 from adapters.windows_wechat.v3.desktop import Desktop
-from evals.v3.desktop_fixture import Chat, Window, row, ROOM as DESKTOP
+from evals.v3.desktop_fixture import ROOM as DESKTOP
+from evals.v3.desktop_fixture import Chat, Window, row
+from wechat_agent.v3.delivery.device import Confirmation, Device, Payload
+from wechat_agent.v3.delivery.outbox import enqueue
+from wechat_agent.v3.media import video
+from wechat_agent.v3.workspace import assets
+
 from .http_support import running_gateway
-from .support import ALICE, ROOM, MONTH, ask, deliver
+from .support import ALICE, MONTH, ROOM, ask, deliver
 
 DATA = b"\x00\x00\x00\x18ftypisom"+b"x"*(2*1024**2+31)
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 
 from wechat_agent.v3.contracts import Rejected, Scope, encode, identifier
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 
 from .bridge import Bridge, client_for
 from .groups import Groups

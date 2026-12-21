@@ -12,11 +12,11 @@ import pytest
 from adapters.windows_wechat.v3.bridge import Bridge
 from adapters.windows_wechat.v3.desktop import Desktop
 from evals.v3.desktop_fixture import ROOM, Chat, Window, row
-from wechat_agent.v3 import vision
-from wechat_agent.v3.device import Device
+from wechat_agent.v3.delivery.device import Device
 from wechat_agent.v3.hosted.image_setup import configured
 from wechat_agent.v3.hosted.openai_images import BASE
-from wechat_agent.v3.providers import NativeRead
+from wechat_agent.v3.hosted.providers import NativeRead
+from wechat_agent.v3.media import vision
 
 from .http_support import running_gateway
 from .native_support import tools
@@ -110,18 +110,18 @@ def through_bridge(r, folder, png, prompt):
             assert bridge.tick()["uploaded"] == 0 and app.work_one() is None and window.count == 2
             receipts = app.status(ROOM, ALICE, rid)["delivery"]
             assert receipts == ["confirmed", "confirmed"]
-            return dict(
-                real_loopback_http=True,
-                simulated_gui=True,
-                simulated_model=True,
-                mock_image_api=True,
-                sent_sha256=sha256(window.png).hexdigest(),
-                sent_bytes=len(window.png),
-                draft_preserved=True,
-                receipts=receipts,
-                calls=calls,
-                temporary_file_removed=True,
-            )
+            return {
+                "real_loopback_http": True,
+                "simulated_gui": True,
+                "simulated_model": True,
+                "mock_image_api": True,
+                "sent_sha256": sha256(window.png).hexdigest(),
+                "sent_bytes": len(window.png),
+                "draft_preserved": True,
+                "receipts": receipts,
+                "calls": calls,
+                "temporary_file_removed": True,
+            }
         finally:
             bridge.close()
 

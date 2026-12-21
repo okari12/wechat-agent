@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 
-from .. import diagnostics, quota
+from ..activity import diagnostics
 from ..contracts import Rejected, digest, encode
-from ..runtime import (
+from ..persistence.runtime import (
     Deferred,
     check_lease,
     finish_run,
@@ -15,6 +15,7 @@ from ..runtime import (
     reserve_work,
     trace,
 )
+from ..policy import quota
 from .tools import LOCAL_CHANGE, REMOTE_READ, STAGE, State, Tool, Toolset, argument_hint
 
 MAX_TOOLS = 10

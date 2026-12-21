@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3.egress import Egress
+from wechat_agent.v3.policy.egress import Egress
 
 from .native_support import ARTICLE, FETCH, LINK, SEARCH, names, run, tools
 from .support import ALICE, MONTH, ROOM, deliver

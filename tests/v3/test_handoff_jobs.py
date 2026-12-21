@@ -6,11 +6,11 @@ import pytest
 
 from evals.v3.scenarios import FRIDAY
 from wechat_agent.core.scheduler import fire_due_reminders
-from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .test_handoff import ALICE, OLD, PEER, SEC, T, imported, rows
-from .test_handoff import legacy as legacy
+from .test_handoff import legacy as legacy  # noqa: PLC0414 - shared pytest fixture
 
 
 def add_job(db, text="发月报", spec="daily", at=SEC + 60, owner=ALICE, state="active"):
@@ -47,7 +47,7 @@ def seed_deliveries(source):
 
 
 def test_every_previous_delivery_preserves_its_phase_and_next_occurrence_is_a_different_record(legacy):
-    old, source = legacy
+    _old, source = legacy
     ids = seed_deliveries(source)
     with imported(legacy) as (db, receipt):
         assert dict(rows(db, "SELECT command,phase FROM migration_dispatch")) == dict(
@@ -74,7 +74,7 @@ def test_every_previous_delivery_preserves_its_phase_and_next_occurrence_is_a_di
 
 
 def test_only_authorized_valid_future_rules_are_active_and_stable_across_rehearsals(legacy):
-    old, source = legacy
+    _old, source = legacy
     end = stamp(FRIDAY.replace(day=31))
     with source.transaction() as db:
         for text, spec, at in [
@@ -97,7 +97,7 @@ def test_only_authorized_valid_future_rules_are_active_and_stable_across_rehears
             " VALUES(?,?,10,30,2,?,'21:00',?)",
             (OLD, PEER, json.dumps(["read_url", "send_sticker"]), SEC),
         )
-    with imported(legacy) as (db, receipt):
+    with imported(legacy) as (db, _receipt):
         jobs = rows(db, "SELECT id,text,rule,next_at,state FROM jobs ORDER BY id")
         active = {text: (json.loads(rule), at) for _, text, rule, at, state in jobs if state == "active"}
         assert set(active) == {"周一", "月末", "一次", "月初"}
@@ -106,7 +106,7 @@ def test_only_authorized_valid_future_rules_are_active_and_stable_across_rehears
         assert active["一次"][1] == T + 17000
         assert rows(db, "SELECT per_member,per_scope FROM schedule_settings") == [(10, 30)]
         assert rows(db, "SELECT personal_facts FROM usage_policy") == [(2,)]
-        assert {"shares", "stickers"} <= set(r[0] for r in rows(db, "SELECT name FROM features WHERE NOT enabled"))
+        assert {"shares", "stickers"} <= {r[0] for r in rows(db, "SELECT name FROM features WHERE NOT enabled")}
         assert rows(db, "SELECT outcome FROM migration_sources WHERE source_table='group_digest'") == [
             ("held:missing_owner",)
         ]
@@ -119,7 +119,7 @@ def test_only_authorized_valid_future_rules_are_active_and_stable_across_rehears
 
 @pytest.mark.parametrize("disabled", ['["add_reminder"]', '["unsupported"]', '{"broken":1}'])
 def test_disabled_or_unrecognized_policy_cannot_restart_legacy_jobs(legacy, disabled):
-    old, source = legacy
+    _old, source = legacy
     with source.transaction() as db:
         add_job(db)
         db.execute(
@@ -134,7 +134,7 @@ def test_disabled_or_unrecognized_policy_cannot_restart_legacy_jobs(legacy, disa
 
 
 def test_crossed_sender_identity_fails_closed(legacy):
-    old, source = legacy
+    _old, source = legacy
     seed_deliveries(source)
     with source.transaction() as db:
         db.execute("UPDATE outbound_senders SET account_id='other'")

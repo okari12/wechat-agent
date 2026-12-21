@@ -5,10 +5,11 @@ from __future__ import annotations
 from functools import partial
 from urllib.parse import urlsplit
 
-from .. import diagnostics, share_review
+from ..activity import diagnostics
 from ..contracts import Rejected
 from ..execution.tools import Policy, Tool, schema
-from ..public_http import Unsafe, public_url
+from ..web import screening as share_review
+from ..web.http import Unsafe, public_url
 from . import billing
 from .contract import SearchProbe, requested_query
 

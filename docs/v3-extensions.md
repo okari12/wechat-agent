@@ -44,11 +44,10 @@ while within_limits(frame):
 
 ### 本地已实现的范围
 
-[宿主目录](../wechat_agent/v3/catalog.py)只装配受信模块。[内置插件](../wechat_agent/v3/plugins/)把说明、示例、必要的候选读取和处理函数放在各自业务模块。内置指随代码分发，启用由会话开关决定。没有扫描用户目录或加载外部 Python 的步骤。
+[宿主目录](../wechat_agent/v3/host/catalog.py)只装配受信模块。[内置插件](../wechat_agent/v3/plugins/)把说明、示例、必要的候选读取和处理函数放在各自业务模块。内置指随代码分发，启用由会话开关决定。没有扫描用户目录或加载外部 Python 的步骤。
 
-- [单次决策入口](../wechat_agent/v3/agent.py)首轮给已获准的能力简介与动作名。需要参数说明或候选时，调用 `open_skill`。每轮最多展开两个不同能力。日程正文、表情标签和个人记录只在对应能力展开后按范围读取。
-- [Handler](../wechat_agent/v3/skills.py)由宿主调用。`expand` 只读候选，`validate` 校对本轮证据，`prepare` 准备产物，`change` 在 Runner 事务内执行。以[日程插件](../wechat_agent/v3/plugins/schedules.py)为例，引用本轮没有展示的编号会被拒绝，执行时还要核对当前归属和版本。
-- [原生工具循环](../wechat_agent/v3/read_tools.py)只给已授权且匹配本轮委托的日程操作展开说明。普通闲聊不载入日程正文。单次决策与原生入口共用[受信材料加载器](../wechat_agent/v3/plugins/material.py)，首个样例随包分发了[六份日程说明](../wechat_agent/v3/plugins/guides/)。
+- [工具装配](../wechat_agent/v3/host/catalog.py)根据会话权限与本轮证据发布工具。模型从声明中选择操作。[Handler](../wechat_agent/v3/host/skills.py)的 `prepare` 在提交前准备产物，`change` 在 Runner 的事务里执行。
+- [日程插件](../wechat_agent/v3/plugins/schedules.py)按操作选用[本地说明](../wechat_agent/v3/plugins/guides/)。[加载器](../wechat_agent/v3/plugins/material.py)只读入口和相应的创建、查看或变更说明。普通闲聊不读取这些文件。写入前重新核对目标归属与版本。
 - 入口和一层本地引用均校验文件名、大小、UTF-8 和内容指纹。材料在数据库事务外读取。目录或材料版本变化时旧候选不能继续提交。见[按需展开与版本测试](../tests/v3/test_plugin_material_guides.py)。外部目录扫描与第三方执行器仍未接入。
 
 ### 后续的目录格式

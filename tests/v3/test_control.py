@@ -5,8 +5,8 @@ from threading import Barrier
 import pytest
 
 from evals.v3.scenarios import FRIDAY, MONTHLY
-from wechat_agent.v3.calendar import DAY, display, stamp
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.scheduling.calendar import DAY, display, stamp
 
 from .support import ALICE, MONTH, ROOM, WEEK, ask, deliver
 

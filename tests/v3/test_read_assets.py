@@ -8,7 +8,7 @@ from threading import Barrier
 import pytest
 
 from wechat_agent.providers.codex_responses import _convert_tools_to_responses_tools
-from wechat_agent.v3 import assets
+from wechat_agent.v3.workspace import assets
 
 from .native_support import (
     ARTICLE,
@@ -235,7 +235,7 @@ def test_no_media_grant_keeps_public_text_and_eligibility_gap(gallery):
     "count,mode", [(1, "valid"), (3, "valid"), (3, "unverified"), (3, "mismatch"), (3, "type_only")]
 )
 def test_local_http_original_receipts_require_verified_device_and_order(gallery, tmp_path, count, mode):
-    from wechat_agent.v3.device import Confirmation, Device
+    from wechat_agent.v3.delivery.device import Confirmation, Device
 
     from .http_support import running_gateway
 
@@ -465,7 +465,7 @@ def test_video_gaps_before_download_and_no_implicit_transfers(gallery, mode):
 def test_handle_preview_is_observation_only_and_attach_preserves_original(gallery):
     from base64 import b64decode
 
-    from wechat_agent.v3 import vision
+    from wechat_agent.v3.media import vision
 
     r = gallery
     load(r, 1)
@@ -529,7 +529,7 @@ def test_user_withdraws_unsent_attachments_without_touching_started_text(gallery
 
 
 def test_expiring_reused_preview_is_never_uploaded_again(gallery):
-    from wechat_agent.v3.artifacts import TTL
+    from wechat_agent.v3.workspace.artifacts import TTL
 
     r = gallery
     load(r, 1)
@@ -755,8 +755,8 @@ def test_handle_with_extra_fields_is_never_sent_to_remote_reader(gallery, option
 
 
 def test_selection_preview_can_be_dropped_without_billing_an_extra_request(gallery):
-    from wechat_agent.v3 import quota
-    from wechat_agent.v3.budget import Budget
+    from wechat_agent.v3.policy import quota
+    from wechat_agent.v3.policy.budget import Budget
 
     r = gallery
     r.app.budget = Budget(estimate=lambda *_: 4000, per_turn=52000)
@@ -972,7 +972,6 @@ def test_visual_lookup_needs_no_picture_keyword_and_does_not_imply_sending(galle
 
 
 def test_workspace_collect_expires_handles_but_pins_unconfirmed_bytes(gallery):
-    from wechat_agent.v3.workspace import Workspace
 
     r = gallery
     load(r, 2)
@@ -994,7 +993,7 @@ def test_workspace_collect_expires_handles_but_pins_unconfirmed_bytes(gallery):
         assert not db.execute("SELECT handle FROM read_handles WHERE run=?", (rid,)).fetchall()
     root = r.app.store.root
     cutoff = 9_000_000_000_000
-    Workspace.collect(r.app.store, cutoff)
+    assets.sweep(r.app.store, before_ms=cutoff)
     with r.app.store.read() as db:
         assert not db.execute("SELECT handle FROM read_handles WHERE run=?", (rid,)).fetchall()
     for field in ("original", "preview"):
@@ -1002,7 +1001,7 @@ def test_workspace_collect_expires_handles_but_pins_unconfirmed_bytes(gallery):
         assert not (root / rows[1][field]).exists()
     packet, status = confirm(r)
     assert packet.asset == rows[0]["original"] and status == "confirmed"
-    Workspace.collect(r.app.store, cutoff)
+    assets.sweep(r.app.store, before_ms=cutoff)
     assert not (root / rows[0]["original"]).exists()
     assert not r.app.delivery.claim(ROOM, "desk")
 

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 
-from .. import diagnostics, interrupts
+from ..activity import diagnostics
 from ..contracts import Rejected, digest, encode
-from ..egress import public_text, unquoted
 from ..execution.tools import Policy, State, Tool, schema
-from ..runtime import check_lease
+from ..intake import interrupts
+from ..persistence.runtime import check_lease
+from ..policy.egress import public_text, unquoted
 from . import plot, values
 from .container import needs_workspace
 from .files import Exchange

@@ -2,9 +2,10 @@
 
 import re
 
-from .. import jobs, schedule_policy, triggers
-from ..calendar import Rule, local
 from ..contracts import Job, Rejected, encode, identifier
+from ..scheduling import jobs, triggers
+from ..scheduling import policy as schedule_policy
+from ..scheduling.calendar import Rule, local
 from .dispatch import job_id
 from .history import millis
 

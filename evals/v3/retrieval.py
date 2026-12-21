@@ -13,8 +13,8 @@ from unittest.mock import patch
 from wechat_agent.storage.db import Database
 from wechat_agent.storage.group_history import Transcript
 from wechat_agent.v3.app import Application, Message, Scope
-from wechat_agent.v3.archive import Archive
-from wechat_agent.v3.calendar import stamp
+from wechat_agent.v3.recollection.archive import Archive
+from wechat_agent.v3.scheduling.calendar import stamp
 
 from .replay import ACTOR, SCOPE
 from .scenarios import FRIDAY

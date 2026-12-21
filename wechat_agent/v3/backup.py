@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager, nullcontext
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import stat
-from tempfile import TemporaryDirectory
 import time
+from contextlib import closing, contextmanager, nullcontext
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from . import assets, audio, media, video
 from .contracts import Rejected, encode
+from .media import audio, video
+from .media import library as media
+from .workspace import assets
 
 DATABASE = "inspection.sqlite3"
 MANIFEST = "inventory.json"

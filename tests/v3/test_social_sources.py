@@ -5,7 +5,9 @@ import httpx
 import pytest
 
 from wechat_agent.v3.sites import configured
-from .test_public_reader import BODY, reader as base_reader
+
+from .test_public_reader import BODY
+from .test_public_reader import reader as base_reader
 
 SITES = configured(("bilibili", "xiaohongshu"))
 
@@ -44,7 +46,7 @@ def test_xhs_mobile_page_respects_access_walls_and_short_description():
     page = reader(lambda _: httpx.Response(200, html=raw)).read(NOTE)
     assert page.status == "ok" and len(page.images) == 2 and "一双鞋" in page.text
     for html in ["<title>请登录后查看</title>"+raw, "请完成验证"+raw, raw.replace("="+ "{", "=run({")]:
-        page = reader(lambda _: httpx.Response(200, html=html)).read(NOTE)
+        page = reader(lambda _, html=html: httpx.Response(200, html=html)).read(NOTE)
         assert page.status != "ok" and not page.images
 
 

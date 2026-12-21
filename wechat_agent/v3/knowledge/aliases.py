@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import unicodedata
 
-from .. import features
+from ..context.excerpts import clean
 from ..contracts import Rejected
-from ..excerpts import clean
+from ..policy import features
 from .schema import PUBLISHED
 
 _VISIBLE = PUBLISHED.format(e="e")
