@@ -114,7 +114,7 @@ class Request:
         if self.origin == "site_media":
             path = self.profile.resource(parsed) if self.profile.resource else ""
             query = "&".join(
-                (k + "=cdn" if k in {"oi", "b", "sign", "csig", "upsig", "trid", "deadline", "V"}
+                (k + "=cdn" if k in {"oi", "b", "sign", "csig", "upsig", "trid", "deadline", "V", "l", "feature_id", "x-expires", "ts"}
                  and v.isascii() and all(c.isalnum() or c in "._-~" for c in v) else item)
                 for item in parsed.query.split("&")
                 for k, _, v in (item.partition("="),)
