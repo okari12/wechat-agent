@@ -42,7 +42,8 @@ def _source(app, run, row, cfg, mode):
         mark(app, run, "share", "cache_hit")
         status = hit["coverage"] if mode else "ok"
         return Page(status, hit["url"], hit["title"], hit["body"], hit["channel"]), None, cached
-    page = app.web.read(url, browser=bool(cfg["browser"]), media=bool(mode), timeout_s=16)
+    options = {"guard": lambda: share_sources.require_render(app, run)} if cfg["browser"] else {}
+    page = app.web.read(url, browser=bool(cfg["browser"]), media=bool(mode), timeout_s=16, **options)
     if page.status not in ("ok", "partial", "restricted", "login_required", "unreadable"):
         raise Rejected("invalid_page")
     entries = [("share", page.status)]

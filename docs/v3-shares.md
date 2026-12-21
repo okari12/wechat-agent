@@ -7,7 +7,7 @@
 服务默认不访问公开网页。`--web` 开启通用网页读取，`--search` 另行允许公开搜索。`--auto-share` 首次创建时启用本群单条分享自动摘要。所有分享选项都依赖 `--web`。服务端不接收群友提交的开关、路径或凭据。
 
 - 初次绑定时为测试成员授予 `links.read`，选择了搜索再授予 `web.search`。读取别人发来的卡片还需 `history.read`。在已有目录上重新启动不会增加群权限。宿主通过 `app.set_web(scope, enabled=True, auto=False, browser=True, search=False)` 管理群开关，程序会使旧策略下未发出的派生结果和缓存失效。
-- 浏览器优先使用项目的 `.venv-browser`，也可在服务虚拟环境安装 `python -m pip install -e '.[v3-browser]'`。需要可用的 Chrome。浏览器子进程使用临时目录和新的浏览会话，只允许相关站点的公开资源。没有可读页面时仍可依据用户实际分享的卡片字段，注明读取范围。
+- 浏览器是独立的可选依赖。按下文配置服务、群和成员三层授权。缺少依赖时，普通 HTTP 读取仍然可用。
 - 一般网页每一跳都要通过公网地址验证和响应大小限制。模型不能填写地址或命令程序另开任意网址。公开搜索词必须来自本轮原文，限制 100 字，拒绝明显的私人标识。搜索会将查询词交给外部搜索服务。按顺序尝试渠道，首个渠道有可核对结果就返回。在本轮 12 秒总时限内，备用渠道存在时，当前渠道最多使用 3 秒且不超过剩余时间的均分值。最后一个渠道沿用总截止时间。
 
 ## 站点扩展
@@ -19,11 +19,38 @@
 | `--web` | 通用正文、网页元数据、公开配图、可见视频源、直接 MP4 |
 | `--web --site bilibili` | 额外核对视频和分集编号。只有本次获准读取媒体时才查询播放地址 |
 | `--web --site xiaohongshu` | 额外提取与页面笔记编号一致的公开内容 |
+| `--web --public-browser` | 给有权限的群成员开放动态网页读取。不要求启用特定站点 |
 | `--web --site weibo --site xiaohongshu --public-browser` | 对识别到的微博正文和小红书商品页，普通读取不完整时允许用临时浏览器补读。还需群内浏览器权限 |
 
 [注册表](../wechat_agent/v3/sites/registry.py)按每一跳的域名重新匹配，站点请求头仅用于登记的目标。网页正文和链接参数无法加载代码或开启扩展。[适配器](../wechat_agent/v3/sites/social.py)只补充当前材料，不能替换来源或绕过登录和验证。可选解析异常时保留通用结果。指定分集无法核对时不引用别集内容。变更适配器的解析规则时递增其 `revision`，让下一次读取使用新缓存键。
 
 新增站点只需在读取层实现适配器、登记域名和材料校验，并补充隔离测试。参与决策、模型工具目录、审核、摘要、缓存权限和微信投递沿用同一条流程。
+
+## 受控浏览器
+
+### Ubuntu 部署
+
+在服务使用的 Python 虚拟环境内安装。系统依赖安装需要管理员权限，Chromium 由运行服务的普通用户安装。
+
+```sh
+python -m pip install -e '.[v3,v3-browser]'
+python -m playwright install-deps chromium
+python -m playwright install chromium
+```
+
+- 安装中文字体（如 `fonts-noto-cjk`）。保证服务用户可读浏览器缓存、能在临时目录写入并运行启动器，系统允许 Chromium 沙箱启动。不要关闭 Chromium 沙箱。安装与运行使用相同的 `PLAYWRIGHT_BROWSERS_PATH`。已有经过验证的独立内核时，可以由宿主设置 `WECHAT_V3_CHROMIUM` 为可执行文件的绝对路径。
+- 在原有服务启动参数上增加 `--native-read --web --public-browser`。新演练群的初始成员会获得 `links.read` 和 `links.render`。已有群需在原配置上启用 `app.set_web(..., enabled=True, browser=True)`，保留原有搜索、自动摘要等选项，并将以上权限加入成员已有授权集合。自动分享、私聊和定时任务不能借用浏览器权限。
+- 截图另需 `--vision --share-media`、支持图片输入的连接、群内 `share_media`、`max_images > 0` 与成员 `links.media`。截图计入本轮图片额度，经过类型、字节、视觉审核和 Workspace 授权检查后才返回 `asset_id`。权限不足时不展示截图字段。
+
+### 调用与限制
+
+静态网页优先用普通 `web_fetch`。动态页面使用本轮来源引用，例如 `{"target":"link1","render":true}`。`{"target":"hit1","scroll":1,"screenshot":true}` 会从页首向下滚动一屏并截取第二屏。`scroll` 取 0–3，每次独立加载。仅当网页声明唯一的同源 `rel="next"` 时才提供不透明 `cursor`。使用相同的 `target` 和 `render=true` 加上该游标续页，每条来源最多 3 页，任务结束或修订后游标失效。不能任意点击、提交表单或传入脚本，也不能把这些参数用于本地文件。`include_media` 获取原始媒体，与截屏分开请求。
+
+[浏览器端口](../wechat_agent/v3/public_browser.py)用线程信号量和进程文件锁限制并发为 1，多个进程使用同一服务用户与同一临时目录。每次调用总时间最多 20 秒，执行预算较短时提前停止。每次最多 32 个请求（含跳转），单资源 2 MiB，累计 6 MiB。固定视口 1024 × 768，单张 PNG 最多 4 MiB。忙时返回 `browser_busy`，缺少依赖时返回 `service_unavailable`。
+
+[临时工作进程](../wechat_agent/v3/browser_worker.py)使用离线浏览器上下文，页面不能直接联网。仅由宿主代理允许的 GET 请求，每跳复核授权、出站脱敏、公网 DNS 和锁定目标 IP，不转发页面 Cookie、授权头、请求体或下载。遇登录墙或人机验证即停止，工具返回 `access_wall` 并附 `login_required` 或 `blocked`。工具不提供持久会话、挑战求解或用户配置文件。
+
+离线验收运行 `python -m pytest -q tests/v3/test_controlled_browser.py -rs`。真实内核用合成页面和本地 HTTP 夹具，检查动态正文、滚屏截图、存储隔离、重定向及卡死清理。缺少内核时核对跳过记录。首次上机还应检查并发拒绝、峰值内存和任务退出后的进程列表。
 
 ## 怎么判断没读到的原因
 

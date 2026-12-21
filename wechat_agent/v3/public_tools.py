@@ -22,8 +22,10 @@ from .excerpts import excerpt
 from .execution.tools import State
 from .hosted.contract import hosted_requested, mandate
 from .hosted.search import Search as HostedSearch
+from .public_browser import Rendered
 from .public_http import Unsafe
 from .public_media import Collector
+from .public_reader import Page
 from .runtime import check_lease, read_deadline
 from .sites import profiles
 from .sites.content import index_query, public_permalink
@@ -34,20 +36,16 @@ class PublicTools:
     def __init__(self, db, turn, run, event, grants, visible, workspace, actions, egress):
         if egress.network and (bind := getattr(turn.web, "for_task", None)):
             turn = replace(turn, web=bind(egress))
-        self.turn, self.run, self.workspace = turn, run, workspace
-        self.access, self.egress = workspace.access, egress
+        self.turn, self.run, self.egress = turn, run, egress
+        self.workspace, self.sources, self.access = workspace, workspace.sources, workspace.access
         self.media = Collector(turn, run, self.access, workspace, egress)
         self.review_text = share_sources.llm_review_enabled(db, run["s"])
-        self.sources = workspace.sources
-        self.hosted = None
-        self.account = ""
-        self.can_fetch = self.must_fetch = self.can_search = False
+        self.hosted, self.account = None, ""
+        self.can_fetch = self.must_fetch = self.can_search = self.can_render = False
         self.blocked = self.profile = self.quote_missing = False
         self.permalinks, self.retry, self.offsets, self.passages = {}, {}, {}, {}
-        self.seen_items = set()
-        self.passage_seq = 0
-        request = event["body"]
-        text = unquoted(public_text(request))
+        self.seen_items, self.passage_seq = set(), 0
+        text = unquoted(public_text(request := event["body"]))
         self.routes = external.Routes(turn, run, text)
         self.site = Site()
         if not run["job"] and event.get("binding") != "files" and hosted_requested(request):
@@ -90,6 +88,8 @@ class PublicTools:
             if recover and (link := public_permalink(row["url"])) and not (is_x(link) and excludes_x(text)):
                 self.permalinks[ref] = link
         self.site = Site.bind(text, self.sources)
+        if self.can_fetch and not (self.site.host or self.site.unresolved or self.profile) and getattr(turn.web, "allow_browser", False):
+            self.can_render = share_sources.can_render(db, run, grants, share_sources.settings(db, run["s"]))
 
     def hints(self):
         if self.hosted:
@@ -120,7 +120,40 @@ class PublicTools:
                 share_sources.access(db, self.run, search=True)
             if review and self.review_text and not quota.can_review(db, live, now, self.turn.budget):
                 return None
-            return bool(cfg["browser"])
+            return self.can_render and bool(cfg["browser"])
+
+    def _render(self, args, url, timeout, guard):
+        ref, scroll, shot = args["ref"], args.get("scroll", 0), args.get("screenshot", False)
+        if self.include_media:
+            raise Rejected("invalid_arguments", field="include_media")
+        key = digest(ref, url)
+        number, token, _ = external.resolve(self.turn, self.run, Rendered, key, args.get("cursor"))
+        if token:
+            url = self.egress.open(token)
+            if share_review.screen(self.turn, self.run, url=url):
+                return self.deny()
+
+        if shot:
+            ordinal = self.offsets.get(ref, 0) + 1
+            jobs = self.media.reserve_screen(ref, ordinal, url, scroll)
+            self.access.asked = True
+        view = self.turn.web.browse(url, screenshot=shot, scroll=scroll, timeout_s=timeout,
+                                    guard=guard, continuation=bool(token))
+        if view.status != "ok":
+            code = "access_wall" if view.status in ("login_required", "blocked") else view.status
+            return {"safe_code": code, "status": view.status, "attempts": [diagnostics.attempt("browser", code)]}
+        page = Page("ok", view.url, view.title, view.text, "browser")
+        reply = public_evidence.collect(self, [(ref, page)], [], search=False, visual=shot)
+        if reply["safe_code"] != "ok":
+            return reply
+        if view.next_url:
+            next_page = external.Result("ok", cursor=view.next_url)
+            if cursor := external.issue(self.turn, self.run, Rendered, key, number, next_page):
+                reply["cursor"] = cursor
+        if shot:
+            self.offsets[ref] = ordinal
+            self.media.capture(jobs, view.png, reply)
+        return reply
 
     def _read(self, args, browser, timeout):
         ref = args["ref"]  # run_one validates targets and the complete argument set before I/O.
@@ -128,6 +161,11 @@ class PublicTools:
         url = self.egress.open(row["url"])
         if share_review.screen(self.turn, self.run, url=url, title=row["title"]):
             return self.deny()
+        guard = partial(share_sources.require_render, self.turn, self.run)
+        if any(args.get(k) for k in ("render", "scroll", "screenshot")):
+            if not browser or not self.can_render:
+                raise Rejected("permission_denied")
+            return self._render(args, url, timeout, guard)
         if self.hosted:
             page = self.hosted.read(url, args, timeout)
             if not page.safe_code and page.status == "partial":
@@ -146,7 +184,8 @@ class PublicTools:
             routed = self.routes.read(url, args, timeout, direct=ref.startswith("link"))
             if routed:
                 return public_evidence.routed(self, *routed, ref=ref)
-            page = self.turn.web.read(url, browser=browser, media=self.fetch_media, timeout_s=timeout)
+            options = {"guard": guard} if browser else {}
+            page = self.turn.web.read(url, browser=browser, media=self.fetch_media, timeout_s=timeout, **options)
         return public_evidence.article(self, ref, url, row, page)
 
     def deny(self):
@@ -217,8 +256,7 @@ class PublicTools:
         return self._index(query, timeout, original=original)
 
     def run_one(self, actions, name, args, timeout):
-        search = name == "web_search"
-        focus = args.get("focus", "")
+        search, focus = name == "web_search", args.get("focus", "")
         self.include_media = focus == "video" or args.get("include_media", focus == "images")
         if self.include_media and (not self.access.may_read or self.hosted):
             raise Rejected("invalid_arguments", field="include_media")
@@ -227,7 +265,7 @@ class PublicTools:
             limits = public_passages.bounds(args.get("range"))
             if not self.can_fetch or ref not in self.sources:
                 raise Rejected("invalid_arguments", field="target")
-            args = {"ref": ref, **({"cursor": args["cursor"]} if "cursor" in args else {})}
+            args = {"ref": ref, **{k: args[k] for k in ("cursor", "render", "scroll", "screenshot") if args.get(k)}}
             if ref in self.retry and focus == self.retry[ref]:
                 args["via"] = focus
             if focus == "video":
@@ -274,7 +312,7 @@ class PublicTools:
 
     def tracking(self):
         key = digest(self.routes.ports.identity, self.account, self.permalinks, self.sources, vars(self.site),
-                     self.hosted.identity if self.hosted else "", self.review_text)
+                     self.hosted.identity if self.hosted else "", self.review_text, self.can_render)
         fields = ("offsets", "passages", "passage_seq", "blocked", "retry")
         def dump():
             hits = {k: r for k, r in self.sources.items() if k.startswith("hit")}

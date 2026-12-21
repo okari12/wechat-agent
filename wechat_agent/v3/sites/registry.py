@@ -1,10 +1,11 @@
 """Local public-reader adapters. No plugin loading from messages, files or import strings."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import math
 import re
-from typing import Callable
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from ..excerpts import ARTICLE_CHARS
@@ -17,7 +18,6 @@ class Adapter:
     revision: int = 1
     extract: Callable | None = None
     browser_target: Callable | None = None
-    render: Callable | None = None
     citation: Callable | None = None
     login: bool = False
     referer: str = ""
@@ -26,7 +26,7 @@ class Adapter:
 
     def __post_init__(self):
         if (not isinstance(self.hosts, tuple) or not self.hosts or type(self.revision) is not int
-                or self.revision < 1 or bool(self.render) != bool(self.browser_target)):
+                or self.revision < 1 or (self.browser_target is not None and not callable(self.browser_target))):
             raise ValueError("invalid_adapter")
         if self.duration is not None and (
             not isinstance(self.duration, tuple) or len(self.duration) != 2
@@ -48,7 +48,7 @@ class Registry:
     rules: tuple[Adapter, ...] = ()
 
     def __post_init__(self):
-        if not isinstance(self.rules, tuple):
+        if not isinstance(self.rules, tuple) or any(not isinstance(r, Adapter) for r in self.rules):
             raise ValueError("invalid_site_selection")
         hosts = [host for rule in self.rules for host in rule.hosts]
         if len(hosts) != len(set(hosts)):
@@ -60,10 +60,6 @@ class Registry:
     @property
     def durations(self):
         return dict(rule.duration for rule in self.rules if rule.duration)
-
-    @property
-    def supports_browser(self):
-        return any(rule.render for rule in self.rules)
 
     @property
     def version(self):
@@ -87,14 +83,9 @@ class Registry:
 
     def browser(self, url):
         rule = self.find(urlsplit(url).hostname)
-        if rule and rule.browser_target and (known := rule.browser_target(url)):
-            if public_url(known) == redact(known) and self.find(urlsplit(known).hostname) is rule:
-                return known
-        return ""
-
-    def render(self, url, *, timeout):
-        if url == self.browser(url):
-            return self.find(urlsplit(url).hostname).render(url, timeout=timeout)
+        if (rule and rule.browser_target and (known := rule.browser_target(url))
+                and public_url(known) == redact(known) and self.find(urlsplit(known).hostname) is rule):
+            return known
         return ""
 
     def target(self, url):
@@ -124,13 +115,11 @@ class Registry:
             return http.metadata(url, end)
 
         source = replace(page, url=self.redact(page.url))
-        try:
+        # Optional parsers cannot turn an independent article into a failed request.
+        with suppress(Exception):
             candidate = rule.extract(source, html, metadata=metadata, media=media)
             if _valid(source, candidate):
                 return candidate
-        except Exception:
-            # Optional parsers cannot turn an independent article into a failed request.
-            pass
         return page
 
 

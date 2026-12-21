@@ -79,7 +79,7 @@ def main():
     parser.add_argument("--web", action="store_true", help="explicitly enable public URL reads")
     parser.add_argument("--site", choices=NAMES, action="append", default=[],
                         help="opt in to one registered site adapter (repeat for multiple sites)")
-    parser.add_argument("--public-browser", action="store_true", help="allow isolated public rendering for supported sites")
+    parser.add_argument("--public-browser", action="store_true", help="allow isolated public rendering for authorized group requests")
     parser.add_argument("--search", action="store_true", help="allow public search using explicit query text")
     parser.add_argument("--public-recovery", action="store_true", help="allow same-article index lookup after an access wall")
     parser.add_argument("--auto-share", action="store_true", help="initial group only, process single shares automatically")
@@ -170,8 +170,6 @@ def main():
         sites = configured(args.site)
     except ValueError:
         parser.error("specify each --site only once")
-    if args.public_browser and not sites.supports_browser:
-        parser.error("--public-browser requires a browser-capable --site")
     if args.share_media and not (args.web and args.vision):
         parser.error("--share-media requires --web and --vision")
     if args.kind != "group" and args.auto_share:

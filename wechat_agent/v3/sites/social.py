@@ -1,9 +1,9 @@
 """Bind rich public metadata to the selected note or video episode, without executing page code."""
 from __future__ import annotations
 
-from dataclasses import replace
 import json
 import re
+from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -16,11 +16,6 @@ from .registry import Adapter
 def _browser_target(url):
     from wechat_agent.tools.public_share import public_target
     return public_target(url)
-
-
-def _render(url, *, timeout):
-    from wechat_agent.tools.public_share import render_public_share
-    return render_public_share(url, timeout=timeout, active_python=True)
 
 
 def episode(url):
@@ -160,11 +155,11 @@ RULES = {
     ),
     "xiaohongshu": (
         Adapter(("www.xiaohongshu.com", "xiaohongshu.com", "www.rednote.com"),
-                extract=_note, browser_target=_browser_target, render=_render),
+                extract=_note, browser_target=_browser_target),
         Adapter(("*.xhscdn.com", "*.xhscdn.net"), referer="https://www.xiaohongshu.com/"),
     ),
     "weibo": (
-        Adapter(("weibo.com", "www.weibo.com", "m.weibo.cn"), browser_target=_browser_target, render=_render),
+        Adapter(("weibo.com", "www.weibo.com", "m.weibo.cn"), browser_target=_browser_target),
         Adapter(("passport.weibo.com",), login=True),
     ),
 }

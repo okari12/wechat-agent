@@ -40,7 +40,7 @@ def web(rig):
     rig.reader = rig.app.web = Reader()
     for scope in (ROOM, OTHER):
         rig.app.configure(scope, enabled=True)
-        rig.app.grant(scope, ALICE, {"links.read", "history.read", "web.search"})
+        rig.app.grant(scope, ALICE, {"links.read", "links.render", "history.read", "web.search"})
         rig.app.set_web(scope, enabled=True, browser=True, search=True, llm_review=True)
     return rig
 
@@ -264,7 +264,7 @@ def test_new_store_web_settings_are_explicit_and_reopening_cannot_grant_new_capa
             cfg = settings(cn, ROOM.key)
             grants = capabilities(cn, ROOM.key, ALICE)
             assert cfg["browser"] and not cfg["auto"] and not cfg["search"]
-            assert "web.search" not in grants and "links.read" in grants
+            assert "web.search" not in grants and {"links.read", "links.render"} <= grants
     finally:
         db.close()
 

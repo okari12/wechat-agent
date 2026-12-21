@@ -28,7 +28,7 @@ def _citation(url):
     return parsed.geturl()
 
 
-def collect(public, pairs, attempts, *, search, primary=False):
+def collect(public, pairs, attempts, *, search, primary=False, visual=False):
     items, candidates, gaps = [], [], []
     if not search and public.auto_clip and len(pairs) == 1 and pairs[0][1].video:
         public.access.choose_clip()
@@ -52,7 +52,7 @@ def collect(public, pairs, attempts, *, search, primary=False):
             return public.deny()
         title, body = excerpt(title, 160), clean(body, None)
         text = clip(body, 450 if search and not primary else ARTICLE_CHARS)
-        if (not text or text == title) and not (
+        if not visual and (not text or text == title) and not (
             public.fetch_media and (page.video if public.access.clip else page.images)
         ):
             continue

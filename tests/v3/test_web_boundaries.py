@@ -192,18 +192,20 @@ def test_service_accepts_only_installed_sites_and_starts_with_the_exact_selectio
     monkeypatch.setattr(service, "provider_for", lambda _: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(service, "workers", lambda *args: nullcontext())
     monkeypatch.setattr(service.LocalGateway, "serve_forever", lambda srv, **kw: opened.append(srv.app.web))
-    for flags in (["--site", "weibo"], ["--web", "--public-browser"], ["--web", "--site", "external.plugin"],
-                  ["--web", "--site", "bilibili", "--public-browser"], ["--web", "--site", "weibo"]+["--site", "weibo"]):
+    for flags in (["--site", "weibo"], ["--public-browser"], ["--web", "--site", "external.plugin"],
+                  ["--web", "--site", "weibo"]+["--site", "weibo"]):
         monkeypatch.setattr(sys, "argv", args+flags)
         with pytest.raises(SystemExit) as error:
             service.main()
         assert error.value.code == 2 and not opened and not (tmp_path/"isolated").exists()
         assert "--site" in capsys.readouterr().err
-    for flags in ([], ["--web"], ["--web", "--site", "xiaohongshu", "--site", "weibo", "--public-browser"]):
+    for flags in ([], ["--web"], ["--web", "--site", "xiaohongshu", "--site", "weibo", "--public-browser"],
+                  ["--web", "--public-browser"], ["--web", "--site", "bilibili", "--public-browser"]):
         monkeypatch.setattr(sys, "argv", args+flags)
         service.main()
     assert opened[0] is None and not opened[1].sites.rules
     assert opened[2].sites == configured(["weibo", "xiaohongshu"]) and opened[2].allow_browser
+    assert opened[3].allow_browser and opened[4].allow_browser
 
 
 def test_extension_duration_metadata_is_bounded_and_unambiguous():

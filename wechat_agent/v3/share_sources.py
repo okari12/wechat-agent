@@ -95,6 +95,11 @@ def candidates(db, run, events, grants, *, combine=False):
     return "recent", recent
 
 
+def can_render(db, run, grants, cfg):
+    return bool(cfg and cfg["browser"] and {"links.read", "links.render"} <= grants
+                and not automatic(run) and not run["job"] and policy(db, run["s"])["kind"] == "group")
+
+
 def access(db, run, *, search=False):
     cfg = settings(db, run["s"])
     grants = capabilities(db, run["s"], run["actor"])
@@ -107,7 +112,20 @@ def access(db, run, *, search=False):
                       (cfg["auto"] if auto else "links.read" in grants))
     if not permit:
         raise Rejected("access_changed")
+    if cfg["browser"] and not can_render(db, run, grants, cfg):
+        cfg = dict(cfg, browser=0)
     return cfg, grants
+
+
+def require_render(app, run):
+    """Recheck the live lease and both grants before each browser request and result."""
+    from .runtime import check_lease
+
+    with app.store.read() as db:
+        check_lease(db, run, app.clock())
+        cfg, _ = access(db, run)
+        if not cfg["browser"]:
+            raise Rejected("permission_denied")
 
 
 def cache_key(url, config, reader_identity):

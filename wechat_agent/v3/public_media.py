@@ -45,8 +45,6 @@ class Collector:
         self.asked, self.send, self.access = access.may_read, access.can_deliver, access
 
     def _read(self, url, end):
-        from PIL import Image
-
         try:
             with self.turn.store.read() as db:
                 check_lease(db, self.run, self.turn.clock())
@@ -58,7 +56,15 @@ class Collector:
                 max_bytes=assets.MAX_IMAGE,
                 timeout_s=remaining(end),
             )
-            raw = data.getvalue()
+            return self._validated(data.getvalue())
+        except (TimeoutError, OSError, ValueError, ImportError):
+            return "media_unavailable"
+
+    @staticmethod
+    def _validated(raw):
+        try:
+            from PIL import Image
+
             if len(raw) > assets.MAX_IMAGE:
                 return "media_too_large"
             mime, _ = media.inspect_bytes(raw)
@@ -187,6 +193,20 @@ class Collector:
         end = time.monotonic() + min(timeout, 12)
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="public-image") as pool:
             downloads = list(pool.map(lambda job: self._read(job[2], end), jobs))
+        self._publish(candidates, jobs, downloads, reply)
+
+    def reserve_screen(self, ref, ordinal, url, scroll):
+        if not self.asked or self.denial or self.access.clip:
+            raise Rejected(self.denial or "permission_denied")
+        jobs = self._reserve([(ref, ordinal, digest("screen", url, scroll))], search=False)
+        if not jobs:
+            raise Rejected("budget_exhausted")
+        return jobs
+
+    def capture(self, jobs, png, reply):
+        self._publish(jobs, jobs, [self._validated(png)], reply)
+
+    def _publish(self, candidates, jobs, downloads, reply):
         images, gaps = [], []
         reserved = {url for _, _, url in jobs}
         gaps.extend(

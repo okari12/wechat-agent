@@ -40,7 +40,7 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 CAPABILITIES = frozenset({
     "chat.mention", "schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch", "history.read", "memory.manage",
-    "files.read", "files.send", "sandbox.run", "images.create", "hosted.image", "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.media", "web.search",
+    "files.read", "files.send", "sandbox.run", "images.create", "hosted.image", "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.render", "links.media", "web.search",
 })
 
 
@@ -107,6 +107,8 @@ def bind_local(store, scope, member, *, vision=False, web=False, auto=False, sea
             share_sources.configure(db, scope.key, enabled=web, auto=auto, search=search, browser=browser,
                                     llm_review=llm_review)
             grants.add("links.read")
+            if browser and scope.kind == "group":
+                grants.add("links.render")
             if search:
                 grants.add("web.search")
         grant(db, scope, member, grants)

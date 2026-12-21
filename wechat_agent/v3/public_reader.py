@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from . import public_browser
 from .diagnostics import attempt, transport
 from .excerpts import article
 from .public_http import PublicHTTP, Unsafe, public_url, redact, remaining, target
@@ -55,7 +56,7 @@ class _Article(HTMLParser):
         self.body = []
         self.description = ""
         self.meta_title = ""
-        self.heading = False
+        self.heading = self.login_form = False
         self.depth = 0
         self.in_video = False
         self.clips, self.pictures = [], []
@@ -69,6 +70,10 @@ class _Article(HTMLParser):
         if tag == "title":
             self.heading = True
         fields = dict(attrs)
+        if tag == "input" and (fields.get("type") or "").casefold() == "password":
+            self.login_form = True
+        if tag == "form" and "login" in (fields.get("action") or "").casefold():
+            self.login_form = True
         if self.article_id:
             if not self.depth and fields.get("id") == self.article_id:
                 self.container = tag
@@ -154,6 +159,8 @@ def _resolve(url, status, kind, raw):
         data = _Article(rule.article_id)
         data.feed(raw)
         data.close()
+        if data.login_form:
+            return Page("login_required", url)
         assets = {"video": next(iter(_assets(url, data.clips)), ""),
                   "images": tuple(_assets(url, data.pictures)[:4])}
         title = compact(" ".join(data.title) or data.meta_title, 180)
@@ -185,10 +192,10 @@ class PublicReader:
         self.sites = sites
         self.durations = sites.durations
         self.target, self.redact, self.duration = sites.target, sites.redact, sites.duration
-        self.cache_identity = ("article-3", sites.version, allow_browser, allow_media)
+        self.cache_identity = ("article-4", sites.version, allow_browser, allow_media)
         self.allow_media = allow_media
         self.http = PublicHTTP(transport=transport, resolve=resolve, referer=sites.referer)
-        self.render = render or sites.render
+        self.render = render
         self.allow_browser, self.allow_search = allow_browser, allow_search
 
     def for_task(self, boundary):
@@ -200,6 +207,26 @@ class PublicReader:
         bound.http.destination = boundary.open
         return bound
 
+    def _inspect_document(self, url, mime, raw):
+        site = self.sites.find(urlsplit(url).hostname)
+        if site and site.login:
+            raise public_browser.Stop("login_required")
+        if public_browser.challenge(raw):
+            raise public_browser.Stop("blocked")
+        page = _resolve(url, 200, mime, raw)
+        if page.status in ("restricted", "login_required"):
+            raise public_browser.Stop("blocked" if page.status == "restricted" else page.status)
+
+    def browse(self, url, *, screenshot=False, scroll=0, timeout_s=15, guard=lambda: None, continuation=False):
+        from copy import copy
+
+        if not self.allow_browser or screenshot and not self.allow_media:
+            return public_browser.Rendered("service_unavailable")
+        http = copy(self.http)
+        http.referer = None
+        return public_browser.render(http, url, inspect=self._inspect_document, guard=guard,
+                                     screenshot=screenshot, scroll=scroll, timeout_s=timeout_s, continuation=continuation)
+
     def read_scoped(self, url, *, host, timeout_s):
         """Exact-host supplementary text, including redirects. No browser, CDN or site API expansion."""
         try:
@@ -207,15 +234,18 @@ class PublicReader:
         except Unsafe:
             return Page("unreadable", url, safe_code="search_scope_unavailable")
 
-    def read(self, url, *, browser=False, media=None, timeout_s=15.0, host_only=""):
+    def read(self, url, *, browser=False, media=None, timeout_s=15.0, host_only="", guard=lambda: None):
         end = time.monotonic() + min(timeout_s, 20)
         initial = self.target(url)
+        status = 0
         try:
             options = {"host_only": host_only} if host_only else {}
             address, status, kind, raw = self.http.get(initial, end=end, **options)
             site = self.sites.find(urlsplit(address).hostname)
             if site and site.login:
                 return Page("login_required", address)
+            if status == 200 and kind == "text/html" and public_browser.challenge(raw):
+                return Page("restricted", redact(address))
             page = _resolve(address, status, kind, raw)
             if status != 200:
                 page = replace(page, safe_code=transport(status))
@@ -229,12 +259,21 @@ class PublicReader:
             page = Page("unreadable", initial, safe_code="connection_error")
         except (ValueError, httpx.HTTPError, httpx.InvalidURL):
             page = Page("unreadable", initial)
-        if (not host_only and browser and self.allow_browser and page.status in ("partial", "unreadable")
+        if (status == 200 and not host_only and browser and self.allow_browser and page.status in ("partial", "unreadable")
                 and (known := self.sites.browser(page.url))):
             left = end - time.monotonic()
             if left > 1:
                 try:
-                    text = self.render(known, timeout=left)
+                    if self.render:
+                        text = self.render(known, timeout=left)
+                    else:
+                        view = self.browse(known, timeout_s=left, guard=guard)
+                        if view.status in ("blocked", "login_required", "policy_denied"):
+                            state = "login_required" if view.status == "login_required" else "restricted"
+                            return Page(state, known, channel="browser")
+                        if view.status != "ok":
+                            return page
+                        known, text = view.url, view.text
                 except (ValueError, OSError, RuntimeError):
                     text = ""
                 if text:

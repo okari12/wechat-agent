@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 
-from . import share_review
+from . import public_browser, share_review
 from .contracts import Rejected, digest, encode
 from .excerpts import focused
 from .execution.tools import READ, REMOTE_READ, Policy, Tool, schema
@@ -100,17 +100,16 @@ def slice_reply(reply, limits, focus):
 
 
 def local(public, actions, spec, revisits, handles, args):
-    handle = args.get("target")
+    handle, workspace = args.get("target"), public.workspace
     if not isinstance(handle, str):
         return None
-    workspace = public.workspace
     opaque = len(handle) == 32 and set(handle) <= set("0123456789abcdef")
     if not opaque and handle not in public.passages and handle not in revisits:
         return None
 
     def read(a, timeout):
-        if "cursor" in a:
-            raise Rejected("invalid_arguments", field="cursor")
+        if bad := next((k for k in ("cursor", "render", "screenshot", "scroll") if a.get(k)), ""):
+            raise Rejected("invalid_arguments", field=bad)
         document = workspace.files and workspace.files.is_document(handle)
         limits = bounds(a.get("range"), maximum=768 << 10 if document else 12000)
         if not opaque:
@@ -136,16 +135,20 @@ def local(public, actions, spec, revisits, handles, args):
 
 
 def offer(public, actions, observations):
-    reviewed = revisits(observations)
-    handles = public.workspace.handles()
+    reviewed, handles = revisits(observations), public.workspace.handles()
     remote = public.can_fetch and (not public.hosted or not observations or public.sources)
     if not (remote or handles or public.workspace.data_ids() or reviewed):
         return
     fields = {"target": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "本轮 URL、ref、expand_ref 或 asset_id。"},
-              "cursor": {"type": "string", "maxLength": 32, "description": "仅续页用上次游标，首次省略。"},
+              "cursor": {"type": "string", "maxLength": 32, "description": "仅续页用上次游标，保持原读取方式，首次省略。"},
               "range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2, "description": "从零起，左闭右开。文件按字符、数据行或页，图片省略。"},
               "focus": {"type": "string", "maxLength": 120, "description": "阅读重点，metadata 查元信息，sheet:2 选第 2 张表，images 取图，video 取视频。"},
               "include_media": {"type": "boolean", "description": "同时提取图片或视频。"}}
+    if public.can_render:
+        fields["render"] = {"type": "boolean", "description": "按需渲染公开动态网页，静态页面省略。"}
+        fields["scroll"] = {"type": "integer", "enum": list(range(public_browser.MAX_SCROLL + 1)), "description": "渲染后从页首向下滚动的屏数，最多 3 屏。"}
+        if public.access.may_read and not public.access.denial and not public.access.clip:
+            fields["screenshot"] = {"type": "boolean", "description": "渲染并截取当前一屏，返回 PNG 图片句柄。"}
     spec = schema("web_fetch", "读公开来源或本轮产物，返回正文、媒体句柄或预览。", fields, optional=fields.keys() - {"target"})
     yield Tool(spec, partial(public.run_one, actions, "web_fetch"), REMOTE_READ, bind_choices=True,
                specialize=partial(local, public, actions, spec, reviewed, handles), canonical=public.identify,

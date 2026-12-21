@@ -11,7 +11,8 @@ from .test_public_reader import POST, PRODUCT
 
 def test_public_reader_dynamic_product_and_post_without_live_traffic():
     runner = pytest.importorskip("playwright.sync_api")
-    if not os.environ.get("CONSOLE_BROWSER"):
+    binary = os.environ.get("WECHAT_V3_CHROMIUM")
+    if not binary and not os.environ.get("CONSOLE_BROWSER"):
         pytest.skip("set CONSOLE_BROWSER to the installed browser channel")
     fixtures = {
         PRODUCT: ('<div class="basic-container"><span class="description-container">轻便桌面支架</span>'
@@ -20,9 +21,10 @@ def test_public_reader_dynamic_product_and_post_without_live_traffic():
         POST: '<article><div class="wbpro-feed-content">今天发布了新版时钟。</div></article>',
     }
     with runner.sync_playwright() as pw:
-        app = pw.chromium.launch(channel=os.environ["CONSOLE_BROWSER"], headless=True)
+        launch = {"executable_path": binary} if binary else {"channel": os.environ["CONSOLE_BROWSER"]}
+        app = pw.chromium.launch(**launch, headless=True, chromium_sandbox=True, args=["--host-resolver-rules=MAP * ~NOTFOUND"])
         try:
-            ctx = app.new_context(service_workers="block", accept_downloads=False)
+            ctx = app.new_context(offline=True, service_workers="block", accept_downloads=False)
             def fixture(route):
                 raw = fixtures.get(route.request.url)
                 if raw:
