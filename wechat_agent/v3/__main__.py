@@ -69,7 +69,7 @@ def main():
                         help="add authorized schedule, preference, group report, chart, sticker and voice actions")
     parser.add_argument("--chat-continuation",action="store_true",
                         help="replay reasoning_content only within tool turns on the selected Chat connection")
-    parser.add_argument("--public-source", action="append", choices=("x","tavily"), default=[],
+    parser.add_argument("--public-source", action="append", choices=("x", "twitterapi_io", "tavily"), default=[],
                         help="opt in to a credentialed read source, with separate request quotas")
     parser.add_argument("--source-daily", type=int, default=0)
     parser.add_argument("--source-per-scope", type=int, default=0)
@@ -144,8 +144,8 @@ def main():
         parser.error("--public-source requires --native-read --web --search")
     if args.public_recovery and not (args.native_read and args.web and args.search):
         parser.error("--public-recovery requires --native-read --web --search")
-    if args.account_ocr and not ("x" in args.public_source and args.vision):
-        parser.error("--account-ocr requires --public-source x and --vision")
+    if args.account_ocr and not ({"x", "twitterapi_io"}.intersection(args.public_source) and args.vision):
+        parser.error("--account-ocr requires an X source and --vision")
     try:
         ports = Sources.configured(args.public_source, args.source_daily, args.source_per_scope,
                                    recognizer=LocalRecognizer(args.account_ocr) if args.account_ocr else None)

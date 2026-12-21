@@ -67,7 +67,7 @@ def indirect_order(text):
 # checks used for URL parameters, destinations and model-selected search text.
 _SECRET = re.compile(
     r"(?:(?<![a-z0-9])sk-|wxid_|gh[pousr]_|AKIA)[\w.=-]{3,}|\d+@chatroom|"
-    r"(?:bearer\s+|(?:password|passwd|access[_-]?token|token|api[_-]?key|authorization|"
+    r"(?:bearer\s+|(?:password|passwd|access[_-]?token|xsec_token|token|api[_-]?key|authorization|"
     r"cookie|secret|密码|密钥|验证码)\s*[:=]\s*)[^\s,;，；&]+|"
     r"[\w.+-]+@[\w.-]+\.[\w.-]+|(?<![0-9])(?:\+?86[ -]?)?1[3-9](?:[ -]?[0-9]){9}(?![0-9])|"
     r"(?<![0-9])\d{17}[\dX](?!\d)|(?<![0-9])(?:\d[ -]?){12,18}\d(?![0-9])|"
@@ -107,15 +107,15 @@ def redact(value, field_name=""):
     return _SECRET.sub("[已隐藏]", decoded) if _SECRET.search(decoded) else value
 
 
-def destination(url):
+def destination(url, *, route=None):
     """Check decoded credentials but never transform the destination being requested."""
     validated = target(url)
-    decoded = normalized(screen_reference(validated).replace("+", " "))
+    decoded = normalized(screen_reference(route.screen(validated) if route else validated).replace("+", " "))
     if (not decoded.isprintable() or re.search("%[a-f0-9]{2}", decoded, re.IGNORECASE)
             or _SECRET.search(decoded)
             or re.search(r"(?:[?&]|/)(?:key|token|auth|api[_-]?key|passw(?:or)?d|secret|session)(?:=|/)",
                          decoded, re.IGNORECASE)):
-        raise Unsafe("invalid_url")
+        raise Unsafe("egress_denied")
     return validated
 
 
@@ -174,12 +174,12 @@ class Egress:
             raise Rejected("missing_authorization")
         return query(value, withheld=self.withheld)
 
-    def open(self, url):
+    def open(self, url, *, route=None):
         if not self.network:
             raise Rejected("missing_authorization")
-        value = destination(url)
+        value = destination(url, route=route)
         if _contains_private(normalized(value.replace("+", " ")), self.withheld):
-            raise Unsafe("invalid_url")
+            raise Unsafe("egress_denied")
         return value
 
 
@@ -197,7 +197,7 @@ class Site:
         if at:
             index = int(at[1].translate(str.maketrans("一二", "12"))) - 1
             refs = refs[index : index + 1]
-        return cls(urlsplit(destination(refs[0]["url"])).hostname) if len(refs) == 1 else cls(unresolved=True)
+        return cls(urlsplit(target(refs[0]["url"])).hostname) if len(refs) == 1 else cls(unresolved=True)
 
     def accepts(self, url):
         return not self.unresolved and (not self.host or urlsplit(destination(url)).hostname == self.host)

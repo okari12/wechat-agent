@@ -305,6 +305,7 @@ def test_compact_first_turn_has_only_authorized_inline_addresses(trial, extended
     items = data["nearby"]
     assert len(items) == 20 and items[0]["text"].startswith("周末去公园的计划，第41条")
     assert len(body) < 4000 and len(INSTRUCTIONS) <= 130
+    assert "遇生词、梗或作品先查，缺关键前提再问" in INSTRUCTIONS
     assert not {"reply_targets", "use"} & data.keys()
     assert len({v["msg"] for v in items}) == 20 and len({v["uid"] for v in items}) == 8
     assert all(1 < len(v["msg"]) <= 8 and v["msg"].startswith("m") for v in items)

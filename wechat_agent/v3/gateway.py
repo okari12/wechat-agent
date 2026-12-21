@@ -14,7 +14,15 @@ from threading import BoundedSemaphore
 
 from . import audio, devices, directory, media
 from .assets import load_document, load_image, load_voice, read_chunk, video_info
-from .contracts import Message, Rejected, digest, encode, identifier, parse
+from .contracts import (
+    MAX_SHARE_IMAGES,
+    Message,
+    Rejected,
+    digest,
+    encode,
+    identifier,
+    parse,
+)
 from .documents import formats as file_formats
 from .reports import as_text
 
@@ -240,7 +248,7 @@ class _Channel:
         if path == "/v3/outbox/receipt":
             digests=data.get("digests",[])
             if (set(data)-{"digests", "reply_item", "address"} != {"attempt", "result"} or not isinstance(digests,list)
-                    or len(digests)>4 or any(not isinstance(h,str) or len(h)!=64 for h in digests)):
+                    or len(digests) > MAX_SHARE_IMAGES or any(not isinstance(h,str) or len(h)!=64 for h in digests)):
                 raise Rejected("invalid_receipt")
             return {"state": app.delivery.receipt(scope, device, identifier(data["attempt"]), data["result"],
                                                   digests=digests, reply_item=data.get("reply_item"), address=data.get("address"))}

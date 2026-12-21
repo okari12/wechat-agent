@@ -6,6 +6,9 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from uuid import uuid4
 
+MAX_SHARE_IMAGES = 12
+MAX_VIDEO_CANDIDATES = 4
+
 
 class Rejected(ValueError):
     """A bounded public error code, never a user-provided value."""

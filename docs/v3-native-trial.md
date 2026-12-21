@@ -54,7 +54,9 @@
 | `--sandbox`、`--illustrations` | [工作台与创作](v3-runtime.md#可选能力)各自按群、主体和依赖启用 |
 | `--grounded-memory`、`--history-encoder` | [按用途记忆](v3-memory.md)与[可选语义检索](v3-retrieval.md)分开配置。历史检索仍按本群原话回查 |
 
-控制台的搜索候选数与实际发送张数分开。`search_candidates=0` 沿用发送候选配置，最多 5 个。`max_images` 仍为 0–4，默认 3。发送视频默认 24 MiB，具体按群设置生效。
+控制台的搜索候选数与实际发送张数分开。`search_candidates=0` 沿用发送候选配置，也可单独指定 1–5 个。`max_images` 可设为 0–12，默认 3。发送视频默认 24 MiB，具体按群设置生效。
+
+公开 X 内容优先使用 `--public-source x` 和服务进程环境中的 `WECHAT_V3_X_BEARER`。兼容入口 `--public-source twitterapi_io` 仅读取宿主环境的 `TWITTERAPI_IO_KEY`，与 `x` 互斥，要求相同的网页、搜索与配额配置。支持公开推文、长文、用户时间线和搜索。TwitterAPI.io [已公告于 2026 年 12 月 19 日永久停服](https://docs.twitterapi.io/introduction)，该入口仅作协议兼容，生产环境应保持关闭。
 
 ## 验收快照
 

@@ -17,8 +17,9 @@ from .. import diagnostics
 from ..contracts import Rejected
 from ..excerpts import article as article_text
 from ..external import Result
-from ..public_http import Unsafe, public_url
+from ..public_http import Unsafe, public_url, trace_event_only
 from ..public_reader import Page
+from . import twitterapi
 
 
 def _wait(raw):
@@ -30,6 +31,9 @@ def _wait(raw):
 
 
 class Service:
+    def _headers(self):
+        return {"Authorization": "Bearer " + self._token}
+
     def __init__(self, token, *, daily, per_scope, transport=None):
         if (
             not isinstance(token, str)
@@ -48,7 +52,7 @@ class Service:
 
     def _read(self, path, timeout, parse, *, params=None, payload=None):
         url = self.origin + path
-        headers = {"Authorization": "Bearer " + self._token}
+        headers = self._headers()
         end = time.monotonic() + timeout
         try:
             with (
@@ -64,6 +68,7 @@ class Service:
                     params=params,
                     json=payload,
                     headers=headers,
+                    extensions={"trace": trace_event_only},
                 ) as r,
             ):
                 if r.status_code in (401, 403):
@@ -77,7 +82,10 @@ class Service:
                     if len(raw) + len(chunk) > 2 << 20 or time.monotonic() >= end:
                         return Result("result_unknown")
                     raw.extend(chunk)
-            return parse(json.loads(raw))
+            body = json.loads(raw)
+            if not isinstance(body, dict) or self._token in json.dumps(body, ensure_ascii=False):
+                return Result("result_unknown")
+            return parse(body)
         except (httpx.ConnectTimeout, httpx.ConnectError):
             return Result("connection_error")
         except (httpx.HTTPError, OSError, TypeError, ValueError, AttributeError, KeyError, RecursionError):
@@ -302,9 +310,55 @@ class XPublic(Service):
         return self._read("/2/tweets/search/recent", timeout, _posts, params=params)
 
 
+class TwitterApiIO(Service):
+    """Opt-in legacy protocol. The provider is never selected as an automatic fallback."""
+
+    name = "twitterapi_io"
+    origin = "https://api.twitterapi.io"
+
+    def _headers(self):
+        return {"X-API-Key": self._token}
+
+    def post(self, post, timeout):
+        if not twitterapi.valid_id(post):
+            return Result("invalid_arguments")
+        return self._read("/twitter/tweets", timeout, lambda obj: twitterapi.posts(obj, _photo, post=post),
+                          params={"tweet_ids": post})
+
+    def article(self, post, timeout):
+        if not twitterapi.valid_id(post):
+            return Result("invalid_arguments")
+        return self._read("/twitter/article", timeout, lambda obj: twitterapi.article(obj, post),
+                          params={"tweet_id": post})
+
+    def lookup(self, handle, timeout):
+        account_url(handle)
+        return self._read("/twitter/user/info", timeout, lambda obj: twitterapi.lookup(obj, handle),
+                          params={"userName": handle})
+
+    def timeline(self, owner, token, timeout):
+        if not twitterapi.valid_id(owner):
+            return Result("invalid_arguments")
+        params = {"userId": owner, "includeReplies": "false"}
+        if token:
+            params["cursor"] = token
+        return self._read("/twitter/user/last_tweets", timeout,
+                          lambda obj: twitterapi.posts(obj, _photo, owner=owner), params=params)
+
+    def search_key(self, query, *, media):
+        return query + (" filter:media" if media else "")
+
+    def search(self, query, token, timeout, *, media=False):
+        params = {"query": self.search_key(query, media=media), "queryType": "Latest"}
+        if token:
+            params["cursor"] = token
+        return self._read("/twitter/tweet/advanced_search", timeout,
+                          lambda obj: twitterapi.posts(obj, _photo), params=params)
+
+
 @dataclass(frozen=True)
 class Sources:
-    x: XPublic | None = None
+    x: XPublic | TwitterApiIO | None = None
     tavily: Tavily | None = None
     recognizer: object | None = None
 
@@ -312,11 +366,15 @@ class Sources:
     def configured(cls, names, daily, per_scope, *, recognizer=None):
         if not names:
             return cls()
-        if not set(names) <= {"x", "tavily"}:
+        if (not set(names) <= {"x", "tavily", "twitterapi_io"} or len(set(names)) != len(names)
+                or {"x", "twitterapi_io"} <= set(names)):
             raise ValueError("invalid_public_service")
         options = {"daily": daily, "per_scope": per_scope}
+        x = XPublic(os.environ.get("WECHAT_V3_X_BEARER", ""), **options) if "x" in names else None
+        if "twitterapi_io" in names:
+            x = TwitterApiIO(os.environ.get("TWITTERAPI_IO_KEY", ""), **options)
         return cls(
-            XPublic(os.environ.get("WECHAT_V3_X_BEARER", ""), **options) if "x" in names else None,
+            x,
             Tavily(os.environ.get("TAVILY_API_KEY", ""), **options) if "tavily" in names else None,
             recognizer,
         )
@@ -355,6 +413,8 @@ class Sources:
         if excludes_x(request) and is_x(url):
             raise Rejected("missing_authorization")
         action = route(url) if self.x else None
+        if isinstance(self.x, TwitterApiIO) and (ident := twitterapi.article_id(url)):
+            return Route("article", ident)
         if (
             action
             and action.operation == "timeline"

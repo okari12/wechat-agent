@@ -123,6 +123,18 @@ class NativeControls:
                 win32gui.PostMessage(hwnd, win32con.WM_KEYDOWN, win32con.VK_ESCAPE, 0)
                 win32gui.PostMessage(hwnd, win32con.WM_KEYUP, win32con.VK_ESCAPE, 0)
                 time.sleep(.06)
+        if mention:
+            fg = win32gui.GetForegroundWindow()
+            if fg and fg != desktop.gui.main_hwnd and win32gui.GetWindow(fg, 4) == desktop.gui.main_hwnd:
+                try:
+                    import win32process
+                    _, fg_pid = win32process.GetWindowThreadProcessId(fg)
+                    if fg_pid == desktop.gui.pid:
+                        win32gui.PostMessage(fg, win32con.WM_KEYDOWN, win32con.VK_ESCAPE, 0)
+                        win32gui.PostMessage(fg, win32con.WM_KEYUP, win32con.VK_ESCAPE, 0)
+                        time.sleep(.06)
+                except Exception:  # noqa: BLE001 - Failure to identify the popup must stop keyboard input.
+                    raise Rejected("input_unavailable") from None
         if self._panels(desktop, mention):
             raise Rejected("input_unavailable")
 

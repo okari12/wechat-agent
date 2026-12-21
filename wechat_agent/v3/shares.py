@@ -15,6 +15,7 @@ from .runtime import check_lease, inputs
 from .share_review import mark, mark_all, review, screen
 
 WHY = {
+    "egress_denied": "分享地址未通过外发安全检查。",
     "invalid_target": "这里只能读取公开的网页链接。",
     "login_required": "原网页需要登录，没能读到正文。可以把截图或文字发来。",
     "restricted": "网页限制访问，没能读到正文。",
@@ -34,15 +35,27 @@ def _error(app, run, code):
 
 def _source(app, run, row, cfg, mode):
     url = getattr(app.web, "target", target)(row["url"])
-    key = share_sources.cache_key(url, cfg, getattr(app.web, "cache_identity", ()))
+    route = share_sources.shared_request(app.web, run, row)
+    if route:
+        app.web.http.destination(url, route=route)
+    # Signed requests cannot grant a cache hit to another event with the same public URL.
+    cache_url = url
+    if route and route.profile.share_parameters:
+        # Signed posts and unresolved short links stay bound to this event. Public posts may be reused.
+        isolated = route.private_fields(url) or not route.profile.resource(urlsplit(url))
+        cache_url = (app.web.redact(url), route.binding) if isolated else app.web.redact(url)
+    key = share_sources.cache_key(cache_url, cfg, getattr(app.web, "cache_identity", ()))
     if mode:
         key = digest(key, mode)
     hit, cached = share_media.lookup(app, run, key, mode)
     if hit:
         mark(app, run, "share", "cache_hit")
-        status = hit["coverage"] if mode else "ok"
-        return Page(status, hit["url"], hit["title"], hit["body"], hit["channel"]), None, cached
+        channel = hit["channel"]
+        status = hit["coverage"] if mode else "partial" if channel.startswith("partial:") else "ok"
+        return Page(status, hit["url"], hit["title"], hit["body"], channel.removeprefix("partial:")), None, cached
     options = {"guard": lambda: share_sources.require_render(app, run)} if cfg["browser"] else {}
+    if route:
+        options["route"] = route
     page = app.web.read(url, browser=bool(cfg["browser"]), media=bool(mode), timeout_s=16, **options)
     if page.status not in ("ok", "partial", "restricted", "login_required", "unreadable"):
         raise Rejected("invalid_page")
@@ -156,8 +169,8 @@ def read(app, run, args):
             if share_sources.automatic(run):
                 request = "请简要概括这条公开分享。"
             pages = [page]
-    except Unsafe:
-        return _error(app, run, "invalid_target")
+    except Unsafe as exc:
+        return _error(app, run, "egress_denied" if str(exc) in ("egress_denied", "nonpublic") else "invalid_target")
     except TimeoutError:
         return _error(app, run, "read_timeout")
     except OSError:
@@ -190,7 +203,7 @@ def read(app, run, args):
         run["_summary"] = True
         if material.note:
             return reply + "\n" + material.note
-        if not search and (pages[0].status == "ok" or visuals):
+        if not search and (pages[0].status == "ok" or visuals or not mode and pages[0].media_scope):
             try:
                 material = share_media.save(app, run, cache, source, pages[0], material)
             except OSError:

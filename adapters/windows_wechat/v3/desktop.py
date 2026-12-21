@@ -1,6 +1,7 @@
 """One foreground group. Native UI and message history have separate responsibilities."""
 from __future__ import annotations
 
+import logging
 import re
 import time
 from hashlib import sha256
@@ -41,16 +42,19 @@ def _matches_payload(row, payload):
     if payload.wav:
         if row.get("type") != "语音":
             return False
-        duration = re.search(r"""\bvoicelength\s*=\s*["'](\d{1,8})["']""", str(row.get("content") or ""))
+        duration = re.search(r"""\bvoicelength\s*=\s*["'](\d{1,8})["']""", records.content(row.get("content")))
         expected = (len(payload.wav)-44) * 1000 // (audio.RATE*2)
         return not duration or abs(int(duration[1]) - expected) <= 2000
     if payload.png:
         return row.get("type") == "图片"
-    if row.get("type") != "文本" or not isinstance(row.get("content"), str):
+    if row.get("type") != "文本" or not payload.text:
         return False
-    text = row["content"].replace("\r\n", "\n")
-    wanted = payload.text.replace("\r\n", "\n")
-    return text == wanted or text == payload.scope.account + ":\n" + wanted
+    body = composer.body_text(row, payload.scope.account)
+    return bool(body) and composer._normalize(body) == composer._normalize(payload.text)
+
+
+def _slot(row):
+    return row.get("shard"), numeric(row.get("local_id")), row.get("create_time")
 
 
 def _checksum(path, limit):
@@ -81,6 +85,7 @@ class Desktop:
         self.address_enabled = controls is not None
         self.video_enabled = self.file_enabled = False
         self.recording_unresolved = False
+        self.receipt_code = ""
 
     def _focused(self):
         return self.active(self.gui.main_hwnd) is True
@@ -145,34 +150,64 @@ class Desktop:
         rows = self.chat.get_messages(self.scope.peer, limit=32)
         if rows is None:
             raise Rejected("history_unavailable")
-        return max((sequence(r) for r in rows), default=0), {numeric(r.get("server_id")) for r in rows}
+        seen, unresolved = set(), set()
+        for row in rows:
+            server = numeric(row.get("server_id"))
+            if not server and _own(row, self.scope.account):
+                full = records.native_row(self.chat, self.scope, row)
+                server = numeric(full.get("server_id")) if full else ""
+                if not server:
+                    unresolved.add(_slot(row))
+            if server:
+                seen.add(server)
+        return max((sequence(r) for r in rows), default=0), seen, unresolved
+
+    def _uncertain(self, code):
+        self.receipt_code = code
+        logging.getLogger(__name__).warning("wechat_receipt %s", code)
 
     def _confirm(self, payload, before, *, expected=None):
-        high, seen = before
+        high, seen, unresolved = before
         until = time.monotonic() + self.timeout
+        candidate, observed, reason = None, "", "no_native_row"
         while True:
             check_account(self.chat, self.scope)
             recent = self.chat.get_messages(self.scope.peer, limit=32)
             if recent is None or len(recent) >= 32 and min(map(sequence, recent)) > high:
-                return None
+                return self._uncertain("history_unavailable")
             candidates = [r for r in recent if sequence(r) > high and _own(r, self.scope.account)]
             if len(candidates) > 1:
-                return None
+                return self._uncertain("ambiguous_candidates")
             if candidates:
                 row = candidates[0]
-                if (expected or payload.document) and (full := records.native_row(self.chat, self.scope, row)):
+                slot = _slot(row)
+                if slot in unresolved or candidate is not None and candidate != slot:
+                    return self._uncertain("ambiguous_candidates")
+                candidate = slot
+                if (expected or payload.document or not numeric(row.get("server_id"))
+                        or not _matches_payload(row, payload)) and (
+                    full := records.native_row(self.chat, self.scope, row)
+                ):
+                    if full.get("sender_username") and not _own(full, self.scope.account):
+                        return self._uncertain("wrong_sender")
                     row = {**row, **{k: full[k] for k in ("server_id", "content", "msgsource", "source")
-                                    if full.get(k)}}
-                proof = expected.verify(row, self.scope.account) if expected else None
+                                    if k in full and full[k] is not None}}
                 server = numeric(row.get("server_id"))
-                if server and server not in seen and (proof if expected else _matches_payload(row, payload)):
+                if server and (server in seen or observed and server != observed):
+                    return self._uncertain("native_id_conflict")
+                observed = server or observed
+                proof = expected.verify(row, self.scope.account) if expected and server else None
+                if server and (proof if expected else _matches_payload(row, payload)):
                     check_account(self.chat, self.scope)
+                    self.receipt_code = "confirmed"
                     return Confirmation(source_key(server), address=proof)
-                if not expected and not payload.document and not _matches_payload(row, payload):
-                    return None
-            if time.monotonic() >= until:
-                return None
-            time.sleep(0.15)
+                reason = "native_id_pending" if not server else "payload_mismatch"
+                if server and row.get("type") == "文本":
+                    reason = "text_mismatch" if records.content(row.get("content")) else "body_decode_failed"
+            left = until - time.monotonic()
+            if left <= 0:
+                return self._uncertain(reason)
+            time.sleep(min(.15, left))
 
     def _file(self, payload, path, send, expected, limit):
         self.gate()
@@ -229,6 +264,7 @@ class Desktop:
         return None
 
     def submit(self, payload: Payload):
+        self.receipt_code = ""
         if payload.scope != self.scope or payload.originals or not self.ready():
             return None
         try:

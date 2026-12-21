@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import httpx
 
 from . import assets, media
 from .contracts import Rejected
-from .public_http import LIMIT, Unsafe, public_url, remaining
+from .public_http import LIMIT, Unsafe, login_url, public_url, remaining
 
 MAX_SECONDS = 20
 MAX_SCROLL = 3
@@ -56,23 +57,25 @@ class Stop(Exception):
     """A closed status code. Never pass request, response, or exception details to the caller."""
 
 
+_PASSIVE_SDK = re.compile(r"(?<![\w.-])risk-captcha-sdk/captchaloader\.js(?=$|[?&#'\"\s<>])")
+
+
 def challenge(value, *, article=False):
-    text = value.casefold()
+    text = _PASSIVE_SDK.sub("", value.casefold())
     if not article and ("安全验证" in text or "访问异常" in text):
         return True
     return any(marker in text for marker in (
-        "captcha", "cf-turnstile", "cloudflare turnstile", "challenges.cloudflare.com", "challenge-form", "data-sitekey",
-        "/cdn-cgi/challenge-platform/", "cf-chl-", "verify you are human", "checking your browser",
-        "人机验证", "请完成验证", "完成安全验证", "进行安全验证", "安全验证后继续", "点击验证", "去验证",
-        "访问过于频繁", "access denied",
+        "captcha", "cf-turnstile", "cloudflare turnstile", "challenges.cloudflare.com",
+        "challenge-form", "data-sitekey", "/cdn-cgi/challenge-platform/", "cf-chl-", "verify you are human",
+        "checking your browser", "人机验证", "请完成验证", "完成安全验证", "进行安全验证", "安全验证后继续",
+        "点击验证", "去验证", "访问过于频繁", "access denied",
     ))
 
 
 def barrier(url):
     if challenge(url):
         return "blocked"
-    endpoint = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1].casefold()
-    if endpoint in ("login", "signin", "sign-in", "login.html"):
+    if login_url(url):
         return "login_required"
     return ""
 

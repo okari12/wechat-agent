@@ -6,14 +6,14 @@ import re
 from urllib.parse import urlsplit
 
 from . import diagnostics, public_passages, share_review
-from .contracts import digest
+from .contracts import MAX_SHARE_IMAGES, digest
 from .egress import redact as safe_text
 from .excerpts import ARTICLE_CHARS, clean, clip, excerpt
 from .public_http import Unsafe, redact
 from .sites.services import excludes_x, is_x
 
 
-def _citation(url):
+def _citation(url, sites=None):
     """Never copy a query string, a private-looking path or a model-supplied URL."""
     parsed = urlsplit(redact(url))
     if (
@@ -25,11 +25,11 @@ def _citation(url):
         )
     ):
         return parsed.hostname
-    return parsed.geturl()
+    return sites.citation_url(url) if sites else parsed.geturl()
 
 
 def collect(public, pairs, attempts, *, search, primary=False, visual=False):
-    items, candidates, gaps = [], [], []
+    items, candidates, gaps, pages = [], [], [], {}
     if not search and public.auto_clip and len(pairs) == 1 and pairs[0][1].video:
         public.access.choose_clip()
     denied_x = excludes_x(public.routes.request)
@@ -40,7 +40,7 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False):
         if page.status not in ("ok", "partial") or page.safe_code:
             continue
         try:
-            url = public.egress.open(page.url)
+            url = public.egress.open(page.url, route=page.provenance)
         except Unsafe:
             continue
         if search and not public.site.accepts(url):
@@ -68,20 +68,21 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False):
                 "title": title,
                 "text": text,
                 "coverage": coverage,
-                "citation": _citation(url),
+                "citation": _citation(url, getattr(public.turn.web, "sites", None)),
             }
         )
         positions = page.image_ordinals or tuple(range(1, len(page.images) + 1))
         slots = page.image_slots or len(page.images)
         if public.fetch_media and not public.access.clip:
             # Preserve holes in native attachment lists, even when one image URL is missing.
-            for index, url in zip(positions[:4], page.images[:4]):
+            for index, url in zip(positions[:MAX_SHARE_IMAGES], page.images[:MAX_SHARE_IMAGES]):
                 if denied_x and is_x(url):
                     continue
+                pages[ref, offset + index] = page
                 candidates.append((ref, offset + index, url))
             gaps.extend(
                 {"ref": ref, "ordinal": offset + i, "safe_code": "media_unavailable"}
-                for i in range(1, min(slots, 4) + 1)
+                for i in range(1, min(slots, MAX_SHARE_IMAGES) + 1)
                 if i not in positions
             )
             offset += slots
@@ -112,9 +113,9 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False):
         else:
             reply["gaps"] = [{"kind": "video", "safe_code": "media_unavailable"}]
     elif public.include_media and items:
-        public.media.gather(candidates, reply, public.timeout, search=search)
+        public.media.gather(candidates, reply, public.timeout, search=search, pages=pages)
         if gaps:
-            reply["gaps"] = (gaps + reply.get("gaps", []))[:12]
+            reply["gaps"] = (gaps + reply.get("gaps", []))[:MAX_SHARE_IMAGES]
     return reply
 
 
@@ -138,7 +139,7 @@ def article(public, ref, url, row, page):
             "safe_code": diagnostics.code(code),
             "attempts": [diagnostics.attempt(page.channel, code)],
         }
-        if code == "access_wall" and ref.startswith("link") and row.get("description"):
+        if code in ("access_wall", "login_required") and ref.startswith("link") and row.get("description"):
             card = {
                 "ref": ref,
                 "source": urlsplit(url).hostname,

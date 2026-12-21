@@ -154,7 +154,9 @@ class PublicTools:
     def _read(self, args, browser, timeout):
         ref = args["ref"]  # run_one validates targets and the complete argument set before I/O.
         row = self.sources[ref]
-        url = self.egress.open(row["url"])
+        route = share_sources.shared_request(self.turn.web, self.run, row)
+        wire = self.egress.open(route.initial, route=route) if route else self.egress.open(row["url"])
+        url = self.turn.web.redact(wire) if route else wire
         if share_review.screen(self.turn, self.run, url=url, title=row["title"]):
             return self.deny()
         guard = partial(share_sources.require_render, self.turn, self.run)
@@ -181,7 +183,9 @@ class PublicTools:
             if routed:
                 return public_evidence.routed(self, *routed, ref=ref)
             options = {"guard": guard} if browser else {}
-            page = self.turn.web.read(url, browser=browser, media=self.fetch_media, timeout_s=timeout, **options)
+            if route:
+                options["route"] = route
+            page = self.turn.web.read(wire, browser=browser, media=self.fetch_media, timeout_s=timeout, **options)
         return public_evidence.article(self, ref, url, row, page)
 
     def deny(self):
@@ -222,11 +226,12 @@ class PublicTools:
     def next_source(self, args, reply):
         """Issue a constrained capability after an actual wall, never for a search hit or a card."""
         ref = args.get("ref")
-        if not reply.get("items") and reply["safe_code"] == "access_wall" and self.can_search:
+        wall = reply["safe_code"] in ("access_wall", "login_required")
+        if not reply.get("items") and wall and self.can_search:
             reply["hint"] = "原页受限。请用公开标题或关键词换获准来源核对，注明原页未读到，勿尝试绕过限制。"
         if not isinstance(ref, str) or ref not in self.permalinks or reply.get("items"):
             return
-        if reply["safe_code"] == "access_wall" and "via" not in args:
+        if wall and "via" not in args:
             self.retry[ref] = "public_permalink"
         elif args.get("via") == "public_permalink" and reply["safe_code"] == "empty_result":
             self.retry[ref] = "public_index"
@@ -285,8 +290,8 @@ class PublicTools:
             if self.access.denial and reply.get("gaps"):
                 reply["purpose"] = "deliver" if deliver else "inspect"
             return public_passages.slice_reply(reply, limits, focus)
-        except Unsafe:
-            return {"safe_code": "invalid_arguments"}
+        except Unsafe as exc:
+            return {"safe_code": "egress_denied" if str(exc) in ("egress_denied", "nonpublic") else "invalid_arguments"}
         except (TimeoutError, OSError) as exc:
             detail = "read_timeout" if isinstance(exc, TimeoutError) else "connection_error"
             return {"safe_code": detail, "attempts": [diagnostics.attempt("search" if search else "http", detail)]}

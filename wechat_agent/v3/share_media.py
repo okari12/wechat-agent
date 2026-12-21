@@ -1,20 +1,24 @@
 """Prepare public visuals in a private workspace. Publish only reviewed, verified parts."""
 from __future__ import annotations
 
+import shutil
+import time
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-import shutil
-import time
 
 from . import assets, features, media, share_sources, video, vision
-from .contracts import Rejected
+from .contracts import MAX_SHARE_IMAGES, MAX_VIDEO_CANDIDATES, Rejected
 from .public_http import Unsafe, remaining
 from .runtime import check_lease
 from .share_review import mark
 
 NOTES = {
     "media_limit": "附件超过本群下载上限。",
+    "media_too_large": "附件超过本群下载上限。",
+    "egress_denied": "附件地址未通过外发安全检查。",
+    "login_required": "原站要求登录，无法获取附件。",
+    "restricted": "原站限制访问，无法获取附件。",
     "video_size": "视频压缩后仍无法满足本群发送大小限制。",
     "video_invalid": "无法完整读取或转换该视频。",
     "video_duration": "视频时长超过本群上限。",
@@ -96,7 +100,7 @@ def lookup(turn, run, key, mode):
                            (run["s"], key)).fetchall()
     if not mode and not parts:
         return hit, Material(reused=True)
-    if not mode or not 1 <= len(parts) <= 4:
+    if not mode or not 1 <= len(parts) <= MAX_SHARE_IMAGES:
         return None, None
     found = []
     try:
@@ -113,7 +117,41 @@ def lookup(turn, run, key, mode):
     return dict(hit, coverage=parts[0]["coverage"]), Material(tuple(found), reused=True)
 
 
-def prepare_clip(turn, run, page, folder, cfg, end, inspect):
+def download(reader, page, url, file, kind, limit, end, boundary=None):
+    try:
+        route = page.media_request(url)
+        options = {"route": route} if route else {}
+        if boundary:
+            url = boundary.open(url, **options)
+        reader.download(url, file, kind=kind, max_bytes=limit, timeout_s=remaining(end), **options)
+    except Unsafe as exc:
+        if str(exc) in ("nonpublic", "invalid_url", "outside_requested_site", "egress_denied"):
+            raise Rejected("egress_denied") from None
+        raise Rejected(str(exc) if str(exc) in NOTES else "media_unreadable") from None
+
+
+def _source(turn, run, page, source, cap, end, boundary):
+    """One lease, deadline and byte allowance across all variants of this exact video."""
+    links = tuple(dict.fromkeys((page.video, *page.video_candidates)))[:MAX_VIDEO_CANDIDATES]
+    for i, link in enumerate(links):
+        with turn.store.read() as db:
+            check_lease(db, run, turn.clock())
+        try:
+            with source.open("xb") as stream:
+                download(turn.web, page, link, stream, "video", cap, end, boundary)
+            if source.stat().st_size > cap:
+                raise Rejected("media_limit")
+            return video.probe(source, end)
+        except (Rejected, OSError) as exc:
+            if i + 1 == len(links) or isinstance(exc, Rejected) and str(exc) not in ("media_unreadable", "video_invalid"):
+                raise
+            cap -= source.stat().st_size
+            if cap <= 0:
+                raise Rejected("media_limit") from None
+            source.unlink()
+
+
+def prepare_clip(turn, run, page, folder, cfg, end, inspect, *, boundary=None):
     cap = cfg.source_limit(inspect)
     if not cap:
         raise Rejected("media_disabled")
@@ -126,11 +164,7 @@ def prepare_clip(turn, run, page, folder, cfg, end, inspect):
     if shutil.disk_usage(folder).free < cap + (cfg.send_mb+512)*video.MiB:
         raise Rejected("media_low_space")
     source = folder/"source.mp4"
-    with source.open("xb") as stream:
-        turn.web.download(page.video, stream, kind="video", max_bytes=cap, timeout_s=remaining(end))
-    if source.stat().st_size > cap:
-        raise Rejected("media_limit")
-    info = video.probe(source, end)
+    info = _source(turn, run, page, source, cap, end, boundary)
     video.check_duration(info, seconds)
     sheet = video.frames(source, info, end)
     media.inspect_bytes(sheet)
@@ -150,7 +184,9 @@ def _pictures(turn, run, page, cfg, end):
         with turn.store.read() as db:
             check_lease(db, run, turn.clock())
         data = BytesIO()
-        turn.web.download(url, data, kind="image", max_bytes=min(media.MAX_BYTES, left), timeout_s=remaining(end))
+        if not left:
+            raise Rejected("media_limit")
+        download(turn.web, page, url, data, "image", min(media.MAX_BYTES, left), end)
         raw = data.getvalue()
         left -= len(raw)
         if left < 0:

@@ -20,7 +20,6 @@ from . import (
     vision,
 )
 from .contracts import Rejected, digest
-from .public_http import remaining
 from .runtime import check_lease, read_deadline
 from .storage import capabilities
 
@@ -44,21 +43,29 @@ class Collector:
         self.denial, self.limit, self.search_limit = access.denial, access.limit, access.search_limit
         self.asked, self.send, self.access = access.may_read, access.can_deliver, access
 
-    def _read(self, url, end):
+    def _read(self, page, url, end, limit):
         try:
             with self.turn.store.read() as db:
                 check_lease(db, self.run, self.turn.clock())
             data = BytesIO()
-            self.turn.web.download(
-                self.egress.open(url),
-                data,
-                kind="image",
-                max_bytes=assets.MAX_IMAGE,
-                timeout_s=remaining(end),
-            )
+            share_media.download(self.turn.web, page, url, data, "image", limit, end, self.egress)
             return self._validated(data.getvalue())
+        except Rejected as exc:
+            if str(exc) not in share_media.NOTES:
+                raise
+            return self._failure(str(exc))
         except (TimeoutError, OSError, ValueError, ImportError):
-            return "media_unavailable"
+            return "media_unreadable"
+
+    @staticmethod
+    def _failure(code):
+        if code in ("video_duration", "egress_denied", "media_too_large", "login_required", "media_unreadable"):
+            return code
+        if code in ("media_limit", "video_size"):
+            return "media_too_large"
+        if code in ("media_low_space", "video_tools"):
+            return "service_unavailable"
+        return "access_wall" if code == "restricted" else "media_unreadable"
 
     @staticmethod
     def _validated(raw):
@@ -80,7 +87,7 @@ class Collector:
         except (TimeoutError, OSError, ValueError, ImportError):
             return "media_unavailable"
 
-    def _reserve(self, candidates, *, search):
+    def _reserve(self, candidates, *, search, size=assets.MAX_IMAGE):
         with self.turn.store.write() as db:
             check_lease(db, self.run, self.turn.clock())
             if code := denial(db, self.run):
@@ -92,16 +99,16 @@ class Collector:
             for ref, index, url in candidates:
                 if (
                     count >= (self.search_limit if search else self.limit)
-                    or used + assets.MAX_IMAGE > media.MAX_BATCH
+                    or used + size > media.MAX_BATCH
                 ):
                     break
                 if db.execute(
                     "INSERT OR IGNORE INTO media_reads VALUES(?,?,?,?)",
-                    (*self.key[:2], digest(url), assets.MAX_IMAGE),
+                    (*self.key[:2], digest(url), size),
                 ).rowcount:
                     jobs.append((ref, index, url))
                     count += 1
-                    used += assets.MAX_IMAGE
+                    used += size
             return jobs
 
     def _clip_asset(self, ref, page, timeout):
@@ -126,10 +133,10 @@ class Collector:
                 (*self.key[:2], digest(page.video), cfg.source_limit(False)),
             )
         try:
-            self.egress.open(page.video)
             with TemporaryDirectory(dir=self.turn.store.root) as folder:
                 visual = share_media.prepare_clip(
-                    self.turn, self.run, page, Path(folder), cfg, time.monotonic() + timeout, False
+                    self.turn, self.run, page, Path(folder), cfg, time.monotonic() + timeout, False,
+                    boundary=self.egress,
                 )
                 interrupts.check(self.turn, self.run)
                 if self.turn.clock() + 6000 >= read_deadline(self.run):
@@ -155,19 +162,11 @@ class Collector:
         except Rejected as exc:
             if str(exc) not in share_media.NOTES:
                 raise
-            if str(exc) == "video_duration":
-                return "video_duration"
-            if str(exc) in ("media_limit", "video_size"):
-                return "media_too_large"
-            return (
-                "service_unavailable"
-                if str(exc) in ("media_low_space", "video_tools")
-                else "media_unavailable"
-            )
+            return self._failure(str(exc))
         except TimeoutError:
             return "read_timeout"
         except (ValueError, OSError):
-            return "media_unavailable"
+            return "media_unreadable"
 
     def gather_clip(self, ref, page, reply, timeout):
         result = self._clip_asset(ref, page, timeout)
@@ -176,7 +175,7 @@ class Collector:
         else:
             reply.update(assets=[result], asset_ids=[result["asset_id"]])
 
-    def gather(self, candidates, reply, timeout, *, search=False):
+    def gather(self, candidates, reply, timeout, *, search=False, pages):
         if not self.asked or self.denial or not candidates:
             reply["gaps"] = [
                 {"safe_code": self.denial or ("empty_result" if self.asked else "missing_authorization")}
@@ -186,14 +185,18 @@ class Collector:
         if timeout <= 0:
             reply["gaps"] = [{"safe_code": "budget_exhausted"}]
             return
-        jobs = self._reserve(candidates, search=search)
+        slots = min(len(candidates), self.search_limit if search else self.limit)
+        size = min(assets.MAX_IMAGE, media.MAX_BATCH // max(1, slots))
+        jobs = self._reserve(candidates, search=search, size=size)
         if not jobs:
             reply["gaps"] = [{"safe_code": "budget_exhausted"}]
             return
         end = time.monotonic() + min(timeout, 12)
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="public-image") as pool:
-            downloads = list(pool.map(lambda job: self._read(job[2], end), jobs))
-        self._publish(candidates, jobs, downloads, reply)
+            downloads = list(pool.map(lambda job: self._read(pages[job[:2]], job[2], end, size), jobs))
+        # A verified album must fit within the existing call budget. Never group unrelated hits.
+        album = not search and len(jobs) > 4 and all(pages[j[:2]].media_scope for j in jobs)
+        self._publish(candidates, jobs, downloads, reply, batch=4 if album else 1)
 
     def reserve_screen(self, ref, ordinal, url, scroll):
         if not self.asked or self.denial or self.access.clip:
@@ -206,37 +209,41 @@ class Collector:
     def capture(self, jobs, png, reply):
         self._publish(jobs, jobs, [self._validated(png)], reply)
 
-    def _publish(self, candidates, jobs, downloads, reply):
-        images, gaps = [], []
-        reserved = {url for _, _, url in jobs}
-        gaps.extend(
-            {"ref": ref, "ordinal": ordinal, "safe_code": "budget_exhausted"}
-            for ref, ordinal, url in candidates
-            if url not in reserved
+    def _review(self, batch):
+        with self.turn.store.read() as db:
+            now = self.turn.clock()
+            live = check_lease(db, self.run, now)
+            cost = self.turn.budget.estimate("", '{"messages":[],"tools":[]}') + 4096 * len(batch)
+            enough = quota.can_review(db, live, now, self.turn.budget, select=self.send, units=cost)
+        if not enough or now + (6000 if self.send else 3000) >= read_deadline(self.run):
+            return "budget_exhausted"
+        denied = share_review.review(
+            self.turn, self.run, [{"ref": ref, "ordinal": i} for ref, i, _ in batch],
+            images=[vision.image_part(data[2]) for _, _, data in batch],
+            visual_sources=("image",) * len(batch),
         )
+        if denied:
+            return "review_inconclusive" if denied == share_review.UNKNOWN else "policy_denied"
+        return ""
+
+    def _publish(self, candidates, jobs, downloads, reply, *, batch=1):
+        images, pending = [], []
+        reserved = {url for _, _, url in jobs}
+        gaps = [{"ref": ref, "ordinal": ordinal, "safe_code": "budget_exhausted"}
+                for ref, ordinal, url in candidates if url not in reserved]
         for (ref, ordinal, _), result in zip(jobs, downloads):
-            interrupts.check(self.turn, self.run)
             if isinstance(result, str):
                 gaps.append({"ref": ref, "ordinal": ordinal, "safe_code": result})
-                continue
-            with self.turn.store.read() as db:
-                now = self.turn.clock()
-                live = check_lease(db, self.run, now)
-                enough = quota.can_review(db, live, now, self.turn.budget, select=self.send, visual=True)
-            if not enough or now + (6000 if self.send else 3000) >= read_deadline(self.run):
-                gaps.append({"ref": ref, "ordinal": ordinal, "safe_code": "budget_exhausted"})
-                continue
-            denied = share_review.review(
-                self.turn,
-                self.run,
-                [{"ref": ref, "ordinal": ordinal}],
-                images=[vision.image_part(result[2])],
-                visual_sources=("image",),
-            )
-            if denied:
-                code = "review_inconclusive" if denied == share_review.UNKNOWN else "policy_denied"
-                gaps.append({"ref": ref, "ordinal": ordinal, "safe_code": code})
-                continue
-            asset_id = self.workspace.publish(ref, ordinal, result)
-            images.append({"ref": ref, "ordinal": ordinal, "asset_id": asset_id})
+            else:
+                pending.append((ref, ordinal, result))
+        for start in range(0, len(pending), batch):
+            interrupts.check(self.turn, self.run)
+            group = pending[start:start+batch]
+            code = self._review(group)
+            for ref, ordinal, data in group:
+                if code:
+                    gaps.append({"ref": ref, "ordinal": ordinal, "safe_code": code})
+                else:
+                    asset_id = self.workspace.publish(ref, ordinal, data)
+                    images.append({"ref": ref, "ordinal": ordinal, "asset_id": asset_id})
         reply.update(assets=images, asset_ids=[i["asset_id"] for i in images], gaps=gaps)

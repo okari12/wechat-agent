@@ -6,9 +6,10 @@ import json
 import re
 import socket
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from threading import BoundedSemaphore
 from urllib.parse import unquote_plus, urljoin, urlsplit, urlunsplit
 
@@ -67,6 +68,50 @@ def remaining(end):
     return left
 
 
+def login_url(url):
+    return any(part in {"login", "login.html", "signin", "sign-in", "passport"}
+               for part in unquote_plus(urlsplit(url).path).lower().split("/"))
+
+
+def trace_event_only(_event, info):
+    """Keep httpcore debug event names, never signed Location headers or exception payloads."""
+    info.clear()
+
+
+def _read_bounded(response, end, limit):
+    encoding = response.headers.get("content-encoding", "identity").lower().strip() or "identity"
+    length = response.headers.get("content-length")
+    if (encoding not in ("identity", "gzip", "deflate") or length is not None
+            and (not length.isascii() or not length.isdecimal() or len(length) > 12 or int(length) > limit)):
+        return None
+    body, raw_total = bytearray(), 0
+    # Even an in-memory transport may cache decoded bytes before validating the gzip trailer.
+    if response.is_stream_consumed and not isinstance(response.stream, httpx.ByteStream):
+        return None
+    chunks = response.stream if response.is_stream_consumed else response.iter_raw()
+    codec = None if encoding == "identity" else zlib.decompressobj(
+        zlib.MAX_WBITS + (16 if encoding == "gzip" else 0))
+    for chunk in chunks:
+        remaining(end)
+        raw_total += len(chunk)
+        if raw_total > limit:
+            return None
+        if codec:
+            try:
+                chunk = codec.decompress(chunk, limit - len(body) + 1)
+            except zlib.error:
+                return None
+            if codec.unused_data or codec.unconsumed_tail:
+                return None
+        if len(body) + len(chunk) > limit:
+            return None
+        body.extend(chunk)
+    # eof includes verification of the checksum/trailer. flush() alone accepts truncated streams.
+    if codec and not codec.eof or length is not None and raw_total != int(length):
+        return None
+    return body
+
+
 class PublicHTTP:
     def __init__(self, *, transport=None, resolve=None, referer=None):
         from .egress import destination
@@ -94,54 +139,58 @@ class PublicHTTP:
         return str(min(ips, key=lambda ip: ip.version))
 
     @contextmanager
-    def stream(self, raw, *, end, accept, redirects=True, host_only=""):
-        url = self.destination(raw)
+    def stream(self, raw, *, end, accept, redirects=True, host_only="", route=None, private=None):
+        url = raw
         for _ in range(6):
+            url = self.destination(url, route=route) if route else self.destination(url)
+            if route and private is not None:
+                private.update(route.private_fields(url))
             host = urlsplit(url).hostname
             if host_only and host != host_only:
                 raise Unsafe("outside_requested_site")
             addr = self.pin(url, end)
             pinned = httpx.URL(url).copy_with(host=addr)
+            agent = route.profile.user_agent if route else ""
             headers = {"Host": host, "Accept-Encoding": "identity", "Accept": accept,
-                       "User-Agent": "Mozilla/5.0 (compatible; WechatReader/3.0)"}
+                       "User-Agent": agent or "Mozilla/5.0 (compatible; WechatReader/3.0)"}
             if self.referer and (ref := self.referer(host)):
                 headers["Referer"] = ref
-            with (
-                httpx.Client(
-                    transport=self.transport,
-                    trust_env=False,
-                    follow_redirects=False,
-                    timeout=min(6, remaining(end)),
-                ) as client,
-                client.stream("GET", pinned, headers=headers, extensions={"sni_hostname": host}) as response,
-            ):
+            # Use the transport directly. Client.info logs the complete URL, including signed queries.
+            options = {"sni_hostname": host, "trace": trace_event_only,
+                       "timeout": httpx.Timeout(min(6, remaining(end))).as_dict()}
+            request = httpx.Request("GET", pinned, headers=headers, extensions=options)
+            transport = nullcontext(self.transport) if self.transport else httpx.HTTPTransport(trust_env=False)
+            with transport as http, closing(http.handle_request(request)) as response:
+                response.request = request
                 if redirects and response.is_redirect and "location" in response.headers:
-                    url = self.destination(urljoin(url, response.headers["location"]))
+                    nxt = public_url(urljoin(url, response.headers["location"]))
+                    if login_url(nxt):
+                        yield redact(nxt), response
+                        return
+                    if route:
+                        route = route.follow(nxt)
+                    url = route.initial if route else nxt
                     continue
                 yield url, response
                 return
         raise Unsafe("redirect_limit")
 
-    def get(self, raw, *, end, host_only=""):
+    def get(self, raw, *, end, host_only="", route=None, private=None):
         with self.stream(raw, end=end, accept="text/html,text/plain,application/rss+xml",
-                         host_only=host_only) as (url, response):
+                         host_only=host_only, route=route, private=private) as (url, response):
             if response.status_code != 200:
                 return url, response.status_code, "", ""
+            if response.headers.get("cf-mitigated") == "challenge":
+                return url, 403, "", ""
             kind = response.headers.get("content-type", "").partition(";")[0].lower().strip()
             if kind == "video/mp4":
                 return url, 200, kind, ""
             if kind not in ("text/html", "text/plain", "application/xhtml+xml", "application/rss+xml",
                             "text/xml", "application/xml"):
                 return url, 415, "", ""
-            if (int(response.headers.get("content-length", "0")) > LIMIT
-                    or response.headers.get("content-encoding", "identity").lower() != "identity"):
+            body = _read_bounded(response, end, LIMIT)
+            if body is None:
                 return url, 413, "", ""
-            body = bytearray()
-            for chunk in response.iter_bytes():
-                remaining(end)
-                if len(body) + len(chunk) > LIMIT:
-                    return url, 413, "", ""
-                body.extend(chunk)
             encoding = (response.charset_encoding or "utf-8").lower()
             encoding = encoding if encoding in ("utf-8", "gb2312", "gbk", "gb18030", "big5") else "utf-8"
             return url, 200, kind, body.decode(encoding, errors="replace")
@@ -149,24 +198,24 @@ class PublicHTTP:
     def metadata(self, url, end):
         with self.stream(url, end=end, accept="application/json", redirects=False) as (final, response):
             if (final != url or response.status_code != 200
-                    or response.headers.get("content-type", "").split(";")[0] != "application/json"
-                    or response.headers.get("content-encoding", "identity") != "identity"):
+                    or response.headers.get("content-type", "").split(";")[0] != "application/json"):
                 return {}
-            data = bytearray()
-            for chunk in response.iter_bytes():
-                remaining(end)
-                if len(data) + len(chunk) > 256*1024:
-                    return {}
-                data.extend(chunk)
+            data = _read_bounded(response, end, 256 * 1024)
+            if data is None:
+                return {}
             result = json.loads(data)
             return result if isinstance(result, dict) else {}
 
-    def download(self, raw, file, *, end, kind, limit):
+    def download(self, raw, file, *, end, kind, limit, route=None):
         types = {"video": ("video/mp4", "application/octet-stream"),
                  "image": ("image/jpeg", "image/png", "image/webp")}.get(kind)
         if not types or type(limit) is not int or not 0 < limit <= 200 * 1024**2:
             raise Unsafe("invalid_limit")
-        with self.stream(raw, end=end, accept=",".join(types)) as (_, response):
+        with self.stream(raw, end=end, accept=",".join(types), route=route) as (url, response):
+            if response.status_code == 401 or login_url(url):
+                raise Unsafe("login_required")
+            if response.status_code in (403, 429) or response.headers.get("cf-mitigated") == "challenge":
+                raise Unsafe("restricted")
             mime = response.headers.get("content-type", "").partition(";")[0].lower().strip()
             if (response.status_code != 200 or mime not in types or response.headers.get("content-range")
                     or response.headers.get("content-encoding", "identity").lower() != "identity"):
@@ -174,13 +223,13 @@ class PublicHTTP:
             size = response.headers.get("content-length")
             if size is not None and (not size.isascii() or not size.isdecimal() or len(size) > 12
                                      or not 0 < int(size) <= limit):
-                raise Unsafe("media_limit")
+                raise Unsafe("media_too_large")
             total = 0
             for chunk in response.iter_bytes():
                 remaining(end)
                 total += len(chunk)
                 if total > limit:
-                    raise Unsafe("media_limit")
+                    raise Unsafe("media_too_large")
                 if file.write(chunk) != len(chunk):
                     raise OSError("incomplete_write")
             if not total or size is not None and int(size) != total:

@@ -12,9 +12,10 @@ from tempfile import TemporaryDirectory
 
 import httpx
 
-from . import addressing, audio, transfer
+from . import addressing, audio, media, transfer
 from .assets import MAX_IMAGE
 from .contracts import (
+    MAX_SHARE_IMAGES,
     Message,
     Rejected,
     Scope,
@@ -74,10 +75,18 @@ def _payload(scope, packet):
         raise Rejected("invalid_packet")
     if "originals" in packet:
         parts=packet["originals"]
-        if (not isinstance(parts,list) or not 1<=len(parts)<=4 or
+        if (not isinstance(parts,list) or not 1 <= len(parts) <= MAX_SHARE_IMAGES or
                 packet["kind"]!=("image" if len(parts)==1 else "forward_bundle")):
             raise Rejected("invalid_packet")
-        return Payload(scope, item, "", b"", originals=tuple(_image_bytes(part, original=True) for part in parts))
+        images = []
+        remaining = media.MAX_BATCH
+        for part in parts:
+            image = _image_bytes(part, original=True)
+            remaining -= len(image)
+            if remaining < 0:
+                raise Rejected("invalid_packet")
+            images.append(image)
+        return Payload(scope, item, "", b"", originals=tuple(images))
     if packet["kind"] == "text" and isinstance(packet["text"], str) and packet["text"]:
         route = addressing.checked(scope, packet["address"]) if "address" in packet else None
         return Payload(scope, item, packet["text"], b"", address=route)

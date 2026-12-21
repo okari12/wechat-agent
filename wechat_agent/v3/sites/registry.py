@@ -5,11 +5,13 @@ import math
 import re
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
+from ..contracts import MAX_SHARE_IMAGES, MAX_VIDEO_CANDIDATES
 from ..excerpts import ARTICLE_CHARS
 from ..public_http import Unsafe, public_url, redact, target
+from .requests import MediaScope, Request, RequestProfile
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,8 @@ class Adapter:
     referer: str = ""
     api: str = ""
     duration: tuple[str, int] | None = None
+    request_profile: RequestProfile = field(default_factory=RequestProfile)
+    media_hosts: tuple[str, ...] = ()
 
     def __post_init__(self):
         if (not isinstance(self.hosts, tuple) or not self.hosts or type(self.revision) is not int
@@ -34,7 +38,9 @@ class Adapter:
             or type(self.duration[1]) is not int or not 1 <= self.duration[1] <= 1800
         ):
             raise ValueError("invalid_duration")
-        for host in self.hosts:
+        if not isinstance(self.request_profile, RequestProfile) or not isinstance(self.media_hosts, tuple):
+            raise TypeError("invalid_request_profile")
+        for host in (*self.hosts, *self.media_hosts):
             name = host.removeprefix("*.")
             if public_url(f"https://{name}/") != f"https://{name}/" or urlsplit(f"https://{name}").hostname != name:
                 raise ValueError("invalid_host")
@@ -81,18 +87,30 @@ class Registry:
         rule = self.find(urlsplit(url).hostname)
         return rule.duration if rule else None
 
-    def browser(self, url):
+    def browser_target(self, url):
         rule = self.find(urlsplit(url).hostname)
         if (rule and rule.browser_target and (known := rule.browser_target(url))
                 and public_url(known) == redact(known) and self.find(urlsplit(known).hostname) is rule):
             return known
         return ""
 
-    def target(self, url):
+    def fetch_url(self, url):
         clean = target(url)
-        return self.browser(clean) or clean
+        rule = self.find(urlsplit(clean).hostname)
+        if rule and rule.request_profile.resource and rule.request_profile.resource(urlsplit(clean)):
+            return clean
+        return self.browser_target(clean) or clean
 
-    def redact(self, url):
+    def request(self, url, *, event=()):
+        """Only share_sources rows yield a nonempty binding. Search hits remain untrusted."""
+        clean = self.fetch_url(url)
+        rule = self.find(urlsplit(clean).hostname)
+        if not rule or rule.request_profile == RequestProfile():
+            return None
+        origin = "user_shared" if event else "model_generated"
+        return Request(origin, clean, rule.hosts, rule.request_profile, event)
+
+    def citation_url(self, url):
         base = redact(url)
         rule = self.find(urlsplit(base).hostname)
         if rule and rule.citation:
@@ -100,6 +118,8 @@ class Registry:
             if redact(cited) == base:
                 return cited
         return base
+
+    browser, target, redact = browser_target, fetch_url, citation_url
 
     def enrich(self, page, html, http, end, media):
         rule = self.find(urlsplit(page.url).hostname)
@@ -114,13 +134,19 @@ class Registry:
             remaining -= 1
             return http.metadata(url, end)
 
-        source = replace(page, url=self.redact(page.url))
+        source = replace(page, url=self.citation_url(page.url))
+        if rule.media_hosts:
+            # Unbound OpenGraph tags are not evidence of a specific post's media.
+            source = replace(source, images=(), video="", video_candidates=(), media_scope=None)
         # Optional parsers cannot turn an independent article into a failed request.
         with suppress(Exception):
             candidate = rule.extract(source, html, metadata=metadata, media=media)
             if _valid(source, candidate):
+                if rule.media_hosts and candidate is not source:
+                    links = (*candidate.images, candidate.video, *candidate.video_candidates)
+                    return replace(candidate, media_scope=MediaScope(source.url, rule.media_hosts, links))
                 return candidate
-        return page
+        return source
 
 
 def _valid(source, result):
@@ -131,9 +157,11 @@ def _valid(source, result):
             or not isinstance(result.channel, str) or not 1 <= len(result.channel) <= 48
             or type(result.duration) not in (int, float) or not math.isfinite(result.duration) or result.duration < 0
             or type(result.video_bytes) is not int or result.video_bytes < 0
-            or not isinstance(result.video, str) or not isinstance(result.images, tuple) or len(result.images) > 4):
+            or not isinstance(result.video, str) or not isinstance(result.images, tuple) or len(result.images) > MAX_SHARE_IMAGES
+            or not isinstance(result.video_candidates, tuple) or len(result.video_candidates) > MAX_VIDEO_CANDIDATES
+            or result.video_candidates and result.video_candidates[0] != result.video):
         return False
     if result.status not in ("ok", "partial"):
         return not (result.title or result.text or result.video or result.images)
-    urls = (*result.images, result.video) if result.video else result.images
+    urls = (*result.images, result.video, *result.video_candidates) if result.video else result.images
     return all(public_url(url) == url for url in urls)

@@ -190,12 +190,11 @@ class Routes:
                 raise Rejected("invalid_arguments", field="cursor")
             return None
         service = self.ports.read_port(action)
-        if action.operation == "post":
+        if action.operation in ("post", "article"):
             if "cursor" in args:
                 raise Rejected("invalid_arguments", field="cursor")
-            value = self._execute(
-                service, ("post", action.value), lambda: service.post(action.value, timeout)
-            )
+            read = service.article if action.operation == "article" else service.post
+            value = self._execute(service, (action.operation, action.value), lambda: read(action.value, timeout))
             return service.name, value, ""
         if not direct:
             raise Rejected("invalid_arguments", field="target")

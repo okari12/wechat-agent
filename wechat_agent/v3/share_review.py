@@ -1,9 +1,14 @@
 """Independent, strictly typed review. The persona and the shared page cannot select a policy."""
 from __future__ import annotations
 
+import os
+import unicodedata
+from urllib.parse import unquote
+
+from wechat_agent.core import share_rules
 from wechat_agent.core.decisions import InvalidDecision
 from wechat_agent.core.share_review import ReviewDecision, output_contract
-from wechat_agent.core.share_rules import match
+
 from .contracts import Rejected
 from .runtime import check_lease
 from .storage import trace
@@ -11,6 +16,23 @@ from .storage import trace
 TOPICS = "中国政治"
 DENIED = "这条分享触发了本群规则，不能转述。"
 UNKNOWN = "内容审核暂时没有明确结果，这次无法转述。"
+
+
+_RELAXABLE = frozenset({"explicit_sexual", "sexual_services"})
+
+
+def _local_decision(*, title="", text="", url=""):
+    decision = share_rules.match(topics=TOPICS, title=title, text=text, url=url)
+    if not decision or decision.category not in _RELAXABLE:
+        # minor_safety, cn_politics and any future category stay enforced.
+        return decision
+    if os.environ.get("WECHAT_V3_RELAX_SCREEN", "").strip().lower() not in {"1", "true", "yes"}:
+        return decision
+    # The shared matcher stops at the first hit. Adult keywords can precede a topic veto.
+    value = unicodedata.normalize("NFKC", "\n".join((title, text, unquote(url))))
+    if share_rules._CHINA_POLITICS.search(share_rules._REMOVE.sub("", value)):
+        return ReviewDecision("political_issue", "text")
+    return None
 
 
 def mark_all(app, run, entries):
@@ -40,11 +62,11 @@ def verdict(app, run, decision):
 
 def denies(text):
     """Pure check for material considered inside an existing transaction."""
-    return bool(match(topics=TOPICS, title="", text=text, url=""))
+    return _local_decision(text=text) is not None
 
 
 def screen(app, run, *, title="", text="", url=""):
-    block = match(topics=TOPICS, title=title, text=text, url=url)
+    block = _local_decision(title=title, text=text, url=url)
     return verdict(app, run, block) if block else ""
 
 

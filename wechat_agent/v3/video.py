@@ -1,18 +1,18 @@
 """Per-scope transfer policy and bounded local MP4 operations. Never pass a URL to a codec."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from fractions import Fraction
 import json
 import math
 import os
 import re
-from pathlib import Path
 import shutil
 import subprocess
 import time
+from dataclasses import asdict, dataclass, field
+from fractions import Fraction
+from pathlib import Path
 
-from .contracts import Rejected, encode, identity
+from .contracts import MAX_SHARE_IMAGES, Rejected, encode, identity
 from .storage import policy
 
 MiB = 1024 * 1024
@@ -20,7 +20,7 @@ MAX_SIZE = 200 * MiB
 CHUNK = 2 * MiB
 RANGES = {"download_mb": (0, 200), "target_mb": (0, 100), "send_mb": (1, 200),
           "duration_s": (0, 3600), "analysis_mb": (0, 100),
-          "analysis_s": (1, 1800), "analysis_timeout_s": (0, 120), "max_images": (0, 4),
+          "analysis_s": (1, 1800), "analysis_timeout_s": (0, 120), "max_images": (0, MAX_SHARE_IMAGES),
           "search_candidates": (0, 5)}
 
 
@@ -99,7 +99,7 @@ def _run(cmd, end, allowed):
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TMP", "TEMP", "LANG"}}
     try:
-        proc = subprocess.run([binary, "-v", "error", *cmd[1:]], env=env, timeout=left,
+        proc = subprocess.run([binary, "-v", "error", *cmd[1:]], env=env, timeout=left, check=False,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise TimeoutError() from None
@@ -171,8 +171,8 @@ def fit(source, folder, info, cfg, end):
         if rate < 96_000:
             raise Rejected("video_size")
         rate = min(3_000_000, rate)
-        args += ["-vf", "scale=w='min(iw,1280)':h='min(ih,1280)':force_original_aspect_ratio=decrease:"
-                 "force_divisible_by=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+        args += ["-vf", ("scale=w='min(iw,1280)':h='min(ih,1280)':force_original_aspect_ratio=decrease:"
+                 "force_divisible_by=2"), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
                  "-maxrate", str(rate), "-bufsize", str(rate), "-b:v", str(rate), "-fpsmax", "30",
                  "-threads", "2", "-c:a", "aac", "-b:a", "64k", "-ac", "2"]
     else:

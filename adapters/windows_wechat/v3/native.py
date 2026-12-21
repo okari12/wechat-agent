@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from contextlib import contextmanager
 
@@ -48,8 +49,10 @@ def create_desktop(chat, scope, title):
         return bool(hwnd and win32gui.GetForegroundWindow() == hwnd
                     and win32gui.IsWindowEnabled(hwnd) and not win32gui.IsIconic(hwnd))
 
-    return Desktop(chat, WeChatGUI(), scope, title, active=active, gate=lambda: rhythm.gate("send"),
-                   controls=NativeControls())
+    desktop = Desktop(chat, WeChatGUI(), scope, title, active=active, gate=lambda: rhythm.gate("send"),
+                      controls=NativeControls())
+    desktop.address_enabled = os.environ.get("WECHAT_V3_NATIVE_ADDRESSING") == "1"
+    return desktop
 
 
 @contextmanager

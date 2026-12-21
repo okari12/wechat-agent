@@ -103,7 +103,7 @@ class Editor(Window):
                 self.filtered = choices
                 choices = []
             self.popup = node("AtMemberWindow", hwnd=18, children=choices)
-        elif keys == "{Backspace}":
+        elif keys == "{Back}":
             assert self.edit.endswith("@")
             self.edit = self.edit[:-1]
         else:

@@ -8,9 +8,11 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from ..contracts import MAX_SHARE_IMAGES, MAX_VIDEO_CANDIDATES
 from ..excerpts import article
 from ..public_http import Unsafe, public_url
 from .registry import Adapter
+from .requests import MOBILE, RequestProfile
 
 
 def _browser_target(url):
@@ -25,16 +27,35 @@ def episode(url):
     ident = re.fullmatch(r"/(?:video/)?(BV[A-Za-z0-9]{10})/?", p.path)
     if not ident:
         return None
-    parts = parse_qs(p.query, keep_blank_values=True).get("p", ["1"])
+    return ident[1], _part(p) or 1
+
+
+def _part(p):
+    parts = parse_qs(p.query, keep_blank_values=True).get("p")
+    if parts is None:
+        return None
     if len(parts) != 1 or not re.fullmatch(r"[1-9][0-9]{0,4}", parts[0]):
         raise Unsafe("invalid_episode")
-    return ident[1], int(parts[0])
+    return int(parts[0])
+
+
+def _landing(current, url):
+    """Never silently change the selected episode across a short URL or mobile redirect."""
+    previous, landed = urlsplit(current), urlsplit(url)
+    src, dst = episode(current), episode(url)
+    if not dst or src and src[0] != dst[0]:
+        raise Unsafe("invalid_episode")
+    requested = _part(previous)
+    if requested is not None and _part(landed) not in (None, requested):
+        raise Unsafe("invalid_episode")
+    return landed._replace(query=f"p={requested or dst[1]}").geturl() if requested else redact(url)
 
 
 def redact(value):
     public = public_url(value)
     specific = episode(public)
-    query = f"p={specific[1]}" if specific and specific[1] != 1 else ""
+    part = _part(urlsplit(public)) if urlsplit(public).hostname == "b23.tv" else specific and specific[1]
+    query = f"p={part}" if part and part != 1 else ""
     return urlsplit(public)._replace(query=query).geturl()
 
 
@@ -51,8 +72,23 @@ def _public(value):
         return ""
 
 
+def _urls(values, limit=MAX_VIDEO_CANDIDATES):
+    if not isinstance(values, (list, tuple)):
+        return ()
+    return tuple(dict.fromkeys(url for v in values[:64] if (url := _public(v))))[:limit]
+
+
+_NOTE = re.compile(r"/(?:discovery/item|item|explore)/([0-9a-fA-F]{16,32})/?")
+
+
+def _note_path(p):
+    if p.hostname not in ("xhslink.com", "www.xhslink.com") and (match := _NOTE.fullmatch(p.path)):
+        return "/explore/public-note" if len(match[1]) == 24 and not match[1].isdecimal() else p.path
+    return ""
+
+
 def _note(page, raw, *, metadata, media):
-    note_id = re.fullmatch(r"/(?:discovery/item|item|explore)/([0-9a-fA-F]{16,32})/?", urlsplit(page.url).path)
+    note_id = _NOTE.fullmatch(urlsplit(page.url).path)
     if not note_id:
         return page
     note_id = note_id[1]
@@ -66,7 +102,7 @@ def _note(page, raw, *, metadata, media):
     if not note:
         notes = obj.get("note", {}).get("noteDetailMap", {})
         note = notes.get(note_id, {}).get("note")
-    if not isinstance(note, dict) or (note.get("noteId") or note.get("id") or note_id) != note_id:
+    if not isinstance(note, dict) or (note.get("noteId") or note.get("id")) != note_id:
         return page
     title = _text(note.get("title"))
     text, shortened = article(note.get("desc"))
@@ -79,22 +115,21 @@ def _note(page, raw, *, metadata, media):
             url = _public(item.get("url") or item.get("urlDefault") or links[-1].get("url"))
             if url and url not in pictures:
                 pictures.append(url)
-    video, duration = "", 0
+    streams_found, duration = [], 0
     if note.get("type") == "video":
         source = note.get("video") or {}
         streams = source.get("media", {}).get("stream", {})
         for name in ("h264", "h265"):
             for item in (streams.get(name) or [])[:8]:
-                video = _public(item.get("masterUrl"))
-                if video:
-                    break
-            if video:
-                break
-        value = source.get("capa", {}).get("duration", 0)
+                if isinstance(item, dict):
+                    streams_found.append(item.get("masterUrl"))
+                    streams_found.extend(_urls(item.get("backupUrls")))
+        value = source.get("capa", {}).get("duration") or source.get("media", {}).get("video", {}).get("duration")
         if type(value) in (int, float) and value > 0:
             duration = value/1000 if value > 10000 else value
+    clips = _urls(streams_found)
     return replace(page, status="partial" if shortened else "ok", title=title, text=text, channel="note",
-                   images=tuple(pictures[:4]), video=video, duration=duration)
+                   images=tuple(pictures[:MAX_SHARE_IMAGES]), video=clips[0] if clips else "", video_candidates=clips, duration=duration)
 
 
 def _video(page, raw, *, metadata, media):
@@ -137,26 +172,79 @@ def _selected_video(page, part, metadata, media):
         playback = metadata(url)
         parts = playback.get("data", {}).get("durl", [])
         if playback.get("code") == 0 and len(parts) == 1:
-            candidate = _public(parts[0].get("url"))
+            clips = _urls((parts[0].get("url"), *_urls(parts[0].get("backup_url"))))
             size = parts[0].get("size")
-            if candidate:
-                return replace(result, status="ok", video=candidate,
+            if clips:
+                return replace(result, status="ok", video=clips[0], video_candidates=clips,
                                video_bytes=size if type(size) is int and size > 0 else 0)
     except (OSError, ValueError, TypeError, AttributeError, httpx.HTTPError, RecursionError):
         pass
     return result
 
 
+def _video_id(p):
+    pieces = p.path.strip("/").split("/")
+    if pieces[:-1] not in (["share", "video"], ["video"], ["note"]):
+        return ""
+    ident = pieces[-1]
+    return ident if ident.isascii() and ident.isdecimal() and 10 <= len(ident) <= 20 else ""
+
+
+def _douyin_path(p):
+    ident = _video_id(p)
+    return "/share/video/public-id/" if len(ident) == 19 and ident.startswith("7") else ""
+
+
+def _douyin(page, raw, *, metadata, media):
+    ident = _video_id(urlsplit(page.url))
+    start = re.search(r"<script\b[^>]*>\s*window\._ROUTER_DATA\s*=\s*", raw)
+    if not ident or not start:
+        return page
+    state, end = json.JSONDecoder().raw_decode(raw, start.end())
+    if not raw[end:].lstrip().removeprefix(";").lstrip().startswith("</script>"):
+        return page
+    data = state["loaderData"]["video_(id)/page"]["videoInfoRes"]
+    if data.get("status_code", 0) not in (0, "0"):
+        return type(page)("restricted", page.url)
+    item = data["item_list"][0]
+    if str(item.get("aweme_id", "")) != ident:
+        return type(page)("unreadable", page.url)
+    author = _text((item.get("author") or {}).get("nickname"), 80)
+    text, clipped = article(item.get("desc"))
+    video = item.get("video") or {}
+    images = []
+    for picture in (item.get("images") or [])[:24]:
+        if isinstance(picture, dict) and (links := _urls(picture.get("url_list"))):
+            images.append(links[0])
+    cover = _urls((video.get("cover") or {}).get("url_list"), 1)
+    clips = _urls((video.get("play_addr") or {}).get("url_list"))
+    duration = video.get("duration") or item.get("duration")
+    seconds = duration / 1000 if type(duration) in (int, float) and duration > 0 else 0
+    return replace(page, channel="douyin", status="partial" if clipped or not text else "ok",
+                   title=author, text=text, images=_urls(images, MAX_SHARE_IMAGES) or cover, duration=seconds,
+                   video=clips[0] if clips else "", video_candidates=clips)
+
+
 RULES = {
     "bilibili": (
-        Adapter(("bilibili.com", "*.bilibili.com", "b23.tv"), extract=_video, citation=redact,
+        Adapter(("bilibili.com", "*.bilibili.com", "b23.tv"), revision=2, extract=_video, citation=redact,
+                request_profile=RequestProfile(redirect=_landing),
+                media_hosts=("*.bilivideo.com", "*.hdslb.com"),
                 api="https://api.bilibili.com/", duration=("bilibili", 300)),
-        Adapter(("api.bilibili.com", "bilivideo.com", "*.bilivideo.com"), referer="https://www.bilibili.com/"),
+        Adapter(("api.bilibili.com", "bilivideo.com", "*.bilivideo.com", "*.hdslb.com"),
+                referer="https://www.bilibili.com/"),
     ),
     "xiaohongshu": (
-        Adapter(("www.xiaohongshu.com", "xiaohongshu.com", "www.rednote.com"),
-                extract=_note, browser_target=_browser_target),
+        Adapter(("www.xiaohongshu.com", "xiaohongshu.com", "www.rednote.com", "rednote.com",
+                 "xhslink.com", "www.xhslink.com"), revision=2, extract=_note, browser_target=_browser_target,
+                request_profile=RequestProfile(MOBILE, ("xsec_token",), _note_path),
+                media_hosts=("*.xhscdn.com", "*.xhscdn.net")),
         Adapter(("*.xhscdn.com", "*.xhscdn.net"), referer="https://www.xiaohongshu.com/"),
+    ),
+    "douyin": (
+        Adapter(("douyin.com", "www.douyin.com", "v.douyin.com", "iesdouyin.com", "www.iesdouyin.com"),
+                extract=_douyin, request_profile=RequestProfile(MOBILE, resource=_douyin_path),
+                media_hosts=("aweme.snssdk.com", "*.douyinvod.com", "*.douyinpic.com")),
     ),
     "weibo": (
         Adapter(("weibo.com", "www.weibo.com", "m.weibo.cn"), browser_target=_browser_target),

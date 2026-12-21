@@ -128,6 +128,14 @@ def require_render(app, run):
             raise Rejected("permission_denied")
 
 
+def shared_request(reader, run, row):
+    """Only the host calls this with an authorized row from candidates(), never tool arguments."""
+    sites = getattr(reader, "sites", None)
+    if not sites or not {"s", "event", "ordinal"}.issubset(row.keys()) or row["s"] != run["s"]:
+        return None
+    return sites.request(row["url"], event=(row["s"], row["event"], row["ordinal"]))
+
+
 def cache_key(url, config, reader_identity):
     return digest("public-text-2", url, config["browser"], reader_identity)
 
@@ -142,10 +150,12 @@ def cached(db, run, key, now):
 
 
 def save(db, s, key, source, page, now):
+    # Text-only cache rows have no share_payloads.coverage. Preserve partial coverage on replay.
+    channel = "partial:" + page.channel if page.status == "partial" else page.channel
     db.execute("DELETE FROM share_cache WHERE s=? AND expires<=?", (s, now))
     db.execute(
         "INSERT OR REPLACE INTO share_cache VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (s, key, source["event"], source["ordinal"], page.url, page.title, page.text, page.channel, now, now+TTL),
+        (s, key, source["event"], source["ordinal"], page.url, page.title, page.text, channel, now, now+TTL),
     )
     db.execute(
         "DELETE FROM share_cache WHERE s=? AND cache_key IN "

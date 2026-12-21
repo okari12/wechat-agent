@@ -1,16 +1,15 @@
 """Real FFmpeg using generated ramps only. No WeChat or internet."""
-from dataclasses import replace
-from io import BytesIO
-import json
-from pathlib import Path
 import shutil
 import subprocess
 import time
+from dataclasses import replace
+from io import BytesIO
 
 import pytest
 
 from wechat_agent.v3.contracts import Rejected
-from .support import ALICE, ROOM
+
+from .support import ROOM
 
 
 @pytest.fixture(scope="module")
@@ -30,8 +29,9 @@ def movies(tmp_path_factory):
 
 
 def test_independent_limits_are_scoped_dynamic_and_do_not_mutate_defaults(rig):
-    from wechat_agent.v3.video import Limits, MiB
     from wechat_agent.v3.sites import configured
+    from wechat_agent.v3.video import Limits, MiB
+
     from .test_shares import OTHER
     rig.app.configure(OTHER, enabled=True)
     assert not rig.app.video_settings(ROOM)["enabled"]
@@ -53,12 +53,12 @@ def test_independent_limits_are_scoped_dynamic_and_do_not_mutate_defaults(rig):
         assert not db.execute("SELECT 1 FROM grants WHERE capability='links.media'").fetchone()
 
 
-@pytest.mark.parametrize("bad", [dict(enabled=1), dict(duration_s=True), dict(download_mb=201),
-                               dict(site_duration_s={"example": 1801}), dict(site_duration_s={"": 30}),
-                               dict(site_duration_s=0), dict(site_duration_s={"example": False}),
-                               dict(duration_s=3601), dict(target_mb=51, send_mb=50), dict(send_mb=0),
-                               dict(analysis_timeout_s=-1), dict(max_images=5), dict(search_candidates=6),
-                               dict(search_candidates=True), dict(unknown=0)])
+@pytest.mark.parametrize("bad", [{"enabled": 1}, {"duration_s": True}, {"download_mb": 201},
+                               {"site_duration_s": {"example": 1801}}, {"site_duration_s": {"": 30}},
+                               {"site_duration_s": 0}, {"site_duration_s": {"example": False}},
+                               {"duration_s": 3601}, {"target_mb": 51, "send_mb": 50}, {"send_mb": 0},
+                               {"analysis_timeout_s": -1}, {"max_images": 13}, {"search_candidates": 6},
+                               {"search_candidates": True}, {"unknown": 0}])
 def test_invalid_limits_fail_as_a_single_change(rig, bad):
     with pytest.raises(Rejected):
         rig.app.set_video(ROOM, **bad)
@@ -68,6 +68,7 @@ def test_invalid_limits_fail_as_a_single_change(rig, bad):
 @pytest.mark.parametrize("i", [0, 1])
 def test_real_frames_and_safe_output_compatible_or_transcoded(movies, i, tmp_path):
     from PIL import Image
+
     from wechat_agent.v3 import video
     source = movies[i]
     original = source.read_bytes()
