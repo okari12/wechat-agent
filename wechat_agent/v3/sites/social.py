@@ -240,9 +240,9 @@ RULES = {
     "bilibili": (
         Adapter(("bilibili.com", "*.bilibili.com", "b23.tv"), revision=2, extract=_video, citation=redact,
                 request_profile=RequestProfile(redirect=_landing),
-                media_hosts=("*.bilivideo.com", "*.hdslb.com"),
+                media_hosts=("*.bilivideo.com", "*.bilivideo.cn", "*.hdslb.com"),
                 api="https://api.bilibili.com/", duration=("bilibili", 300)),
-        Adapter(("api.bilibili.com", "bilivideo.com", "*.bilivideo.com", "*.hdslb.com"),
+        Adapter(("api.bilibili.com", "bilivideo.com", "*.bilivideo.com", "*.bilivideo.cn", "*.hdslb.com"),
                 referer="https://www.bilibili.com/"),
     ),
     "xiaohongshu": (
