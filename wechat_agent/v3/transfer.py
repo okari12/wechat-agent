@@ -74,11 +74,10 @@ def _send(device, ticket, data, channel="media"):
         raise
 
 
-def step(device, export, *, documents=False):
-    """Reconcile one source. None allows a retry, a mapping is a final set of verified parts."""
+def _source(device, *, documents, probe=False):
+    """A UI probe can prune stale tickets but must not consume a native export attempt."""
     db, b = device.db, device.binding
     channel, queue = ("files", "file_uploads") if documents else ("media", "media_uploads")
-    per_file, batch = (formats.MAX_BYTES, formats.MAX_BATCH) if documents else (MAX_BYTES, MAX_BATCH)
     row = db.execute(
         f"SELECT source,max(attempts) FROM {queue} WHERE b=? GROUP BY source "
         "ORDER BY max(attempts),min(rowid) LIMIT 1", (b,),
@@ -89,7 +88,8 @@ def step(device, export, *, documents=False):
     if attempts > LIMIT:
         db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
         return
-    db.execute(f"UPDATE {queue} SET attempts=attempts+1 WHERE b=? AND source=?", (b, key))
+    if not probe:
+        db.execute(f"UPDATE {queue} SET attempts=attempts+1 WHERE b=? AND source=?", (b, key))
     check = device.post(channel + "/pending", {"source": key})[channel]
     allowed = {r[0] for r in db.execute(f"SELECT part FROM {queue} WHERE b=? AND source=?", (b, key))}
     if not isinstance(check, list) or len(check) > 24:
@@ -98,6 +98,29 @@ def step(device, export, *, documents=False):
     if not tickets:
         db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
         return
+    return channel, queue, key, attempts, tickets
+
+
+def preview_pending(device):
+    documents = bool(device.files_pending())
+    source = _source(device, documents=documents, probe=True)
+    if not source:
+        return False
+    if source[3] >= LIMIT:
+        # A crashed last attempt only needs reconciliation, never a window.
+        step(device, None, documents=documents)
+        return False
+    return True
+
+
+def step(device, export, *, documents=False):
+    """Reconcile one source. None allows a retry, a mapping is a final set of verified parts."""
+    source = _source(device, documents=documents)
+    if not source:
+        return
+    channel, queue, key, attempts, tickets = source
+    db, b = device.db, device.binding
+    per_file, batch = (formats.MAX_BYTES, formats.MAX_BATCH) if documents else (MAX_BYTES, MAX_BATCH)
     try:
         files = export(key, tuple(tickets)) if attempts < LIMIT and export else {}
     except (OSError, ValueError, RuntimeError):

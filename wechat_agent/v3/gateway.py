@@ -177,7 +177,11 @@ class _Channel:
             return devices.heartbeat(app, scope, device, data, guard=check if self.account else None)
         if path != "/v3/outbox/receipt":
             with app.store.read() as db:
-                devices.require(db, scope.key, device, lease, app.clock())
+                now = app.clock()
+                devices.require(db, scope.key, device, lease, now)
+                if self.account and path == "/v3/outbox/pending" and not data:
+                    self.resolve(db, now)
+                    return {"pending": app.delivery.pending(db, scope.key, now)}
         if path == "/v3/events":
             message = _message(data)
             result = {"run": app.receive(scope, message, guard=self.guard(lease))}

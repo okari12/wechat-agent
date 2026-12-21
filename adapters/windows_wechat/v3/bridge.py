@@ -115,7 +115,28 @@ class Bridge(Loop):
             # Cleanup is optional. Never log a file name or stop message intake on failure.
             return {"errors": 1}
 
-    def tick(self, *, desktop_busy=False, cache_allowed=True):
+    def _deliver(self):
+        formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"),
+                                                ("file", "file_enabled"), ("addressing", "address_enabled"))
+                        if getattr(self.desktop, flag, False))
+        return self.device.poll(self.desktop.ready, self.desktop.submit, formats=formats)
+
+    def publish_desktop(self, state):
+        self._heartbeat("wrong_account" if state == "wrong_account" else "ok", state)
+
+    def foreground_turn(self, state, *, send):
+        """Only called by a directory with the exclusive UI turn and verified work."""
+        self.publish_desktop(state)
+        if state == "ready":
+            if send:
+                self._deliver()
+            elif self.desktop.ready():
+                self.media.advance()
+            state = "reading_media" if self.media.using_desktop else self.desktop.state()
+            self.publish_desktop(state)
+        return state
+
+    def tick(self, *, desktop_busy=False, cache_allowed=True, defer_ui=False):
         read = "ok"
         if self.device.counters()["receipts"]:
             # A native quote may refer to a confirmation whose HTTP response was lost.
@@ -140,15 +161,14 @@ class Bridge(Loop):
         uploaded, delivery, cache = 0, None, None
         if read == "ok":
             uploaded = self.device.upload()
-            if desktop == "ready":
-                formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"), ("file", "file_enabled"),
-                                                       ("addressing", "address_enabled"))
-                                if getattr(self.desktop, flag, False))
-                delivery = self.device.poll(self.desktop.ready, self.desktop.submit, formats=formats)
+            if desktop == "ready" and not defer_ui:
+                delivery = self._deliver()
                 if cache_allowed and not uploaded and delivery is None:
                     cache = self._idle_cache()
             self.voice.advance()
-            if not desktop_busy and desktop != "reading_media" and not getattr(self.desktop, "recording_unresolved", False):
+            if (not desktop_busy and desktop != "reading_media"
+                    and not (defer_ui and self.media.needs_ui)
+                    and not getattr(self.desktop, "recording_unresolved", False)):
                 self.media.advance()
             if self.desktop and self.media.using_desktop:
                 desktop = "reading_media"

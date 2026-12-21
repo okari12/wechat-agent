@@ -208,6 +208,19 @@ class Delivery:
                 state = "pending"
             _transition(db, row, state, now)
 
+    @staticmethod
+    def _candidates(db, s, now):
+        return db.execute(
+            "SELECT * FROM outbox o WHERE s=? AND state='pending' AND ready<=? AND expires>? "
+            "AND attempts<? AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.s=o.s AND p.run=o.run "
+            "AND p.part<o.part AND p.state!='confirmed') ORDER BY ready,rowid",
+            (s, now, now, MAX_ATTEMPTS),
+        )
+
+    def pending(self, db, s, now):
+        """Directory hint only. Never lease a part or return its contents to pick a window."""
+        return any(_can_send(db, item, now) for item in self._candidates(db, s, now))
+
     def claim(self, scope, device, *, ready=True, lease=None, native_address=False):
         identifier(device)
         s = scope.key
@@ -222,12 +235,7 @@ class Delivery:
             if owner and owner["device"] != device and owner["until_ms"] > now:
                 return None
             while True:
-                row = db.execute(
-                    "SELECT * FROM outbox o WHERE s=? AND state='pending' AND ready<=? AND expires>? "
-                    "AND attempts<? AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.s=o.s AND p.run=o.run "
-                    "AND p.part<o.part AND p.state!='confirmed') ORDER BY ready,rowid LIMIT 1",
-                    (s, now, now, MAX_ATTEMPTS),
-                ).fetchone()
+                row = self._candidates(db, s, now).fetchone()
                 if not row:
                     return None
                 if _can_send(db, row, now):

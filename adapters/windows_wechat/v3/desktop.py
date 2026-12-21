@@ -67,7 +67,7 @@ def _checksum(path, limit):
 
 
 class Desktop:
-    """Never select a conversation, wake a window, or clear a draft."""
+    """Only a scheduled directory turn may change chats. Never wake a window or clear a draft."""
 
     def __init__(self, chat, gui, scope, title, *, active, gate, settle=None, timeout=5, play_voice=None, controls=None):
         if scope.kind != "group" or identifier(title).strip() != title or title.endswith("@chatroom"):
@@ -97,7 +97,7 @@ class Desktop:
             return "ambiguous_title"
         return "ready"
 
-    def state(self, *, check_draft=True):
+    def state(self, *, check_draft=True, switch=False):
         if self.recording_unresolved:
             return "input_unavailable"
         try:
@@ -108,13 +108,16 @@ class Desktop:
             if not ui or not ui.ensure_window(wake=False):
                 return "window_unavailable"
             current = (ui.current_chat() or "").strip()
-            state = self._target(current)
+            change = switch and not _matches(current, self.title)
+            if change and not current:
+                return "wrong_window"
+            state = self._target(self.title if change else current)
             if state != "ready":
                 return state
             field = ui._chat_input()
             if field is None or not field.IsEnabled or field.IsOffscreen:
                 return "input_unavailable"
-            if check_draft:
+            if check_draft or switch:
                 value = ui._read_edit_value(field)
                 if not isinstance(value, str):
                     return "input_unavailable"
@@ -123,6 +126,12 @@ class Desktop:
             if not self._focused() or (ui.current_chat() or "").strip() != current:
                 return "wrong_window"
             check_account(self.chat, self.scope)
+            if change:
+                # Group-only UIA search, once. A successful click is not proof of the target.
+                if not ui.open_chat(self.title, section="群聊", retries=1):
+                    return "switch_failed"
+                self.settle()
+                return self.state()
             return "ready"
         except Rejected as exc:
             return str(exc)

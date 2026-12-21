@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .contracts import Rejected, identity, identifier
+from .contracts import Rejected, identifier, identity
 from .storage import policy
 
 FRESH_MS = 30_000
@@ -11,7 +11,7 @@ READ_STATES = ("ok", "wrong_account", "group_unavailable", "history_unavailable"
                "history_regressed", "cursor_changed", "storage_failure", "stopped")
 DESKTOP_STATES = ("ready", "receive_only", "reading_media", "unfocused", "wrong_account", "wrong_window",
                   "wrong_target", "ambiguous_title", "window_unavailable", "input_unavailable",
-                  "draft", "desktop_unavailable", "stopped")
+                  "draft", "desktop_unavailable", "switch_failed", "stopped")
 COUNTERS = ("pending", "blocked", "receipts", "rejected")
 
 

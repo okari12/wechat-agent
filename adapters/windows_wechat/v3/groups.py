@@ -9,6 +9,7 @@ from contextlib import closing
 
 import httpx
 
+from wechat_agent.v3 import transfer
 from wechat_agent.v3.contracts import Rejected, Scope, digest, identifier, identity
 from wechat_agent.v3.device import Device, acknowledge, receipt_body
 from wechat_agent.v3.directory import snapshot
@@ -23,7 +24,12 @@ def _name(value):
 
 
 class Groups(Loop):
-    def __init__(self, root, http, account, device, chat, *, desktop=None, export=None, voice=None):
+    def __init__(self, root, http, account, device, chat, *, desktop=None, export=None, voice=None,
+                 auto_switch=False):
+        if auto_switch and not desktop:
+            raise Rejected("duplex_required")
+        self.auto_switch = auto_switch
+        self._last_turn = ""
         self.account, self.device = identifier(account), identifier(device)
         self.root, self.http, self.chat = root, http, chat
         self.instance = identity()
@@ -58,29 +64,34 @@ class Groups(Loop):
             names, body = self._snapshot(refresh)
         except Rejected:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - Do not forward native SDK details across the adapter boundary.
             raise Rejected("group_unavailable") from None
+        if self.auto_switch:
+            body["outbox"] = True
         response = self.http.post("groups", json=body, headers=self.headers)
         response.raise_for_status()
         result = response.json()
         enabled = result.get("enabled") if isinstance(result, dict) else None
         if not isinstance(enabled, list) or len(enabled) > len(names):
             raise Rejected("invalid_enrollment")
-        active = {}
+        active, due = {}, set()
         for row in enabled:
             if (
                 not isinstance(row, dict)
                 or not isinstance(row.get("peer"), str)
                 or row["peer"] not in names
                 or row["peer"] in active
+                or (self.auto_switch and type(row.get("pending")) is not bool)
                 or not isinstance(row.get("generation"), str)
                 or not re.fullmatch("[0-9a-f]{32}", row["generation"])
             ):
                 raise Rejected("invalid_enrollment")
             active[row["peer"]] = row["generation"]
+            if self.auto_switch and row["pending"]:
+                due.add(row["peer"])
         if "groups" in body:
             self._next = time.monotonic() + 10
-        return names, active
+        return names, active, due
 
     def _open(self, peer, generation):
         scope = Scope(self.account, "group", peer)
@@ -143,9 +154,37 @@ class Groups(Loop):
         for peer in tuple(self.rooms):
             self._retire(peer)
 
+    def _foreground(self, readable, due, counts):
+        """One attempt per tick, rotating past blocked rooms as well as successful sends."""
+        if (self.root / "v3-recording-open").exists():
+            return "input_unavailable"
+        if any(b.media.using_desktop for b in self.rooms.values()):
+            return "reading_media"
+        for peer in sorted(readable, key=lambda p: (p <= self._last_turn, p)):
+            bridge = self.rooms[peer]
+            try:
+                # A receipt replay, cancellation or group disable may have invalidated the directory hint.
+                send = peer in due and bridge.device.post("outbox/pending", {}).get("pending") is True
+                if not send and not (bridge.media.needs_ui and transfer.preview_pending(bridge.device)):
+                    continue
+                self._last_turn = peer
+                state = bridge.desktop.state(switch=True)
+                # Retire the previous foreground heartbeat before the next room can claim.
+                for prior, status in readable.items():
+                    if prior != peer and status == "ready":
+                        other = self.rooms[prior]
+                        other.publish_desktop(other.desktop.state())
+                return bridge.foreground_turn(state, send=send)
+            except (httpx.HTTPError, ValueError, KeyError, sqlite3.Error, OSError):
+                bridge.refresh()
+                counts["errors"] += 1
+                self._last_turn = peer
+                return "desktop_unavailable"
+        return "managed"
+
     def tick(self, *, refresh=False):
         try:
-            names, active = self._lookup(refresh)
+            names, active, due = self._lookup(refresh)
         except Exception as exc:
             self.refresh()
             reason = None
@@ -158,7 +197,8 @@ class Groups(Loop):
             if bridge.device.generation != active.get(peer) or names[peer] != self.names[peer]:
                 self._retire(peer)
         self.names = names
-        counts = dict(active=len(active), errors=0, blocked=0, receipts=0, uploaded=0)
+        counts = {"active": len(active), "errors": 0, "blocked": 0, "receipts": 0, "uploaded": 0}
+        readable = {}
         for peer, generation in active.items():
             try:
                 if peer not in self.rooms:
@@ -167,7 +207,9 @@ class Groups(Loop):
                 busy = any(other.media.using_desktop for other in self.rooms.values() if other is not bridge)
                 if self.desktop and (self.root / "v3-recording-open").exists():
                     busy = True
-                result = bridge.tick(desktop_busy=busy, cache_allowed=len(active) == 1)
+                result = bridge.tick(desktop_busy=busy, cache_allowed=len(active) == 1, defer_ui=self.auto_switch)
+                if bridge.desktop and result["read"] == "ok":
+                    readable[peer] = result["desktop"]
                 for key in ("blocked", "receipts", "uploaded"):
                     counts[key] += result[key]
                 counts["errors"] += int(result["read"] != "ok")
@@ -178,4 +220,7 @@ class Groups(Loop):
         if time.monotonic() >= self._receipt_check:
             counts["receipts"] += self._closed_receipts()
             self._receipt_check = time.monotonic() + 10
-        return dict(read="ok", desktop="managed" if self.desktop else "receive_only", **counts)
+        desktop = "managed" if self.desktop else "receive_only"
+        if self.auto_switch:
+            desktop = self._foreground(readable, due, counts)
+        return dict(read="ok", desktop=desktop, **counts)

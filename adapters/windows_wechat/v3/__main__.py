@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import signal
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
@@ -43,12 +44,17 @@ def main(argv=None):
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--peer")
     target.add_argument("--group-directory", action="store_true")
+    parser.add_argument("--auto-switch", action="store_true",
+                        help="open verified groups with pending work in the foreground duplex window")
     parser.add_argument("--title")
     parser.add_argument("--device")
     parser.add_argument("--endpoint")
     parser.add_argument("--ca", type=Path)
     parser.add_argument("--data", type=Path)
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if args.auto_switch and not ("--auto-switch" in argv and args.group_directory and args.mode == "duplex"):
+        parser.error("--auto-switch requires --group-directory --mode duplex")
     if args.group_directory:
         if args.mode == "check" or args.title is not None:
             parser.error("group directory requires receive or duplex without --title")
@@ -89,6 +95,7 @@ def main(argv=None):
                     return export_factory(mode, title)
 
                 bridge = Groups(args.data, http, args.account, args.device, chat,
+                                auto_switch=args.auto_switch,
                                 desktop=desktop_for if args.mode == "duplex" else None,
                                 export=export_for, voice=voice_factory if args.voice_input else None)
                 bridge.run(Event(), notify=notify)

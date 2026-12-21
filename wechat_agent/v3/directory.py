@@ -72,7 +72,8 @@ def sync(app, account, device, data):
     """An authenticated adapter supplies a complete snapshot, or polls for operator changes."""
     if (
         not isinstance(data, dict)
-        or set(data) - {"groups"} != {"protocol", "instance"}
+        or set(data) - {"groups", "outbox"} != {"protocol", "instance"}
+        or data.get("outbox", True) is not True
         or type(data["protocol"]) is not int
         or data["protocol"] != 3
         or not isinstance(data["instance"], str)
@@ -100,14 +101,16 @@ def sync(app, account, device, data):
             db.execute("UPDATE directory_host SET instance=?,seen=?,checksum=?", (instance, now, checksum))
         elif not _fresh(host, now):
             raise Rejected("directory_stale")
-        items = [
-            dict(row)
-            for row in db.execute(
-                "SELECT c.peer,d.generation FROM directory_rooms d JOIN scopes c ON c.s=d.s "
-                "WHERE account=? AND d.present AND c.enabled ORDER BY c.s",
-                (account,),
-            )
-        ]
+        items = []
+        for row in db.execute(
+            "SELECT c.s,c.peer,d.generation FROM directory_rooms d JOIN scopes c ON c.s=d.s "
+            "WHERE account=? AND d.present AND c.enabled ORDER BY c.s",
+            (account,),
+        ):
+            item = {"peer": row["peer"], "generation": row["generation"]}
+            if "outbox" in data:
+                item["pending"] = app.delivery.pending(db, row["s"], now)
+            items.append(item)
         return {"enabled": items}
 
 

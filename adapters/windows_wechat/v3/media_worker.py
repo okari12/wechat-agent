@@ -21,8 +21,12 @@ class MediaPump:
         return self.future is not None and not self.future.done()
 
     @property
+    def needs_ui(self):
+        return getattr(self.factory, "needs_ui", False)
+
+    @property
     def using_desktop(self):
-        return self.busy and getattr(self.factory, "needs_ui", False)
+        return self.busy and self.needs_ui
 
     def _transfer(self, lease):
         source = self.device
