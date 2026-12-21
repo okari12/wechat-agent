@@ -113,7 +113,13 @@ class Request:
             raise Unsafe("egress_denied")
         if self.origin == "site_media":
             path = self.profile.resource(parsed) if self.profile.resource else ""
-            return parsed._replace(path=path or _media_path(parsed.path)).geturl()
+            query = "&".join(
+                (k + "=cdn" if k in {"oi", "b", "sign", "csig", "upsig", "trid", "deadline", "V"}
+                 and v.isascii() and all(c.isalnum() or c in "._-~" for c in v) else item)
+                for item in parsed.query.split("&")
+                for k, _, v in (item.partition("="),)
+            ) if parsed.query else ""
+            return parsed._replace(path=path or _media_path(parsed.path), query=query).geturl()
         if self.origin == "user_shared":
             return _parts(url, self.profile)[0]
         return url

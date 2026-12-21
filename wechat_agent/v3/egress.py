@@ -71,7 +71,7 @@ _SECRET = re.compile(
     r"cookie|secret|密码|密钥|验证码)\s*[:=]\s*)[^\s,;，；&]+|"
     r"[\w.+-]+@[\w.-]+\.[\w.-]+|(?<![0-9])(?:\+?86[ -]?)?1[3-9](?:[ -]?[0-9]){9}(?![0-9])|"
     r"(?<![0-9])\d{17}[\dX](?!\d)|(?<![0-9])(?:\d[ -]?){12,18}\d(?![0-9])|"
-    r"(?:\d{1,3}\.){3}\d{1,3}|(?:[\w.-]+\.)+(?:internal|local|lan|corp|intranet)\b|"
+    r"(?<![a-zA-Z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])|(?:[\w.-]+\.)+(?:internal|local|lan|corp|intranet)\b|"
     r"localhost|(?:(?<![A-Za-z])[A-Z]:[\\/]|/(?:Users|home|var|etc|opt|root|tmp)/)\S+",
     re.IGNORECASE | re.ASCII,
 )

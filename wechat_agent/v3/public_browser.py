@@ -62,7 +62,7 @@ class Stop(Exception):
 _PASSIVE_SDK = re.compile(
     r"(?<![\w.-])risk-captcha-sdk/captchaloader\.js(?=$|[?&#'\"\s<>])"
     r"|(?<![\w.-])sec_sdk_build/[\d.]+/captcha/index\.js(?=$|[?&#'\"\s<>])"
-    r"|window\.ttgcaptcha\.init\("
+    r"|window\.ttgcaptcha\b"
 )
 
 
