@@ -51,7 +51,8 @@ def native_row(chat, scope, row):
         full = chat.get_message_row(scope.peer, row["local_id"], shard=row.get("shard"))
     except Exception:  # noqa: BLE001 - a failed desktop lookup cannot establish row identity
         return None
-    if not full:
+    if not full or any(d.get(k) not in (None, "", scope.peer) for d in (row, full)
+                       for k in ("conversation_id", "conversationId", "talker")):
         return None
     detail_id = str(full.get("server_id") or "")
     if (not detail_id.isascii() or not detail_id.isdecimal() or detail_id.startswith("0") or len(detail_id) > 23
@@ -66,30 +67,31 @@ def native_row(chat, scope, row):
 
 
 def expand(chat, scope, row):
-    """Recover only matched native metadata. Never promote a nested title or sender."""
-    if (scope.kind == "group" and row.get("type") in ("文本", "引用", "文件/链接/卡片", "卡片")
-            and "@" in content(row.get("content")) and not (row.get("source") or row.get("msgsource"))):
-        full = native_row(chat, scope, row)
-        if full and (source := full.get("source") or full.get("msgsource")):
-            row = dict(row, source=source)
-    if row.get("type") == "图片" and not row.get("server_id"):
-        full = native_row(chat, scope, row)
-        return dict(row, server_id=full["server_id"]) if full else row
-    if row.get("type") == "文件":
-        full = native_row(chat, scope, row)
-        return dict(row, content=content(full.get("content"))) if full else row
-    if row.get("type") not in ("文件/链接/卡片", "聊天记录", "卡片"):
+    """One matched native lookup for a slot, even when a card also contains a mention."""
+    kind = row.get("type")
+    card = kind in ("文件", "文件/链接/卡片", "卡片", "引用", "聊天记录")
+    raw = content(row.get("content")) if card or kind == "文本" else ""
+    mention = (scope.kind == "group" and "@" in raw and not (row.get("source") or row.get("msgsource")))
+    if not (card or mention or kind == "图片" and not row.get("server_id")):
         return row
-    raw = content(row.get("content"))
-    if not raw or len(raw) > LIMIT:
+    full = native_row(chat, scope, row)
+    if not full:
         return row
-    if record(raw) is not None or row.get("type") == "聊天记录":
-        full = native_row(chat, scope, row)
-        if full:
-            candidate = content(full.get("content"))
-            item = record(candidate)
-            if item and item.entries:
-                raw = candidate
+    if kind == "图片":
+        return dict(row, server_id=full["server_id"])
+    if scope.kind == "group" and (source := full.get("msgsource") or full.get("source")):
+        row = dict(row, msgsource=source)
+    if not card:
+        return row
+    candidate = content(full.get("content"))
+    if candidate and kind != "聊天记录":
+        from .documents import card as file_card
+        if kind == "引用" or file_card(candidate):
+            return dict(row, content=candidate, server_id=full["server_id"])
+    if raw and (kind == "聊天记录" or record(raw) is not None):
+        item = record(candidate)
+        if item and item.entries:
+            return dict(row, content=candidate)
     return dict(row, content=raw)
 
 

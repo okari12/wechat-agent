@@ -1,11 +1,12 @@
 """Win32 boundary. Only an explicit invocation connects the installed desktop SDK."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 import ctypes
 import sys
+from contextlib import contextmanager
 
 from wechat_agent.v3.contracts import Rejected
+
 from .capture import BoundPreview, Capture
 from .desktop import Desktop
 from .inbound import check_account
@@ -41,11 +42,14 @@ def create_desktop(chat, scope, title):
     from wechatauto import rhythm
     from wechatauto.guia import WeChatGUI
 
+    from .controls import NativeControls
+
     def active(hwnd):
         return bool(hwnd and win32gui.GetForegroundWindow() == hwnd
                     and win32gui.IsWindowEnabled(hwnd) and not win32gui.IsIconic(hwnd))
 
-    return Desktop(chat, WeChatGUI(), scope, title, active=active, gate=lambda: rhythm.gate("send"))
+    return Desktop(chat, WeChatGUI(), scope, title, active=active, gate=lambda: rhythm.gate("send"),
+                   controls=NativeControls())
 
 
 @contextmanager
@@ -93,7 +97,8 @@ def export_factory(mode, title):
                 return
             import uiautomation as auto
             from wechatauto import MediaDownloader
-            from ..managed import RecordViewer
+
+            from .preview import RecordViewer
 
             with auto.UIAutomationInitializerInThread():
                 desktop = create_desktop(chat, scope, title)
@@ -103,9 +108,13 @@ def export_factory(mode, title):
                         return None
                     # Only the SDK's static window, button and save-dialog helpers are used.
                     return RecordViewer(BoundPreview(desktop.gui, title), MediaDownloader, title, True, stop,
-                                        anchors=anchors, timeout=22)
+                                        anchors=anchors, timeout=26)
 
-                yield Capture(chat, scope, root, viewer=viewer, alias=alias, verify=verify)
+                def download(source, row, full, verified):
+                    from . import documents
+                    return documents.download(desktop, stop, source, row, full, verified)
+
+                yield Capture(chat, scope, root, viewer=viewer, alias=alias, verify=verify, download=download)
 
     factory.needs_ui = mode == "preview"
     return factory
@@ -114,6 +123,7 @@ def export_factory(mode, title):
 @contextmanager
 def voice_factory(device, stop):
     from wechatauto import MediaDownloader
+
     from .speech import VoiceExport
 
     def alias(key):
@@ -143,7 +153,7 @@ def _cable_ready():
                             for d in sd.query_devices()) == 1)
         finally:
             pythoncom.CoUninitialize()
-    except Exception:
+    except Exception:  # noqa: BLE001 - unavailable native audio endpoint
         return False
 
 
@@ -157,6 +167,7 @@ def _send_voice(ui, title, clip):
 def enable_voice(desktop, root, *, enabled=True, send=_send_voice, probe=_cable_ready):
     """A crash while recording must not be forgotten when a fresh desktop is opened."""
     import os
+
     from ..voice import RecordingUnresolved
 
     marker = root / "v3-recording-open"
@@ -179,7 +190,7 @@ def enable_voice(desktop, root, *, enabled=True, send=_send_voice, probe=_cable_
             result = send(ui, title, clip)
         except RecordingUnresolved:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - ambiguous native submission
             # The native primitive completed its recorder cleanup. Submission is still unknown.
             result = None
         try:

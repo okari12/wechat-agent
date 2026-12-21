@@ -12,9 +12,18 @@ from tempfile import TemporaryDirectory
 
 import httpx
 
-from . import audio, transfer
+from . import addressing, audio, transfer
 from .assets import MAX_IMAGE
-from .contracts import Message, Rejected, Scope, digest, encode, identifier, identity
+from .contracts import (
+    Message,
+    Rejected,
+    Scope,
+    digest,
+    encode,
+    identifier,
+    identity,
+    parse,
+)
 from .documents import formats as file_formats
 
 
@@ -30,12 +39,14 @@ class Payload:
     video_sha256: str = ""
     document: Path | None = None
     document_sha256: str = ""
+    address: dict | None = None
 
 
 @dataclass(frozen=True)
 class Confirmation:
     source: str
     digests: tuple[str, ...] = ()
+    address: dict | None = None
 
     def __post_init__(self):
         identifier(self.source)
@@ -57,6 +68,10 @@ def _image_bytes(part, *, original=False):
 
 def _payload(scope, packet):
     item = identifier(packet["item"])
+    if "address" in packet and (packet.get("kind") != "text" or "originals" in packet
+            or not isinstance(packet.get("text"), str) or not 0 < len(packet["text"]) <= 2000
+            or "\0" in packet["text"]):
+        raise Rejected("invalid_packet")
     if "originals" in packet:
         parts=packet["originals"]
         if (not isinstance(parts,list) or not 1<=len(parts)<=4 or
@@ -64,7 +79,8 @@ def _payload(scope, packet):
             raise Rejected("invalid_packet")
         return Payload(scope, item, "", b"", originals=tuple(_image_bytes(part, original=True) for part in parts))
     if packet["kind"] == "text" and isinstance(packet["text"], str) and packet["text"]:
-        return Payload(scope, item, packet["text"], b"")
+        route = addressing.checked(scope, packet["address"]) if "address" in packet else None
+        return Payload(scope, item, packet["text"], b"", address=route)
     if packet["kind"] == "image":
         return Payload(scope, item, "", _image_bytes(packet))
     if packet["kind"] == "voice":
@@ -93,6 +109,10 @@ def receipt_body(db, binding, attempt, result):
         ).fetchone()
         if link:
             body["reply_item"] = link[0]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='address_receipts'").fetchone():
+                row = db.execute("SELECT proof FROM address_receipts WHERE b=? AND attempt=?", (binding, attempt)).fetchone()
+                if row:
+                    body["address"] = parse(row[0])
     return body
 
 
@@ -135,6 +155,9 @@ class Device(AbstractContextManager):
             );
             CREATE TABLE IF NOT EXISTS photo_origins(
                 b TEXT, fingerprint TEXT, at INTEGER NOT NULL, PRIMARY KEY(b,fingerprint)
+            );
+            CREATE TABLE IF NOT EXISTS address_receipts(
+                b TEXT, attempt TEXT, proof TEXT NOT NULL, PRIMARY KEY(b,attempt)
             );
             CREATE TABLE IF NOT EXISTS original_receipts(
                 b TEXT, attempt TEXT, digests TEXT NOT NULL, PRIMARY KEY(b,attempt)
@@ -274,6 +297,11 @@ class Device(AbstractContextManager):
     def _record(self, payload, attempt, result):
         self.db.execute("BEGIN IMMEDIATE")
         try:
+            if payload.address:
+                try:
+                    addressing.validate(payload.address, getattr(result, "address", None))
+                except Rejected:
+                    result = None
             confirmed = result is True and not payload.originals
             expected=tuple(sha256(raw).hexdigest() for raw in payload.originals)
             if isinstance(result, Confirmation) and result.digests==expected:
@@ -281,6 +309,8 @@ class Device(AbstractContextManager):
                     "INSERT OR IGNORE INTO reply_links(b,source,item) VALUES(?,?,?)",
                     (self.binding, result.source, payload.item),
                 ).rowcount == 1
+            if confirmed and payload.address:
+                self.db.execute("INSERT INTO address_receipts VALUES(?,?,?)", (self.binding, attempt, encode(result.address)))
             if confirmed and expected:
                 self.db.execute("INSERT INTO original_receipts VALUES(?,?,?)",(self.binding,attempt,encode(expected)))
             outcome = "confirmed" if confirmed else "uncertain"
@@ -315,6 +345,8 @@ class Device(AbstractContextManager):
         attempt = identifier(packet["attempt"])
         with ExitStack() as pending:
             try:
+                if "address" in packet and ("addressing" not in formats or packet["kind"] != "text"):
+                    raise Rejected("invalid_packet")
                 if packet["kind"] == "file":
                     ext = packet["format"]
                     if "file" not in formats or ext not in file_formats.MIME:

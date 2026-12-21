@@ -206,3 +206,4 @@ class Packet:
     asset: str
     number: int
     parts: tuple = ()
+    address: dict | None = None

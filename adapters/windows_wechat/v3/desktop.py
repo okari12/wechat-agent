@@ -13,7 +13,7 @@ from wechat_agent.v3.device import Confirmation, Payload
 
 from ..delivery import submit_group_text
 from ..voice import RecordingUnresolved
-from . import documents
+from . import composer, documents, records
 from .inbound import check_account, sequence
 from .messages import numeric, source_key
 
@@ -69,7 +69,7 @@ def _checksum(path, limit):
 class Desktop:
     """Never select a conversation, wake a window, or clear a draft."""
 
-    def __init__(self, chat, gui, scope, title, *, active, gate, settle=None, timeout=5, play_voice=None):
+    def __init__(self, chat, gui, scope, title, *, active, gate, settle=None, timeout=5, play_voice=None, controls=None):
         if scope.kind != "group" or identifier(title).strip() != title or title.endswith("@chatroom"):
             raise Rejected("named_group_required")
         self.chat, self.gui, self.scope, self.title = chat, gui, scope, title
@@ -77,6 +77,8 @@ class Desktop:
         self.settle = settle or (lambda: time.sleep(0.25))
         self.timeout = timeout
         self.play_voice = play_voice
+        self.controls = controls
+        self.address_enabled = controls is not None
         self.video_enabled = self.file_enabled = False
         self.recording_unresolved = False
 
@@ -136,7 +138,7 @@ class Desktop:
             raise Rejected("history_unavailable")
         return max((sequence(r) for r in rows), default=0), {numeric(r.get("server_id")) for r in rows}
 
-    def _confirm(self, payload, before):
+    def _confirm(self, payload, before, *, expected=None):
         high, seen = before
         until = time.monotonic() + self.timeout
         while True:
@@ -149,12 +151,16 @@ class Desktop:
                 return None
             if candidates:
                 row = candidates[0]
-                if not _matches_payload(row, payload):
-                    return None
+                if (expected or payload.document) and (full := records.native_row(self.chat, self.scope, row)):
+                    row = {**row, **{k: full[k] for k in ("server_id", "content", "msgsource", "source")
+                                    if full.get(k)}}
+                proof = expected.verify(row, self.scope.account) if expected else None
                 server = numeric(row.get("server_id"))
-                if server and server not in seen:
+                if server and server not in seen and (proof if expected else _matches_payload(row, payload)):
                     check_account(self.chat, self.scope)
-                    return Confirmation(source_key(server))
+                    return Confirmation(source_key(server), address=proof)
+                if not expected and not payload.document and not _matches_payload(row, payload):
+                    return None
             if time.monotonic() >= until:
                 return None
             time.sleep(0.15)
@@ -176,9 +182,9 @@ class Desktop:
 
     def _document(self, payload):
         path = payload.document
-        if (not self.file_enabled or payload.video or payload.png or payload.wav or payload.text
+        if (not self.file_enabled or path.is_symlink() or not path.is_file() or payload.video or payload.png or payload.wav or payload.text
                 or path.name != "output." + documents.extension(path.name) or not payload.document_sha256
-                or not 0 < path.stat().st_size <= documents.MAX_BYTES):
+                or not 0 < path.stat().st_size <= documents.MAX_BYTES or not documents.plausible(path)):
             return None
         return self._file(payload, path, self.gui.send_file, payload.document_sha256, documents.MAX_BYTES)
 
@@ -217,6 +223,8 @@ class Desktop:
         if payload.scope != self.scope or payload.originals or not self.ready():
             return None
         try:
+            if payload.address is not None:
+                return composer.submit(self, payload) if self.address_enabled else None
             if payload.document:
                 return self._document(payload)
             if payload.video:

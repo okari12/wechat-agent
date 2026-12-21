@@ -10,11 +10,12 @@ from tempfile import TemporaryDirectory
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.media import MAX_BATCH, MAX_BYTES
 
-from ..managed import PhotoSource, RecordFiles, _redirect, message_anchors
+from ..managed import RecordFiles, _redirect, message_anchors
 from . import documents, records
 from .desktop import _matches
 from .inbound import _aliases, check_account
 from .messages import numeric, row_key, source_key
+from .preview import PhotoSource
 
 
 class _InPlace:
@@ -74,10 +75,10 @@ def _verified(folder, path, checks, *, photo=None, receipt=None):
 
 
 class Capture:
-    def __init__(self, chat, scope, root, *, viewer=None, alias=lambda k: k, verify=None):
+    def __init__(self, chat, scope, root, *, viewer=None, alias=lambda k: k, verify=None, download=None):
         self.chat, self.scope = chat, scope
         self.root, self.viewer, self.alias = root, viewer, alias
-        self.verify = verify
+        self.verify, self.download = verify, download
 
     def __call__(self, source, paths):
         try:
@@ -107,8 +108,10 @@ class Capture:
                 if not self.verify:
                     return {}
                 result = documents.local(self.chat, row, full, _verified)
+                if result is None and self.download:
+                    result = self.download(source, row, full, _verified)
                 check_account(self.chat, self.scope)
-                return result
+                return result if self.verify(source, dict(row, server_id=sid)) else {}
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
             if _redirect(self.root.lstat()):
                 return {}
@@ -136,9 +139,17 @@ class Capture:
         preview = self.viewer(anchors)
         if not preview:
             return None
-        path = preview.photo(src, folder)
+        try:
+            path = preview.photo(src, folder)
+        except TimeoutError:
+            return {}
         raw = _verified(folder, path, src.checks, photo=src, receipt=getattr(preview, "verified_export", None))
-        return {"1": raw} if raw else None
+        if raw:
+            return {"1": raw}
+        stats = getattr(preview, "stats", {})
+        if any(stats.get(k) for k in ("deadline", "not_visible", "stale_preview", "mismatch", "no_file")):
+            return {}
+        return None
 
     def _record(self, full, sid, paths, folder, anchors):
         record = records.record(records.content(full.get("content")))

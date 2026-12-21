@@ -1,4 +1,4 @@
-"""Resolve only a matched native type-6 attachment. No search, download, or UI fallback."""
+"""Resolve only a matched native type-6 attachment. Only native WeChat can download a missing file."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -60,11 +60,16 @@ def local(chat, row, full, verified):
             folder = folder / component
             if not _directory(folder):
                 return None
-        path = folder / info.name
-        if path.parent != folder or path.stat().st_size != info.size:
-            return None
-        data = verified(folder, path, {(info.size, info.checksum)})
-        return {"1": data} if data else None
+        name = Path(info.name)
+        for leaf in (name.name, *(f"{name.stem}({i}){name.suffix}" for i in range(1, 4))):
+            path = folder / leaf
+            if path.parent != folder or path.is_symlink():
+                return {}
+            if path.is_file() and path.stat().st_size == info.size:
+                data = verified(folder, path, {(info.size, info.checksum)})
+                if data:
+                    return {"1": data}
+        return None
     except (TypeError, KeyError, OSError, AttributeError, OverflowError, ValueError):
         return None
 
@@ -74,3 +79,57 @@ def confirmed(row, path):
     return bool(info and row.get("type") in ("文件", "文件/链接/卡片", "卡片") and info.name == path.name
                 and info.size == path.stat().st_size and info.size <= MAX_BYTES
                 and md5(path.read_bytes(), usedforsecurity=False).hexdigest() == info.checksum)
+
+
+def download(desktop, stop, source, row, full, verified, *, timeout=4):
+    """Request the selected native attachment once. Never open a document or follow a card URL."""
+    import time
+
+    from wechat_agent.v3.addressing import source_id
+
+    from . import locate, records
+    from .inbound import check_account
+
+    info = card(full.get("content"))
+    if not info or stop.is_set() or not desktop.ready():
+        return None
+    scope = desktop.scope
+    bubble, _ = locate.visible(desktop, source_id(scope.key, source), document=info)
+    if not bubble or stop.is_set():
+        return {}
+    if not desktop.controls.download(desktop, bubble):
+        return {}
+    deadline = time.monotonic() + timeout
+    while not stop.is_set() and time.monotonic() < deadline:
+        check_account(desktop.chat, scope)
+        found = local(desktop.chat, row, full, verified)
+        if found is not None:
+            current = records.native_row(desktop.chat, scope, row)
+            if (not current or str(current.get("server_id")) != str(full["server_id"])
+                    or card(current.get("content")) != info):
+                return {}
+            return found
+        stop.wait(.15)
+    return {}
+
+
+def plausible(path):
+    """Cheap independent transport check. Full parsing stays on the isolated server."""
+    from zipfile import BadZipFile, ZipFile
+    ext = extension(path.name)
+    data = path.read_bytes()
+    if ext == "pdf":
+        return data.startswith(b"%PDF-") and data.rstrip().endswith(b"%%EOF")
+    if ext in ("docx", "xlsx"):
+        try:
+            with ZipFile(path) as archive:
+                marker = "word/document.xml" if ext == "docx" else "xl/workbook.xml"
+                return (data.startswith(b"PK\x03\x04") and marker in archive.namelist()
+                        and "[Content_Types].xml" in archive.namelist())
+        except BadZipFile:
+            return False
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return False
+    return bool(text and "\0" not in text and not text.startswith(("%PDF-", "MZ", "PK\x03\x04")))

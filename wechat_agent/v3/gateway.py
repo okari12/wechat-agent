@@ -95,7 +95,7 @@ class _Channel:
         if type(ready) is not bool:
             raise Rejected("invalid_ready")
         delivery = self.app.delivery
-        packet = delivery.claim(self.scope, self.device, ready=ready, lease=lease)
+        packet = delivery.claim(self.scope, self.device, ready=ready, lease=lease, native_address="addressing" in formats)
         media = {}
         if packet and packet.parts:
             fmt="original_image" if len(packet.parts)==1 else "forward_bundle"
@@ -150,6 +150,8 @@ class _Channel:
         result = asdict(packet)
         del result["asset"]
         del result["parts"]
+        if packet.address is None:
+            del result["address"]
         return {"packet": {**result, **media}}
 
     def guard(self, lease):
@@ -214,7 +216,7 @@ class _Channel:
             proof = data.get("original_proof", False)
             if (set(data) - {"formats", "original_proof"} != {"ready"} or not isinstance(formats, list)
                     or type(proof) is not bool
-                    or len(formats) > 5 or any(f not in ("voice", "video", "file", "original_image", "forward_bundle") for f in formats)
+                    or len(formats) > 6 or any(f not in ("voice", "video", "file", "original_image", "forward_bundle", "addressing") for f in formats)
                     or len(set(formats)) != len(formats)):
                 raise Rejected("invalid_claim")
             return self._claim(data["ready"], lease, formats, proof)
@@ -233,11 +235,11 @@ class _Channel:
             return {"withdrawn": app.delivery.withdraw(scope, device, identifier(data["item"]), lease=lease)}
         if path == "/v3/outbox/receipt":
             digests=data.get("digests",[])
-            if (set(data)-{"digests", "reply_item"} != {"attempt", "result"} or not isinstance(digests,list)
+            if (set(data)-{"digests", "reply_item", "address"} != {"attempt", "result"} or not isinstance(digests,list)
                     or len(digests)>4 or any(not isinstance(h,str) or len(h)!=64 for h in digests)):
                 raise Rejected("invalid_receipt")
             return {"state": app.delivery.receipt(scope, device, identifier(data["attempt"]), data["result"],
-                                                  digests=digests, reply_item=data.get("reply_item"))}
+                                                  digests=digests, reply_item=data.get("reply_item"), address=data.get("address"))}
         if path == "/v3/runs/amend":
             if set(data) != {"run", "revision", "event"}:
                 raise Rejected("invalid_amendment")

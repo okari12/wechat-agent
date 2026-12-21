@@ -141,7 +141,8 @@ class Bridge(Loop):
         if read == "ok":
             uploaded = self.device.upload()
             if desktop == "ready":
-                formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"), ("file", "file_enabled"))
+                formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"), ("file", "file_enabled"),
+                                                       ("addressing", "address_enabled"))
                                 if getattr(self.desktop, flag, False))
                 delivery = self.device.poll(self.desktop.ready, self.desktop.submit, formats=formats)
                 if cache_allowed and not uploaded and delivery is None:

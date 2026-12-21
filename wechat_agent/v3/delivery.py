@@ -1,7 +1,7 @@
 """D7–D9. A lease is never evidence of submission or receipt."""
 from __future__ import annotations
 
-from . import devices, participation, progress, scene
+from . import addressing, devices, participation, progress, scene
 from .activity import assistant
 from .contracts import Packet, Rejected, encode, identifier, identity, parse
 from .documents.formats import MIME
@@ -64,7 +64,7 @@ def _put(db, s, rid, now, part, kind, text, asset, *, route, handles=(), deadlin
         prefix = _prefix(scene.reply_targets(db, run), route)
         if prefix and len(text) + len(prefix) < 2000:
             text = prefix + " " + text
-            actual["text_prefix"] = True
+            actual.update(text_prefix=True, prefix_size=len(prefix) + 1)
     item = identity()
     expires = now + TTL if deadline is None else min(now + TTL, deadline)
     values = (kind, text, asset, encode(requested), encode(actual), ",".join(reasons))
@@ -81,7 +81,8 @@ def _put(db, s, rid, now, part, kind, text, asset, *, route, handles=(), deadlin
             raise Rejected("invalid_packet")
         return existing["id"]
     for reason in reasons:
-        trace(db, s, rid, "delivery", reason, now)
+        if reason == "layout_unsupported":
+            trace(db, s, rid, "delivery", reason, now)
     return item
 
 
@@ -178,6 +179,8 @@ def _can_send(db, item, now):
 def _transition(db, item, state, now, *, ready=None):
     db.execute("UPDATE outbox SET state=?,ready=coalesce(?,ready) WHERE s=? AND id=?",
                (state, ready, item["s"], item["id"]))
+    if state in ("failed", "cancelled", "expired", "pending") and item["current"]:
+        db.execute("DELETE FROM address_attempts WHERE s=? AND attempt=?", (item["s"], item["current"]))
     if state in ("failed", "cancelled", "expired"):
         db.execute("UPDATE outbox SET state='cancelled' WHERE s=? AND run=? AND part>? AND state='pending'",
                    (item["s"], item["run"], item["part"]))
@@ -205,7 +208,7 @@ class Delivery:
                 state = "pending"
             _transition(db, row, state, now)
 
-    def claim(self, scope, device, *, ready=True, lease=None):
+    def claim(self, scope, device, *, ready=True, lease=None, native_address=False):
         identifier(device)
         s = scope.key
         with self.store.write() as db:
@@ -242,7 +245,8 @@ class Delivery:
             if lease is not None:
                 db.execute("INSERT INTO attempt_leases VALUES(?,?,?)", (s, attempt, lease))
             trace(db, s, row["run"], "delivery", "leased", now)
-            return Packet(attempt, row["id"], row["kind"], row["text"], row["asset"], number, _parts(db,row))
+            text, plan = addressing.issue(db, row, attempt) if native_address else (row["text"], None)
+            return Packet(attempt, row["id"], row["kind"], text, row["asset"], number, _parts(db,row), plan)
 
     def downgrade(self, scope, device, attempt, render_text, *, reason=""):
         """Replace a missing or unsupported artifact in the same unsubmitted attempt."""
@@ -333,14 +337,15 @@ class Delivery:
                 (s, item, device),
             ).rowcount)
 
-    def receipt(self, scope, device, attempt, result, *, digests=(), reply_item=None):
+    def receipt(self, scope, device, attempt, result, *, digests=(), reply_item=None, address=None):
         if result not in ("confirmed", "uncertain", "before_submit", "failed"):
             raise Rejected("invalid_receipt")
         s = scope.key
         with self.store.write() as db:
             now = self.clock()
             row = _get(db, s, device, attempt)
-            if reply_item is not None and (reply_item != row["id"] or result != "confirmed"):
+            if (address is not None and reply_item is None
+                    or reply_item is not None and (reply_item != row["id"] or result != "confirmed")):
                 raise Rejected("invalid_receipt")
             if row["begun"] is None and result in ("confirmed", "uncertain"):
                 raise Rejected("missing_begin")
@@ -352,6 +357,15 @@ class Delivery:
                                  (s, attempt, result, now)).rowcount
             if not written or row["current"] != attempt or row["state"] not in ("leased", "submitting", "uncertain"):
                 return row["state"]
+            if result == "confirmed":
+                # The legacy rendering is provisional until the device confirms the actual route.
+                fallback = addressing.record(db, row, attempt, address)
+                for reason in fallback.split(","):
+                    if reason.startswith(("reply_", "mention_")):
+                        trace(db, s, row["run"], "delivery", reason, now)
+            elif address is not None:
+                raise Rejected("invalid_receipt")
+            db.execute("DELETE FROM address_attempts WHERE s=? AND attempt=?", (s, attempt))
             db.execute("UPDATE attempts SET result=? WHERE s=? AND id=?", (result, s, attempt))
             state = result
             if row["begun"] is not None and result != "confirmed":
@@ -359,8 +373,10 @@ class Delivery:
                 state = "uncertain"
             elif result == "before_submit":
                 state = "pending" if row["attempts"] < MAX_ATTEMPTS and now < row["expires"] else "failed"
-            db.execute("UPDATE outbox SET receipt=? WHERE s=? AND id=?",
-                       (encode({"attempt": attempt, "result": result, "state": state, "at": now}), s, row["id"]))
+            receipt = {"attempt": attempt, "result": result, "state": state, "at": now}
+            if address is not None:
+                receipt["address"] = address
+            db.execute("UPDATE outbox SET receipt=? WHERE s=? AND id=?", (encode(receipt), s, row["id"]))
             _transition(db, row, state, now, ready=now + 1000 * row["attempts"] if state == "pending" else None)
             if state == "confirmed":
                 assistant.confirmed(db, row, now, reply_item is not None)

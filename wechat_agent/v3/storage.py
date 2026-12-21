@@ -481,6 +481,10 @@ CREATE TABLE IF NOT EXISTS attempts(
  device TEXT NOT NULL, claimed INTEGER NOT NULL, begun INTEGER, result TEXT,
  PRIMARY KEY(s,id), UNIQUE(s,item,number), FOREIGN KEY(s,item) REFERENCES outbox(s,id)
 );
+CREATE TABLE IF NOT EXISTS address_attempts(
+ s TEXT NOT NULL, attempt TEXT NOT NULL, plan TEXT NOT NULL, PRIMARY KEY(s,attempt),
+ FOREIGN KEY(s,attempt) REFERENCES attempts(s,id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS adapter_sessions(
  s TEXT NOT NULL REFERENCES scopes, device TEXT NOT NULL, instance TEXT NOT NULL,
  lease TEXT NOT NULL, seen INTEGER NOT NULL, read TEXT NOT NULL, desktop TEXT NOT NULL,

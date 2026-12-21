@@ -18,7 +18,7 @@ def check_account(chat, scope):
     return info
 
 
-def directory(chat, scope, info):
+def directory(chat, scope, info, *, picker=False):
     if scope.kind == "dm":
         return Directory({scope.peer: (str(chat.get_nickname(scope.peer) or "")[:256],)})
     groups = [g for g in chat.get_groups() if g.get("username") == scope.peer]
@@ -35,6 +35,10 @@ def directory(chat, scope, info):
         card,nick=(v if v!=user else "" for v in pair)
         names[user] = tuple(dict.fromkeys(v for v in (card,nick) if v))
         public[user] = card,nick
+        if picker:
+            # Local veto only. Never offer a private remark as a target or send it upstream.
+            remarks = (" ".join(str(m.get(k) or "").split()) for k in ("remark", "remark_name"))
+            names[user] += tuple(name for name in remarks if name)
     if info.get("nick_name"):
         names[scope.account] = names.get(scope.account, ()) + (info["nick_name"],)
     return Directory(names,public)

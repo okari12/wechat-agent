@@ -1,6 +1,7 @@
 """Translate desktop rows into isolated messages. No database, GUI, or model access."""
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -116,33 +117,39 @@ def _address(text, aliases, others=None):
     return False, text
 
 
-def _mentioned(row, account):
-    """Only the native row's own metadata can bind an unknown display name."""
-    raw = row.get("source") or row.get("msgsource")
+def at_ids(row, *, include_all=False):
+    """Only the native source field is trusted. None denotes absent metadata."""
+    raw = row.get("msgsource") or row.get("source")
     if not raw:
         return None
-    text = records.content(raw).strip()
+    invalid = None if include_all else ()
+    text = records.content(raw).strip().lstrip("\ufeff")
     if not text or len(text) > 65536 or "<!" in text.replace("<![CDATA[", ""):
-        return False
+        return invalid
     try:
-        root = ElementTree.fromstring(text)
+        # Some SDKs prepend a non-XML marker, or expose only the direct list element.
+        root = ElementTree.fromstring(text[text.index("<"):])
     except (ElementTree.ParseError, ValueError):
-        return False
-    nodes = root.findall("atuserlist")
-    if root.tag != "msgsource" or len(nodes) > 1:
-        return False
+        return invalid
+    if root.tag not in ("msgsource", "atuserlist"):
+        return invalid
+    nodes = root.findall("atuserlist") if root.tag == "msgsource" else [root]
     if not nodes:
         return None
-    return account in {uid.strip() for uid in (nodes[0].text or "").split(",")} - {"notify@all"}
+    if len(nodes) != 1 or len(nodes[0]):
+        return invalid
+    parts = html.unescape(nodes[0].text or "").split(",")
+    return tuple(dict.fromkeys(v.strip() for v in parts
+                               if v.strip() and (include_all or v.strip().casefold() != "notify@all")))
 
 
 def _group_address(scope, row, directory, text):
-    known = _mentioned(row, scope.account)
-    if known is False:
-        return False, text
-    if known:
+    ids = at_ids(row)
+    if ids is not None:
+        if scope.account not in ids or scope.account.casefold() == "notify@all":
+            return False, text
         # Never strip someone else's name when the native list includes multiple addressees.
-        if text.count("@") > 1:
+        if len(ids) > 1 or text.count("@") > 1:
             return True, text
         # A remark can contain spaces. The native delimiter ends it unambiguously.
         body = re.sub(r"^@[^@\r\n\u2005]{1,256}\u2005|^@\S+(?=\s|$)", "", text, count=1)
