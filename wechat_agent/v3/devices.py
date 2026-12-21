@@ -79,4 +79,10 @@ def keep_sender(db, scope, device, lease, item, now, until):
         return False
     db.execute("UPDATE outbox SET until_ms=? WHERE s=? AND id=?", (until, scope.key, item))
     db.execute("UPDATE adapter_sessions SET seen=? WHERE s=? AND device=? AND lease=?", (now, scope.key, device, lease))
+    db.execute(
+        "UPDATE directory_host SET seen=? WHERE account=? AND device=? "
+        "AND seen IS NOT NULL AND ? - seen >= 0 AND ? - seen < ? "
+        "AND instance=(SELECT instance FROM adapter_sessions WHERE s=? AND device=? AND lease=?)",
+        (now, scope.account, device, now, now, FRESH_MS, scope.key, device, lease),
+    )
     return True

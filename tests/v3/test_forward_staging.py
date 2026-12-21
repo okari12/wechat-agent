@@ -604,6 +604,47 @@ def test_periodic_fence_extends_only_active_live_transfer(visual, tmp_path):
         assert not active[0]()
 
 
+def test_periodic_fence_keeps_group_directory_fresh(visual, tmp_path):
+    from wechat_agent.v3 import directory
+
+    with visual.app.store.write() as db:
+        db.execute("INSERT INTO directory_host(id,account,device,instance,seen,checksum) VALUES(1,?,?,?,?,?)",
+                   (ROOM.account, "desk", "a" * 32, visual.now[0], "chk"))
+        db.execute("INSERT INTO directory_rooms(s,binding,name,present,generation) VALUES(?,?,?,1,?)",
+                   (ROOM.key, "bind-room", "测试群", "gen-1"))
+    grant(visual)
+    forward(visual)
+    with visual.app.store.write() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO adapter_sessions VALUES(?,?,?,?,?,'ok','ready',0,0,0,0)",
+            (ROOM.key, "desk", "a" * 32, "lease-1", visual.now[0]),
+        )
+    packet = visual.app.delivery.claim(ROOM, "desk", lease="lease-1")
+    kinds = ["text" if not name else ("video" if name.endswith(".mp4") else "image") for name, _ in packet.parts]
+    assert visual.app.delivery.begin(
+        ROOM,
+        "desk",
+        packet.attempt,
+        lease="lease-1",
+        originals={
+            "item": packet.item,
+            "kind": "forward_bundle",
+            "digests": [sha for _, sha in packet.parts],
+            "native": native_media(kinds),
+        },
+        verified=visual.app.verified_original_devices,
+    )
+    for _ in range(3):
+        visual.now[0] += 15_000
+        with visual.app.store.read() as db:
+            directory.resolve(db, ROOM.account, "desk", "bind-room", "gen-1", visual.now[0])
+        assert visual.app.delivery.staging(
+            ROOM, "desk", packet.attempt, "lease-1", visual.app.verified_original_devices
+        ) is True
+    with visual.app.store.read() as db:
+        directory.resolve(db, ROOM.account, "desk", "bind-room", "gen-1", visual.now[0])
+
+
 @pytest.mark.parametrize(
     "fail",
     ["helper_group", "other_approved_group", "unverified", "gate", "previous_send"],
