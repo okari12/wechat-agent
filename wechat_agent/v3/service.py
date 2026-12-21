@@ -131,7 +131,9 @@ def workers(app, scope, chat_workers=2, connection_limit=None, *, interval=0.5):
                 Thread(target=timers, name="v3-timer"),
                 Thread(target=media_index, name="v3-image-index")]
     from .recollection import indexing
-    threads.append(Thread(target=indexing.worker, args=(app, scope, stop), name="v3-text-index"))
+    threads.append(Thread(target=indexing.worker, args=(app, scope, stop), kwargs={"archive": True}, name="v3-topics"))
+    if getattr(app, "history_encoder", None) is not None:
+        threads.append(Thread(target=indexing.worker, args=(app, scope, stop), name="v3-text-index"))
     try:
         for thread in threads:
             thread.start()

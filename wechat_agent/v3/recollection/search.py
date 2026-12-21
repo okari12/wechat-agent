@@ -1,4 +1,4 @@
-"""A bounded, disposable FTS5 view. Only redacted tokens from this timeline enter the index."""
+"""Rank verified originals. Durable scoped postings prune scans, never supply answer text."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from ..calendar import DAY
 from ..excerpts import clean
 from ..knowledge import signals
 from . import semantic
-from .terms import tokens
+from .terms import probes, tokens
 
 # The next page resumes strictly before the last scanned (event time, sequence) pair.
 ROWS = 16384
@@ -54,12 +54,21 @@ class Match:
     priority: int
 
 
-def ranked(rows, query):
+def ranked(rows, query, *, prefiltered=False):
     """Prefer full phrases, then the rare shared terms. Keep distinct dates ahead of echoes."""
     text = query.strip().casefold()
     parts = {k for k in tokens(text) if len(k) >= 2}
     texts = [row[2].casefold() for row in rows]
-    ids = candidates(texts, parts) if len(parts) > 1 and not any(c.isdigit() for c in text) else set()
+    ids = set()
+    if len(parts) > 1:
+        if any(c.isdigit() for c in text):
+            # A mixed model identifier can have spaces in the query and none in the message.
+            # Never substitute another number just because the product family matched.
+            ids = {i for i, value in enumerate(texts) if all(part in value for part in parts)}
+        elif prefiltered:
+            ids = {i for i, value in enumerate(texts) if not parts.isdisjoint(tokens(value))}
+        else:
+            ids = candidates(texts, parts)
     literal = {i for i, value in enumerate(texts) if text in value}
     hits = {}
     counts = Counter()
@@ -96,14 +105,29 @@ def ranked(rows, query):
     return days + unique + rest
 
 
-def _scan(db, view, before):
+def _scope_match(db, view, query):
+    # Never use global rank/idf. The clause is nested inside Timeline's permission and date filters.
+    match = probes(view.s, query)
+    if not match or not db.execute(
+        "SELECT 1 FROM topic_steps WHERE s=? AND indexed=1 LIMIT 1", (view.s,)
+    ).fetchone():
+        return "", ()
+    return (
+        ("AND (seq IN (SELECT rowid FROM topic_fts WHERE s=? AND topic_fts MATCH ?) "
+        "OR NOT EXISTS (SELECT 1 FROM topic_steps p WHERE p.s=events.s AND p.seq=events.seq "
+        "AND p.indexed AND p.source_event_id=events.key AND p.actor=events.actor AND p.version=events.digest)) "),
+        (view.s, match),
+    )
+
+
+def _scan(db, view, before, predicate="", params=()):
     rows = []
     size = 0
     older = None
     for row in view.select(
         db,
-        predicate="AND (at,seq)<(?,?)" if before else "",
-        params=tuple(before or ()),
+        predicate=predicate + ("AND (at,seq)<(?,?)" if before else ""),
+        params=(*params, *(before or ())),
         limit=ROWS + 1,
     ):
         if len(rows) >= ROWS or size >= CHARS:
@@ -128,11 +152,23 @@ class Retrieval:
         key = (view, query.strip().casefold(), before)
         if key == self._key:
             return self._result
-        rows, older = _scan(db, view, before)
-        lexical = ranked(rows, query)
+        predicate, params = _scope_match(db, view, query)
+        try:
+            rows, older = _scan(db, view, before, predicate, params)
+        except sqlite3.OperationalError:
+            if not predicate:
+                raise
+            # A missing SQLite extension must not hide otherwise accessible originals.
+            predicate = ""
+            rows, older = _scan(db, view, before)
+        lexical = ranked(rows, query, prefiltered=bool(predicate))
         order = [(m.seq, m.focus) for m in lexical]
         leads, state = (), None
         if not any(part == key[1] for _, part in order):
+            # FTS negatives can still be semantic neighbors. The optional encoder only
+            # scores originals within the same snapshot, never text returned by FTS.
+            if predicate and self.encoder is not None:
+                rows, _ = _scan(db, view, before)
             leads, state = semantic.related(db, view.s, self.encoder, rows, query)
             # A supplemental candidate is never an exact hit. Preserve the best lexical results.
             if leads:

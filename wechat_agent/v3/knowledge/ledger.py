@@ -108,6 +108,16 @@ def _retire(db, s, entry, state):
         (s, s, entry),
     )
     db.execute("UPDATE memory_episodes SET summary='' WHERE s=? AND id=?", (s, entry))
+    if state in ("forgotten", "retracted"):
+        # Direct requests never entered the archive. Suppress any *linked* ordinary testimony
+        # across revisions as well, without matching names/keywords or editing chat history.
+        removed = db.execute(
+            "INSERT OR IGNORE INTO topic_omissions SELECT e.s,e.seq FROM events e "
+            "JOIN memory_entry_sources a ON a.s=e.s AND a.source_event_id=e.key "
+            "WHERE a.s=? AND a.entry=? AND a.role!='context' AND NOT e.request", (s, entry)
+        ).rowcount
+        if removed:
+            invalidate(db, s)
 
 
 def _append(db, s, actor, source, previous, claim, now):

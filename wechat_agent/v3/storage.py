@@ -552,6 +552,7 @@ class Store:
             db.execute("PRAGMA foreign_keys=ON")
             db.executescript("BEGIN IMMEDIATE;\nPRAGMA application_id=0x57584133;\n" + _SCHEMA)
             knowledge_schema.upgrade_slots(db)
+            knowledge_schema.install_topics(db)
             db.execute(activity_schema.PRIVATE_NOTE_TRIGGER)
             upgrade_receipts(db)
             # Old agent jobs have no provable permission ceiling. Never adopt today's grants.

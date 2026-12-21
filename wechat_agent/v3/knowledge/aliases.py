@@ -7,6 +7,9 @@ import unicodedata
 from .. import features
 from ..contracts import Rejected
 from ..excerpts import clean
+from .schema import PUBLISHED
+
+_VISIBLE = PUBLISHED.format(e="e")
 
 
 def active(db, s):
@@ -73,7 +76,7 @@ def identities(db, view, speaker):
             "AND NOT e.excluded AND a.valid_from<=? AND (a.kind!='confirmed' OR a.valid_to IS NULL) "
             "AND NOT EXISTS (SELECT 1 FROM events boundary WHERE boundary.s=a.s AND boundary.seq=a.valid_to "
             "AND boundary.seq<=? AND boundary.at<=?) "
-            "AND (?='' OR a.wxid=?) LIMIT 2",
+            + _VISIBLE + "AND (?='' OR a.wxid=?) LIMIT 2",
             (
                 view.s,
                 lookup(speaker),
@@ -96,7 +99,7 @@ def public_name(db, view, actor, *, personal=False):
     for row in db.execute(
         "SELECT a.name FROM memory_aliases a JOIN events e ON e.s=a.s AND e.key=a.source_event_id "
         "AND e.actor=a.wxid WHERE a.s=? AND a.wxid=? AND e.seq>? AND e.seq<=? AND e.at<=? AND NOT e.excluded "
-        "AND (? OR a.kind='card') AND (a.valid_to IS NULL OR a.valid_to>?) ORDER BY CASE a.kind WHEN 'card' THEN 0 "
+        + _VISIBLE + "AND (? OR a.kind='card') AND (a.valid_to IS NULL OR a.valid_to>?) ORDER BY CASE a.kind WHEN 'card' THEN 0 "
         "WHEN 'confirmed' THEN 1 ELSE 2 END,a.valid_from DESC LIMIT 3",
         (view.s, actor, view.reset, view.through, view.end, personal, view.through),
     ):
@@ -118,7 +121,7 @@ def requested(db, view, actor, name, text, reference):
     hints = db.execute(
         "SELECT DISTINCT a.name FROM memory_aliases a JOIN events e ON e.s=a.s AND e.key=a.source_event_id "
         "AND e.actor=a.wxid WHERE a.s=? AND a.wxid=? AND e.seq>? AND e.seq<=? AND e.at<=? AND NOT e.excluded "
-        "AND instr(?,a.lookup)>0 AND length(a.lookup)>=2 ORDER BY length(a.lookup) DESC LIMIT 8",
+        + _VISIBLE + "AND instr(?,a.lookup)>0 AND length(a.lookup)>=2 ORDER BY length(a.lookup) DESC LIMIT 8",
         (view.s, actor, view.reset, view.through, view.end, normalized),
     )
     for row in hints:

@@ -9,13 +9,16 @@ from datetime import datetime
 from ..calendar import CN, DAY, stamp
 from ..contracts import Rejected
 from ..excerpts import clean
-from ..knowledge import aliases
+from ..knowledge import aliases, schema
 
+# The reader's own reset applies separately through Timeline.reset. A publisher's reset
+# closes their older testimony even to other readers and to previously issued references.
+PUBLISHED = schema.PUBLISHED.format(e="events")
 _VISIBLE = (
     "s=? AND seq>? AND seq<=? AND at BETWEEN ? AND ? AND NOT excluded AND NOT request "
-    "AND category='text' AND kind='text' "
+    "AND category='text' AND kind='text' " + PUBLISHED
 )
-_FIELDS = "seq,key,actor,author,body,at,reply_to"
+_FIELDS = "seq,key,actor,author,body,at,reply_to,digest"
 
 
 def _date(value):

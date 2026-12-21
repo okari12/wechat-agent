@@ -10,11 +10,12 @@ from .. import features
 from ..contracts import Rejected, identity
 from ..excerpts import clean
 from ..knowledge import indexing as topics
+from ..knowledge.schema import PUBLISHED
 from ..storage import policy
 
 MIN_FREE = 512 << 20
 _LOG = logging.getLogger(__name__)
-_WHERE = "NOT e.excluded AND NOT e.request AND e.category='text' AND e.kind='text' "
+_WHERE = "NOT e.excluded AND NOT e.request AND e.category='text' AND e.kind='text' " + PUBLISHED.format(e="e")
 
 
 def configure(db, s, *, mode, available):
@@ -109,41 +110,41 @@ def advance(store, s, encoder, *, batch=24):
     return "batch"
 
 
-def worker(app, scope, stop):
-    """One small batch per enabled group per sweep. Work is optional and resumable."""
+def _targets(db, scope, archive, previous):
+    if scope:
+        return [scope.key]
+    if not archive:
+        return [row[0] for row in db.execute("SELECT s FROM text_index_policy WHERE mode!='off'")]
+    # One topic batch per tick across the whole host. Wrap without loading all active rooms.
+    sql = "SELECT s FROM topic_sources WHERE stage='pending' AND s>? ORDER BY s LIMIT 1"
+    row = db.execute(sql, (previous,)).fetchone() or db.execute(sql, ("",)).fetchone()
+    return [row[0]] if row else []
+
+
+def worker(app, scope, stop, *, archive=False):
+    """The archive shares neither the vector worker nor a foreground model slot."""
     warned = False
+    previous = ""
     while not stop.is_set():
-        delay = 30
+        delay = 3 if archive else 30
         try:
             with app.store.read() as db:
-                targets = (
-                    [scope.key]
-                    if scope
-                    else [
-                        r[0]
-                        for r in db.execute(
-                            "SELECT s FROM text_index_policy WHERE mode!='off' "
-                            "UNION SELECT s FROM topic_sources WHERE stage='pending'"
-                        )
-                    ]
-                )
+                targets = _targets(db, scope, archive, previous)
             for s in targets:
                 if stop.is_set():
                     return
-                statuses = (
-                    topics.advance(app.store, s),
-                    advance(app.store, s, getattr(app, "history_encoder", None)),
-                )
-                if "low_space" in statuses:
+                previous = s
+                status = topics.advance(app.store, s) if archive else advance(app.store, s, app.history_encoder)
+                if status == "low_space":
                     if not warned:
                         _LOG.warning("v3_text_index_low_space")
                     warned = True
                     delay = 60
                     break
                 warned = False
-                if "batch" in statuses:
+                if status == "batch":
                     delay = 0.25
-                elif "busy" in statuses:
+                elif status == "busy":
                     delay = 1
                     break
         except (OSError, sqlite3.Error, Rejected, RuntimeError, ValueError, ImportError):

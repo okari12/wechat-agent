@@ -1,5 +1,12 @@
 """Only entries carrying a checked type, span and source may be used by the native agent."""
 
+# Apply the same source cut to original text, reaction windows, identity hints and vectors.
+PUBLISHED = (
+    "AND NOT EXISTS (SELECT 1 FROM conversation_resets c WHERE c.s={e}.s "
+    "AND c.actor={e}.actor AND c.through_seq>={e}.seq) "
+    "AND NOT EXISTS (SELECT 1 FROM topic_omissions t WHERE t.s={e}.s AND t.seq={e}.seq) "
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS verified_notes(
  s TEXT NOT NULL, entry TEXT NOT NULL, revision INTEGER NOT NULL, reference TEXT NOT NULL,
@@ -44,6 +51,30 @@ CREATE TABLE IF NOT EXISTS topic_links(
  FOREIGN KEY(s,parent) REFERENCES topic_sources(s,seq) ON DELETE CASCADE
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS topic_parents ON topic_links(s,parent,child);
+
+-- One row per immutable testimony. Steps contain offsets in its redacted original, never prose.
+CREATE TABLE IF NOT EXISTS topic_steps(
+ s TEXT NOT NULL, seq INTEGER NOT NULL, source_event_id TEXT NOT NULL, actor TEXT NOT NULL,
+ version TEXT NOT NULL, steps TEXT NOT NULL, indexed INTEGER NOT NULL CHECK(indexed IN (0,1)),
+ PRIMARY KEY(s,seq), UNIQUE(s,source_event_id),
+ FOREIGN KEY(s,seq) REFERENCES topic_sources(s,seq) ON DELETE CASCADE,
+ FOREIGN KEY(s,source_event_id) REFERENCES events(s,key) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS topic_omissions(
+ s TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES events(seq) ON DELETE CASCADE, PRIMARY KEY(s,seq)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS topic_omit AFTER INSERT ON topic_omissions BEGIN
+ DELETE FROM topic_sources WHERE s=NEW.s AND seq=NEW.seq;
+ DELETE FROM text_vectors WHERE s=NEW.s AND seq=NEW.seq;
+END;
+CREATE TRIGGER IF NOT EXISTS expire_topic_identity AFTER UPDATE OF digest,at,origin,kind,reply_to,author ON events
+ BEGIN DELETE FROM topic_sources WHERE s=OLD.s AND seq=OLD.seq; END;
+CREATE TRIGGER IF NOT EXISTS expire_topic_on_reset AFTER INSERT ON conversation_resets
+ BEGIN DELETE FROM topic_sources WHERE s=NEW.s AND seq IN (
+ SELECT seq FROM events WHERE s=NEW.s AND actor=NEW.actor AND seq<=NEW.through_seq); END;
+CREATE TRIGGER IF NOT EXISTS advance_topic_reset AFTER UPDATE OF through_seq ON conversation_resets
+ BEGIN DELETE FROM topic_sources WHERE s=NEW.s AND seq IN (
+ SELECT seq FROM events WHERE s=NEW.s AND actor=NEW.actor AND seq<=NEW.through_seq); END;
 CREATE TRIGGER IF NOT EXISTS topic_intake AFTER INSERT ON events
  WHEN NEW.kind='text' AND NEW.category='text' AND NEW.origin='live'
   AND NOT NEW.request AND NOT NEW.excluded
@@ -56,9 +87,27 @@ CREATE TRIGGER IF NOT EXISTS expire_topic_node AFTER UPDATE OF excluded,request,
 CREATE TRIGGER IF NOT EXISTS expire_topic_feature AFTER INSERT ON features
  WHEN NOT NEW.enabled AND NEW.name IN ('grounded_memory','memory','archive')
  BEGIN DELETE FROM topic_sources WHERE s=NEW.s; END;
+CREATE TRIGGER IF NOT EXISTS update_topic_feature AFTER UPDATE OF enabled ON features
+ WHEN NOT NEW.enabled AND NEW.name IN ('grounded_memory','memory','archive')
+ BEGIN DELETE FROM topic_sources WHERE s=NEW.s; END;
 CREATE TRIGGER IF NOT EXISTS expire_topic_scope AFTER UPDATE OF enabled ON scopes WHEN NOT NEW.enabled
  BEGIN DELETE FROM topic_sources WHERE s=NEW.s; END;
 """
+
+
+def install_topics(db):
+    """Upgrade only already-authorized nodes. SQLite builds without FTS still support raw recall."""
+    if not db.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone():
+        return
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='topic_fts'").fetchone():
+        db.execute("CREATE VIRTUAL TABLE topic_fts USING fts5(s UNINDEXED, terms, detail=none, columnsize=0)")
+        # Older installations queued these nodes before author resets invalidated the projection.
+        db.execute("DELETE FROM topic_sources WHERE seq IN (SELECT e.seq FROM conversation_resets c "
+                   "JOIN events e ON e.s=c.s AND e.actor=c.actor AND e.seq<=c.through_seq)")
+        db.execute("UPDATE topic_steps SET indexed=0")
+        db.execute("UPDATE topic_sources SET stage='pending'")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS expire_topic_postings AFTER DELETE ON topic_sources
+                  BEGIN DELETE FROM topic_fts WHERE rowid=OLD.seq AND s=OLD.s; END""")
 
 
 def valid_at(db, run, now):

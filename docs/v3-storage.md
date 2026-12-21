@@ -90,7 +90,7 @@
 
 - `verified_notes` 限定经核验的类别。`memory_spans` 记录每条原话的字符区间及指纹。每次回查都从 `events` 验证署名、原文、排除标记和范围。
 - `memory_entry_sources` 为共同决定保留多份独立确认。旧版纠正后，即使撤掉新来源也不恢复旧版。`memory_uses` 绑定本轮实际读取的版本。`memory_lookups` 排除后续会话中的记忆问答，防止把玩笑重新当作事实。
-- `topic_sources` 和 `topic_links` 保存消息序号、阶段和候选关系。停用成员记忆、归档或整群服务时清理候选索引。原始聊天和附件仍保留。
+- `topic_sources` 记录排队状态，`topic_links` 记录候选关系。`topic_steps` 绑定来源事件、说话人、版本及片段偏移，`topic_fts` 按消息序号和群内词元检索。`topic_omissions` 保留遗忘对应来源的排除标志。撤回、排除或停用时同步清理相关派生项，保留原始聊天和附件。
 
 二期用 SQLite FTS5 分词与轻量向量索引检索同范围事件和主张，均为可重建派生项。索引绑定范围、来源版本和用途，向量另记模型、维度、预处理版本和内容摘要。撤权、纠正和遗忘立即阻止旧版被访问，再异步清理。旧 `profile_fields` 不接入二期跨群召回。关系边 `edges(s,src,relation,dst,revision)` 和图片索引按需扩展。
 

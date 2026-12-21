@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from .. import features
 from ..activity import assistant
 from ..calendar import display
 from ..contracts import Rejected, digest
 from ..excerpts import clean, clip
 from ..knowledge import episodes, signals
+from ..storage import capabilities, policy
 from . import search
 from .scope import Timeline
 
@@ -131,7 +133,8 @@ class Sources:
                     method = "semantic_lead"
                 elif needle != query:
                     method = "keyword_lead"
-            source = {"seq": row["seq"], "focus": needle, "filters": filters, "relation": method}
+            source = {"seq": row["seq"], "focus": needle, "filters": filters, "relation": method,
+                      "version": row["digest"]}
             ref = refs[row["key"]] = self.name("m", source)
             self.refs[ref] = source
             text, brief = passage(row["body"], needle, 960 if original and role == "match" else 240)
@@ -157,6 +160,9 @@ class Sources:
     def recall(self, db, args):
         view = Timeline.bind(db, self.run)
         result = {"use": BOUNDARY, "safe_code": "empty_result", "items": []}
+        if (policy(db, view.s)["kind"] != "group" or not features.allowed(db, view.s, "archive")
+                or "history.read" not in capabilities(db, view.s, view.actor)):
+            raise Rejected("permission_denied")
         pending = source = None
         query = ""
         deep = "ref" in args
@@ -223,7 +229,7 @@ class Sources:
         if not focus:
             return result
         seed = _read(db, link_view, focus)
-        if not seed:
+        if not seed or source and seed[0]["digest"] != source.get("version"):
             return result
         parts, more = _expand(db, link_view, seed, deep)
         if more:

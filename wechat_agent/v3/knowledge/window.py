@@ -6,7 +6,7 @@ from .. import image_index, image_notes
 from ..activity import assistant
 from ..calendar import display
 from ..excerpts import excerpt
-from ..recollection.scope import Timeline
+from ..recollection.scope import PUBLISHED, Timeline
 from . import aliases, signals
 
 LIMIT = 48
@@ -47,7 +47,7 @@ def _rows(db, view, since, media):
         "SELECT seq,key,actor,author,kind,reply_to,at,body FROM events "
         "WHERE s=? AND seq>? AND seq<=? AND at BETWEEN ? AND ? AND NOT excluded AND NOT request "
         "AND origin='live' AND ((category='text' AND kind='text') OR kind='sticker' "
-        "OR (? AND kind='image') OR (? AND kind='video'))" + extra + " ORDER BY at DESC,seq DESC LIMIT ?",
+        "OR (? AND kind='image') OR (? AND kind='video')) " + PUBLISHED + extra + " ORDER BY at DESC,seq DESC LIMIT ?",
         (*values, view.only, LIMIT) if view.only else (*values, LIMIT),
     ).fetchall()[::-1]
 
