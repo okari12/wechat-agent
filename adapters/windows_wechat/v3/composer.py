@@ -92,6 +92,7 @@ class Editor:
         self.ui = desktop.gui._get_uia()
         self.field = self.ui._chat_input()
         self.text = ""
+        self.draft = ""
         self.writing = ""
         if not desktop.ready():
             raise Rejected("target_changed")
@@ -126,51 +127,58 @@ class Editor:
         if not self._bound():
             return
         draft = self.ui._read_edit_value(self.field)
-        if not draft or draft not in (self.text, self.writing):
+        if not draft or draft not in (self.draft, self.writing, self.draft + "\ufffc"):
             return
         self.desktop.controls.dismiss(self.desktop, mention=True)
         if (not self._bound() or not self.field.HasKeyboardFocus
                 or self.ui._read_edit_value(self.field) != draft):
             return
-        if draft != "@":
+        if draft not in ("@", "\ufffc"):
             self.field.SendKeys("{Ctrl}a", waitTime=.05)
         if (self._bound() and self.field.HasKeyboardFocus
                 and self.ui._read_edit_value(self.field) == draft):
             self.field.SendKeys("{Back}", waitTime=.05)
 
     def paste(self, text):
-        self.require(self.text)
-        self.writing = self.text + text
+        self.require(self.draft)
+        self.writing = self.draft + text
         self.ui._paste_into(self.field, text, clear=False)
         self.desktop.settle()
+        self.draft += text
         self.text += text
-        self.require(self.text)
+        self.require(self.draft)
 
     def mention(self, target, actor):
         def valid():
             return (self.desktop._target(self.ui.current_chat()) == "ready"
                     and _person(self.desktop, target) == (actor, ""))
 
-        self.require(self.text)
-        self.writing = self.text + "@"
+        self.require(self.draft)
+        self.writing = self.draft + "@"
         try:
             result = self.desktop.controls.mention(self.desktop, self.field, target["name"], valid, actor)
         except Exception:  # noqa: BLE001 - Never speculate about what was typed.
             self.desktop.controls.dismiss(self.desktop, mention=True)
             result = "unavailable"
         if result != "selected" and not self.field.HasKeyboardFocus:
-            if not self._bound() or self.ui._read_edit_value(self.field) not in (self.text, self.writing):
+            if not self._bound() or self.ui._read_edit_value(self.field) not in (self.draft, self.writing):
                 raise Rejected("target_changed")
             self.field.SetFocus()
         self.desktop.settle()
         draft = self.read()
-        prefix = _normalize(self.text)
+        prefix = _normalize(self.draft)
         literal = "@" + target["name"]
+        if result == "selected" and draft in (prefix + "\ufffc", prefix + "\ufffc "):
+            self.draft += draft[len(prefix):]
+            self.text += literal + "\u2005"
+            return "entity"
         if result == "selected" and draft == prefix + literal + " ":
+            self.draft += literal + "\u2005"
             self.text += literal + "\u2005"
             return "entity"
         if draft == prefix + literal and valid():
             # A successful pick can lack a delimiter. A dismissed filter is already plain text.
+            self.draft += literal
             self.text += literal
             self.paste(" ")
             return "entity" if result == "selected" else "plain_filtered"
@@ -179,7 +187,7 @@ class Editor:
             if not self._bound() or self.ui._read_edit_value(self.field) != self.writing:
                 raise Rejected("input_changed")
             self.field.SendKeys("{Back}", waitTime=.06)
-        self.require(self.text)
+        self.require(self.draft)
         # A contact may leave or be renamed between opening and dismissing the picker.
         _, fallback = _person(self.desktop, target)
         return fallback or ("plain_ambiguous" if result == "ambiguous" else "plain_picker")
@@ -219,7 +227,7 @@ def submit(desktop, payload):
             key = target["handle"]
             if key in entities and _person(desktop, target) != (entities[key], ""):
                 return None
-        editor.require(editor.text)
+        editor.require(editor.draft)
         sent = True
         editor.field.SendKeys("{Enter}", waitTime=.05)
         expected = Expected(editor.text, source, entities, {"quote": quote, "members": states})
