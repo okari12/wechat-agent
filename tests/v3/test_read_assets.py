@@ -76,6 +76,25 @@ def load(r, n=3):
     r.model.replies = [FETCH, *([json.dumps(ALLOW)] * n)]
 
 
+@pytest.mark.parametrize("network", [True, False])
+def test_stalled_lookup_keeps_ready_selection_without_reopening_the_loop(gallery, network):
+    r = gallery
+    if not network:
+        r.app.grant(ROOM, ALICE, {"history.read", "links.read", "links.media"})
+    load(r, n=1)
+    r.model.replies.extend([
+        tools(("local1", "recall", {"query": "行星 北京"})),
+        tools(("local2", "recall", {"query": "观测"})),
+        approved(r, (0,)), "",
+    ])
+    run(r, MEDIA)
+    assert names(r.model.calls[-2]) == ({"attach", "web_search"} if network else {"attach"})
+    assert not names(r.model.calls[-1])
+    packet, state = confirm(r)
+    assert packet.kind == "image" and state == "confirmed"
+    assert [kind for kind, *_ in r.web.calls] == ["read"]
+
+
 @pytest.mark.parametrize("caption", ["", "[参考来源]", "来源：[已隐藏]"])
 def test_media_only_bundle_has_no_standalone_citation(gallery, caption):
     r = gallery

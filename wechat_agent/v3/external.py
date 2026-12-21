@@ -252,7 +252,7 @@ class Routes:
         spec = schema("web_search", "搜索公开资料，返回摘要、来源与媒体句柄。",
                       fields, optional=fields.keys() - {"query"})
         return Tool(spec, invoke, REMOTE_READ, partial(self.after_search, egress),
-                    bind_choices=True, canonical=self.query_key)
+                    bind_choices=True, canonical=self.query_key, lookup="public")
 
     def index(self, query, timeout):
         service = self.turn.web

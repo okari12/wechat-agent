@@ -15,7 +15,7 @@ from ..runtime import (
     reserve_work,
     trace,
 )
-from .tools import LOCAL_CHANGE, STAGE, State, Tool, Toolset, argument_hint
+from .tools import LOCAL_CHANGE, REMOTE_READ, STAGE, State, Tool, Toolset, argument_hint
 
 MAX_TOOLS = 10
 MAX_CHECKPOINT_BYTES = 512 * 1024
@@ -93,15 +93,42 @@ class Task:
         """Count distinct material, not a new call ID, a changed error string or another attempt."""
         st = self.state
         self.gain((x.get("text", ""), x.get("coverage", "")) for x in reply.get("items", ()))
-        self.gain((k, reply[k]) for k in ("cursor", "preview", "value", "proposal") if k in reply)
+        if st["stall"] < 2 or reply["safe_code"] == "ok":
+            self.gain((k, reply[k]) for k in ("cursor", "preview", "value", "proposal") if k in reply)
         if "value" not in reply:
             self.gain(("asset", key) for key in reply.get("asset_ids", ()))
+        if st["stall"] >= 2 and "staged" in reply:
+            st["text_only"] = True
         if "staged" in reply and st.get("staged", []) != reply["staged"]:
             st["staged"] = reply["staged"]
             st["gained"] = True
         self.observed.append({"tool": name, "result": reply})
         if not st["pending"]:
             st["stall"] = 0 if st["gained"] else st["stall"] + 1
+            if st["gained"]:
+                st["idle_from"] = len(self.observed)
+
+    def alternate(self, offered):
+        """Two empty local batches may try a fresh read channel, then refine one actual miss."""
+        st, rows = self.state, self.observed
+        public = {n: t for n, t in offered.items() if t.lookup == "public" and t.policy is REMOTE_READ}
+        if not public or st["stall"] not in (2, 3):
+            return {}
+        if st["stall"] == 3:
+            last = rows[-1]
+            result = last["result"]
+            if (st.get("switch_at") == len(rows) - 1 and last["tool"] in public
+                    and result["safe_code"] == "empty_result" and result.get("attempts")):
+                return public
+            return {}
+        local = {n for n, t in offered.items() if t.lookup == "local"}
+        idle = rows[st.get("idle_from", 0):]
+        if ("switch_at" in st or any(o["tool"] in public for o in rows)
+                or not idle or any(o["tool"] not in local or o["result"]["safe_code"] != "empty_result"
+                                   or "source" in o["result"] for o in idle)):
+            return {}
+        st["switch_at"] = len(rows)
+        return public
 
     def save(self, count=0, *, wake=None, recorded=False, split=False, promote=False):
         self.tools.synchronize(self.observed)
@@ -190,8 +217,7 @@ class Batch:
     def stage(self, name, args):
         try:
             with self.turn.store.read() as db:
-                now = self.turn.clock()
-                check_lease(db, self.run, now)
+                check_lease(db, self.run, now := self.turn.clock())
                 effects, count = self._validate(db, now, name, args, self.pending())
         except Rejected as exc:
             if str(exc) == "invalid_skill":
@@ -200,11 +226,11 @@ class Batch:
             self.error = str(exc)
             detail = argument_hint(self.plugins[name][0], args, exc.field) if exc.field or self.error == "invalid_arguments" else ""
             return {"safe_code": self.error, "proposal": "discarded", "hint": detail + "整批未执行，请修正后重新提交全部变更，最多八项。"}
-        guide = self.plugins[name][3]
-        extra = {"guide": guide(effects[0]["action"])} if guide else {}
+        extra = {"guide": guide(effects[0]["action"])} if (guide := self.plugins[name][3]) else {}
         self.error = ""
         self.items.append({"tool": name, "args": args, "effects": effects})
-        return {"safe_code": "ok", "proposal": "pending_commit", "operation": effects[0]["action"], "count": count, **extra}
+        return {"safe_code": "ok", "proposal": "pending_commit", "operation": effects[0]["action"],
+                "count": count, "hint": "正文只写业务结论，变更状态由系统另附。", **extra}
 
     def checked(self, db, now):
         verified = []

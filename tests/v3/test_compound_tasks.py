@@ -42,7 +42,9 @@ def test_summary_and_reminder_commit_once_in_either_order(combined, order):
 
     def stop():
         assert not r.app.jobs(ROOM, ALICE) and not r.app.delivery.claim(ROOM, "desk")
-        assert result(r.model.calls[-1], "write")["proposal"] == "pending_commit"
+        proposal = result(r.model.calls[-1], "write")
+        assert proposal["proposal"] == "pending_commit"
+        assert proposal["hint"] == "正文只写业务结论，变更状态由系统另附。"
         return END
 
     seq = [SEARCH, SCHEDULE] if order == "read_then_stage" else [SCHEDULE, SEARCH]
@@ -52,6 +54,7 @@ def test_summary_and_reminder_commit_once_in_either_order(combined, order):
     assert [job.text for job in r.app.jobs(ROOM, ALICE)] == ["发月报"]
     text = deliver(r).text
     assert "周五" in text and "发月报" in text and "周一" not in text
+    assert "变更状态由系统另附" not in text
     assert not r.app.delivery.claim(ROOM, "desk")
     assert receive(r, PRIMARY + SECOND) == rid and r.app.work_one() is None
 

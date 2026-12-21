@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from ..contracts import Rejected, digest
 from ..runtime import NATIVE_LEASE_MS
@@ -154,6 +155,8 @@ class Tool:
     authority: str = ""
     # A host-side estimate, never a parameter supplied by the model.
     intensive: Callable[[dict], bool] | None = None
+    # Opt in to bounded lookup recovery. This never grants access to a tool.
+    lookup: Literal["local", "public"] | None = None
 
     def effort(self, args):
         if not self.matches_offer(args):

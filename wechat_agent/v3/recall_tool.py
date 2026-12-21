@@ -122,6 +122,7 @@ class Recall:
             _catalog(self.sources, allowed),
             self.invoke,
             progress=_material,
+            lookup="local" if self.chat and self.search and not self.history else None,
             bind_choices=True,
             canonical=lambda args: (
                 (args, len(observations)) if self.notes and args.get("collections") == ["memory"] else args

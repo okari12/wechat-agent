@@ -778,3 +778,129 @@ def test_first_empty_local_lookup_only_suggests_authorized_alternatives(trial, n
     assert ("公开关键词" in first.get("hint", "")) == network
     assert "web_search" not in first.get("hint", "")
     assert "hint" not in result(r.model.calls[2], "second") and not r.web.calls
+
+
+def _empty_local():
+    return [
+        tools(("local1", "recall", {"query": "行星 北京"})),
+        tools(("local2", "recall", {"query": "行星"}), ("local3", "recall", {"query": "观测"})),
+    ]
+
+
+@pytest.mark.parametrize("found", [False, True])
+def test_two_empty_local_batches_allow_only_a_public_lookup_and_one_refinement(trial, found):
+    r = trial
+    r.web.pages = [[], [ARTICLE] if found else []]
+    r.model.replies = [
+        *_empty_local(), SEARCH, tools(("refine", "web_search", {"query": "北京 行星 观测"})),
+        "周五能看到行星。" if found else "无法核实。",
+    ]
+    rid = run(r, "查一下北京行星观测日期")
+    assert [c[1] for c in r.web.calls] == ["行星 北京", "北京 行星 观测"]
+    assert [names(c) for c in r.model.calls[2:4]] == [{"web_search"}] * 2
+    assert ("recall" in names(r.model.calls[-1])) == found
+    assert found or not names(r.model.calls[-1])
+    assert ("周五" in deliver(r).text) == found
+    with r.app.store.read() as db:
+        assert db.execute("SELECT tools FROM read_runs WHERE run=?", (rid,)).fetchone()[0] == 5
+
+
+@pytest.mark.parametrize("reason", ["duplicate", "invalid", "revoked", "仅查群内", "只查本群", "不要联网", "budget"])
+def test_stall_does_not_extend_bad_or_local_only_lookups(trial, reason):
+    from wechat_agent.v3 import quota
+
+    r = trial
+    first, second = _empty_local()
+    prompt = "查一下行星观测时间"
+    if reason == "duplicate":
+        second = tools(("fresh", "recall", {"query": "观测"}), ("dup", "recall", {"query": "行星 北京"}))
+    elif reason == "invalid":
+        second = tools(("bad", "recall", {"query": "   "}))
+    elif reason == "revoked":
+        r.app.grant(ROOM, ALICE, {"history.read"})
+    elif reason == "budget":
+        with r.app.store.write() as db:
+            config = quota.limits(db, ROOM.key, r.app.budget)
+            quota.configure(db, ROOM.key, r.app.budget, **dict(config, max_calls=3))
+    else:
+        prompt = reason + "的行星观测时间"
+    r.model.replies = [first, second, "群里没找到。"]
+    run(r, prompt)
+    assert len(r.model.calls) == 3 and not names(r.model.calls[-1]) and not r.web.calls
+    if reason in ("仅查群内", "只查本群", "不要联网", "revoked"):
+        assert "web_search" not in names(r.model.calls[0])
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_recovery_bad_arguments_or_same_search_signature_cannot_buy_more_calls(trial, invalid):
+    r = trial
+    r.web.pages = [[]]
+    bad = tools(("bad", "web_search", {"query": ""}))
+    repeat = tools(("repeat", "web_search", {"query": " 行星  北京 "}))
+    r.model.replies = [*_empty_local(), *([bad] if invalid else [SEARCH, repeat]), "没有核实。"]
+    run(r, "查一下北京行星观测时间")
+    assert len(r.web.calls) == int(not invalid)
+    assert not names(r.model.calls[-1])
+    assert result(r.model.calls[-1], "bad" if invalid else "repeat")["safe_code"] == (
+        "invalid_arguments" if invalid else "repeated_request"
+    )
+
+
+def test_public_lookup_already_tried_cannot_reset_stall_after_fresh_evidence(trial):
+    r = trial
+    r.web.pages = [[ARTICLE]]
+    r.model.replies = [SEARCH, *_empty_local(), "公开资料是周五。"]
+    run(r, "查一下北京行星观测时间")
+    assert len(r.web.calls) == 1 and not names(r.model.calls[-1])
+
+
+def test_recovery_checkpoint_survives_lane_transfer_and_exhausts_once(trial):
+    r = trial
+    r.web.pages = [[], []]
+    r.model.replies = [*_empty_local(), SEARCH, tools(("refine", "web_search", {"query": "北京 观测"})), "无法核实。"]
+    rid = receive(r, "查一下北京行星观测日期")
+    assert r.app.work_one(lane="chat") == rid and not r.web.calls
+    r.app.close()
+    r.app = r.reopen()
+    assert r.app.work_one(lane="share") == rid
+    assert [c[1] for c in r.web.calls] == ["行星 北京", "北京 观测"]
+    assert names(r.model.calls[3]) == {"web_search"} and not names(r.model.calls[-1])
+
+
+def test_recovery_timeout_is_not_an_empty_search_or_a_new_refinement(trial):
+    r = trial
+    r.web.pages = [TimeoutError(), TimeoutError()]
+    r.model.replies = [*_empty_local(), SEARCH, "检索服务超时，未能核实。"]
+    rid = run(r, "查一下北京行星观测日期")
+    assert len(r.web.calls) == 1
+    r.now[0] += 600
+    assert r.app.work_one(lane="share") == rid
+    assert len(r.web.calls) == 2 and not names(r.model.calls[-1])
+    assert "超时" in deliver(r).text
+
+
+@pytest.mark.parametrize("remaining", [0, 1])
+def test_recovery_never_borrows_an_extra_tool_slot(trial, remaining):
+    from wechat_agent.v3.execution.task import MAX_TOOLS
+
+    r = trial
+    r.web.pages = [[]]
+    second = tools(*[
+        (f"miss{i}", "recall", {"query": f"日期{i}"}) for i in range(MAX_TOOLS - 1 - remaining)
+    ])
+    r.model.replies = [_empty_local()[0], second, *([SEARCH] if remaining else []), "未查到。"]
+    rid = run(r, "行星观测日期是哪天？")
+    assert not names(r.model.calls[-1]) and len(r.web.calls) == remaining
+    with r.app.store.read() as db:
+        assert db.execute("SELECT tools FROM read_runs WHERE run=?", (rid,)).fetchone()[0] == MAX_TOOLS
+
+
+def test_recovery_cannot_send_a_local_only_term_to_public_search(trial):
+    r = trial
+    r.model.replies = [
+        *_empty_local(), tools(("bad", "web_search", {"query": "内部项目代号"})), "未核实。",
+    ]
+    run(r, "只在本地查询内部项目代号，另外查一下北京行星观测时间")
+    assert names(r.model.calls[2]) == {"web_search"}
+    assert not names(r.model.calls[-1]) and not r.web.calls
+    assert result(r.model.calls[-1], "bad")["safe_code"] == "invalid_query"

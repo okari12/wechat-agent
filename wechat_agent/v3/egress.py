@@ -155,8 +155,8 @@ class Egress:
     def bind(cls, request, *, rows=(), local=False, handles=()):
         text = unquoted(public_text(request))
         scope = _LOCAL_CLAUSE.sub("", text) if "另" in text else text
-        network = not (local or _NO_NETWORK.search(text) or _NO_EXPORT.search(text)
-                       or _OFFLINE.search(scope) or indirect_order(request))
+        network = not (local or _NO_NETWORK.search(text) or _NO_EXPORT.search(text) or indirect_order(request)
+                       or _OFFLINE.search(scope.replace("群内", "本地").replace("本群", "本地").replace("群里", "本地")))
         private = set(handles)
         private.update("".join(t.casefold().split()) for t in _LOCAL_CLAUSE.findall(public_text(request)))
         for heading, *column in zip(*rows, strict=True):
