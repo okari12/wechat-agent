@@ -59,7 +59,11 @@ class Stop(Exception):
     """A closed status code. Never pass request, response, or exception details to the caller."""
 
 
-_PASSIVE_SDK = re.compile(r"(?<![\w.-])risk-captcha-sdk/captchaloader\.js(?=$|[?&#'\"\s<>])")
+_PASSIVE_SDK = re.compile(
+    r"(?<![\w.-])risk-captcha-sdk/captchaloader\.js(?=$|[?&#'\"\s<>])"
+    r"|(?<![\w.-])sec_sdk_build/[\d.]+/captcha/index\.js(?=$|[?&#'\"\s<>])"
+    r"|window\.ttgcaptcha\.init\("
+)
 
 
 def challenge(value, *, article=False):

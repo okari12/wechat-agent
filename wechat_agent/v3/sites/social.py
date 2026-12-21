@@ -195,6 +195,14 @@ def _douyin_path(p):
     return "/share/video/public-id/" if len(ident) == 19 and ident.startswith("7") else ""
 
 
+def _douyin_landing(initial, redirected):
+    src, dst = urlsplit(initial), urlsplit(redirected)
+    ident = _video_id(dst)
+    if src.hostname == "v.douyin.com" and dst.hostname in ("iesdouyin.com", "www.iesdouyin.com", "www.douyin.com") and ident:
+        return dst._replace(path=f"/share/video/{ident}/", query="", fragment="").geturl()
+    return redirected
+
+
 def _douyin(page, raw, *, metadata, media):
     ident = _video_id(urlsplit(page.url))
     start = re.search(r"<script\b[^>]*>\s*window\._ROUTER_DATA\s*=\s*", raw)
@@ -246,7 +254,8 @@ RULES = {
     ),
     "douyin": (
         Adapter(("douyin.com", "www.douyin.com", "v.douyin.com", "iesdouyin.com", "www.iesdouyin.com"),
-                extract=_douyin, request_profile=RequestProfile(MOBILE, resource=_douyin_path),
+                extract=_douyin,
+                request_profile=RequestProfile(MOBILE, resource=_douyin_path, redirect=_douyin_landing),
                 media_hosts=("aweme.snssdk.com", "*.douyinvod.com", "*.douyinpic.com")),
     ),
     "weibo": (

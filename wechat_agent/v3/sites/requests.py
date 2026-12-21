@@ -39,7 +39,7 @@ class RequestProfile:
 
 
 def _media_path(path):
-    """Mask only a mixed-hex object stem on a page-selected CDN, never a directory or query."""
+    """Mask only a verified media object stem on a page-selected CDN, never a directory or query."""
     directory, _, name = path.rpartition("/")
     base, _, ext = name.rpartition(".")
     stem, sep, suffix = base.partition("_")
@@ -51,6 +51,16 @@ def _media_path(path):
         and (not sep or suffix.isascii() and suffix.isdecimal() and len(suffix) <= 5)
     ):
         return f"{directory}/object{sep}{suffix}.{ext}"
+    parts = base.split("-")
+    if (
+        ext.lower() == "mp4"
+        and len(parts) == 3
+        and all(p.isascii() and p.isdecimal() for p in parts)
+        and 6 <= len(parts[0]) <= 15
+        and 1 <= len(parts[1]) <= 4
+        and 1 <= len(parts[2]) <= 4
+    ):
+        return f"{directory}/object-{parts[1]}-{parts[2]}.{ext}"
     return path
 
 

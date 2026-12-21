@@ -73,9 +73,10 @@ def login_url(url):
                for part in unquote_plus(urlsplit(url).path).lower().split("/"))
 
 
-def trace_event_only(_event, info):
-    """Keep httpcore debug event names, never signed Location headers or exception payloads."""
-    info.clear()
+def trace_event_only(event, info):
+    """Clear completed/failed httpcore trace payloads without mutating live .started kwargs."""
+    if isinstance(event, str) and not event.endswith(".started"):
+        info.clear()
 
 
 def _read_bounded(response, end, limit):
