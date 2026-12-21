@@ -670,3 +670,24 @@ def test_unapproved_helper_or_device_must_not_switch(desk, fail):
     )
     assert desk.submit(p) is None
     assert not desk.gui.opened and not desk.gui.count
+
+
+def test_forward_ui_matches_wechat_4x_refer_bubble_with_duration():
+    from types import SimpleNamespace
+    from adapters.windows_wechat.v3 import forward_ui
+
+    assert forward_ui._matches(
+        SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="视频 0:28"),
+        "video",
+        "",
+    )
+    assert forward_ui._matches(
+        SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="图片"),
+        "image",
+        "",
+    )
+    assert not forward_ui._matches(
+        SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="文件 1.pdf"),
+        "video",
+        "",
+    )

@@ -52,13 +52,20 @@ def _visible(transfer):
     return (left, top, right, bottom), sorted(rows, key=lambda r: locate.bounds(r)[1], reverse=True)
 
 
+_BUBBLE_ROLES = ("mmui::ChatBubbleItemView", "mmui::ChatBubbleReferItemView")
+
+
 def _matches(node, kind, caption):
     role, label = node.ClassName, (node.Name or "").strip()
     if kind == "text":
-        return role in (locate.TEXT, "mmui::ChatBubbleItemView") and composer._normalize(label) == composer._normalize(caption.strip())
+        return role in (locate.TEXT, *_BUBBLE_ROLES) and composer._normalize(label) == composer._normalize(caption.strip())
     if kind == "image":
-        return role == "mmui::ChatImageItemView" or role == "mmui::ChatBubbleItemView" and label in ("图片", "[图片]")
-    return role == "mmui::ChatVideoItemView" or role == "mmui::ChatBubbleItemView" and label in ("视频", "[视频]")
+        return role == "mmui::ChatImageItemView" or role in _BUBBLE_ROLES and (
+            label in ("图片", "[图片]") or label.startswith(("图片 ", "[图片]"))
+        )
+    return role == "mmui::ChatVideoItemView" or role in _BUBBLE_ROLES and (
+        label in ("视频", "[视频]") or label.startswith(("视频 ", "[视频]"))
+    )
 
 
 def _checked(transfer, node, viewport):
