@@ -183,3 +183,101 @@ def test_recent_text_and_voice_skip_expired_history_without_scanning_it(rig):
             db.set_progress_handler(None, 0)
         assert answers == ["text answer", "voice answer"]
         assert len(steps) < 3
+
+
+LONG = "先说结论，选青松馆。\n" + "两家都在市区，车程差不多。" * 160 + "\n更正后是 324 元，便宜 6 元。"
+
+
+def test_plain_reply_preserves_conclusion_and_late_correction_without_a_retry(rig):
+    chat(rig, "long", "对比两馆", LONG)
+    text = deliver(rig).text
+    assert text.startswith("先说结论，选青松馆。") and text.endswith("更正后是 324 元，便宜 6 元。")
+    assert "。\n…（中间省略）…\n" in text and len(text) <= 1800
+    assert len(rig.model.calls) == 1
+
+
+def test_native_length_repair_is_style_aware_has_no_tools_and_never_persists_a_draft(trial):
+    from .native_support import run
+
+    trial.app.set_persona(ROOM, name="小风", style="简明、冷静")
+    final = "我选青松馆。更正后是 324 元，便宜 6 元。"
+    trial.model.replies = ["草稿识别字 wxid_testmember\n" + LONG, final]
+    rid = run(trial, "算一下哪家划算")
+    first, repair = trial.model.calls
+    assert "1800" not in first["instructions"]
+    assert "style" in repair["instructions"] and "1800" in repair["instructions"] and not repair["tools"]
+    assert "简明、冷静" in str(repair["messages"]) and "324 元" in str(repair["messages"])
+    assert "wxid_testmember" not in str(repair) and "草稿识别字" not in repair["instructions"]
+    assert deliver(trial).text == final
+    assert not trial.app.delivery.claim(ROOM, "desk")
+    with trial.app.store.read() as db:
+        row = db.execute("SELECT checkpoint FROM read_runs WHERE run=?", (rid,)).fetchone()
+        assert not row or "草稿识别字" not in str(row[0])
+
+
+@pytest.mark.parametrize("cause", ["last_call", "no_room", "again", "no_punctuation"])
+def test_length_fallback_is_bounded_even_if_rewrite_is_not_available(trial, cause):
+    from wechat_agent.v3 import quota
+    from wechat_agent.v3.budget import Budget
+
+    from .native_support import run
+
+    if cause == "last_call":
+        with trial.app.store.write() as db:
+            limits = quota.limits(db, ROOM.key, trial.app.budget)
+            quota.configure(db, ROOM.key, trial.app.budget, **dict(limits, max_calls=1))
+    if cause == "no_room":
+        trial.app.budget = Budget(estimate=lambda _, msg: 64000 if "更正后" in msg else 1000)
+    answer = "头" + "字" * 2300 + "尾" if cause == "no_punctuation" else LONG
+    trial.model.replies = [answer, answer]
+    run(trial, "说说理由")
+    text = deliver(trial).text
+    assert len(text) <= 1800 and "省略" in text
+    assert text.startswith(answer[0]) and text.endswith(answer[-1])
+    assert len(trial.model.calls) == (1 if cause in ("last_call", "no_room") else 2)
+    if cause != "no_punctuation":
+        assert text.endswith("更正后是 324 元，便宜 6 元。")
+
+
+@pytest.mark.parametrize("bad", [
+    LONG + "\x00", json.dumps({"data": LONG}), json.dumps([LONG]),
+    "```json\n" + LONG + "\n```", "```python\n" + LONG + "\n```",
+], ids=["nul", "object", "array", "fenced-json", "fenced-code"])
+def test_invalid_envelopes_are_rejected_before_length_repair(bad):
+    from wechat_agent.v3.conversation import wechat_text
+
+    for retry in (False, True):
+        with pytest.raises(Rejected, match="invalid_output"):
+            wechat_text(bad, can_retry=retry)
+
+
+def test_exact_length_and_credential_across_cut():
+    from wechat_agent.v3.conversation import wechat_text
+
+    assert wechat_text("字" * 2000, can_retry=True) == "字" * 2000
+    text = wechat_text("好" * 1185 + " wxid_private_member " + "好" * 1000)
+    assert "wxid" not in text and "private" not in text
+    raw = "例" * 1180 + " token=synthetic_boundary_value " + "字" * 1100
+    assert "synthetic" not in wechat_text(raw)
+
+
+@pytest.mark.parametrize("second", ["refused", "unavailable", "still_long", "receipt"])
+def test_rewrite_cannot_take_action_or_erase_the_only_usable_answer(trial, second):
+    from .native_support import run, tools
+
+    def unavailable():
+        raise TimeoutError
+
+    more = {
+        "refused": tools(("no", "schedule", MONTH)),
+        "unavailable": unavailable,
+        "still_long": "留意差额。" * 370 + "更正后是 324 元，便宜 6 元。",
+        "receipt": "我已设好明早的闹钟。",
+    }
+    trial.model.replies = [LONG, more[second]]
+    run(trial, "对比两馆")
+    assert len(trial.model.calls) == 2 and not trial.model.calls[-1]["tools"]
+    text = deliver(trial).text
+    assert "已设好" not in text and not trial.app.jobs(ROOM, ALICE)
+    if second in {"unavailable", "still_long"}:
+        assert len(text) <= 1800 and text.endswith("更正后是 324 元，便宜 6 元。")

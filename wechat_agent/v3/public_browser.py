@@ -56,12 +56,15 @@ class Stop(Exception):
     """A closed status code. Never pass request, response, or exception details to the caller."""
 
 
-def challenge(value):
+def challenge(value, *, article=False):
     text = value.casefold()
+    if not article and ("安全验证" in text or "访问异常" in text):
+        return True
     return any(marker in text for marker in (
         "captcha", "cf-turnstile", "cloudflare turnstile", "challenges.cloudflare.com", "challenge-form", "data-sitekey",
         "/cdn-cgi/challenge-platform/", "cf-chl-", "verify you are human", "checking your browser",
-        "人机验证", "安全验证", "请完成验证",
+        "人机验证", "请完成验证", "完成安全验证", "进行安全验证", "安全验证后继续", "点击验证", "去验证",
+        "访问过于频繁", "access denied",
     ))
 
 

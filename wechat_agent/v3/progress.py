@@ -8,10 +8,10 @@ from .storage import trace
 AFTER_MS = 11_000
 NOTICE_TTL = 15_000
 STAGES = {
-    "material": "已取得部分材料。",
-    "computed": "已完成一项计算。",
-    "prepared": "部分附件已准备好。",
-    "previewed": "已读取部分内容。",
+    "material": "查到一部分资料了，还在整理。",
+    "computed": "算出一部分结果了。",
+    "prepared": "部分附件准备好了。",
+    "previewed": "已读取部分内容，还在整理。",
 }
 
 
@@ -54,7 +54,7 @@ def tick(db, s, now, enqueue):
     )
     db.execute("UPDATE task_work SET notice=? WHERE s=? AND run=?", (child, s, parent))
     snapshot(db, s, child, parent, "progress", now)
-    enqueue(db, s, child, now, STAGES[row["stage"]] + "还在处理，完成后会回复。", deadline=end)
+    enqueue(db, s, child, now, STAGES[row["stage"]].removesuffix("。") + "，完成后回复。", deadline=end)
 
 
 def silence(db, row):

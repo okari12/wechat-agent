@@ -54,13 +54,13 @@ class Loop:
         self.turn, self.run = turn, run
         if native := run.get("read"):
             _check_connection(turn, run)
-        self.session, self.messages = assemble(turn, run, actions), []
+        self.session, self.messages, self.original = assemble(turn, run, actions), [], None
         self.task = Task(turn, run, self.session.tools, lane) if native else None
         self.deadline = min(run["deadline"], self.task.started + FAST_MS if native else turn.clock() + self.session.timeout_ms)
 
     def _exchange(self, instructions, tools=(), *, deep=False, serial=False, reserve=0):
         task, session, profile = self.task, self.session, self.turn.native_read
-        effort = ("medium" if deep and not session.batch.closing else "low") if profile and profile.effort else None
+        effort = ("medium" if deep and not self.original and not session.batch.closing else "low") if profile and profile.effort else None
         until = task.deadline if deep else self.deadline
         while True:
             if task:
@@ -69,29 +69,30 @@ class Loop:
                 return self.turn.exchange(self.run, instructions, list(self.messages), tools,
                                           effort=effort, deadline=until - reserve, serial=serial)
             except Rejected as exc:
+                if self.original and str(exc) in ("input_budget", "turn_budget", "daily_limit", "model_limit",
+                                                   "cost_limit", "budget_exhausted", "model_unavailable"):
+                    return self.original
                 if task and str(exc) == "model_unavailable" and session.batch.error:
                     raise Rejected(session.batch.error) from exc
-                if (not task or str(exc) not in ("input_budget", "turn_budget")
-                        or not session.context.trim(self.messages, task.observed)):
+                if not task or str(exc) not in ("input_budget", "turn_budget") or not session.context.trim(self.messages, task.observed):
                     raise
 
     def _next(self):
         task, session = self.task, self.session
         with self.turn.store.read() as db:
-            now = self.turn.clock()
-            used = check_lease(db, self.run, now)["model_calls"]
+            used = check_lease(db, self.run, now := self.turn.clock())["model_calls"]
             left = quota.remaining(db, self.run["s"], now, self.turn.budget, used, run=self.run, planning=True)
         remaining, state = task.deadline - now, task.state
-        closed = session.batch.closing or task.used >= MAX_TOOLS or state["stall"] >= 2 or remaining < 6000
+        closed = state.get("text_only") or session.batch.closing or task.used >= MAX_TOOLS or state["stall"] >= 2 or remaining < 6000
         offered = {} if closed else session.tools.current(task.observed)
         note = "请优先收尾。只补查影响结论的关键缺口。" if used >= 5 or task.used >= SOFT_TOOLS else ""
         if closing := closed or left <= 1 or remaining <= FINISH_MS:
             offered = {n: t for n, t in offered.items() if t.policy is SELECT and t.terminal}
-            note = "请收尾。需要交付已核实的附件时现在选定，否则回复已核实的结论和缺口。"
+            note = "" if state.get("text_only") else "请收尾。需要交付已核实的附件时现在选定，否则回复已核实的结论和缺口。"
         response = self._exchange(
             session.context.instructions + note + state.pop("repair_note", ""), [t.spec for t in offered.values()],
             deep=bool(used or session.complex or now - task.started >= FAST_MS),
-            reserve=3000 if closing and offered and left > 1 else 0,
+            reserve=3000 if closing and offered and left > 1 else 1000 if self.original else 0,
             serial=any(t.serial or state.get("split_once") and t.policy.exclusive for t in offered.values()))
         session.context.validate()
         previous = state.get("repair_coverage", -1)
@@ -116,12 +117,11 @@ class Loop:
         while not task.state.get("final_selection"):
             interrupts.check(self.turn, self.run)
             response, offered, can_retry = self._next()
-            if getattr(response, "tool_calls", ()):
-                refusal = steps.accept(task, response.tool_calls, offered, self.messages)
+            if calls := getattr(response, "tool_calls", ()):
+                refusal = steps.accept(task, calls, offered, self.messages)
                 self.messages.append(_assistant(response, self.turn.native_read))
                 if refusal:
-                    self.messages.extend({"role": "tool", "tool_call_id": c.call_id, "content": encode(refusal)}
-                                         for c in response.tool_calls)
+                    self.messages.extend({"role": "tool", "tool_call_id": c.call_id, "content": encode(refusal)} for c in calls)
                 else:
                     steps.drain(task, self.messages)
                 continue
@@ -131,6 +131,9 @@ class Loop:
             if not can_retry:
                 raise Rejected("invalid_output")
             earned = None if "repair_coverage" in task.state else len(task.state["coverage"])
-            task.state.update(repair_note=result.prompt, repair_coverage=earned)
+            task.state.update(repair_note=result.prompt, repair_coverage=earned, text_only=bool(result.draft))
+            if result.draft:
+                self.original = response
+                self.messages.append({"role": "assistant", "content": result.draft, "tool_calls": []})
             task.save()
         return session.resolve(task, "", can_retry=False)

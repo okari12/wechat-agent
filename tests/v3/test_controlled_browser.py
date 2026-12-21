@@ -516,3 +516,14 @@ def test_explicit_screen_height_and_size_limit_are_enforced(monkeypatch):
     monkeypatch.setattr(port, "MAX_PNG", 1024)
     web = reader(lambda req: html("<main style='height:9000px'>" + BODY + "</main>"), allow_media=True)
     assert web.browse(HOST, screenshot=True) == port.Rendered("media_too_large")
+
+
+def test_chromium_distinguishes_article_topic_from_new_verification_prompt():
+    require_chromium()
+    article = "<title>安全验证的设计与实现</title><article>排查访问异常。" + BODY * 4 + "</article>"
+    web = reader(lambda req: html(article))
+    view = web.browse(HOST)
+    assert view.status == "ok" and BODY in view.text
+    gate = "<script>document.title = '安全' + '验证'</script>"
+    web = reader(lambda req: html(article + gate), allow_media=True)
+    assert web.browse(HOST, screenshot=True) == port.Rendered("blocked")

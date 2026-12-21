@@ -5,6 +5,7 @@ import json
 import pytest
 
 from wechat_agent.v3 import request_view
+from wechat_agent.v3.burst import QUIET_MS
 from wechat_agent.v3.contracts import Message
 
 from .native_support import FETCH, LINK, receive
@@ -19,7 +20,7 @@ def inspect(r, rid):
 
 def test_sources_retain_event_local_spans_but_only_a_fingerprint_is_checkpointed(trial):
     r = trial
-    r.app.merge_ms = 800
+    r.app.merge_ms = QUIET_MS
     first, second = "这是第一句", "这是第二句"
     rid = receive(r, first, key="event1")
     r.now[0] += 50

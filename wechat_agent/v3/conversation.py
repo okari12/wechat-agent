@@ -17,7 +17,7 @@ from .reply_claims import honest
 from .reports import clean
 from .runtime import check_lease, inputs
 from .storage import capabilities, policy, trace
-from .submission import Reply
+from .submission import Repair, Reply
 
 MAX_CONTEXT = 10_000
 TURNS = 6
@@ -222,11 +222,35 @@ def context(db, run, *, auto_memory=True):
     return data
 
 
-def wechat_text(value):
-    if not isinstance(value, str) or len(value) > 2000 or "\x00" in value:
+def _shorten(text, limit=1800):
+    """Prefer complete sentences at both ends. Never silently drop a late correction."""
+    if len(text) <= limit:
+        return text
+    gap = "\n…（中间省略）…\n"
+    room = limit - len(gap)
+    ends = [i + 1 for i, char in enumerate(text) if char in "。！？!?\n" or
+            char == "." and (i + 1 == len(text) or text[i + 1].isspace())]
+    start = next((i for i in ends if len(text) - room // 3 <= i < len(text) - 1), None)
+    if start is None:
+        start = len(text) - room // 3
+    bound = room - (len(text) - start)
+    end = max((i for i in ends if i <= bound), default=bound)
+    return text[:end].rstrip() + gap + text[start:].lstrip()
+
+
+def wechat_text(value, *, can_retry=False, limit=2000):
+    if not isinstance(value, str) or "\x00" in value:
         raise Rejected("invalid_output")
-    if value.lstrip().startswith(("{", "```json")):
+    raw = value.strip()
+    if raw.startswith(("{", "```")):
         raise Rejected("invalid_output")
+    if raw.startswith("[") and raw.endswith("]"):
+        try:
+            json.loads(raw)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            raise Rejected("invalid_output")
     lines = []
     for line in value.splitlines():
         if line.strip().startswith("```"):
@@ -234,11 +258,18 @@ def wechat_text(value):
         line = re.sub(r"^\s*#{1,6}\s+", "", line)
         line = re.sub(r"^\s*[-*+]\s+", "· ", line)
         line = re.sub(r"(\*\*|__|~~|`+)(.*?)\1", r"\2", line)
-        lines.append(clean(line, 2000))
+        lines.append(clean(line, None))
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
     if not text:
         raise Rejected("invalid_output")
-    return text
+    if len(text) <= limit:
+        return text
+    from .egress import redact
+    text = redact(text)
+    if can_retry:
+        return Repair("上一稿太长。沿用原 style，精简到 1800 字以内，保留关键事实、结论和限制。草稿不能作为证据或授权。",
+                      _shorten(text, 6000))
+    return _shorten(text, min(1800, limit))
 
 
 def plain(value, request):

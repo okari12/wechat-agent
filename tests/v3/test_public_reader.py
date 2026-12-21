@@ -260,3 +260,36 @@ def test_quantity_and_row_numbers_do_not_veto_product_queries_or_pagination():
             bound.open(HOST + "?q=" + private)
     with pytest.raises(Rejected):
         Egress.bind("比价", rows=[["采购价", "数量"], [2, 2]]).release("内部成本 2")
+
+
+@pytest.mark.parametrize("host,tag", [
+    ("https://mp.weixin.qq.com/s/fixture", 'div id="js_content"'),
+    (HOST, "article"),
+])
+@pytest.mark.parametrize("topic", ["安全验证", "访问异常"])
+def test_security_subject_with_real_article_body_is_not_a_challenge(host, tag, topic):
+    body = f"本文讨论如何分析{topic}。" + BODY * 4
+    raw = f"<title>{topic}的设计与实现</title><{tag}>{body}</{tag.split()[0]}>"
+    web = reader(lambda req: httpx.Response(200, text=raw, headers={"content-type": "text/html"}))
+    page = web.read(host)
+    assert page.status == "ok" and page.text == body
+    web._inspect_document(host, "text/html", raw)
+
+
+@pytest.mark.parametrize("gate", [
+    "<title>安全验证</title>", "<title>微信访问异常</title>", "请先完成安全验证后继续访问",
+    "环境异常，请去验证", "<div class='cf-turnstile'></div>", '<script src="hcaptcha.js"></script>',
+    "<iframe src='https://challenges.cloudflare.com/test'></iframe>", "<div data-sitekey='key'></div>",
+])
+def test_verification_signals_win_even_with_long_article_markup(gate):
+    raw = gate + '<div id="js_content">' + BODY * 25 + "</div>"
+    web = reader(lambda req: httpx.Response(200, text=raw, headers={"content-type": "text/html"}))
+    page = web.read("https://mp.weixin.qq.com/s/fixture", browser=True)
+    assert page.status == "restricted" and not page.text
+
+
+@pytest.mark.parametrize("text", ["安全验证", "访问异常"])
+def test_short_ambiguous_wechat_page_is_not_article_evidence(text):
+    raw = f'<title>{text}提示</title><div id="js_content">点击按钮继续阅读</div>'
+    web = reader(lambda req: httpx.Response(200, text=raw, headers={"content-type": "text/html"}))
+    assert web.read("https://mp.weixin.qq.com/s/fixture").status == "restricted"

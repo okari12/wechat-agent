@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from wechat_agent.v3.burst import QUIET_MS
+
 from .native_support import run
 from .support import ALICE, ROOM, deliver
 from .test_participation import SKIP, post
@@ -89,11 +91,11 @@ def test_proactive_packet_checks_for_follow_up_before_submission(trial, leased, 
 
 def test_question_mark_does_not_split_a_still_collecting_correction(trial):
     r = trial
-    r.app.merge_ms = 800
+    r.app.merge_ms = QUIET_MS
     rid = post(r, "first", "写个周四开会的通知", direct=True)
     assert rid and post(r, "pause", "？", delay=100) == rid
     assert post(r, "update", "不对，改成周五。", delay=100) == rid
-    r.now[0] += 800
+    r.now[0] += QUIET_MS
     r.model.replies = ["周五开会，请大家准时参加。"]
     assert r.app.work_one() == rid and not r.app.work_one()
     assert "改成周五" in json.loads(r.model.calls[0]["messages"][0]["content"])["request"]

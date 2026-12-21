@@ -101,3 +101,4 @@ class CommitPlan:
 @dataclass(frozen=True)
 class Repair:
     prompt: str
+    draft: str = ""  # Ephemeral, never put model prose in the checkpoint or instructions.

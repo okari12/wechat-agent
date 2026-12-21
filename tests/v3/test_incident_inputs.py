@@ -9,6 +9,7 @@ from evals.v3.golden.measure import _retried
 from evals.v3.golden.observation import Attempt, Observation
 from wechat_agent.core.links import extract_urls
 from wechat_agent.v3 import runtime
+from wechat_agent.v3.burst import QUIET_MS
 from wechat_agent.v3.contracts import Message
 from wechat_agent.v3.excerpts import clean
 from wechat_agent.v3.public_reader import PublicReader
@@ -186,7 +187,7 @@ def test_text_binding_never_authorizes_inspecting_someone_elses_image(rig):
 
 
 def test_followup_keeps_both_the_question_and_the_later_constraint(rig):
-    rig.app.merge_ms = 800
+    rig.app.merge_ms = QUIET_MS
     send(rig, "q", "今天在哪个厅？", direct=False)
     run = send(rig, "ping", "")
     assert send(rig, "extra", "只说地点", direct=False) == run

@@ -50,7 +50,6 @@ class Session:
 
     def resolve(self, task, content, *, can_retry):
         obs, data, space = task.observed, self.context.data, self.basket.workspace
-        items = [i for o in obs for i in o["result"].get("items", ())]
         gap, active = self.batch.error, self.batch.items
         explored = any(o["tool"] in ("web_fetch", "web_search", "sandbox", "recall")
                        and o["result"].get("source") != "memory" for o in obs)
@@ -84,8 +83,8 @@ class Session:
             return Repair("尚未选择附件，请用 attach 指明要交付的产物。")
         media = bool(selected and not notice and (not active or task.state.get("final_selection")))
         silent = space.access.audience.only or space.access.clip or not space.products.latest or task.state.get("final_selection")
-        text = "" if media and silent and not content.strip() else conversation.wechat_text(content)
-        text = self.disclose(text, can_retry, obs) if self.disclose else text
+        text = "" if media and silent and not content.strip() else conversation.wechat_text(content, can_retry=can_retry, limit=1800 if task.state.get("text_only") else 2000)
+        text = self.disclose(text, can_retry, obs) if self.disclose and isinstance(text, str) else text
         if isinstance(text, Repair):
             return text
         if selected and self.caption:
@@ -94,15 +93,14 @@ class Session:
             text = reply_claims.analysis(text, data["request"])
         public_reply.check_reply(self.public, obs, text)
         if unsupported(self.public, obs, text):
-            if can_retry:
-                return Repair("请核对报价和币种，只用相应来源的数据。")
-            return self.stop(task, WHY["price_unverified"] + "。", missing="price_unverified")
-        checked = reply_claims.honest(text, data["request"], has_attachments=bool(selected), recalled=bool(items))
+            return (Repair("请核对报价和币种，只用相应来源的数据。") if can_retry else
+                    self.stop(task, WHY["price_unverified"] + "。", missing="price_unverified"))
+        checked = reply_claims.honest(text, data["request"], has_attachments=bool(selected))
         if checked != text:
             if not obs and data.get("last_activity"):
                 checked = view.verified_previous(self.context) or checked
-            elif items and "coverage" in items[0] and not selected:
-                checked = "资料摘录「" + items[0]["text"][:160] + "」"
+            elif not selected and "coverage" in (first := next((i for o in obs for i in o["result"].get("items", ())), {})):
+                checked = "资料摘录「" + first["text"][:160] + "」"
                 if not (gap or active) and reminder_time._intervals(data["request"]):
                     return self.stop(task, public_reply.compose(self.public, obs, checked), gap="reminder_not_created")
             elif active and not selected:
@@ -141,9 +139,8 @@ class Session:
         record_results = outcomes(task.observed, stop)
         if self.batch.items:
             return CommitPlan(task.deadline, self.batch.prepare(), self.batch.checked, selection, stop["text"], record_results)
-        callback = getattr(self.history, "on_commit", None)
         text, asset = stop["text"], ""
         if not (selection or self.history or self.public.must_fetch or task.observed or task.run["job"]):
             text, asset = speech.prepare_direct(task.turn, task.run, text)
-        reply = Reply(text, asset=asset, derived=True, kind="voice" if asset else None, on_commit=callback)
+        reply = Reply(text, asset=asset, derived=True, kind="voice" if asset else None, on_commit=getattr(self.history, "on_commit", None))
         return CommitPlan(task.deadline, reply, selection=selection, record_results=record_results)

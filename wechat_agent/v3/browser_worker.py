@@ -38,15 +38,19 @@ SNAPSHOT = """() => {
     if (document.querySelector('input[type=password], form[action*="login" i]') ||
         /请.{0,5}登[录陆]|登[录陆](?:后|即可|查看更多)|需要登录|(?:sign|log) in (?:to|for)|login required/i.test(screen))
         return {status: "login_required"};
+    const article = document.querySelector("#js_content,article,main,[role=main]");
+    const body = (article?.innerText || visible).trim().slice(0,32000);
+    const short = body.replace(/\\s+/g, " ").length < (article ? 120 : 400);
     if (document.querySelector('.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey],#challenge-form,' +
         'iframe[src*="captcha" i],script[src*="captcha" i],[src*="challenges.cloudflare.com" i]') ||
-        /人机验证|安全验证|访问异常|请完成验证|captcha|cloudflare turnstile|verify you are human|access denied|checking your browser/i.test(screen))
+        (short && /安全验证|访问异常/.test(screen)) || /^(?:微信|公众号|系统)?(?:安全验证|访问异常)$/.test(title.trim()) ||
+        /人机验证|请完成验证|完成安全验证|进行安全验证|安全验证后继续|点击验证|去验证|访问过于频繁/.test(screen) ||
+        /captcha|cloudflare turnstile|verify you are human|access denied|checking your browser/i.test(screen))
         return {status: "blocked"};
-    const article = document.querySelector("article,main,[role=main]");
     const links = document.querySelectorAll('a[rel~="next" i][href],link[rel~="next" i][href]');
     const urls = links.length <= 8 ? [...new Set(Array.from(links, el => el.href))] : [];
     const next = urls.length === 1 && urls[0]?.length <= 1024 ? urls[0] : "";
-    return {status:"ok", next, title:title.slice(0,180), text:(article?.innerText || visible).trim().slice(0,32000)};
+    return {status:"ok", next, title:title.slice(0,180), text:body};
 }"""
 
 

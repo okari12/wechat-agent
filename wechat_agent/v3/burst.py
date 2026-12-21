@@ -6,7 +6,7 @@ import re
 from .contracts import Rejected
 from .storage import capabilities, grant_version, trace, valid
 
-QUIET_MS = 800
+QUIET_MS = 400
 HARD_MS = 3000
 ADDRESS_MS = 30_000
 MAX_PARTS = 6

@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from wechat_agent.v3.burst import HARD_MS, QUIET_MS
 from wechat_agent.v3.contracts import Message, Rejected, Scope
 from wechat_agent.v3.runtime import inputs
 
@@ -11,7 +12,7 @@ from .support import ALICE, ROOM, bind, deliver
 
 @pytest.fixture
 def joined(rig):
-    rig.app.merge_ms = 800
+    rig.app.merge_ms = QUIET_MS
     return rig
 
 
@@ -29,10 +30,11 @@ def test_empty_mention_waits_only_for_the_same_person_in_the_same_room_and_only_
     assert not say(rig, "other", "隔壁", scope=other)
     assert not rig.app.work_one()
     rig.app = rig.reopen()
-    rig.app.merge_ms = 800
+    rig.app.merge_ms = QUIET_MS
     run = say(rig, "q", "需要一点帮助", ms=3000)
     assert run
-    rig.now[0] += 799
+    assert QUIET_MS == 400 and HARD_MS == 3000
+    rig.now[0] += 399
     assert not rig.app.work_one()
     rig.now[0] += 1
     rig.model.replies = ["可以帮你记住偏好。"]
@@ -56,16 +58,16 @@ def test_bare_mention_stops_at_timeout_other_mention_and_backfill(joined):
 def test_quiet_deadline_original_evidence_and_duplicate_recovery(joined):
     rig = joined
     run = say(rig, "intro", "帮我记一下", direct=True)
-    follow = Message("value", ALICE, "我喜欢短句", rig.now[0]+600)
-    rig.now[0] += 600
+    follow = Message("value", ALICE, "我喜欢短句", rig.now[0]+300)
+    rig.now[0] += 300
     assert rig.app.receive(ROOM, follow) == run
-    rig.now[0] += 600
+    rig.now[0] += 300
     rig.app = rig.reopen()
     assert rig.app.receive(ROOM, follow) == run
     assert rig.app.work_one() is None
     with pytest.raises(Rejected, match="source_conflict"):
         say(rig, "value", "篡改")
-    rig.now[0] += 200
+    rig.now[0] += 100
     bind(rig.app, ROOM, ALICE, "intro", {"action": "remember", "text": "我喜欢短句"})
     assert rig.app.work_one() == run
     assert not rig.model.calls and "记" in deliver(rig).text
@@ -84,7 +86,7 @@ def test_explicit_boundaries_stop_unrelated_messages(joined, boundary):
     run = say(rig, "intro", "第一条", direct=True)
     opts = {"actor": "bob"} if boundary == "actor" else {"reply": "prior"} if boundary == "quote" else {}
     text = {"long": "长"*280, "link": "https://example.org/page", "addressed_to_other": "@乙 你好"}.get(boundary, "第二条")
-    other = say(rig, "another", text, ms=400, direct=boundary == "mention", **opts)
+    other = say(rig, "another", text, ms=200, direct=boundary == "mention", **opts)
     assert run != other
     assert not say(rig, "later", "不归到第一条", ms=100) if boundary != "mention" else other is not None
     with rig.app.store.read() as db:
@@ -92,8 +94,20 @@ def test_explicit_boundaries_stop_unrelated_messages(joined, boundary):
         assert inputs(db, r)[0]["body"] == "第一条"
 
 
+def test_at_quiet_deadline_later_words_cannot_join_an_unclaimed_request(joined):
+    run = say(joined, "first", "你好", direct=True)
+    assert say(joined, "last", "还有一件事", ms=399) == run
+    assert say(joined, "outside", "另一句话", ms=400) is None
+    joined.model.replies = ["在听。"]
+    assert joined.app.work_one() == run
+    request = json.loads(joined.model.calls[0]["messages"][0]["content"])["request"]
+    assert "还有一件事" in request and "另一句话" not in request
+
+
 def test_hard_three_second_bound_replay_and_quoted_context(joined):
     rig = joined
+    # Exercise the hard cap with a longer configured interval before hitting MAX_PARTS.
+    rig.app.merge_ms = 800
     run = say(rig, "a", "解释一下", direct=True)
     for i in range(4):
         assert say(rig, str(i), f"补充{i}", ms=700) == run
@@ -116,7 +130,7 @@ def test_revocation_or_exclusion_during_collecting_cannot_authorize_a_merged_req
     run = say(rig, "intro", "记住", direct=True)
     assert say(rig, "more", "我喜欢长句", ms=300) == run
     rig.app.exclude(ROOM, "more")
-    rig.now[0] += 800
+    rig.now[0] += QUIET_MS
     rig.app.work_one()
     assert not rig.model.calls and not rig.app.memories(ROOM, ALICE)
     assert rig.app.status(ROOM, ALICE, run)["state"] == "cancelled"

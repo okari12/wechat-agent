@@ -22,7 +22,7 @@ _DEFAULT_SITES = Registry()
 
 _LIMITED = re.compile(r"请.{0,5}(?:登录|登陆)|(?:登录|登陆)(?:后|即可|查看更多)|需要登录|"
                       r"(?:log|sign) in (?:to|for)|login required|^登录$", re.IGNORECASE)
-_BLOCKED = re.compile(r"安全验证|访问异常|人机验证|请完成验证|访问过于频繁|captcha|verify you are human|access denied", re.IGNORECASE)
+_GATE_TITLE = re.compile(r"(?:(?:微信|公众号|系统)\s*[-|：:]?\s*)?(?:安全验证|访问异常)(?:\s*[-|：:]\s*微信.*)?")
 
 
 @dataclass(frozen=True)
@@ -152,6 +152,7 @@ def _resolve(url, status, kind, raw):
         return Page("partial", url, channel="video", video=url)
     title, description, assets = "", "", {}
     if kind == "text/plain":
+        structured = False
         text, shortened = article(raw)
         if rule.article_id:
             return Page("restricted", redact(url))
@@ -165,18 +166,21 @@ def _resolve(url, status, kind, raw):
                   "images": tuple(_assets(url, data.pictures)[:4])}
         title = compact(" ".join(data.title) or data.meta_title, 180)
         description = compact(data.description, 500)
-        if rule.article_id:
-            text, shortened = article(" ".join(data.article))
-            if not text or rule.is_wall(text):
-                return Page("restricted", redact(url))
-            return Page("ok" if len(text) >= 32 and not shortened else "partial", url, title, text, **assets)
+        structured = bool(data.article)
         text, shortened = article(" ".join(data.article or data.body))
-    if rule.is_interstitial(title,text):
-        return Page("restricted",redact(url))
+        if rule.article_id and (not structured or not text or rule.is_wall(text)):
+            return Page("restricted", redact(url))
+    # Only ambiguous subject words get the benefit of substantial visible prose.
+    # Challenge widgets, verification prompts and gate-specific titles always win.
+    substantial = len(text) >= (120 if structured else 400)
+    if (_GATE_TITLE.fullmatch(title) or public_browser.challenge(raw, article=substantial)
+            or public_browser.challenge(title + "\n" + text, article=substantial)
+            or rule.is_interstitial(title, text)):
+        return Page("restricted", redact(url))
     if _LIMITED.search(title) or (len(text) < 400 and _LIMITED.search(text)):
         return Page("login_required", url)
-    if _BLOCKED.search(title) or (len(text) < 400 and _BLOCKED.search(text)):
-        return Page("restricted", url)
+    if rule.article_id:
+        return Page("ok" if len(text) >= 32 and not shortened else "partial", url, title, text, **assets)
     if len(text) < 32:
         if not (description or title or text or assets.get("video") or assets.get("images")):
             return Page("unreadable", url)
@@ -211,8 +215,6 @@ class PublicReader:
         site = self.sites.find(urlsplit(url).hostname)
         if site and site.login:
             raise public_browser.Stop("login_required")
-        if public_browser.challenge(raw):
-            raise public_browser.Stop("blocked")
         page = _resolve(url, 200, mime, raw)
         if page.status in ("restricted", "login_required"):
             raise public_browser.Stop("blocked" if page.status == "restricted" else page.status)
@@ -244,8 +246,6 @@ class PublicReader:
             site = self.sites.find(urlsplit(address).hostname)
             if site and site.login:
                 return Page("login_required", address)
-            if status == 200 and kind == "text/html" and public_browser.challenge(raw):
-                return Page("restricted", redact(address))
             page = _resolve(address, status, kind, raw)
             if status != 200:
                 page = replace(page, safe_code=transport(status))

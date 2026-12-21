@@ -162,6 +162,20 @@ def test_slots_across_workers_keep_chat_lane_free_and_waiting_costs_time(trial):
     assert row(r, first)["phase"] == "done" and row(r, second)["phase"] == "held"
 
 
+@pytest.mark.parametrize(("stage", "expected"), [
+    ("computed", "算出一部分结果了，完成后回复。"),
+    ("prepared", "部分附件准备好了，完成后回复。"),
+    ("previewed", "已读取部分内容，还在整理，完成后回复。"),
+])
+def test_notice_uses_only_the_verified_stage(trial, stage, expected):
+    rid = parked(trial)
+    with trial.app.store.write() as db:
+        db.execute("UPDATE task_work SET stage=? WHERE run=?", (stage, rid))
+    notice(trial, rid)
+    assert deliver(trial).text == expected
+    assert len(trial.model.calls) == 1
+
+
 def test_single_progress_after_verified_checkpoint_and_restart(trial):
     r = trial
     rid = parked(r)
@@ -173,7 +187,7 @@ def test_single_progress_after_verified_checkpoint_and_restart(trial):
     child = row(r, rid)["notice"]
     assert child and not packets(r, rid) and len(r.model.calls) == 1
     assert r.app.status(ROOM, ALICE, child)["parent"] == rid
-    assert deliver(r).text == "已取得部分材料。还在处理，完成后会回复。"
+    assert deliver(r).text == "查到一部分资料了，还在整理，完成后回复。"
     r.app.close()
     r.app = r.reopen()
     tick(r)
@@ -228,7 +242,7 @@ def test_manual_progress_read_suppresses_auto_and_never_calls_model(trial, when)
     assert row(r, rid)["quiet"]
     if when == "leased":
         assert not r.app.delivery.begin(ROOM, "desk", packet.attempt)
-    assert deliver(r).text == "已取得部分材料。"
+    assert deliver(r).text == "查到一部分资料了，还在整理。"
     r.now[0] += 15_000
     tick(r)
     assert not r.app.delivery.claim(ROOM, "desk")
@@ -403,7 +417,7 @@ def test_late_evidence_and_timer_use_real_workers(trial, monkeypatch):
     monkeypatch.setattr(progress, "tick", check)
     with workers(r.app, ROOM, interval=0.02):
         assert checked.wait(timeout=3)
-    assert row(r, rid)["notice"] and "取得部分材料" in deliver(r).text
+    assert row(r, rid)["notice"] and "查到一部分资料" in deliver(r).text
     assert len(r.model.calls) == 1 and len(r.web.calls) == 2
 
 
@@ -560,7 +574,7 @@ def test_concurrent_timer_writers_cannot_emit_duplicate_notices(trial):
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(issue, (r.app, other)))
     assert len(packets(r, row(r, rid)["notice"])) == 1
-    assert "部分材料" in deliver(r).text
+    assert "一部分资料" in deliver(r).text
     assert not other.delivery.claim(ROOM, "desk")
 
 

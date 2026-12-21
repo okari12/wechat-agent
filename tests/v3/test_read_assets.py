@@ -1077,3 +1077,16 @@ def test_x10_search_fallback_size_limit_and_two_private_followups(gallery):
     assert len(r.web.calls) == 1 and len(r.model.calls) == 3
     with r.app.store.read() as db:
         assert [row[0] for row in db.execute("SELECT DISTINCT source FROM diagnostic_refs")] == [rid]
+
+
+def test_caption_keeps_verified_answer_without_premature_delivery_claim(gallery):
+    r = gallery
+    load(r, 1)
+    caption = "先看左边这行，开门时间改了。已经发出来了！别白跑一趟。"
+    r.model.replies.extend([approved(r, (0,)), caption])
+    run(r, "简单介绍一下，附上第一张原图 " + LINK)
+    text = deliver(r).text
+    assert text.startswith("先看左边这行，开门时间改了。别白跑一趟。")
+    assert "发出来" not in text and "回执" not in text
+    packet, state = confirm(r)
+    assert packet.kind == "image" and state == "confirmed"
