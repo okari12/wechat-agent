@@ -150,8 +150,8 @@ class Tool:
     serial: bool = False
     # Eligible to close a run without a subsequent model exchange.
     terminal: bool = False
-    # Pure, local invalidation only. A refused mixed batch must not leave an older choice active.
-    on_split: Callable[[], None] | None = None
+    # Pure, local invalidation only. No rejected correction can leave an old selection active.
+    on_refusal: Callable[[], None] | None = None
     authority: str = ""
     # A host-side estimate, never a parameter supplied by the model.
     intensive: Callable[[dict], bool] | None = None

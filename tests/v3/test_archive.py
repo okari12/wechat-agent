@@ -7,7 +7,7 @@ from evals.v3.scenarios import MONDAY
 from wechat_agent.v3.calendar import DAY, stamp
 from wechat_agent.v3.contracts import Message, Rejected, Scope
 
-from .support import ALICE, ROOM, ask, bind, deliver
+from .support import ALICE, ROOM, ask, bind, deliver, failed_delivery
 
 OTHER = Scope("other-account", "group", ROOM.peer)
 START = stamp(MONDAY)
@@ -42,7 +42,7 @@ def test_exact_member_matching_groups_renamed_accounts_and_refuses_ambiguity(rig
     assert "命中 2 条" in deliver(rig).text
     seed(rig, [("d", "a-3", "小夏", "周会秘密", START+3, "")])
     ask(rig, "h2", "小夏说了什么周会的事", arguments)
-    assert "同名" in deliver(rig).text
+    failed_delivery(rig, "unknown_member")
 
 
 def test_stats_cover_entire_time_window_and_exclude_controls_bots_and_self(rig):

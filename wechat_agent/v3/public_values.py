@@ -32,23 +32,23 @@ def _amounts(text):
     return values
 
 
-def unsupported(public, observations, reply):
+def price_issue(observations, reply):
     """Only narrow, single-subject lookups. Multi-source calculations have a separate validator."""
     queries = {
         o["result"]["request"]["query"] for o in observations if o["result"].get("request", {}).get("query")
     }
     if len(queries) != 1 or any("value" in o["result"] for o in observations):
-        return False
+        return ""
     topic = _normalize(next(iter(queries)))
     field = _PRICE.search(topic)
     if not field:
-        return False
+        return ""
     name = _QUALIFIERS.sub("", topic[: field.start()])
     if len(name) < 2:
-        return False
+        return ""
+    if not any(o["result"].get("items") for o in observations if o["tool"] in ("web_fetch", "web_search")):
+        return ""
     claims = _amounts(_normalize(reply))
-    if not claims:
-        return True
     sources = set()
     for step in observations:
         if step["tool"] not in ("web_fetch", "web_search") or step["result"].get("preview"):
@@ -57,4 +57,6 @@ def unsupported(public, observations, reply):
             title, body = _normalize(item.get("title", "")), _normalize(item.get("text", ""))
             if name in title or name in body:
                 sources.update(_amounts(body))
-    return not claims <= sources
+    if claims - sources:
+        return "conflict"
+    return "" if sources else "missing"

@@ -42,8 +42,8 @@ MEMORY = Skill("memory", "本人偏好", ("remember", "memories", "forget"))
 SHARED_MEMORY = Skill("group_notes", "群共同记录", ("pin", "unpin"))
 VISION = Skill("vision", "读取图片", ("inspect",))
 IMAGE_HISTORY = Skill("image_history", "图片历史", ("image_history",))
-SHARE_MEDIA = Skill("share_media", "分享附件", ("forward_share", "inspect_share"))
-SHARES = Skill("shares", "公开链接", ("read_share",))
+SHARE_MEDIA = Skill("share_media", "分享附件", ())
+SHARES = Skill("shares", "公开链接", ("web_fetch",))
 SEARCH = Skill("search", "公开搜索", ("search",))
 
 

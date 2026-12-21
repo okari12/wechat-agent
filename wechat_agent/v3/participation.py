@@ -143,7 +143,7 @@ def prompt(turn, run, actions):
     def resolve(value):
         if isinstance(value, str) and value.strip() in ("", "[静默]"):
             return None
-        reply = conversation.plain(value, text)
+        reply = conversation.wechat_text(value)
         if not reply.startswith("[表情:"):
             return None if mode != "echo" and reply.strip() == text.strip() else Reply(reply[:240], derived=True)
         if not labels and reply.endswith("]") and mode in ("echo", "bubble"):

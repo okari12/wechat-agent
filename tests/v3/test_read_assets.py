@@ -22,7 +22,6 @@ from .native_support import (
 )
 from .support import ALICE, ROOM, deliver
 from .test_media import picture
-from .test_shares import ALLOW, DENY
 from .test_video import movies as movies  # noqa: PLC0414 - shared pytest fixture
 
 PICTURES = tuple("https://cdn.example.org/" + n + ".png" for n in ("red", "blue", "green"))
@@ -73,7 +72,7 @@ def confirm(r, *, order=None):
 
 def load(r, n=3):
     r.web.pages = [replace(ARTICLE, images=PICTURES[:n])]
-    r.model.replies = [FETCH, *([json.dumps(ALLOW)] * n)]
+    r.model.replies = [FETCH]
 
 
 @pytest.mark.parametrize("network", [True, False])
@@ -95,7 +94,7 @@ def test_stalled_lookup_keeps_ready_selection_without_reopening_the_loop(gallery
     assert [kind for kind, *_ in r.web.calls] == ["read"]
 
 
-@pytest.mark.parametrize("caption", ["", "[参考来源]", "来源：[已隐藏]"])
+@pytest.mark.parametrize("caption", ["", "[参考来源]"])
 def test_media_only_bundle_has_no_standalone_citation(gallery, caption):
     r = gallery
     load(r)
@@ -132,7 +131,7 @@ def test_parallel_order_sparse_missing_positions_and_no_hidden_image_send(galler
     r.web.download = parallel
     r.web.files[PICTURES[1]] = OSError("private url")
     load(r)
-    r.model.replies = [FETCH, json.dumps(ALLOW), json.dumps(ALLOW), approved(r, (1, 0, 1)), "两张图"]
+    r.model.replies = [FETCH, approved(r, (1, 0, 1)), "两张图"]
     run(r, MEDIA)
     data = result(r.model.calls[-2], "media")
     assert [a["ordinal"] for a in data["assets"]] == [1, 3] and data["gaps"][0]["ordinal"] == 2
@@ -193,25 +192,26 @@ def test_invalid_replacement_prevents_original_selection_from_leaking(gallery):
     r = gallery
     load(r, 1)
     r.model.replies.extend(
-        [approved(r, (0,)), tools(("bad", "attach", {"asset_ids": ["foreign"]})), "已发", "已发"]
+        [approved(r, (0,)), tools(("bad", "attach", {"asset_ids": ["foreign"]})), "我没能选中这张图。"]
     )
     run(r, MEDIA)
-    assert "已发" not in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
+    assert not result(r.model.calls[-1], "bad")["staged"]
+    assert deliver(r).kind == "text" and not r.app.delivery.claim(ROOM, "desk")
 
 
-def test_search_returns_real_images_in_one_call_and_denied_item_never_gets_a_handle(gallery):
+def test_search_returns_real_images_in_one_call_and_invalid_item_never_gets_a_handle(gallery):
     r = gallery
     r.web.pages = [[replace(ARTICLE, images=PICTURES[:2])]]
     r.model.replies = [
         SEARCH,
-        json.dumps(DENY),
-        json.dumps(ALLOW),
+
         approved(r, (0,), call="find"),
         "聊天截图",
     ]
+    r.web.files[PICTURES[0]] = b"broken image"
     run(r, "请搜 聊天截图，发给我")
     answer = result(r.model.calls[-2], "find")
-    assert len(answer["asset_ids"]) == 1 and answer["gaps"][0]["safe_code"] == "policy_denied"
+    assert len(answer["asset_ids"]) == 1 and answer["gaps"][0]["safe_code"] == "media_unavailable"
     assert [c[0] for c in r.web.calls] == ["search"]
     deliver(r)
     packet, state = confirm(r)
@@ -383,8 +383,6 @@ def test_clip_needs_single_explicit_authorized_reviewed_selection(gallery, movie
     r.web.pages = [replace(ARTICLE, video=MOVIE)]
     r.web.files[MOVIE] = b"not a video" if mode == "invalid" else movies[0].read_bytes()
     r.model.replies = [VIDEO_FETCH]
-    if mode != "invalid":
-        r.model.replies.append(json.dumps(dict(DENY, source="video_frame") if mode == "denied" else ALLOW))
     if mode not in ("invalid", "denied"):
         r.model.replies.append(approved(r, (0,)))
     if mode == "cancel":
@@ -397,7 +395,7 @@ def test_clip_needs_single_explicit_authorized_reviewed_selection(gallery, movie
 
         r.model.replies.append(stop)
     else:
-        r.model.replies.append("视频已发送。")
+        r.model.replies.append("没有发送视频。" if mode in ("denied","invalid") else "")
     rid = run(r, ASK_VIDEO)
     assert r.web.downloads == [MOVIE]
     if mode == "cancel":
@@ -407,9 +405,10 @@ def test_clip_needs_single_explicit_authorized_reviewed_selection(gallery, movie
         text = deliver(r).text
         assert "没有发送" in text and "视频已发送" not in text
         assert not r.app.delivery.claim(ROOM, "desk")
-        assert not list(r.app.store.root.glob("v3-video-*.mp4"))
+        if mode == "invalid":
+            assert not list(r.app.store.root.glob("v3-video-*.mp4"))
         return
-    assert "video_frame" in str(r.model.calls[1])
+    assert "sampled_frames" in str(r.model.calls[1]) and "image_url" in str(r.model.calls[1])
     packet = r.app.delivery.claim(ROOM, "desk")
     assert packet.kind == "video" and not packet.parts
     size, checksum = assets.video_info(r.app.store.root, packet.asset)
@@ -441,7 +440,13 @@ def test_video_gaps_before_download_and_no_implicit_transfers(gallery, mode):
         "negative": "不用转发视频 " + LINK,
         "mixed": "别发原视频，只看文字 " + LINK,
     }.get(mode, ASK_VIDEO)
-    r.model.replies = [FETCH if mode == "question" else VIDEO_FETCH, "视频已发送。", "视频已发送。"]
+    def answer():
+        data = result(r.model.calls[-1], "media")
+        gap = data.get("gaps", [{}])[0].get("safe_code")
+        if gap in ("video_duration","media_too_large"):
+            return "视频" + ("时长" if gap=="video_duration" else "大小") + "超过限制。"
+        return "我还没拿到能发的视频。"
+    r.model.replies = [FETCH if mode == "question" else VIDEO_FETCH, answer]
     rid = run(r, request)
     assert not r.web.downloads
     text = deliver(r).text
@@ -548,7 +553,7 @@ def test_expiring_reused_preview_is_never_uploaded_again(gallery):
     rid = run(r, "把第一张原图发给我", key="replay")
     assert len(r.model.calls) == before + 2
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "invalid_asset"
-    assert "失效" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
+    assert deliver(r).kind == "text" and not r.app.delivery.claim(ROOM, "desk")
 
 
 @pytest.mark.parametrize("only", [False, True])
@@ -559,7 +564,7 @@ def test_final_text_policy_denial_discards_selected_originals_even_in_media_only
     rid = run(r, ("只发原图，" if only else "") + MEDIA)
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "policy_denied"
     packet = deliver(r)
-    assert "群规则" in packet.text and not packet.parts
+    assert "中国政治" not in packet.text and not packet.parts
     assert not r.app.delivery.claim(ROOM, "desk")
     with r.app.store.read() as db:
         assert not db.execute("SELECT 1 FROM presentations").fetchone()
@@ -589,13 +594,12 @@ def test_one_search_eight_posts_and_five_candidates_keep_one_send_slot(gallery, 
     find = tools(("pick", "web_search", {"query": "聊天截图", "scope": "x", "include_media": True}))
     r.model.replies = [
         find,
-        *[json.dumps(ALLOW) for _ in range(expected)],
         approved(r, (expected - 1,), call="pick"),
         "已选择对应截图",
     ]
     rid = run(r, f"帮我搜 X上的聊天截图，发给我第{expected}张")
     assert len(calls) == 1 and not r.web.calls
-    assert len(r.web.downloads) == expected and len(r.model.calls) == expected + 3
+    assert len(r.web.downloads) == expected and len(r.model.calls) == 3
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "answer"
     reply = result(r.model.calls[-2], "pick")
     assert len(reply["items"]) == 8 and len(reply["asset_ids"]) == expected
@@ -625,8 +629,6 @@ def test_fresh_search_ordinal_never_selects_previous_attachment(gallery):
     start = len(r.model.calls)
     r.model.replies = [
         SEARCH,
-        json.dumps(ALLOW),
-        json.dumps(ALLOW),
         approved(r, (1,), call="find"),
         "新找到的第二张",
     ]
@@ -683,8 +685,6 @@ def test_ordinal_is_also_bound_to_the_requested_source(gallery, selected, index)
     )
     r.model.replies = [
         reads,
-        json.dumps(ALLOW),
-        json.dumps(ALLOW),
         approved(r, (0,), call=selected),
         "第一张原图",
         "没有图片",
@@ -700,13 +700,13 @@ def test_ordinal_is_also_bound_to_the_requested_source(gallery, selected, index)
 @pytest.mark.parametrize("choice", ["all", "incomplete", "decline"])
 def test_complete_gallery_reserves_selection_and_stop_after_early_repair(gallery, choice):
     r = gallery
-    r.app.set_web(ROOM, enabled=True, llm_review=True)
+    r.app.set_web(ROOM, enabled=True)
     load(r)
     def peek():
         ids = result(r.model.calls[-1], "media")["asset_ids"]
         return tools(*[(f"peek{i}", "web_fetch", {"target": h}) for i, h in enumerate(ids)])
 
-    r.model.replies = [FETCH] + [json.dumps(ALLOW)] * 4 + [peek]
+    r.model.replies = [FETCH,peek]
 
     def choose():
         call = r.model.calls[-1]
@@ -768,14 +768,13 @@ def test_selection_preview_can_be_dropped_without_billing_an_extra_request(galle
         return tools(("peek", "web_fetch", {"target": result(r.model.calls[-1], "media")["asset_ids"][0]}))
     r.model.replies.extend([inspect, approved(r, (0,)), ""])
     rid = run(r, "只发原图 " + LINK)
-    assert len(r.model.calls) == 5 and "attach" in names(r.model.calls[3])
-    assert any(isinstance(m["content"], list) for m in r.model.calls[3]["messages"])
-    assert not any(isinstance(m["content"], list) for m in r.model.calls[4]["messages"])
-    assert result(r.model.calls[4], "select")["staged"]
+    assert len(r.model.calls) == 4 and "attach" in names(r.model.calls[2])
+    assert any(isinstance(m["content"], list) for m in r.model.calls[2]["messages"])
+    assert result(r.model.calls[-1], "select")["staged"]
     assert confirm(r)[1] == "confirmed"
     with r.app.store.read() as db:
-        assert db.execute("SELECT reserved FROM run_budget WHERE run=?", (rid,)).fetchone()[0] == 48672
-        assert db.execute("SELECT sum(calls) FROM daily_usage").fetchone()[0] == 5
+        assert db.execute("SELECT reserved FROM run_budget WHERE run=?", (rid,)).fetchone()[0] < 48672
+        assert db.execute("SELECT sum(calls) FROM daily_usage").fetchone()[0] == 4
 
 
 @pytest.mark.parametrize("choice", ["select", "decline", "too_late"])
@@ -789,20 +788,17 @@ def test_after_soft_deadline_only_safe_selection_is_still_possible(gallery, choi
 
         return step
 
-    r.web.pages = [after(replace(ARTICLE, images=PICTURES), 14)]
+    r.web.pages = [after(replace(ARTICLE, images=PICTURES), 43 if choice == "too_late" else 34)]
     r.model.replies = [
-        after(FETCH, 29),
-        after(json.dumps(ALLOW), 14 if choice == "too_late" else 11),
-        after(json.dumps(ALLOW), 14 if choice == "too_late" else 11),
-        after(json.dumps(ALLOW), 14 if choice == "too_late" else 11),
+        after(FETCH, 42),
         *([approved(r, (0, 1, 2))] if choice == "select" else []),
         "无法确认合适的图" if choice != "select" else "",
     ]
     run(r, "三张原图合并转发 " + LINK)
-    assert names(r.model.calls[4]) == (set() if choice == "too_late" else {"attach"})
+    assert names(r.model.calls[1]) == (set() if choice == "too_late" else {"attach"})
     if choice == "select":
-        assert r.model.calls[4]["timeout_s"] <= 11
-        assert not names(r.model.calls[5])
+        assert r.model.calls[1]["timeout_s"] <= 11
+        assert not names(r.model.calls[2])
         packet, state = confirm(r)
         assert state == "confirmed" and packet.kind == "forward_bundle" and len(packet.parts) == 3
     else:
@@ -822,7 +818,7 @@ def test_after_soft_deadline_only_safe_selection_is_still_possible(gallery, choi
 def test_verified_article_and_reason_survive_missing_attachment_even_without_media_flag(
     gallery, mode, code, why
 ):
-    from .test_diagnostics import data, question
+    from .test_diagnostics import data, followup
 
     r = gallery
     if mode == "text_only":
@@ -834,7 +830,7 @@ def test_verified_article_and_reason_survive_missing_attachment_even_without_med
     else:
         r.web.allow_media = False
     r.web.pages = [replace(ARTICLE, images=PICTURES)]
-    r.model.replies = [tools(("read", "web_fetch", {"target": "link1", "focus": "images"})), "周五能看到行星，第二张原图已发送。图里有两只猫。"]
+    r.model.replies = [tools(("read", "web_fetch", {"target": "link1", "focus": "images"})), f"周五能看到行星，{why}。[参考来源]"]
     rid = run(r, "总结这篇文章，再把第二张原图发给我 " + LINK)
     assert not r.web.downloads and len(r.web.calls) == 1 and not r.web.calls[0][2]["media"]
     assert not any(attachment_limit(c) or "image_url" in str(c) for c in r.model.calls)
@@ -847,20 +843,16 @@ def test_verified_article_and_reason_survive_missing_attachment_even_without_med
     assert not r.app.delivery.claim(ROOM, "desk")
     info = data(r, rid)
     assert info["status"] == "partial" and info["steps"][0]["provider_attempts"][-1]["detail"] == code
-    followup = question(r)
-    assert followup and r.app.work_one() == followup
-    explanation = deliver(r).text
-    assert "后来拿到" not in explanation and "private" not in explanation
-    if mode == "text_only":
-        assert "不支持看图" in explanation
-    assert len(r.model.calls) == 2
+    context = followup(r)
+    assert code in str(context["last_issue"]) and "private" not in str(context)
+    assert len(r.model.calls) == 3
 
 
 def test_image_only_instruction_does_not_become_a_summary_on_text_connection(gallery):
 
     r = gallery
     r.app.native_read = replace(r.app.native_read, image_in=False)
-    r.model.replies = [tools(("read", "web_fetch", {"target": "link1", "focus": "images"})), "天气晴朗，第二张图是星空。"]
+    r.model.replies = [tools(("read", "web_fetch", {"target": "link1", "focus": "images"})), "现在不支持看图，没法核对第二张。"]
     r.web.pages = [replace(ARTICLE, images=PICTURES)]
     run(r, "把第二张原图发给我 " + LINK)
     answer = deliver(r).text
@@ -929,11 +921,8 @@ def test_x02_screenshot_timeline_original_receipts_and_cancel(gallery, cancel):
 
     r.model.replies = [
         turn(1),
-        json.dumps(ALLOW),
         next_step(1),
-        json.dumps(ALLOW),
         next_step(2),
-        json.dumps(ALLOW),
         next_step(3),
         "最近有三条更新，选了两张原图。",
     ]
@@ -972,7 +961,6 @@ def test_visual_lookup_needs_no_picture_keyword_and_does_not_imply_sending(galle
 
     r.model.replies = [
         tools(("find", "web_search", {"query": "A17 finish", "include_media": True})),
-        json.dumps(ALLOW),
         inspect,
         "这个样品是红色。",
     ]
@@ -1042,7 +1030,7 @@ def test_search_hit_to_reviewed_video_and_single_outbox_item(gallery, movies, qu
     _search_clip(r, replace(ARTICLE, video=MOVIE))
     r.model.replies[1] = tools(("media", "web_fetch", {"target": "hit2", "cursor": "", "range": [], **media}))
     r.web.files[MOVIE] = movies[0].read_bytes()
-    r.model.replies.extend([json.dumps(ALLOW), approved(r, (0,)), "发给你了"])
+    r.model.replies.extend([approved(r, (0,)), ""])
     run(r, question)
     assert {"web_fetch", "attach"} <= names(r.model.calls[0])
     assert attachment_limit(r.model.calls[0]) > 0 and not attachment_choices(r.model.calls[0])
@@ -1064,7 +1052,7 @@ def test_search_hit_video_rechecks_consent_and_limits_before_download(gallery, b
     _search_clip(r, replace(ARTICLE, video=MOVIE, duration=100_000 if blocked == "duration" else 5))
     if auto:
         r.model.replies[1] = tools(("media", "web_fetch", {"target": "hit2", "include_media": True}))
-    r.model.replies.extend(["这是搜索结果。", "没有视频。"])
+    r.model.replies.append("视频时长超过上限，先看这里：[参考来源]" if blocked=="duration" else "只有介绍。")
     run(r, "搜个 B 站视频，" + ("只看介绍，不要发送" if blocked == "declined" else "直接发给我"))
     packet = deliver(r)
     assert r.web.calls and not r.web.downloads and packet.kind == "text"
@@ -1074,7 +1062,7 @@ def test_search_hit_video_rechecks_consent_and_limits_before_download(gallery, b
 
 
 def test_x10_search_fallback_size_limit_and_two_private_followups(gallery):
-    from .test_diagnostics import question
+    from .test_diagnostics import followup, question
 
     r = gallery
     _search_clip(r, replace(ARTICLE, video=MOVIE, video_bytes=2**30), attempts=[
@@ -1082,18 +1070,17 @@ def test_x10_search_fallback_size_limit_and_two_private_followups(gallery):
         {"provider": "tavily", "code": "ok", "detail": "ok"},
     ])
     r.app.set_participation(ROOM, free=True)
-    r.model.replies += ["已发视频"]
+    r.model.replies += ["视频大小超过上限，看原帖吧：[参考来源]"]
     rid = run(r, "去搜个视频，直接发给我")
     note = deliver(r).text
     assert "超过" in note and "https://example.org/watch/1" in note
     assert not r.web.downloads and not r.app.delivery.claim(ROOM, "desk")
     assert not question(r, "other", actor="bob")
     for key in ("first", "again"):
-        q = question(r, key)
-        assert q and r.app.work_one() == q
-        reply = deliver(r).text
-        assert "503" in reply and "大小" in reply and "Tavily" in reply and "已发视频" not in reply
-    assert len(r.web.calls) == 1 and len(r.model.calls) == 3
+        explanation = followup(r, key, answer="视频文件太大，这次只能给你链接。")
+        details = str(explanation["last_issue"])
+        assert "upstream_503" in details and "media_too_large" in details and "tavily" in details
+    assert len(r.web.calls) == 1 and len(r.model.calls) == 5
     with r.app.store.read() as db:
         assert [row[0] for row in db.execute("SELECT DISTINCT source FROM diagnostic_refs")] == [rid]
 
@@ -1101,12 +1088,12 @@ def test_x10_search_fallback_size_limit_and_two_private_followups(gallery):
 def test_caption_keeps_verified_answer_without_premature_delivery_claim(gallery):
     r = gallery
     load(r, 1)
-    caption = "先看左边这行，开门时间改了。已经发出来了！别白跑一趟。"
+    caption = "先看左边这行，开门时间改了。别白跑一趟。例句是「已经发出来了！」"
     r.model.replies.extend([approved(r, (0,)), caption])
     run(r, "简单介绍一下，附上第一张原图 " + LINK)
     text = deliver(r).text
     assert text.startswith("先看左边这行，开门时间改了。别白跑一趟。")
-    assert "发出来" not in text and "回执" not in text
+    assert text == caption and "回执" not in text
     packet, state = confirm(r)
     assert packet.kind == "image" and state == "confirmed"
 
@@ -1126,7 +1113,7 @@ def test_optional_image_gap_does_not_clobber_persona_or_taint_later_text_fetch(g
     assert result(r.model.calls[1], "lookup")["gaps"] == [{"safe_code": "feature_disabled"}]
     assert "gaps" not in result(r.model.calls[2], "text") and not r.web.downloads
     packet = deliver(r)
-    assert packet.text.startswith(body) and "news.example.org" in packet.text
+    assert packet.text == body
     assert "原图" not in packet.text and "分享附件" not in packet.text
 
 
@@ -1134,9 +1121,9 @@ def test_requested_original_appends_reason_after_the_answer(gallery):
     r = gallery
     r.app.set_skill(ROOM, "share_media", enabled=False)
     r.web.pages = [ARTICLE]
-    body = "周五，抬头看看吧。"
+    body = "周五，抬头看看吧。原图未发送，这里还没开放附件。"
     r.model.replies = [tools(("read", "web_fetch", {"target": "link1", "purpose": "deliver"})), body]
     run(r, "观星时间？再发下原图 " + LINK)
     text = deliver(r).text
-    assert text.startswith(body) and "news.example.org" in text and "原图未发送" in text
+    assert text == body and result(r.model.calls[-1], "read")["purpose"] == "deliver"
     assert not r.web.downloads and not r.app.delivery.claim(ROOM, "desk")

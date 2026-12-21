@@ -5,7 +5,6 @@ from .. import (
     derived,
     egress,
     media,
-    reply_claims,
     speech,
     stickers,
     voice,
@@ -64,7 +63,7 @@ def speak(app, run, args):
         raw = app.infer(
             run, "answer", "直接回答。只输出适合朗读的简短口语，不要承诺操作。", {"request": request}
         )
-        text, asset = speech.reply(app, run, text=conversation.plain(raw, request))
+        text, asset = speech.reply(app, run, text=conversation.wechat_text(raw))
     else:
         raise Rejected("invalid_arguments")
     return Reply(text, asset, derived=True, kind="voice" if asset else None)
@@ -127,7 +126,7 @@ def voice_proposal(body, args):
     if (not 1 <= len(text) <= 120 or not text.isprintable() or conversation.wechat_text(text) != text
             or egress.redact(text) != text or "[已隐藏]" in text or "://" in text
             or any(term in text for term in ("转账", "汇款", "付款码", "验证码"))
-            or reply_claims.honest(text, body) != text):
+    ):
         raise Rejected("invalid_output")
     return {"action": "speak", "text": text}
 

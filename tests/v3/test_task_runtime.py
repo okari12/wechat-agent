@@ -11,7 +11,7 @@ from wechat_agent.v3.execution.tools import REMOTE_READ, State, Tool, Toolset, s
 from wechat_agent.v3.runtime import NATIVE_LEASE_MS, check_lease, claim_run
 
 from .native_support import ARTICLE, FETCH, LINK, names, receive, run, tools
-from .support import ALICE, ROOM, deliver
+from .support import ALICE, ROOM, deliver, failed_delivery
 
 
 class Crash(BaseException):
@@ -89,7 +89,7 @@ def test_resume_with_a_withdrawn_offering_cannot_invoke_it(trial):
 def test_unknown_external_call_is_recovered_before_deadline_and_never_replayed(trial):
     r = trial
     r.web.pages = [crash, ARTICLE]
-    r.model.replies = [FETCH, "猜测的结论"]
+    r.model.replies = [FETCH, "我没收到结果，不再重试。", "我没收到结果，不再重试。"]
     rid = receive(r, "读一下 " + LINK)
     with pytest.raises(Crash):
         r.app.work_one()
@@ -100,7 +100,7 @@ def test_unknown_external_call_is_recovered_before_deadline_and_never_replayed(t
     r.now[0] += 1
     assert r.app.work_one() == rid
     assert "result_unknown" in str(r.model.calls[-1])
-    assert "结果不明" in deliver(r).text and len(r.web.calls) == 1
+    assert deliver(r).text == "我没收到结果，不再重试。" and len(r.web.calls) == 1
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -112,7 +112,7 @@ def test_unknown_model_charge_is_not_reissued_after_worker_crash(trial):
         r.app.work_one()
     r.now[0] += NATIVE_LEASE_MS
     assert r.app.work_one() == rid and len(r.model.calls) == 1
-    assert "结果不明" in deliver(r).text
+    failed_delivery(r, "result_unknown")
 
 
 def test_expired_owner_cannot_renew_or_submit_under_new_lease(trial):
@@ -145,19 +145,19 @@ def test_progress_renews_ownership_without_shortening_or_extending_task_budget(t
     assert r.model.calls[1]["timeout_s"] == 30
 
 
-def test_optional_review_never_consumes_the_only_remaining_answer_call(trial):
+def test_read_and_answer_use_two_calls_without_an_auxiliary_reviewer(trial):
     r = trial
-    r.app.set_web(ROOM, enabled=True, search=True, llm_review=True)
+    r.app.set_web(ROOM, enabled=True, search=True)
     with r.app.store.write() as db:
         config = quota.limits(db, ROOM.key, r.app.budget)
         quota.configure(db, ROOM.key, r.app.budget, **dict(config, max_calls=2))
-    r.model.replies = [FETCH, "自行虚构了正文"]
+    r.model.replies = [FETCH, "行星周五可见。"]
     r.web.pages = [ARTICLE]
     rid = run(r, "读 " + LINK)
-    assert not r.web.calls and not names(r.model.calls[-1])
-    assert "budget_exhausted" in str(r.model.calls[-1])
+    assert len(r.web.calls) == 1 and not names(r.model.calls[-1])
+    assert ARTICLE.text in str(r.model.calls[-1])
     assert r.app.status(ROOM, ALICE, rid)["model_calls"] == 2
-    assert "自行虚构" not in deliver(r).text
+    assert deliver(r).text == "行星周五可见。"
 
 
 def test_crash_after_model_billing_before_batch_save_cannot_replay_model_or_tool(trial, monkeypatch):
@@ -172,7 +172,8 @@ def test_crash_after_model_billing_before_batch_save_cannot_replay_model_or_tool
             r.app.work_one()
     r.now[0] += NATIVE_LEASE_MS
     assert r.app.work_one() == rid and len(r.model.calls) == 1
-    assert "结果不明" in deliver(r).text and not r.web.calls
+    failed_delivery(r, "result_unknown")
+    assert not r.web.calls
 
 
 def test_amendment_gets_a_new_exchange_even_while_previous_generation_is_charged(trial):
@@ -245,14 +246,14 @@ def test_independent_second_read_runs_during_backoff_but_results_keep_model_orde
 
 
 @pytest.mark.parametrize("same_domain", [True, False])
-def test_shared_site_or_review_work_does_not_jump_a_pending_read(trial, same_domain):
+def test_only_same_site_waits_for_throttled_read(trial, same_domain):
     r = trial
     other = "https://other.example.org/b" if same_domain else "https://other.example.net/b"
-    if not same_domain:
-        r.app.set_web(ROOM, enabled=True, llm_review=True)
     r.web.pages = [replace(ARTICLE, status="restricted", text="", safe_code="rate_limited")]
     r.model.replies = [
         tools(("a", "web_fetch", {"target": "link1"}), ("b", "web_fetch", {"target": "link2"}))
     ]
+    r.web.pages.append(replace(ARTICLE, url=other))
     rid = run(r, f"读下这两篇 {LINK} {other}")
-    assert len(r.web.calls) == 1 and r.app.status(ROOM, ALICE, rid)["reason"] == "waiting_read"
+    assert [c[1] for c in r.web.calls] == ([LINK] if same_domain else [LINK, other])
+    assert r.app.status(ROOM, ALICE, rid)["reason"] == "waiting_read"

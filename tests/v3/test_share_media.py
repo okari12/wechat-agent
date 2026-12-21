@@ -1,20 +1,19 @@
 """Same-scope reuse, separate checks and part receipts. Fake web and model, real MP4."""
+
 from dataclasses import replace
 
 import pytest
 
 from wechat_agent.v3 import assets
 from wechat_agent.v3.app import Message
-from wechat_agent.v3.public_reader import Page
 
-from .support import ALICE, ROOM, bind, deliver, visible
+from .native_support import attachment_choices, result, tools
+from .support import ALICE, ROOM, deliver
 from .test_media import picture
-from .test_shares import ALLOW, DENY, OK, OTHER, URL, card, request
+from .test_shares import OK, OTHER, URL, card, request, seed
 from .test_shares import web as web  # noqa: PLC0414 - shared pytest fixture
 from .test_video import movies as movies  # noqa: PLC0414 - shared pytest fixture
 
-FORWARD = {"action": "forward_share"}
-INSPECT = {"action": "inspect_share"}
 CLIP = "https://cdn.example/film.mp4?signature=temporary-url"
 PICTURES = ("https://cdn.example/one.png", "https://cdn.example/two.png")
 
@@ -46,24 +45,51 @@ def clips(visual, movies):
     return visual
 
 
-def forward(r, key="q", *, scope=ROOM, more=(ALLOW, ALLOW, OK), plan=FORWARD):
-    return request(r, key, question="把网页里的图片或视频也发一下 "+URL, scope=scope, plan=plan, more=more)
+def pick(r, layout="auto", *, indexes=None):
+    def attach():
+        handles = attachment_choices(r.model.calls[-1])
+        assert handles
+        chosen = handles if indexes is None else [handles[i] for i in indexes]
+        return tools(("pick", "attach", {"asset_ids": chosen, "layout": layout}))
+
+    return attach
+
+
+def forward(r, key="q", *, scope=ROOM, layout="auto", focus="", question=None, answer=None):
+    args = {"target": "link1", "include_media": True, "purpose": "deliver"}
+    if focus:
+        args["focus"] = focus
+    replies = [tools(("read", "web_fetch", args)), pick(r, layout), answer or OK["text"]]
+    return request(
+        r, key, question=question or "把网页里的图片或视频也发一下 " + URL, scope=scope, replies=replies
+    )
+
+
+def confirm_image(r):
+    from hashlib import sha256
+
+    pkt = r.app.delivery.claim(ROOM, "desk")
+    assert pkt and pkt.kind == "image"
+    assert r.app.delivery.begin(ROOM, "desk", pkt.attempt)
+    proof = [sha256((r.app.store.root / pkt.asset).read_bytes()).hexdigest()]
+    assert r.app.delivery.receipt(ROOM, "desk", pkt.attempt, "confirmed", digests=proof) == "confirmed"
+    return pkt
 
 
 def test_reply_parts_are_ordered_no_duplicate_after_unconfirmed_and_late_ack(visual):
     r = visual
-    rid = forward(r)
-    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending"]*3
+    rid = forward(r, layout="direct")
+    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending"] * 3
     assert len(r.transfers) == 2
     assert deliver(r).kind == "text"
-    first = deliver(r)
+    first = confirm_image(r)
     assert first.kind == "image" and assets.load_image(r.app.store.root, first.asset)
     d = r.app.delivery
     for i in range(2):
         last = d.claim(ROOM, "desk")
         assert last.kind == "image" and last.asset != first.asset
         assert d.receipt(ROOM, "desk", last.attempt, "before_submit") == "pending"
-        r.now[0] += (i+1)*1000
+        r.now[0] += (i + 1) * 1000
     final = d.claim(ROOM, "desk")
     assert final.number == 3 and final.item == last.item
     assert d.begin(ROOM, "desk", final.attempt)
@@ -72,189 +98,162 @@ def test_reply_parts_are_ordered_no_duplicate_after_unconfirmed_and_late_ack(vis
     assert not r.app.delivery.claim(ROOM, "desk")
     state = r.app.status(ROOM, ALICE, rid)
     assert state["delivery"] == ["confirmed", "confirmed", "uncertain"] and state["outcome"] == "uncertain"
-    assert r.app.delivery.receipt(ROOM, "desk", final.attempt, "confirmed") == "confirmed"
+    assert (
+        r.app.delivery.receipt(ROOM, "desk", final.attempt, "confirmed", digests=[d for _, d in final.parts])
+        == "confirmed"
+    )
     assert r.app.status(ROOM, ALICE, rid)["outcome"] == "confirmed"
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
-def test_auto_share_reuses_verified_clip_by_scope_only_and_rechecks_both_reviews(clips):
+def test_auto_share_reuses_verified_clip_reissues_handles_with_same_group_only(clips):
     r = clips
+    for scope in (ROOM, OTHER):
+        r.app.set_web(scope, enabled=True, auto=True)
+    r.reader.response = replace(r.reader.response, images=())
+    issued = []
+    for i, room in enumerate((ROOM, ROOM, OTHER)):
+        r.model.replies.extend([pick(r), ""])
+        rid = card(r, str(i), scope=room)
+        assert rid and r.app.work_one(lane="share") == rid
+        assert len(r.transfers) == (1 if i < 2 else 2)
+        assert len(r.model.calls) == (i + 1) * 2
+        row = seed(r)
+        assert row["assets"][0]["coverage"] == "sampled_frames"
+        issued.extend(row["asset_ids"])
+        packet = deliver(r, scope=room)
+        assert packet.kind == "video" and packet.asset.endswith(".mp4")
+        assert "temporary-url" not in str(r.model.calls)
+    assert len(set(issued)) == 3
+
+
+def test_legal_discussion_uses_main_loop_preview_not_a_review_model(clips):
+    r = clips
+    title = "儿子大了，该知道约炮和嫖娼的区别了"
+    r.reader.response = replace(
+        r.reader.response, images=(), title=title, text="普法课堂，讨论两种行为的区别。"
+    )
     r.app.set_web(ROOM, enabled=True, auto=True)
-    for i in range(2):
-        r.model.replies.extend([ALLOW, ALLOW, OK])
-        rid = card(r, str(i))
-        assert rid and r.app.work_one() == rid
-        summary = deliver(r)
-        assert "减少了等待" in summary.text and "temporary-url" not in summary.text
-        clip = deliver(r)
-        assert clip.kind == "video" and not r.app.delivery.claim(ROOM, "desk")
-        if i == 0:
-            name = clip.asset
-        assert clip.asset == name
-        state = r.app.status(ROOM, "bob", rid)
-        assert [t["stage"] for t in state["trace"] if t["code"] == "model_started"] == ["review", "review", "summary"]
-        assert len(r.reader.calls) == len(r.transfers) == 1
-        assert "temporary-url" not in str(r.model.calls) and "temporary-url" not in str(state)
-    assert "media_cache_hit" in [t["code"] for t in state["trace"]]
-    assert r.transfers[0][1]["max_bytes"] == 100 * 1024**2
-    assert "video_frame" in str(r.model.calls[1]["messages"][0]["content"][0])
-    forward(r, "other", scope=OTHER)
-    assert deliver(r, scope=OTHER).kind == "text"
-    assert deliver(r, scope=OTHER).asset != name and len(r.transfers) == 2
-
-
-@pytest.mark.parametrize("decision", [dict(DENY, source="image"), dict(DENY, source="video_frame"), {}])
-def test_visual_failure_never_summarizes_publishes_or_caches_hidden_material(visual, decision):
-    r = visual
-    forward(r, more=(ALLOW, decision))
-    row = deliver(r)
-    assert row.kind == "text" and "减少了等待" not in row.text and len(r.model.calls) == 2
+    r.app.verified_original_devices = {(ROOM.key, "desk", "forward_bundle")}
+    r.model.replies = [pick(r), "这条讲的是法律上的区别，视频放在一起了。"]
+    rid = card(r, "law", title=title)
+    assert rid and r.app.work_one(lane="share") == rid
+    assert len(r.model.calls) == 2 and len(r.transfers) == 1
+    assert "sampled_frames" in str(r.model.calls[0]) and "image_url" in str(r.model.calls[0])
+    packet = r.app.delivery.claim(ROOM, "desk")
+    assert packet.kind == "forward_bundle" and packet.asset.endswith(".mp4") and "法律" in packet.text
     assert not r.app.delivery.claim(ROOM, "desk")
-    assert not list(r.app.store.root.glob("v3-share-*"))
-    with r.app.store.read() as db:
-        assert not db.execute("SELECT 1 FROM share_cache").fetchone()
 
 
-def test_cached_material_is_reviewed_and_text_denial_prevents_network(visual):
+def test_model_can_decline_media_after_preview_without_publishing_unselected_originals(visual):
     r = visual
-    forward(r, more=(DENY,))
-    assert not r.transfers and "群规则" in deliver(r).text
-    forward(r, "allowed")
-    for _ in range(3):
-        deliver(r)
-    forward(r, "review_again", more=(ALLOW, dict(DENY, source="image")))
-    assert "群规则" in deliver(r).text and len(r.transfers) == 2
-    assert not r.app.delivery.claim(ROOM, "desk")
-    r.app.exclude(ROOM, "allowed")
-    forward(r, "refetch")
-    assert len(r.transfers) == 4
+    r.app.set_web(ROOM, enabled=True, auto=True)
+    r.model.replies = ["看完了，这两张图与问题关系不大。"]
+    rid = card(r, "auto")
+    assert rid and r.app.work_one() == rid
+    assert len(r.model.calls) == 1 and len(seed(r)["assets"]) == 2
+    assert deliver(r).kind == "text" and not r.app.delivery.claim(ROOM, "desk")
 
 
-def test_manual_video_analysis_uses_its_own_limits_and_never_forwards(clips):
-    r = clips
-    r.app.set_video(ROOM, analysis_mb=11, analysis_s=15, duration_s=1)
-    rid = forward(r, plan=INSPECT)
-    assert r.transfers[0][1]["max_bytes"] == 11 * 1024**2
-    assert "抽帧" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
-    assert r.app.status(ROOM, ALICE, rid)["outcome"] == "confirmed"
-    assert not list(r.app.store.root.glob("*.mp4"))
-    rid = forward(r, "too_long", more=(ALLOW, OK))
-    text = deliver(r).text
-    assert "时长" in text and "减少了等待" in text and not r.app.delivery.claim(ROOM, "desk")
-    assert "video_duration" in str(r.app.status(ROOM, ALICE, rid)["trace"])
+def test_manual_video_inspection_never_authorizes_the_original(clips):
+    fetch = tools(("read", "web_fetch", {"target": "link1", "focus": "video", "purpose": "inspect"}))
+    request(clips, question="只分析视频 " + URL, replies=[fetch, "从抽帧来看，这是演示。"])
+    evidence = result(clips.model.calls[-1], "read")
+    assert evidence["coverage"] == "sampled_frames" and evidence["preview"]
+    assert not attachment_choices(clips.model.calls[-1])
+    assert deliver(clips).kind == "text" and not clips.app.delivery.claim(ROOM, "desk")
 
 
-def test_no_media_for_ungranted_actor_or_disabled_group_or_forged_url(visual):
+@pytest.mark.parametrize("disabled", ["member", "group", "host"])
+def test_unavailable_media_does_not_block_verified_text(visual, disabled):
     r = visual
-    for i, cmd in enumerate([dict(FORWARD, url=CLIP), FORWARD, INSPECT]):
-        if i == 1:
-            r.app.set_skill(ROOM, "share_media", enabled=False)
-        elif i == 2:
-            r.app.set_skill(ROOM, "share_media", enabled=True)
-            r.app.grant(ROOM, ALICE, {"links.read"})
-        forward(r, str(i), plan=cmd, more=())
-        assert deliver(r).kind == "text" and not r.transfers and not r.reader.calls
-    assert "forward_share" not in visible(r.app)
+    if disabled == "member":
+        r.app.grant(ROOM, ALICE, {"links.read"})
+    elif disabled == "group":
+        r.app.set_video(ROOM, enabled=False)
+    else:
+        r.reader.allow_media = False
+    fetch = tools(("read", "web_fetch", {"target": "link1", "include_media": True}))
+    request(r, question="看看这篇 " + URL, replies=[fetch, OK["text"]])
+    assert not r.transfers and not attachment_choices(r.model.calls[-1])
+    assert deliver(r).text == OK["text"]
+    assert result(r.model.calls[-1], "read")["gaps"][0]["safe_code"] != "ok"
 
 
-def test_media_invalidated_before_or_after_summary_delivery(visual):
+def test_no_delivery_after_revocation(visual):
+    rid = forward(visual, layout="direct")
+    assert deliver(visual).kind == "text"
+    visual.app.grant(ROOM, ALICE, set())
+    assert not visual.app.delivery.claim(ROOM, "desk")
+    assert "confirmed" in visual.app.status(ROOM, ALICE, rid)["delivery"]
+
+
+def test_corrupt_cached_asset_not_reused(visual):
     r = visual
-    rid = forward(r)
+    forward(r, layout="direct")
     deliver(r)
-    r.app.set_video(ROOM, max_images=1)
-    assert not r.app.delivery.claim(ROOM, "desk")
-    assert r.app.status(ROOM, ALICE, rid)["outcome"] == "partial"
-    bind(r.app, ROOM, ALICE, "second", FORWARD)
-    r.model.replies = [ALLOW, ALLOW, lambda: r.app.grant(ROOM, ALICE, set()) or OK]
-    r.app.receive(ROOM, Message("second", ALICE, "请发附图 "+URL, r.now[0], True))
-    r.app.work_one()
-    assert not r.app.delivery.claim(ROOM, "desk")
-
-
-def test_broken_asset_is_not_reused_or_sent(visual):
-    r = visual
-    forward(r)
-    deliver(r)
-    first = deliver(r)
-    deliver(r)
-    (r.app.store.root / first.asset).write_bytes(b"bad")
-    forward(r, "repair")
+    item = confirm_image(r)
+    confirm_image(r)
+    (r.app.store.root / item.asset).write_bytes(b"wrong content")
+    forward(r, "next", layout="direct")
     assert len(r.transfers) == 4
     deliver(r)
-    assert deliver(r).asset != first.asset
+    assert confirm_image(r).asset != item.asset
 
 
-def test_slow_download_does_not_hold_the_chat_worker_and_manual_work_consumes_one_attempt(visual):
-    from threading import Event
-
-    from wechat_agent.v3.service import workers
-    r, started, release, ordinary = visual, Event(), Event(), Event()
+def test_slow_transfer_does_not_hold_the_chat_worker(visual):
+    r = visual
+    r.app.set_web(ROOM, enabled=True, auto=True)
     original = r.reader.download
+    from threading import Event, Thread
 
-    def download(*a, **k):
+    started, release = Event(), Event()
+
+    def slow(*args, **kwargs):
         started.set()
-        assert release.wait(4)
-        return original(*a, **k)
+        assert release.wait(5)
+        return original(*args, **kwargs)
 
-    def speak():
-        ordinary.set()
-        return "你好"
-
-    r.reader.download = download
-    bind(r.app, ROOM, ALICE, "slow", FORWARD)
-    r.model.replies = [ALLOW, speak, ALLOW, OK]
-    rid = r.app.receive(ROOM, Message("slow", ALICE, "请发这条分享的图片 "+URL, r.now[0], True))
-    with workers(r.app, ROOM, interval=.02):
-        try:
-            assert started.wait(2)
-            other = r.app.receive(ROOM, Message("normal", "bob", "你好", r.now[0], True))
-            assert ordinary.wait(1.5)
-        finally:
-            release.set()
-    assert r.app.status(ROOM, "bob", other)["state"] == "committed"
-    assert r.app.status(ROOM, ALICE, rid)["attempts"] == 1
-    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending"]*3
-    assert r.app.status(ROOM, ALICE, rid)["model_calls"] == 3
+    r.reader.download = slow
+    rid = card(r, "async")
+    r.model.replies = ["你好。", OK["text"]]
+    worker = Thread(target=lambda: r.app.work_one(lane="share"))
+    worker.start()
+    try:
+        assert started.wait(4)
+        chat = r.app.receive(ROOM, Message("chat", ALICE, "你好", r.now[0], True))
+        assert r.app.work_one(lane="chat") == chat
+        assert "你好" in deliver(r).text
+    finally:
+        release.set()
+        worker.join(6)
+    assert not worker.is_alive() and r.app.status(ROOM, "bob", rid)["delivery"] == ["pending"]
 
 
-def test_direct_video_cache_keeps_only_the_frame_coverage(clips):
-    r = clips
-    r.reader.response = Page("partial", URL, channel="video", video=CLIP)
-    for i in range(2):
-        forward(r, str(i), more=(ALLOW, OK))
-        assert "抽帧" in deliver(r).text
-        assert deliver(r).kind == "video"
-    assert len(r.transfers) == 1
-    assert "partial" in str(r.model.calls[-1]["messages"])
-
-
-def test_malformed_summary_is_not_published_with_visuals(visual):
+def test_partial_assets_are_not_cached_as_complete(visual):
     r = visual
-    forward(r, more=(ALLOW, ALLOW, {"text": "内容错误", "refs": [99]}))
-    assert "核实" in deliver(r).text
-    assert not r.app.delivery.claim(ROOM, "desk")
-    with r.app.store.read() as db:
-        assert not db.execute("SELECT 1 FROM share_payloads").fetchone()
-
-
-def test_partially_visible_pages_cannot_become_full_coverage_on_reuse(visual):
-    r = visual
-    r.reader.response = replace(r.reader.response, status="partial")
-    for key in ["first", "reuse"]:
-        forward(r, key)
-        assert "片段" in deliver(r).text
+    r.files[PICTURES[1]] = b"bad"
+    for n in range(2):
+        forward(r, str(n), layout="direct")
+        assert result(r.model.calls[-2], "read")["gaps"]
         deliver(r)
-        deliver(r)
-    assert len(r.transfers) == 2
+        assert deliver(r).kind == "image"
+    assert len(r.transfers) == 4
 
 
-@pytest.mark.parametrize("field,expected", [("duration","video_duration"), ("video_bytes","media_limit")])
-def test_use_hints_to_stop_large_video_before_downloading(visual, field, expected):
+@pytest.mark.parametrize("field", ["duration", "video_bytes"])
+def test_media_hints_stop_large_video_before_downloading(visual, field):
     r = visual
     r.reader.response = replace(r.reader.response, video=CLIP, **{field: 300 * 1024**2})
-    rid = forward(r, more=(ALLOW, OK))
-    assert not r.transfers and expected in str(r.app.status(ROOM, ALICE, rid)["trace"])
-    assert "上限" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
+    fetch = tools(("read", "web_fetch", {"target": "link1", "focus": "video"}))
+    request(r, question="看看 " + URL, replies=[fetch, "正文里的队列改进可以读到，视频超过上限了。"])
+    data = result(r.model.calls[-1], "read")
+    assert (
+        not r.transfers
+        and data["items"]
+        and data["gaps"][0]["safe_code"] == ("video_duration" if field == "duration" else "media_too_large")
+    )
+    assert "队列" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
 
 
 def test_new_install_explicit_defaults_and_disabled_runtime_never_fetches_media(tmp_path):
@@ -263,16 +262,21 @@ def test_new_install_explicit_defaults_and_disabled_runtime_never_fetches_media(
 
     from .support import Model
     from .test_shares import Reader
+
     model = Model()
     model.supports_vision = True
     reader = Reader()
     reader.allow_media = False
     reader.response = replace(reader.response, images=PICTURES)
-    app = Application(tmp_path, provider=model, web=reader, merge_ms=0)
+    from wechat_agent.v3.providers import NativeRead
+
+    app = Application(
+        tmp_path, native_read=NativeRead("responses", "sample", True), provider=model, web=reader, merge_ms=0
+    )
     try:
         bind_local(app.store, ROOM, ALICE, vision=True, web=True, share_media=True, auto=True)
         assert app.video_settings(ROOM)["enabled"]
-        model.replies = [ALLOW, OK]
+        model.replies = [OK["text"]]
         app.receive(ROOM, Message("link", ALICE, URL, app.clock()))
         assert app.work_one()
         assert app.delivery.claim(ROOM, "desk").kind == "text"
@@ -282,39 +286,3 @@ def test_new_install_explicit_defaults_and_disabled_runtime_never_fetches_media(
             assert not db.execute("SELECT 1 FROM grants WHERE capability='links.media'").fetchone()
     finally:
         app.close()
-
-
-def test_picture_only_page_needs_visual_review_and_keeps_its_label_on_reuse(visual):
-    r = visual
-    r.reader.response = Page("partial", URL, images=PICTURES)
-    for key in ("first", "second"):
-        forward(r, key, more=(ALLOW, {"text": "一张红色一张蓝色。", "refs": [1]}))
-        reply = deliver(r).text
-        assert "配图" in reply and "红色" in reply and "正文" in reply
-        assert [deliver(r).kind for _ in range(2)] == ["image", "image"]
-    assert len(r.transfers) == 2 and len(r.reader.calls) == 1 and len(r.model.calls) == 4
-
-
-def test_denied_picture_only_page_does_not_publish_or_cache(visual):
-    r = visual
-    r.reader.response = Page("partial", URL, images=PICTURES)
-    for key in ("first", "second"):
-        forward(r, key, more=(dict(DENY, source="image"),))
-        assert "群规则" in deliver(r).text
-        assert not r.app.delivery.claim(ROOM, "desk")
-    assert len(r.transfers) == 4 and len(r.reader.calls) == 2
-
-
-def test_unavailable_pictures_do_not_allow_title_to_be_summarized(visual):
-    r = visual
-    r.reader.response = Page("partial", URL, title="首页", images=PICTURES)
-    r.files[PICTURES[0]] = b"not a picture"
-    forward(r, more=(ALLOW, OK))
-    text = deliver(r).text
-    assert "附件" in text and "等待时间" not in text and len(r.model.calls) == 1
-
-
-def test_simple_read_does_not_fetch_picture_only_material(visual):
-    visual.reader.response = Page("partial", URL, images=PICTURES)
-    request(visual, question="读 " + URL, more=())
-    assert "正文" in deliver(visual).text and not visual.transfers

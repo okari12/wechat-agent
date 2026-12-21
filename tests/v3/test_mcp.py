@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import time
@@ -20,7 +19,6 @@ from wechat_agent.v3.providers import NativeRead
 from .native_support import Model, attachment_choices, names, result, run, tools
 from .support import ALICE, ROOM, deliver
 from .test_media import picture
-from .test_shares import ALLOW
 
 READ = "mcp_campus__notices"
 WRITE = "mcp_campus__publish"
@@ -123,7 +121,7 @@ def test_real_assets_through_workspace_preview_and_attach(connect):
         assert not r.app.delivery.claim(ROOM, "desk")
         return tools(("select", "attach", {"asset_ids": handles}))
 
-    r.model.replies = [lookup("mixed"), json.dumps(ALLOW), preview, document, select, "已核对两份公开材料。"]
+    r.model.replies = [lookup("mixed"), preview, document, select, "已核对两份公开材料。"]
     run(r, "查查公告，海报和表格一起发群里")
     assert len(handles) == 2
     assert "两份" in deliver(r).text

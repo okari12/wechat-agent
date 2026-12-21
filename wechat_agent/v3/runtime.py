@@ -13,7 +13,6 @@ LEASE_MS = 120_000
 NATIVE_LEASE_MS = 45_000
 NATIVE_MS = 90_000
 TURN_MS = LIVE_MS
-PUBLIC_ACTIONS = ("read_share", "inspect_share", "forward_share", "search")
 _RESUMABLE = ("waiting_media", "waiting_report", "waiting_voice", "waiting_share", "waiting_target", "waiting_read","waiting_group")
 _WAIT_SQL = "(" + ",".join("?" for _ in _RESUMABLE) + ")"
 
@@ -133,11 +132,10 @@ def _expire_runs(db, now):
 
 def _next_candidate(db, now, lane, *, inline=(None, None)):
     # Rank in each real lane first. Manual workers take the earlier of the two winners.
-    names = ",".join("?" for _ in PUBLIC_ACTIONS)
     return db.execute(
         f"""WITH eligible AS (
         SELECT r.rowid AS seq, r.s, r.ready,
-          CASE WHEN w.phase IN ('held','waiting') OR r.reason='waiting_share' OR coalesce(json_extract(r.decision,'$.action'),'') IN ({names})
+          CASE WHEN w.phase IN ('held','waiting') OR r.reason='waiting_share'
             OR EXISTS (SELECT 1 FROM read_runs n WHERE n.s=r.s AND n.run=r.id AND n.lane='share')
             THEN 'share' ELSE 'chat' END AS queue
         FROM runs r LEFT JOIN task_work w ON w.s=r.s AND w.run=r.id
@@ -167,7 +165,7 @@ def _next_candidate(db, now, lane, *, inline=(None, None)):
         )
         SELECT r.*, ranked.queue FROM ranked JOIN runs r ON r.rowid=ranked.seq
         WHERE position=1 ORDER BY ranked.ready, ranked.seq LIMIT 1""",
-        (*PUBLIC_ACTIONS, now, RUN_LIMIT, *_RESUMABLE, *_RESUMABLE, now, *inline, lane, lane),
+        (now, RUN_LIMIT, *_RESUMABLE, *_RESUMABLE, now, *inline, lane, lane),
     ).fetchone()
 
 
@@ -253,7 +251,7 @@ def claim_run(db, now, *, lane=None):
 
 
 def read_deadline(run):
-    """All native steps, including visual moderation and revisions, share the initial clock."""
+    """All native steps, including material reads and revisions, share the initial clock."""
     data = run["read"]
     return run["deadline"] if data.get("heavy") else min(data["started"] + NATIVE_MS, run["deadline"])
 

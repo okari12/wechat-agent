@@ -38,12 +38,12 @@ class Search:
         public.can_fetch = True
 
     def require(self, db, actions):
-        for action in ("search", "read_share", "hosted_search"):
+        for action in ("search", "web_fetch", "hosted_search"):
             actions.require(db, self.public.run, action)
         if not callable(getattr(self.public.turn.web, "read_scoped", None)):
             raise Rejected("service_unavailable")
         p = self.public
-        billing.preflight(db, p.turn, p.run, self.plan, p.review_text)
+        billing.preflight(db, p.turn, p.run, self.plan)
 
     def hints(self):
         return {
@@ -79,7 +79,7 @@ class Search:
         p = self.public
         if share_review.screen(p.turn, p.run, text=self.query):
             return p.deny()
-        code, urls = billing.perform(p.turn, p.run, actions, self.plan, timeout, review=p.review_text)
+        code, urls = billing.perform(p.turn, p.run, actions, self.plan, timeout)
         reply = {"safe_code": code}
         if code == "ok":
             candidates = []
@@ -94,8 +94,9 @@ class Search:
 
     def after(self, _args, reply):
         code = reply["safe_code"]
-        if code == "result_unknown":
+        if code in ("result_unknown", "hosted_meter_anomaly"):
             billing.recover(self.public.turn, self.public.run)
+            reply["hint"] = "计费结果未知，不要重试或声称成功。"
         reply["attempts"] = [diagnostics.attempt("hosted", code)]
 
     def read(self, url, args, timeout):
@@ -115,31 +116,12 @@ class Search:
     def assess(calls):
         searches = [o["result"] for o in calls if o["tool"] == "web_search"]
         if not searches or searches[-1]["safe_code"] == "invalid_arguments":
-            return "请按指定的 query 调用一次内置搜索。", "这次没能执行指定的模型内置搜索。"
-        code = searches[-1]["safe_code"]
-        if code != "ok":
-            return "", {
-                "result_unknown": diagnostics.WHY["hosted_unknown"] + "。",
-                "empty_result": "模型内置搜索没有返回可核实的公开来源，这次没有切换搜索渠道。",
-                "budget_exhausted": "当前预算不足以完成内置搜索和原文核验，这次没有发起付费搜索。",
-            }.get(code, diagnostics.WHY.get(code, "这次没能完成内置搜索") + "。")
-        authorized = {x["ref"] for x in searches[-1]["candidates"]}
-        reads = [o["result"] for o in calls if o["tool"] == "web_fetch"]
-        if any(
-            i["ref"] in authorized and i["coverage"] == "article"
-            for r in reads
-            if r["safe_code"] == "ok"
-            for i in r.get("items", ())
-        ):
+            return "请按指定的 query 调用一次内置搜索。", ""
+        if searches[-1]["safe_code"] != "ok":
             return "", ""
-        if any(r["safe_code"] == "title_only" or r.get("items") for r in reads):
-            return (
-                "候选网页没有完整正文，请尝试另一条候选。",
-                "内置搜索找到了网页，但只读到摘要或片段，无法核实完整正文。",
-            )
-        if any(r["safe_code"] == "access_wall" for r in reads):
-            return (
-                "如有其他候选，请读取其原文。",
-                "内置搜索找到了候选网页，但原网页限制访问，没有核实到正文。",
-            )
-        return "请先用 web_fetch 读取候选来源的正文。", "内置搜索只返回了候选地址，这次没有读到可验证的正文。"
+        authorized = {x["ref"] for x in searches[-1]["candidates"]}
+        if any(i["ref"] in authorized and i["coverage"] == "article"
+               for o in calls if o["tool"] == "web_fetch" and o["result"]["safe_code"] == "ok"
+               for i in o["result"].get("items", ())):
+            return "", ""
+        return "候选地址不能证明正文。请核实原文，读不到就说明缺口。", ""

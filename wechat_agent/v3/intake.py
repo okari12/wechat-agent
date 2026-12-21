@@ -16,7 +16,7 @@ from . import (
     voice,
     watches,
 )
-from .contracts import Message, Rejected, Scope, Withdrawal, encode, identity
+from .contracts import Message, Rejected, Scope, Withdrawal, identity
 from .delivery import enqueue
 from .documents import library as file_library
 from .history import classify
@@ -169,28 +169,26 @@ def _accept(
     if not backfill and scope["kind"] == "group" and kind not in ("bot", "system"):
         aliases.observe(db, s, message, cursor.lastrowid)
     bound = directed = None
-    # An immediate punctuation fragment belongs to the still-unstarted request. A quoted
-    # diagnostic or a status check on running work keeps the ordinary directed route.
+    # A punctuation fragment belongs to an unstarted request. Later questions get a normal turn.
+    question = fresh and not amendment and message.kind == "text" and burst.question(message.text)
     if (
-        fresh
-        and not amendment
+        question
         and quiet
         and not message.reply_to
-        and re.fullmatch(r"[？?]{1,3}", message.text.strip())
         and (merged := burst.merge(db, scope, message, cursor.lastrowid, now, quiet))
     ):
         burst.remember_candidate(db, scope, message, now, handled=True)
         return merged
     if native_read and fresh and not amendment and scope["kind"] == "group" and message.kind == "text":
         directed = interrupts.control(db, scope, message, now)
-    diagnosis = (
-        diagnostics.target(db, s, message, cursor.lastrowid - 1, now, direct=request)
-        if fresh and not amendment and message.kind == "text" and not directed
-        else None
+    # Scope/TTL only determine whether to wake up without an @. No diagnostic bypass.
+    follow = question and diagnostics._recent(
+        db, s, message.actor, cursor.lastrowid - 1, now, quote=message.reply_to,
+        exceptional=not message.reply_to, automatic=True,
     )
-    if not (diagnosis or directed) and fresh and not amendment and native_read and native_read.actions and resolve_reply:
+    if not (follow or directed) and fresh and not amendment and native_read and native_read.actions and resolve_reply:
         directed = resolve_reply(db, scope, message, now)
-    if diagnosis or directed:
+    if follow or directed:
         request = accepted = True
         db.execute("UPDATE events SET request=1 WHERE s=? AND key=?", (s, message.key))
     elif fresh and not amendment and not role:
@@ -219,7 +217,8 @@ def _accept(
         request = accepted = True
         db.execute("UPDATE events SET request=1 WHERE s=? AND key=?", (s, message.key))
     can_auto = share_sources.register(db, s, message)
-    auto = allow_auto and can_auto and fresh and not request and not amendment and not message.reply_to
+    auto = (bool(native_read) and allow_auto and can_auto and fresh and not (request or amendment or message.reply_to)
+            and (message.kind == "card" or not burst.directed_elsewhere(message)))
     if fresh:
         media.register(db, s, message, now)
         if message.files:
@@ -247,11 +246,9 @@ def _accept(
         prefix = "follow:"
     if spoken:
         prefix = "ambient:" if ambient else "voice:"
-    if diagnosis:
-        prefix = "diagnostic:"
     if isinstance(directed, interrupts.Control):
         prefix = "control:"
-    wait = quiet if accepted and not (role or diagnosis or directed) and (bound or burst.short(message)) else 0
+    wait = quiet if accepted and not (role or follow or directed) and (bound or burst.short(message)) else 0
     db.execute(
         "INSERT INTO runs(s,id,request_key,actor,event,anchor,through_seq,policy,memory,access,state,ready,deadline)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?)",
@@ -270,8 +267,12 @@ def _accept(
             now + TURN_MS,
         ),
     )
-    if diagnosis:
-        diagnosis.bind(db, s, run)
+    if question:
+        trace(db, s, run, "view", "activity", now)
+        if follow:
+            row, _, expires, public = follow
+            db.execute("INSERT INTO diagnostic_refs VALUES(?,?,?,?,?,?)",
+                       (s, run, row["id"], row["revision"], expires, int(public)))
     elif isinstance(directed, interrupts.Control):
         directed.apply(db, scope, run, now)
         return run
@@ -301,8 +302,9 @@ def _accept(
     elif accepted and not role and _link_candidate(db, scope, message, run, now):
         trace(db, s, run, "input", "ambiguous_target", now)
         return run
-    if native_read and prefix in ("event:", "follow:", "voice:"):
-        db.execute("INSERT INTO read_runs(s,run,connection) VALUES(?,?,?)", (s, run, native_read.key))
+    if native_read and prefix in ("event:", "follow:", "voice:", "auto-share:"):
+        db.execute("INSERT INTO read_runs(s,run,connection,lane) VALUES(?,?,?,?)",
+                   (s, run, native_read.key, "share" if auto else "chat"))
         explicit = scope["kind"] == "group" and prefix in ("event:", "voice:") and (message.addressed or bound)
         db.execute("INSERT INTO task_work(s,run,cutoff,quiet) VALUES(?,?,?,?)",
                    (s, run, now + heavy_ms, int(not explicit)))
@@ -311,10 +313,6 @@ def _accept(
         trace(db, s, run, "admission", mode, now)
     if wait:
         db.execute("UPDATE runs SET reason='collecting' WHERE s=? AND id=?", (s, run))
-    if auto:
-        db.execute(
-            "UPDATE runs SET decision=? WHERE s=? AND id=?", (encode({"action": "read_share"}), s, run)
-        )
     trace(db, s, run, "input", "auto_share" if auto else "received", now)
     if capture_request and prefix == "event:" and native_read and native_read.actions and not bound:
         capture_request(db, s, run, message, now)

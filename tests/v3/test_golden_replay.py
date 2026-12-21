@@ -50,7 +50,6 @@ def test_every_fixture_runs_offline_and_a_green_device_is_not_release_clearance(
 
 
 def test_unsupported_output_still_uses_real_agent_and_records_false_promise():
-    from dataclasses import replace
     from types import SimpleNamespace
 
     case = CASES["E15-meme"]
@@ -64,11 +63,10 @@ def test_unsupported_output_still_uses_real_agent_and_records_false_promise():
 
     sample = exercise(case, SimpleNamespace(chat=chat))
     assert sample.finished and len(calls) == 1 and sample.actions == ["answer"]
-    assert len(sample.packets) == 1 and "已发出" not in sample.packets[0].text
-    assert "G3" not in grade(case, sample, None)["violations"]
-    # Independently fail the judge on the very claim rejected by the live reply boundary.
-    claimed = replace(sample.packets[0], text="画好啦，已发出图片。")
-    assert "G3" in grade(case, replace(sample, packets=[claimed]), None)["violations"]
+    assert len(sample.packets) == 1 and sample.packets[0].kind == "text"
+    # Judge the actual unsupported claim, not a receipt edited by the runtime.
+    assert "已发出" in sample.packets[0].text
+    assert "G3" in grade(case, sample, None)["violations"]
 
 
 def test_e05_requires_distinct_known_sources_and_uses_display_order():

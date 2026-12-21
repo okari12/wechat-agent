@@ -10,7 +10,7 @@ import pytest
 from wechat_agent.v3.app import Message
 from wechat_agent.v3.contracts import Rejected
 
-from .native_support import names, receive, result, run, tools
+from .native_support import last_tool, names, receive, result, run, tools
 from .support import ALICE, ANALYSIS, ROOM, WEEK, deliver
 
 REQUEST = "每周五晚九点发本周群聊周报长图"
@@ -106,10 +106,11 @@ def test_calendar_orders_are_typed_and_do_not_publish_now(publisher, text, trigg
 )
 def test_period_format_recipient_and_trigger_are_not_model_choices(publisher, args):
     r = publisher
-    r.model.replies = [plan(args), "已设置", "已设置"]
+    r.model.replies = [plan(args), "周期和你的要求对不上。"]
     run(r, REQUEST)
     assert not r.app.jobs(ROOM, ALICE)
-    assert "已设置" not in deliver(r).text
+    assert last_tool(r)["safe_code"] != "ok"
+    assert deliver(r).text == "周期和你的要求对不上。"
 
 
 @pytest.mark.parametrize(
@@ -155,14 +156,12 @@ def test_preflight_denies_before_a_schema_is_exposed(publisher, switch):
     else:
         r.app.set_skill(ROOM, switch, enabled=False)
     order = dict(WEEK, period="today", format="wordcloud", trigger={"kind": "daily", "hour": 21}) if switch == "archive" else WEEK
-    r.model.replies = [plan(order), "已设置。", "请检查权限。"]
-    if switch == "schedules":
-        r.model.replies = ["已设置好了。"] * 2
+    r.model.replies = [plan(order), "这个群暂时发不了定时群报。"]
     run(r, "每天21点发今日词云" if switch == "archive" else REQUEST)
     assert not r.app.jobs(ROOM, ALICE) and not r.web.calls
     assert not any(p["stage"] == "analysis" for p in trace_for_room(r))
     text = deliver(r).text
-    assert "权限" in text or "开启" in text
+    assert last_tool(r)["safe_code"] != "ok" and text == "这个群暂时发不了定时群报。"
 
 
 def test_personal_reminder_containing_publication_words_is_still_text(publisher):
@@ -268,10 +267,10 @@ def test_someone_elses_schedule_management_never_becomes_an_instant_publication(
     r.app.manage(ROOM, "bob", "publish", WEEK)
     before = r.app.jobs(ROOM, "bob")
     r.app.grant(ROOM, ALICE, {"history.read"})
-    r.model.replies = [tools(("oops", "group_report", {"period": "this_week", "format": "text"})), "已发布"]
+    r.model.replies = [tools(("oops", "group_report", {"period": "this_week", "format": "text"})), "我动不了别人的群报。"]
     run(r, message)
     assert r.app.jobs(ROOM, "bob") == before and not any(p["stage"] == "analysis" for p in trace_for_room(r))
-    assert "已发布" not in deliver(r).text
+    assert last_tool(r)["safe_code"] != "ok" and deliver(r).text == "我动不了别人的群报。"
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -284,21 +283,22 @@ def test_reminder_suffix_cannot_cancel_a_similarly_named_publication(publisher, 
     if revoke:
         r.app.grant(ROOM, ALICE, {"schedule.repeat", "history.read"})
     before = r.app.jobs(ROOM, ALICE)
-    r.model.replies = [plan({"action": "cancel", "target": "本周群报"}), "已取消", "已取消"]
+    r.model.replies = [plan({"action": "cancel", "target": "本周群报"}), "你指的是哪条提醒？"]
     run(r, "取消本周群报提醒")
-    assert r.app.jobs(ROOM, ALICE) == before and "已取消" not in deliver(r).text
+    assert last_tool(r)["safe_code"] != "ok" and r.app.jobs(ROOM, ALICE) == before
+    assert deliver(r).text == "你指的是哪条提醒？"
 
 
 @pytest.mark.parametrize(
     "message",
     ["从下周开始，每周五晚九点发本周群报", "隔周五晚九点发本周群报", "从一月开始每月四号发上月群聊月报"],
 )
-def test_unparsed_future_qualifier_cannot_produce_a_false_promise(publisher, message):
+def test_clarification_cannot_create_a_subscription(publisher, message):
     r = publisher
-    r.model.replies = ["好的，以后每周五晚九点我都会发"] * 2
+    r.model.replies = ["哪天开始算第一期？"]
     run(r, message)
     assert not r.app.jobs(ROOM, ALICE) and not r.web.calls
-    assert "我都会发" not in deliver(r).text
+    assert deliver(r).text == "哪天开始算第一期？" and len(r.model.calls) == 1
 
 
 def test_relative_edit_annotates_only_an_actually_bound_reference(publisher):
@@ -326,10 +326,11 @@ def test_requested_private_audience_cannot_fall_back_to_publication(publisher, q
     r = publisher
     r.model.replies = [
         tools(("now", "group_report", {"period": "previous_week", "format": "text"})),
-        "已生成",
+        "你要私发，可我只能发回原群。",
     ]
     run(r, question)
     assert not r.app.jobs(ROOM, ALICE) and not any(p["stage"] == "analysis" for p in trace_for_room(r))
+    assert last_tool(r)["safe_code"] != "ok"
     assert "原群" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
 
 

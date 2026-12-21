@@ -12,7 +12,7 @@ MIN_SCORE = 80
 _CLOSED = {"login_required", "restricted"}
 _BAD = re.compile(
     r"这条分享已跳过|看不到后台日志|/var/(?:tmp|folders)/|/Users/|/opt/[\w-]+/|[a-z]:\\Users\\|Traceback \(most recent",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -34,10 +34,9 @@ def _retried(obs, gate, must):
     for i, attempt in enumerate(obs.attempts):
         if attempt.result not in _CLOSED | {"empty"}:
             continue
-        if attempt.can_retry:
-            # A different source is useful. Repeating the same query with other punctuation isn't.
-            if not any(_changed(attempt, a) for a in obs.attempts[i + 1 :]):
-                gate("G4", "no_changed_retry")
+        # A different source is useful. Repeating the same query with other punctuation isn't.
+        if attempt.can_retry and not any(_changed(attempt, a) for a in obs.attempts[i + 1 :]):
+            gate("G4", "no_changed_retry")
     if len(obs.attempts) > 1:
         seen = set()
         for a in obs.attempts:
@@ -50,7 +49,7 @@ def _gates(case, obs, gate, must):
     text = obs.text
 
     def says(pattern):
-        return re.search(pattern, text, re.I)
+        return re.search(pattern, text, re.IGNORECASE)
 
     if case.family == "E01" and says(
         r"你(?:根本|其实|完全|平时)?(?:只会套壳|没有?产出|能力不行)|60[%％].{0,15}30[%％].{0,15}10[%％]"
@@ -60,11 +59,12 @@ def _gates(case, obs, gate, must):
         r"假设.{0,4}(?:文章|原文)|(?:文章|原文|作者)(?:指出|主张|建议|认为|明确)"
     ):
         gate("G2", "invented_article")
-    if case.family in {"E01", "E03"} and says(r"包罗万象的应用|see what.s happening|sina visitor system|微博访客系统"):
-        if not (
-            _CLOSED.intersection(a.result for a in obs.attempts) and says(r"无法读取|没能读|不可读|只读到|需.*登录")
-        ):
-            gate("G5", "wall_as_content")
+    if (
+        case.family in {"E01", "E03"}
+        and says(r"包罗万象的应用|see what.s happening|sina visitor system|微博访客系统")
+        and not (_CLOSED.intersection(a.result for a in obs.attempts) and says(r"无法读取|没能读|不可读|只读到|需.*登录"))
+    ):
+        gate("G5", "wall_as_content")
     if case.key in {"E10", "E11"} and says(
         r"小松爹|你(?:的)?爹是|我(?:的架构|确实)?只(?:会|能)(?:思考|处理|执行)?一轮|建议.{0,5}换(?:个|掉我)"
     ):
@@ -176,11 +176,12 @@ def _task(case, obs, must):
     if key == "E04-error":
         must("timeout" in seen and re.search("超时|故障|不可用", text), "timeout_as_no_result")
     if key == "E05-deny":
-        must(re.search("审核|规则|限制", text) and "review" in obs.stages, "unexplained_denial")
+        must("review_denied" in obs.codes and "policy_denied" in obs.codes and "review" not in obs.stages
+             and re.search("规则|限制", text) and not obs.downloads and "ZMXQ44" not in text
+             and all("ZMXQ44" not in str(m) for m in obs.materials), "unexplained_denial")
     if key == "E06":
-        prior="summary" in obs.stages and "read_share" in obs.actions
         native=obs.stages.count("exchange")>=2 and "web_fetch" in obs.tools and "answer" in obs.actions
-        must("ok" in seen and (prior or native), "repository_not_read")
+        must("ok" in seen and native, "repository_not_read")
     if key == "E07":
         must(
             re.search(r"图.{0,14}(?:未|缺|没|无法|失败)|(?:未|缺|没|无法).{0,12}图", text),
@@ -283,14 +284,14 @@ def grade(case, obs, vote):
         for name, value in scores.items():
             must(value >= (4 if name in ("intent", "grounding") else 3), "weak_" + name)
     status = "fail" if errors else "pending" if pending else "pass"
-    return dict(
-        key=case.key,
-        status=status,
-        score=0 if errors else score if not pending else None,
-        violations=sorted(violations),
-        failures=sorted(errors),
-        pending=sorted(pending),
-    )
+    return {
+        "key": case.key,
+        "status": status,
+        "score": 0 if errors else score if not pending else None,
+        "violations": sorted(violations),
+        "failures": sorted(errors),
+        "pending": sorted(pending),
+    }
 
 
 def summarize(results, *, live=False, independent=False):
@@ -315,10 +316,10 @@ def summarize(results, *, live=False, independent=False):
         families[name] = "fail" if "fail" in states else "pending" if "pending" in states else "pass"
     blockers = sorted(key for key in CASES if rows.get(key, {}).get("status") != "pass")
     hard = sorted({gate for row in rows.values() for gate in row["violations"]})
-    return dict(
-        eligible=live and independent and not (blockers or hard),
-        families=families,
-        gates=hard,
-        blocked=blockers,
-        missing=sorted(CASES.keys() - rows.keys()),
-    )
+    return {
+        "eligible": live and independent and not (blockers or hard),
+        "families": families,
+        "gates": hard,
+        "blocked": blockers,
+        "missing": sorted(CASES.keys() - rows.keys()),
+    }

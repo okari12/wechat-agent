@@ -10,7 +10,7 @@ from wechat_agent.v3.contracts import Message, Scope
 from wechat_agent.v3.providers import NativeRead
 from wechat_agent.v3.public_reader import PublicReader
 
-from .fixed import ALLOW, HTML, NOW, STYLE, SUMMARY, Provider, encode, photo
+from .fixed import HTML, NOW, STYLE, SUMMARY, Provider, encode, photo
 
 
 class Script(Provider):
@@ -34,10 +34,8 @@ class Script(Provider):
             ],
             "chat": [answer],
             "media": [answer],
-            "links": [call("web_fetch", {"target": "link1"}), LLMResponse(encode(ALLOW)), answer],
+            "links": [call("web_fetch", {"target": "link1"}), answer],
         }[case.kind]
-        if case.kind == "links" and i == 2:
-            self.reviewed = True
         if i > len(replies):
             self.unexpected = True
             raise ValueError("unexpected_call")
@@ -75,7 +73,7 @@ class Session(ExitStack):
         s = self.scope = Scope("account", "group", case.room)
         self.app.configure(s, enabled=True)
         self.app.set_persona(s, name="助手", style=STYLE)
-        self.app.set_web(s, enabled=True, llm_review=True)
+        self.app.set_web(s, enabled=True)
         self.app.set_media(s, enabled=True)
         self.app.grant(s, "alice", {"schedule.repeat", "history.read", "schedule.report", "media.read", "links.read"})
         self.app.backfill(s, (Message(e, a, t, ms, author=n) for e, a, n, t, ms in case.history))
@@ -127,5 +125,7 @@ class Session(ExitStack):
         return bool(parts) and info["delivery"] == ["confirmed"] * len(parts), {
             "job": job,
             "fetch": self.fetches == 1,
+            "policy_ok": info["reason"] == "answer" and info["model_calls"] == 2,
+
             "tools_ok": info["state"] == "committed",
         }

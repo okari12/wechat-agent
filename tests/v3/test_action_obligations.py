@@ -7,7 +7,7 @@ import pytest
 
 from wechat_agent.v3.calendar import CN, display, stamp
 
-from .native_support import names, run, tools
+from .native_support import last_tool, names, run, tools
 from .support import ALICE, MONTH, ROOM, ask, deliver
 
 PROMISE = "好嘞，交给我，到点我喊你。"
@@ -24,19 +24,19 @@ def service(trial):
 
 
 @pytest.mark.parametrize("prompt", [ORDER, "明早九点喊我开会", "明天09:00提醒我开会"])
-def test_no_commit_no_promise_even_if_wording_evades_receipt_filters(service, prompt):
+def test_text_alone_never_creates_a_schedule_or_system_receipt(service, prompt):
     r = service
-    r.model.replies = [PROMISE, "九点准时见，包在我身上！"]
+    r.model.replies = ["你希望我在哪儿提醒你？"]
     rid = run(r, prompt)
     assert not r.app.jobs(ROOM, ALICE)
-    assert r.app.status(ROOM, ALICE, rid)["reason"] == "reminder_not_created"
-    assert len(r.model.calls) == 2 and all("schedule" in names(c) for c in r.model.calls)
-    assert "没有创建" in deliver(r).text
+    assert r.app.status(ROOM, ALICE, rid)["reason"] == "answer"
+    assert len(r.model.calls) == 1 and all("schedule" in names(c) for c in r.model.calls)
+    assert deliver(r).text == "你希望我在哪儿提醒你？"
 
 
 def test_local_time_is_supplied_by_host_and_rechecked_when_committing(service):
     r = service
-    r.model.replies = [PROMISE, tools(("write", "schedule", SINGLE)), "已经在所有群里设好了"]
+    r.model.replies = [tools(("write", "schedule", SINGLE)), "已经在所有群里设好了"]
     rid = run(r, ORDER)
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "create"
     typ = next(t["function"] for t in r.model.calls[0]["tools"] if t["function"]["name"] == "schedule")
@@ -58,17 +58,18 @@ def test_local_time_is_supplied_by_host_and_rechecked_when_committing(service):
 )
 def test_local_authority_cannot_be_replaced_with_another_trigger(service, trigger):
     r = service
-    r.model.replies = [tools(("write", "schedule", dict(SINGLE, trigger=trigger))), PROMISE]
+    r.model.replies = [tools(("write", "schedule", dict(SINGLE, trigger=trigger))), "时间对不上，先不建。"]
     run(r, ORDER)
-    assert not r.app.jobs(ROOM, ALICE) and PROMISE not in deliver(r).text
+    assert last_tool(r)["safe_code"] != "ok" and not r.app.jobs(ROOM, ALICE)
+    assert deliver(r).text == "时间对不上，先不建。"
 
 
 @pytest.mark.parametrize("prompt,ask_for", [("明天提醒我开会", "几点"), ("明早九点提醒我", "什么")])
 def test_missing_field_is_a_targeted_question_without_a_paid_retry(service, prompt, ask_for):
     r = service
-    r.model.replies = [tools(("ask", "schedule", {"op": "create"})), PROMISE]
+    r.model.replies = [tools(("ask", "schedule", {"op": "create"})), f"{ask_for}呀？"]
     run(r, prompt)
-    assert ask_for in deliver(r).text
+    assert last_tool(r)["safe_code"] != "ok" and deliver(r).text == f"{ask_for}呀？"
     assert len(r.model.calls) == 2 and not r.app.jobs(ROOM, ALICE)
 
 

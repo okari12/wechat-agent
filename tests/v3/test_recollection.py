@@ -123,9 +123,10 @@ def test_project_name_used_as_speaker_can_be_recovered_without_faking_an_edit(tr
 @pytest.mark.parametrize("claim", ["我已帮你改到周五了。", "好，改到5号了。", "日程已经改期了。", "已设置提醒。"])
 def test_history_is_never_a_receipt_for_an_edit(trial, claim):
     load_history(trial.app, ROOM, chain=True, noise=0)
-    trial.model.replies = [recall(query="验收"), claim]
+    reply = f"群友说过「{claim}」，要不要核一下？"
+    trial.model.replies = [recall(query="验收"), reply]
     run(trial, FOLLOW_CHAIN)
-    assert "没有可核实" in deliver(trial).text and not trial.app.jobs(ROOM, ALICE)
+    assert deliver(trial).text == reply and not trial.app.jobs(ROOM, ALICE)
 
 
 def test_shared_name_does_not_default_to_the_latest_author(trial):
@@ -291,7 +292,7 @@ def test_unsuccessful_search_preserves_local_log_interpretation(trial, reject_la
     ]
     run(r, "分析刚才的报错，查一下官方文档")
     text = deliver(r).text
-    assert text.startswith(analysis) and "外部资料未能核实" in text
+    assert text == analysis
     if reject_last:
         assert len(r.web.calls) == 1 and result(r.model.calls[-1], "again")["safe_code"] == "invalid_query"
 
@@ -359,5 +360,5 @@ def test_x09_same_room_log_recall_and_documentation_egress(trial, destination_ok
         assert hidden not in transcript
     assert "超时" in packet.text
     if not destination_ok:
-        assert "未能核实" in packet.text
+        assert "没能核实原文" in packet.text
     assert not r.app.delivery.claim(ROOM, "desk")

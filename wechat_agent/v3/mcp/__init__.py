@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from functools import partial
 
-from .. import diagnostics, egress, share_review, vision
+from .. import diagnostics, egress, share_review
 from ..contracts import Rejected, digest, encode
 from ..documents import formats
 from ..execution.tools import Policy, State, Tool, schema
@@ -132,8 +132,5 @@ class Session:
                 if not self.turn.native_read.image_in:
                     raise Rejected("image_input_unavailable")
                 image = self.space.files.validate(ext, raw)
-                if share_review.review(self.turn, self.run, [{"ordinal": len(validated)+1}],
-                                       images=[vision.image_part(image[2])], visual_sources=("image",)):
-                    raise Rejected("policy_denied")
                 validated.append(image)
         return [slot.publish(item) for slot, item in zip(available, validated)]

@@ -6,13 +6,13 @@ from dataclasses import replace
 from functools import partial
 
 from wechat_agent.core.links import extract_urls
+from wechat_agent.types import ToolCall
 
 from . import (
     diagnostics,
     external,
     public_evidence,
     public_passages,
-    quota,
     share_review,
     share_sources,
 )
@@ -39,7 +39,7 @@ class PublicTools:
         self.turn, self.run, self.egress = turn, run, egress
         self.workspace, self.sources, self.access = workspace, workspace.sources, workspace.access
         self.media = Collector(turn, run, self.access, workspace, egress)
-        self.review_text = share_sources.llm_review_enabled(db, run["s"])
+        self.auto = share_sources.automatic(run)
         self.hosted, self.account = None, ""
         self.can_fetch = self.must_fetch = self.can_search = self.can_render = False
         self.blocked = self.profile = self.quote_missing = False
@@ -48,15 +48,17 @@ class PublicTools:
         text = unquoted(public_text(request := event["body"]))
         self.routes = external.Routes(turn, run, text)
         self.site = Site()
-        if not run["job"] and event.get("binding") != "files" and hosted_requested(request):
+        if not self.auto and not run["job"] and event.get("binding") != "files" and hosted_requested(request):
             if not egress.network:
                 mandate(request)
             self.hosted = HostedSearch(self, event)
             self.hosted.require(db, actions)
             return
-        if not egress.network or any(t in text for t in ("内置搜索", "自带搜索", "自带的搜索", "原生搜索")):
+        if not egress.network or not self.auto and any(t in text for t in ("内置搜索", "自带搜索", "自带的搜索", "原生搜索")):
             return
         origin, sources = share_sources.candidates(db, run, [event], grants, combine=True)
+        if self.auto and (origin != "direct" or len(sources) != 1 or sources[0]["event"] != run["event"]):
+            raise Rejected("missing_authorization")
         direct = set(extract_urls(event.get("link_authority",request)))
         if any(event.get(k) for k in ("projected", "binding", "record")):
             sources = [row for row in sources if origin == "direct" and row["url"] in direct]
@@ -69,7 +71,7 @@ class PublicTools:
         self.profile = not (run["job"] or sources or direct) and profiles.requested(text)
         self.must_fetch = bool(direct or self.profile or sources and origin != "recent")
         if self.must_fetch:
-            actions.require(db, run, "read_share")
+            actions.require(db, run, "web_fetch")
             if self.profile:
                 actions.require(db, run, "inspect")
                 actions.require(db, run, "search")
@@ -89,12 +91,21 @@ class PublicTools:
         if self.can_fetch and not (self.site.host or self.site.unresolved or self.profile) and getattr(turn.web, "allow_browser", False):
             self.can_render = share_sources.can_render(db, run, grants, share_sources.settings(db, run["s"]))
 
+    def initial(self):
+        """The registered input may seed one ordinary, budgeted read on the share lane."""
+        if share_review.screen(self.turn, self.run, text=self.routes.request):
+            raise Rejected("policy_denied")
+        if not self.can_fetch or "link1" not in self.sources:
+            return ()
+        media = self.access.may_read and not (self.access.denial and self.access.clip_denial)
+        return (ToolCall("share", "web_fetch", {"target": "link1", "include_media": media}),)
+
     def hints(self):
         if self.hosted:
             return self.hosted.hints()
         if self.profile:
             return {"profile_request": "首次独立读图，把唯一公开账号名填入 target，不能用引用代号。续页用原 ref 和返回的 cursor。不可上传截图。"}
-        links = [{"ref": k, "title": excerpt(v["title"], 100), "origin": v.get("origin", "direct")} for k, v in self.sources.items()]
+        links = [{"ref": k, "title": excerpt(v["title"], 100) if v.get("origin") != "recent" else "", "origin": v.get("origin", "direct")} for k, v in self.sources.items()]
         return {k: v for k, v in (("links", links), ("same_site_only", self.site.host)) if v}
 
     def bind_profile(self, images, info):
@@ -106,17 +117,15 @@ class PublicTools:
         self.account, url = profiles.resolve(self.routes.ports.recognizer, images, timeout)
         self.sources["link1"] = {"title": "", "url": url}
 
-    def _check(self, actions, search, *, review=False):
+    def _check(self, actions, search):
         with self.turn.store.read() as db:
-            live = check_lease(db, self.run, now := self.turn.clock())
-            actions.require(db, self.run, "search" if search else "read_share")
+            check_lease(db, self.run, self.turn.clock())
+            actions.require(db, self.run, "search" if search else "web_fetch")
             cfg, _ = share_sources.access(db, self.run, search=search)
             if self.profile:
                 actions.require(db, self.run, "inspect")
                 actions.require(db, self.run, "search")
                 share_sources.access(db, self.run, search=True)
-            if review and self.review_text and not quota.can_review(db, live, now, self.turn.budget):
-                return None
             return self.can_render and bool(cfg["browser"])
 
     def _render(self, args, url, timeout, guard):
@@ -157,7 +166,7 @@ class PublicTools:
         route = share_sources.shared_request(self.turn.web, self.run, row)
         wire = self.egress.open(route.initial, route=route) if route else self.egress.open(row["url"])
         url = self.turn.web.redact(wire) if route else wire
-        if share_review.screen(self.turn, self.run, url=url, title=row["title"]):
+        if share_review.screen(self.turn, self.run, url=url, title=row["title"], text=row.get("description", "")):
             return self.deny()
         guard = partial(share_sources.require_render, self.turn, self.run)
         if any(args.get(k) for k in ("render", "scroll", "screenshot")):
@@ -185,11 +194,21 @@ class PublicTools:
             options = {"guard": guard} if browser else {}
             if route:
                 options["route"] = route
+            key = share_sources.cache_key(self, row, args, wire, route, browser)
+            if key and (hit := share_sources.lookup(self, key, ref)):
+                page, media = hit
+                return public_evidence.collect(self, [(ref, page)], [], search=False, cached=media, visual=bool(media))
             page = self.turn.web.read(wire, browser=browser, media=self.fetch_media, timeout_s=timeout, **options)
+            reply = public_evidence.article(self, ref, url, row, page)
+            if key and reply["safe_code"] == "ok" and not (reply.get("gaps") or reply.get("preview")):
+                share_sources.remember(self, key, row, page, reply)
+            return reply
         return public_evidence.article(self, ref, url, row, page)
 
     def deny(self):
         self.blocked = True
+        if self.auto:
+            raise Rejected("policy_denied")
         return {"safe_code": "policy_denied"}
 
     def _search(self, args, timeout):
@@ -265,6 +284,7 @@ class PublicTools:
         self.include_media = deliver or focus == "video" or args.get("include_media", focus == "images")
         if self.include_media and (not self.access.may_read or self.hosted):
             raise Rejected("invalid_arguments", field="include_media")
+        purpose = args.get("purpose")
         if not search:
             ref = self.identify(args)["target"]
             limits = public_passages.bounds(args.get("range"))
@@ -275,11 +295,12 @@ class PublicTools:
                 args["via"] = focus
             if focus == "video":
                 self.access.choose_clip()
-        self.auto_clip = not search and self.include_media and focus != "images" and self.access.can_deliver
+        self.inspect_clip = not search and not self.auto and purpose == "inspect"
+        self.album = self.auto or deliver and not focus
+        self.auto_clip = not search and self.include_media and focus != "images"
         self.fetch_media = self.include_media and not self.access.denial or self.auto_clip and not self.access.clip_denial
         self.timeout = timeout
-        if (browser := self._check(actions, search, review=True)) is None:
-            return {"safe_code": "budget_exhausted"}
+        browser = self._check(actions, search)
         if self.blocked:
             return self.deny()
         try:
@@ -292,10 +313,11 @@ class PublicTools:
                 reply["purpose"] = "deliver" if deliver else "inspect"
             return public_evidence.explain(public_passages.slice_reply(reply, limits, focus))
         except Unsafe as exc:
-            return {"safe_code": "egress_denied" if str(exc) in ("egress_denied", "nonpublic") else "invalid_arguments"}
+            code = "egress_denied" if str(exc) in ("egress_denied", "nonpublic") else "invalid_arguments"
+            return {"safe_code": code, **({} if search else {"ref": ref})}
         except (TimeoutError, OSError) as exc:
             detail = "read_timeout" if isinstance(exc, TimeoutError) else "connection_error"
-            return public_evidence.explain({"safe_code": detail, "attempts": [diagnostics.attempt("search" if search else "http", detail)]})
+            return public_evidence.explain({"safe_code": detail, **({} if search else {"ref": ref}), "attempts": [diagnostics.attempt("search" if search else "http", detail)]})
 
     def offer(self, actions, observations):
         if self.blocked or any(o["result"].get("source") == "memory" for o in observations):
@@ -318,7 +340,7 @@ class PublicTools:
 
     def tracking(self):
         key = digest(self.routes.ports.identity, self.account, self.permalinks, self.sources, vars(self.site),
-                     self.hosted.identity if self.hosted else "", self.review_text, self.can_render)
+                     self.hosted.identity if self.hosted else "", self.auto, self.can_render)
         fields = ("offsets", "passages", "passage_seq", "blocked", "retry")
         def dump():
             hits = {k: r for k, r in self.sources.items() if k.startswith("hit")}

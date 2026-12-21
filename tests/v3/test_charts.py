@@ -47,9 +47,9 @@ def test_draw_requires_permission_and_skill_is_absent_when_disabled(rig):
     {"data": "/tmp/data"}, {"points": []}, {"points": CHART["points"]*10},
 ])
 def test_unsupported_fields_or_unverified_pairs_are_not_drawn(charts, changed):
-    ask(charts, "bad", INPUT, dict(CHART, **changed))
+    rid = ask(charts, "bad", INPUT, dict(CHART, **changed))
     row = deliver(charts)
-    assert row.kind == "text" and "数据" in row.text
+    assert row.kind == "text" and charts.app.status(ROOM,ALICE,rid)["reason"] == "chart_data"
     assert not list(charts.app.store.root.glob("v3-*.png"))
 
 

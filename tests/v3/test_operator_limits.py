@@ -4,7 +4,7 @@ import pytest
 from wechat_agent.v3.calendar import DAY
 from wechat_agent.v3.contracts import Message, Rejected
 
-from .support import ALICE, ROOM, ask, deliver
+from .support import ALICE, ROOM, ask, deliver, failed_delivery
 from .test_operator_commands import OTHER
 from .test_operator_commands import panel as panel  # noqa: PLC0414 - shared pytest fixture
 
@@ -18,7 +18,7 @@ def test_lower_memory_limit_preserves_existing_facts_and_updates(panel):
     rows = r.app.memories(ROOM, ALICE)
     assert len(rows) == 2 and r.phone.show(OTHER)["data"]["settings"]["limits"]["personal_facts"] == 16
     ask(r, "more", "我喜欢苹果", {"action":"remember","text":"喜欢苹果"})
-    assert "已满" in deliver(r).text
+    failed_delivery(r, "memory_full")
     ask(r, "update", "我喜欢花", {"action":"remember","text":"喜欢花","ref":rows[0]["ref"]})
     deliver(r)
     assert {row["text"] for row in r.app.memories(ROOM, ALICE)} == {"喜欢花", rows[1]["text"]}
@@ -34,7 +34,10 @@ def test_calls_are_reserved_before_io_and_optional_recall_yields(panel):
         rid = r.app.receive(ROOM, Message(f"msg{i}", ALICE, "普通问题", r.now[0], True))
         assert r.app.work_one() == rid
         text = deliver(r).text
-        assert ("测试通过" if i < 2 else "额度") in text
+        if i < 2:
+            assert "测试通过" in text
+        else:
+            assert r.app.status(ROOM, ALICE, rid)["reason"] == "daily_limit" and "测试通过" not in text
     assert len(r.model.calls) == client.show()["data"]["monitor"]["calls"] == 2
     r.now[0] += DAY
     ask(r, "next", "你能做什么", "我可以帮你整理资料。")
@@ -53,7 +56,8 @@ def test_per_turn_can_only_reduce_host_budget_and_bad_values_are_atomic(panel):
     client.patch("small", rev, "limits", {"per_turn":r.app.budget.reserve+1, "max_calls":8})
     assert client.show()["data"]["settings"]["limits"]["max_calls"] == 8
     run = r.app.receive(ROOM, Message("blocked", ALICE, "普通提问", r.now[0], True))
-    assert r.app.work_one() == run and not r.model.calls and "预算" in deliver(r).text
+    assert r.app.work_one() == run and not r.model.calls
+    failed_delivery(r, "turn_budget")
     assert client.show()["data"]["monitor"]["calls"] == 0
 
 

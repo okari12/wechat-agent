@@ -66,15 +66,6 @@ def content_rule(url: str) -> ContentRule:
     return rule(parsed.path) if rule else ContentRule()
 
 
-def commercial_card(card):
-    return bool(
-        re.search(
-            r"团购券|代金券|优惠券|拼单|拼团|领券|商品详情|立即购买|下单立减|二手闲置|到手价",
-            card.title + " " + card.description,
-        )
-    )
-
-
 def public_permalink(url):
     """Map only stable public article paths. Never send titles, query strings or fragments to an index."""
     try:

@@ -9,7 +9,14 @@ from wechat_agent.v3.hosted.image_port import ImageResult, VerifiedImage
 from wechat_agent.v3.metering import Rates
 from wechat_agent.v3.providers import NativeRead
 
-from .native_support import attachment_choices, attachment_limit, names, run, tools
+from .native_support import (
+    attachment_choices,
+    attachment_limit,
+    last_tool,
+    names,
+    run,
+    tools,
+)
 from .support import ALICE, ROOM, deliver
 from .test_illustration import pick, preview
 
@@ -105,7 +112,7 @@ def test_invalid_or_unreviewed_image_never_published(paid, bad):
         if bad == "denied"
         else "unclear"
     )
-    r.model.replies = [DRAW, review, "没有图片。", "无法完成。"]
+    r.model.replies = [DRAW, review if bad in ("denied", "unknown") else "图片没拿到。", "没有图片。", "无法完成。"]
     run(r, ORDER)
     assert len(r.paid) == 1
     with r.app.store.read() as db:
@@ -115,7 +122,8 @@ def test_invalid_or_unreviewed_image_never_published(paid, bad):
                 db.execute("SELECT state FROM model_usage WHERE stage='hosted_image'").fetchone()[0]
                 == "uncertain"
             )
-            assert "计费" in deliver(r).text
+            assert last_tool(r)["safe_code"] == "result_unknown"
+            assert deliver(r).text == "图片没拿到。"
 
 
 @pytest.mark.parametrize(
@@ -196,7 +204,7 @@ def test_crash_cannot_replay_paid_generation(paid):
     r.now[0] += NATIVE_LEASE_MS
     r.app = r.reopen(profile)
     r.app.budget = budget
-    r.model.replies = ["已画好。"]
+    r.model.replies = ["上次结果和计费都没能确认，先不重试了。"]
     assert r.app.work_one() == rid
     assert len(r.paid) == 1
     assert "计费" in deliver(r).text
@@ -235,30 +243,30 @@ def test_paid_product_still_requires_rights_at_submission(paid):
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
-@pytest.mark.parametrize("caption", ["已成功发出原图，微信已确认。", "已收取0元，本次生图免费！", "小猫来啦"])
-def test_selected_hosted_image_uses_host_caption_before_receipt(paid, caption):
+@pytest.mark.parametrize("caption", ["一只会飞的猫，来啦！", "画好啦，看看这两只眼睛。", "小猫来啦"])
+def test_selected_image_keeps_persona_and_pending_receipt(paid, caption):
     r = paid
     r.model.replies = [DRAW, ALLOW, preview(r), pick(r), caption]
     rid = run(r, ORDER)
     assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending", "pending"]
-    assert deliver(r).text == "插画已生成并选好，送达情况以微信回执为准。"
+    assert deliver(r).text == caption
     assert deliver(r).kind == "image"
     assert len(r.paid) == 1
 
 
 def test_paid_but_not_selected_keeps_the_missing_attachment_notice(paid):
     r = paid
-    r.model.replies = [DRAW, ALLOW, preview(r), "已送达", "已送达"]
+    r.model.replies = [DRAW, ALLOW, preview(r), "我再选一下。", "图还没选好。"]
     run(r, ORDER)
     text = deliver(r).text
-    assert "尚未选中" in text and "已送达" not in text
+    assert text == "图还没选好。" and not r.app.delivery.claim(ROOM, "desk")
     assert not r.app.delivery.claim(ROOM, "desk") and len(r.paid) == 1
 
 
 def test_settled_but_invalid_response_is_not_a_local_font_failure(paid):
     r = paid
     r.output = lambda request: ImageResult(request.request_id, "fixture", "image/png", b"bad")
-    r.model.replies = [DRAW, "生成成功"]
+    r.model.replies = [DRAW, "图片未通过校验，这次未发送。"]
     rid = run(r, ORDER)
     text = deliver(r).text
     assert "图片未通过校验" in text and "未发送" in text and "字体" not in text
@@ -274,13 +282,13 @@ def test_settled_but_invalid_response_is_not_a_local_font_failure(paid):
         ) == ("settled", 100000)
 
 
-def test_retry_after_image_outbox_rollback_reuses_original_charge_and_host_caption(paid, monkeypatch):
+def test_retry_after_image_outbox_rollback_reuses_original_charge_and_original_caption(paid, monkeypatch):
     import sqlite3
 
     from wechat_agent.v3 import delivery
 
     r = paid
-    r.model.replies = [DRAW, ALLOW, preview(r), pick(r), "免费，原图已送达。"]
+    r.model.replies = [DRAW, ALLOW, preview(r), pick(r), "毛茸茸的，像不像你家的？"]
     present = delivery.present
 
     def rollback(*args, **kwargs):
@@ -296,7 +304,7 @@ def test_retry_after_image_outbox_rollback_reuses_original_charge_and_host_capti
     assert len(r.paid) == 1
     r.now[0] += 1000
     assert r.app.work_one() == rid
-    assert deliver(r).text == "插画已生成并选好，送达情况以微信回执为准。"
+    assert deliver(r).text == "毛茸茸的，像不像你家的？"
     assert deliver(r).kind == "image"
     assert len(r.model.calls) == 5 and len(r.paid) == 1
     with r.app.store.read() as db:

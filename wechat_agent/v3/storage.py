@@ -76,9 +76,6 @@ CREATE TABLE IF NOT EXISTS bound_inputs(
  PRIMARY KEY(s,run), UNIQUE(s,source), FOREIGN KEY(s,source) REFERENCES events(s,key),
  FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
-CREATE TABLE IF NOT EXISTS share_text_review(
- s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
-);
 CREATE TABLE IF NOT EXISTS share_settings(
  s TEXT PRIMARY KEY REFERENCES scopes, enabled INTEGER NOT NULL, auto INTEGER NOT NULL,
  browser INTEGER NOT NULL, search INTEGER NOT NULL

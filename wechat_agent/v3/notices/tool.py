@@ -41,7 +41,7 @@ class Card(Draft):
         return (
             _GUIDE
             if not self.denial
-            else ("当前不能出图。仍请核实公告正文。系统会保留核实过的文字并说明缺少的条件。")
+            else ("当前不能出图。请核实公告，说明结论和缺口。")
         )
 
     def sources(self, observations):
@@ -68,7 +68,7 @@ class Card(Draft):
                 "palette": {"type": "string", "enum": list(render.PALETTES), "description": "jade 为墨绿，ink 为深蓝。"},
             },
         )
-        yield Tool(spec, partial(self.create, choices), _POLICY, bind_choices=True, on_split=self.invalidate)
+        yield Tool(spec, partial(self.create, choices), _POLICY, bind_choices=True, on_refusal=self.invalidate)
 
     def create(self, choices, args, timeout):
         self.begin()
@@ -84,7 +84,8 @@ class Card(Draft):
             raise Rejected("policy_denied")
         try:
             data = render.draw(article, args["palette"])
-            return self.publish(data, (article.key, args["palette"]), source=article.key)
+            draft = self.publish(data, (article.key, args["palette"]), source=article.key)
+            return dict(draft, source_ref=article.ref)
         except Rejected as exc:
             if str(exc) not in ("notice_length", "notice_uncertain"):
                 raise
@@ -93,61 +94,22 @@ class Card(Draft):
             return {"safe_code": "render_failed"}
 
     def assess(self, observations):
-        if not any(o["tool"] == "render_card" for o in observations):
+        attempts = [o["result"] for o in observations if o["tool"] == "render_card"]
+        if not attempts:
             return "", ""
         choices = self.sources(observations)
         if not choices:
-            blocked = any(o["result"]["safe_code"] == "access_wall" for o in observations)
-            if blocked:
-                return (
-                    "只在授权范围内另找同一公告的公开版本。",
-                    "原网页限制访问，没核实到完整公告，这次没有出图。可以把正文或截图发来。",
-                )
-            return (
-                "请先 web_fetch 读取一篇完整的原始公告，不能把摘要或不完整正文做成通知图。",
-                diagnostics.WHY["notice_incomplete"] + "，这次没有出图。",
-            )
-        attempts = [o["result"] for o in observations if o["tool"] == "render_card"]
-        current = next((a for a in choices.values() if a.key == self.source), None)
-        reason = attempts[-1]["safe_code"] if attempts else "notice_missing"
+            return "请核实同一公告的完整正文，不能凭摘要制图。", "notice_incomplete"
+        latest = attempts[-1]
+        reason = latest["safe_code"]
         if self.denial:
-            repair = ""
-            note = diagnostics.requirement("illustrations", self.denial)
-        elif (
-            not self.latest
-            or not current
-            or reason != "ok"
-            or self.latest not in attempts[-1].get("asset_ids", ())
-        ):
-            if reason in ("ok", "invalid_arguments", "repeated_request"):
-                reason = "notice_missing"
-            repair = (
-                "请调用 render_card 选择已核实的短公告。"
-                if len(attempts) < 2 and reason not in ("notice_length", "notice_uncertain", "render_failed")
-                else ""
-            )
-            note = diagnostics.WHY.get(reason, diagnostics.WHY["notice_missing"]) + "。"
-        elif not any(o["result"].get("preview") == self.latest for o in observations):
-            repair = "请用 web_fetch 查看最新通知图，核对更正、条件和来源。"
-            note = diagnostics.WHY["notice_missing"] + "。"
-        elif self.workspace.chosen is None or next(
-            (o["result"]["staged"] for o in reversed(observations) if "staged" in o["result"]), []
-        ) != [self.latest]:
-            repair = "请用 attach 选中最新核对的通知图。"
-            note = diagnostics.WHY["notice_missing"] + "。"
-        else:
-            self.workspace.attribution = (current.ref, current.caption())
-            return "", ""
-        if current or len(choices) == 1:
-            item = current or next(iter(choices.values()))
-            try:
-                item.validate()
-            except Rejected as exc:
-                safe = str(exc) == "notice_length" and len(item.body) <= 1000
-            else:
-                safe = True
-            if safe:
-                note = item.fallback(note)
-            else:
-                note += "\n来源 " + item.citation
-        return repair, note
+            return "", self.denial
+        if (reason != "ok" or self.latest not in latest.get("asset_ids", ())
+                or not any(item.key == self.source for item in choices.values())):
+            retry = len(attempts) < 2 and reason not in ("notice_length", "notice_uncertain", "render_failed")
+            return ("请选已核实的短公告。" if retry else "", "notice_missing")
+        if not any(o["result"].get("preview") == self.latest for o in observations):
+            return "预览最新通知图，核对更正、条件和来源。", "notice_missing"
+        if not self.workspace.chosen or self.latest not in self.workspace.chosen:
+            return "请选择最新核对的通知图。", "notice_missing"
+        return "", ""

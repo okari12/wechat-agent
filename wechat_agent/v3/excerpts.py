@@ -3,11 +3,11 @@
 import re
 
 # Privacy covers URL fragments, parentheses and tracking fields the fetcher does not accept.
-_PRIVATE_URL = re.compile(r"https?://[^\s，。；！？]+", re.I)
+_PRIVATE_URL = re.compile(r"https?://[^\s，。；！？]+", re.IGNORECASE)
 # CJK prose often abuts a credential without a space. Unicode word boundaries miss these cases.
 _PRIVATE_FIELDS = re.compile(
     r"(?<![a-z0-9_])sk-[a-z0-9_.=-]{8,}|wxid_[a-z0-9_]+|(?<![0-9])\d+@chatroom(?![a-z0-9_])"
-    r"|(?<!\d)1[3-9]\d{9}(?!\d)|(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)"
+    r"|(?<!\d)1[3-9]\d{9}(?!\d)|(?<![a-z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?!\d)"
     r"|\bbearer\s+[a-z0-9._~+/=-]{8,}",
     re.IGNORECASE | re.ASCII,
 )

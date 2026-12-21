@@ -36,7 +36,7 @@ class Creative(Draft):
     def offer(self, observations):
         if sum(o["tool"] == "create_image" for o in observations) < 2:
             spec = schema("create_image", _DESCRIPTION, self.brief.spec())
-            yield Tool(spec, self.create, _POLICY, bind_choices=True, on_split=self.invalidate)
+            yield Tool(spec, self.create, _POLICY, bind_choices=True, on_refusal=self.invalidate)
 
     def create(self, args, timeout):
         self.begin()
@@ -59,8 +59,7 @@ class Creative(Draft):
             return "", ""
         if calls[-1]["safe_code"] != "ok" or not self.latest:
             code = calls[-1]["safe_code"]
-            message = "插画未生成。" + diagnostics.WHY.get(code, diagnostics.WHY["illustration_missing"])
-            return ("请按用户原文调用 create_image 绘制插画。" if len(calls) < 2 else "", message + "。")
+            return ("请按用户原文绘制插画。" if len(calls) < 2 else "", code)
         if not any(o["result"].get("preview") == self.latest for o in observations):
-            return "先用 web_fetch 查看最新绘制的图片。", "插画还没核对过，这次没有发送。"
+            return "先用 web_fetch 查看最新绘制的图片。", "illustration_missing"
         return "", ""

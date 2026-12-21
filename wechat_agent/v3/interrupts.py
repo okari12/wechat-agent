@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from contextlib import contextmanager
 
-from . import progress
 from .activity.lookup import visible
 from .contracts import Rejected, Scope, parse
 from .delivery import enqueue
@@ -189,6 +188,22 @@ def _stop(db, scope, row, now):
     return text
 
 
+STAGES = {
+    "material": "查到一部分资料了，还在整理。",
+    "computed": "算出一部分结果了。",
+    "prepared": "部分附件准备好了。",
+    "previewed": "已读取部分内容，还在整理。",
+}
+
+
+def snapshot(db, s, child, parent, kind, now):
+    # Status messages are views, never new conversation turns or evidence.
+    if parent:
+        db.execute("INSERT INTO run_links(s,child,parent,kind) VALUES(?,?,?,?)", (s, child, parent, kind))
+    db.execute("INSERT INTO derived_outputs VALUES(?,?,'task_status')", (s, child))
+    trace(db, s, child, "view", "activity", now)
+
+
 class Control:
     """An exact host control is executed in the same transaction as its incoming event."""
 
@@ -199,15 +214,14 @@ class Control:
         s = scope["s"]
         kind = "cancel" if self.stop else "status"
         if len(self.parents) != 1:
-            progress.snapshot(db, s, child, None, kind, now)
+            snapshot(db, s, child, None, kind, now)
             if self.stop and any(row["phase"] != "done" for row in self.parents):
                 hold(db, s, child, self.parents, now)
                 return
             text = "请引用你要操作的那条请求。" if self.parents else "无法匹配这条引用，请引用你自己的原请求。"
         else:
             row = self.parents[0]
-            progress.snapshot(db, s, child, row["id"], kind, now)
-            progress.silence(db, row)
+            snapshot(db, s, child, row["id"], kind, now)
             if self.stop:
                 text = _stop(db, scope, row, now)
             elif row["phase"] == "done":
@@ -215,7 +229,7 @@ class Control:
             elif row["phase"] == "waiting":
                 text = "正在排队。"
             else:
-                text = progress.STAGES.get(row["stage"], "还没有可确认的阶段结果。")
+                text = STAGES.get(row["stage"], "还没有可确认的阶段结果。")
         enqueue(db, s, child, now, text)
         finish_run(db, {"s": s, "id": child}, "committed", kind, now)
 

@@ -103,7 +103,7 @@ class Flow:
         app.grant(ROOM, "alice", caps - {"web.search"} if self.key == "E03-card" else caps)
         app.grant(ROOM, "bob", caps | ({"memory.manage"} if self.key == "E10" else set()))
         app.set_persona(ROOM, name="小春", style="像群友一样自然交流，简短直接。", voice=VOICE)
-        app.set_web(ROOM, enabled=True, search=True, llm_review=True, auto=self.key in ("E02", "E12"))
+        app.set_web(ROOM, enabled=True, search=True, auto=self.key in ("E02", "E12"))
         app.set_voice(ROOM, input_enabled=True, output_enabled=True)
         app.set_media(ROOM, enabled=True)
         app.set_video(ROOM, enabled=True)
@@ -267,10 +267,14 @@ class Flow:
         if key in ("E02", "E13"):
             self.send(question, addressed=False)
         elif key == "E12":
+            # An actual reply to another group member, not a guess based on product keywords.
+            self.backfill([("bob", "能给我发一下那张券吗？", 1_000)])
             self.send(
+
                 question,
                 addressed=False,
                 kind="card",
+                reply_to="h1",
                 link="https://market.example/coupon",
                 description="二手闲置团购券",
             )

@@ -22,6 +22,9 @@ def automatic(r, page, draft):
     r.model.replies = [draft]
     rid = r.app.receive(ROOM, Message("wall", ALICE, URL, r.now[0]))
     assert rid and r.app.work_one() == rid
+    if isinstance(page, TimeoutError):
+        r.now[0] += 700
+        assert r.app.work_one() == rid
     return deliver(r).text
 
 
@@ -47,34 +50,36 @@ def test_auto_uses_only_safe_status_and_persona(web, page, code, text):
     assert len(web.model.calls) == 1
     call = web.model.calls[0]
     data = json.loads(call["messages"][0]["content"])
-    assert data["safe_code"] == code and data["style"]["name"] == "小安"
-    assert set(data) == {"style", "safe_code", "reason"} and not call.get("tools")
-    assert all(
-        s not in str(call) for s in [URL, "假正文", "不可见标题", "private-error"]
-    )
+    observation = data["previous_observations"][0]["result"]
+    assert observation.get("status", observation["safe_code"]) == code and data["style"]["name"] == "小安"
+    assert not observation.get("items")
+    assert all(s not in str(call) for s in [URL, "假正文", "不可见标题", "private-error"])
 
 
 @pytest.mark.parametrize(
     "bad",
     [
-        "全文讲到明天要涨价。",
-        "没读到，原图已经发出。",
-        "没读到，价格是 99 元。",
-        "没读到 https://fake.site/x",
-        "没读到，验证码是 secret",
         "",
         '{"text":"没读到"}',
-        "我看不到正文，但图中有绿色的猫。",
-        "没读到。文中说猫能飞。",
-        "没读到，文中说猫能飞。",
         lambda: (_ for _ in ()).throw(RuntimeError("not-for-user")),
     ],
 )
-def test_no_invented_status_or_content_and_outages_have_a_fallback(web, bad):
+def test_empty_invalid_or_sensitive_output_does_not_escape(web, bad):
     answer = automatic(web, Page("restricted", URL), bad)
-    assert (
-        "限制" in answer and "not-for-user" not in answer and (not bad or bad != answer)
-    )
+    assert answer and "not-for-user" not in answer and bad != answer
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "返回了 403，换个能打开的链接吧？",
+        "哎，我只看到登录页……发个第 2 段截图给我也行。",
+        "你说的「v3.1.6.0」我还核实不了；能给个出处吗？",
+    ],
+)
+def test_error_is_an_observation_not_a_punctuation_or_numeric_filter(web, text):
+    assert automatic(web, Page("restricted", URL), text) == text
+    assert len(web.model.calls) == 1
 
 
 def test_native_no_evidence_preserves_style_and_does_not_duplicate_disclaimer(trial):

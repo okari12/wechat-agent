@@ -22,11 +22,21 @@ _HISTORY = re.compile(
 )
 
 
-def previous(db, run, now):
-    recent = diagnostics.previous(db, run, now)
+def previous(db, run, now, *, quote='', request=""):
+    recent = diagnostics.previous(db, run, now, quote=quote)
     if not recent:
         return {}
-    row, info, _, _ = recent
+    row, info, expires, public = recent
+    if public:
+        return {"last_activity": info}
+    # A status view of a timer must not obscure the confirmed receipt it describes.
+    # This reference does not answer the question or grant authority to edit a job.
+    if row["job"] and not quote and re.fullmatch(
+        r"(?:你)?(?:刚才|刚刚|上次)(?:你)?(?:做|干|执行|发)了(?:什么|啥)[。？?]*", request.strip()
+    ):
+        db.execute("INSERT OR IGNORE INTO diagnostic_refs VALUES(?,?,?,?,?,0)",
+                   (run["s"], run["id"], row["id"], row["revision"], expires))
+        trace(db, run["s"], run["id"], "view", "activity", now)
     result = {}
     if info["status"] != "completed":
         result["last_issue"] = diagnostics.compact(info)
@@ -58,20 +68,6 @@ def previous(db, run, now):
 def requested(text):
     if len(text) <= 60 and _HISTORY.fullmatch(text.strip().rstrip("。？?!！")):
         return ActivityHistory()
-
-
-def verified_previous(context):
-    """Ground blocked claims in the previous host receipt, never in model wording."""
-    shown = context.data.get("last_activity")
-    if not shown or not shown.get("outputs") or shown.get("more_goals"):
-        return None
-    turn, run = context.turn, context.run
-    with turn.store.read() as db:
-        # Recheck the actual actor, scope, source and lifetime after model latency.
-        current = previous(db, run, turn.clock()).get("last_activity")
-    if current != shown:
-        return None
-    return f"上一条记录（{current['at']}）显示，{projection.explain(current)}本轮没有执行新操作。"
 
 
 class ActivityHistory:

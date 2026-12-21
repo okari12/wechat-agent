@@ -157,10 +157,9 @@ class Application(Intake):
         with self.store.read() as db:
             return participation.status(db, scope.key, self.clock())
 
-    def set_web(self, scope, *, enabled, browser=False, search=False, auto=False, llm_review=None):
+    def set_web(self, scope, *, enabled, browser=False, search=False, auto=False):
         with self.store.write() as db:
-            share_sources.configure(db, scope.key, enabled=enabled, browser=browser, search=search, auto=auto,
-                                    llm_review=llm_review)
+            share_sources.configure(db, scope.key, enabled=enabled, browser=browser, search=search, auto=auto)
 
     def video_settings(self, scope):
         with self.store.read() as db:

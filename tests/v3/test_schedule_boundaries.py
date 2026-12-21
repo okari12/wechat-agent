@@ -9,7 +9,7 @@ import pytest
 from wechat_agent.v3.app import Message
 from wechat_agent.v3.calendar import display
 
-from .native_support import receive, run, tools
+from .native_support import last_tool, receive, run, tools
 from .support import ALICE, MONTH, ROOM, deliver
 
 
@@ -75,7 +75,7 @@ def test_a_late_confirmation_in_the_same_millisecond_cannot_retarget_an_ordinal(
             confirm(pending)
         return propose(action="cancel", target="第一个")
 
-    r.model.replies = [write, "已取消"]
+    r.model.replies = [write, "请核对要取消的是哪条。"]
     assert r.app.work_one() == rid
     jobs = {j.text for j in r.app.jobs(ROOM, ALICE)}
     assert jobs == ({"发月报"} if when == "before" else {"发月报", "喝水"})
@@ -173,7 +173,7 @@ def test_current_and_next_have_independent_targets_and_skip_at_most_one(ready, i
     if slot:
         assert "已跳过" in response and display(current if slot == "本次" else job.next_at) in response
     else:
-        assert "待发" in response and "没有改动" in response
+        assert response and "已跳过" not in response and last_tool(r)["safe_code"] == "ambiguous_occurrence"
     assert not r.app.delivery.claim(ROOM, "desk")
     restart(r)
     r.now[0] = job.next_at
@@ -199,7 +199,7 @@ def test_a_skip_never_undoes_a_send_permit_or_changes_its_receipt(ready, state):
         begin()
     if state in ("uncertain", "confirmed"):
         r.app.delivery.receipt(ROOM, "desk", pending.attempt, state)
-    rid = change(r, "跳过本次发月报", "skip", occurrence="pending", stop=begin if state == "begun_between" else "已跳过")
+    rid = change(r, "跳过本次发月报", "skip", occurrence="pending", stop=begin if state == "begun_between" else "这条可能已经在发了。")
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "stale_job"
     assert r.app.jobs(ROOM, ALICE) == [job] and not exceptions(r)
     if state in ("begun", "begun_between"):
@@ -267,14 +267,14 @@ def test_invalid_edits_do_not_change_the_job_or_receive_a_success_message(ready,
     assert "已改" not in deliver(r).text
 
 
-def test_no_proposal_no_edit_even_when_the_model_twice_promises_success(ready):
+def test_no_proposal_no_edit_on_text_only_reply(ready):
     r = ready
     original = r.app.jobs(ROOM, ALICE)
-    r.model.replies = ["好，改到5号了。", "已经调整完毕"]
+    r.model.replies = ["具体改哪一条？"]
     rid = run(r, "把发月报改到每月5号")
-    assert r.app.status(ROOM, ALICE, rid)["reason"] == "schedule_unchanged"
-    assert "保持不变" in deliver(r).text
-    assert r.app.jobs(ROOM, ALICE) == original and len(r.model.calls) == 2
+    assert r.app.status(ROOM, ALICE, rid)["reason"] == "answer"
+    assert deliver(r).text == "具体改哪一条？"
+    assert r.app.jobs(ROOM, ALICE) == original and len(r.model.calls) == 1
 
 
 def test_replacement_with_the_same_name_before_tool_call_does_not_rebind_the_target(ready):
@@ -286,7 +286,7 @@ def test_replacement_with_the_same_name_before_tool_call_does_not_rebind_the_tar
         r.app.manage(ROOM, ALICE, "new", MONTH)
         return propose(action="edit", target="发月报", changes={"day": 5})
 
-    r.model.replies = [switch, "已改期"]
+    r.model.replies = [switch, "我得重新核对。"]
     run(r, "把发月报改到每月5号")
     (new,) = r.app.jobs(ROOM, ALICE)
     assert new.id != first.id and new.rule["day"] == 4
@@ -310,7 +310,7 @@ def test_a_send_completed_after_skip_was_requested_cannot_silently_consume_the_f
     (job,) = r.app.jobs(ROOM, ALICE)
     rid = receive(r, "跳过发月报")
     assert deliver(r).text == "定时提醒 · 发月报"
-    r.model.replies = [propose(action="skip", target="发月报"), "已跳过"]
+    r.model.replies = [propose(action="skip", target="发月报"), "这次操作没成功。"]
     assert r.app.work_one() == rid
     assert not exceptions(r) and r.app.jobs(ROOM, ALICE) == [job]
     assert "已跳过" not in deliver(r).text
@@ -333,7 +333,7 @@ def test_a_same_name_replacement_before_claim_cannot_inherit_the_original_reques
     other.manage(ROOM, ALICE, "new", MONTH)
     if restart_before:
         restart(r)
-    r.model.replies = [propose(action="cancel", target="发月报"), "已取消"]
+    r.model.replies = [propose(action="cancel", target="发月报"), "请核对要取消的是哪条。"]
     assert r.app.work_one() == rid
     (fresh,) = r.app.jobs(ROOM, ALICE)
     assert fresh.id != original.id and "已取消" not in deliver(r).text
@@ -377,7 +377,7 @@ def test_skip_ambiguity_cannot_disappear_after_a_console_skips_the_pending_occur
     (target,) = r.app.jobs(ROOM, ALICE)
     rid = receive(r, "跳过发月报")
     r.app.manage(ROOM, ALICE, "this", {"action": "skip", "ref": target.ref, "occurrence": instant})
-    r.model.replies = [propose(action="skip", target="发月报"), "已跳过"]
+    r.model.replies = [propose(action="skip", target="发月报"), "这次操作没成功。"]
     assert r.app.work_one() == rid
     assert r.app.jobs(ROOM, ALICE) == [target] and exceptions(r) == [instant]
     assert "已跳过" not in deliver(r).text
@@ -496,7 +496,7 @@ def test_an_intervening_topic_changes_the_meaning_of_an_ordinal(ready, reference
     target = "第一个提醒" if reference == "explicit_reminder" else "第一个"
     quote = {"other_quote": "restaurant", "quoted_list": packet.item}.get(reference, "")
     rid = r.app.receive(ROOM, Message("reply", ALICE, "取消" + target, r.now[0], True, reply_to=quote))
-    r.model.replies = [propose(action="cancel", target=target), "已取消"]
+    r.model.replies = [propose(action="cancel", target=target), "请核对要取消的是哪条。"]
     assert r.app.work_one() == rid
     expected = reference in ("quoted_list", "explicit_reminder")
     assert (not r.app.jobs(ROOM, ALICE)) == expected

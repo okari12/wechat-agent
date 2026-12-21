@@ -82,7 +82,7 @@ def test_calculation_needs_explicit_configuration_and_permission(bench, state, e
         r.app.grant(ROOM, ALICE, GRANTS - {"sandbox.run"})
     if state == "missing":
         r.app.sandbox = None
-    r.model.replies = [calc("3+4"), "普通回复"]
+    r.model.replies = [calc("3+4"), "隔离计算还不可用。", "你好！"]
     rid = run(r, COMPUTE)
     assert r.app.status(ROOM, ALICE, rid)["reason"] == expected
     assert "sandbox" not in names(r.model.calls[0])
@@ -151,11 +151,12 @@ def test_prior_data_handles_cannot_be_reused_after_commit(bench):
     run(r, COMPUTE)
     asset_id = result(r.model.calls[-1], "calc")["asset_ids"][0]
     deliver(r)
-    r.model.replies = [calc("inputs[0]", "copy", inputs=[asset_id]), "7", "7"]
+    r.model.replies = [calc("inputs[0]", "copy", inputs=[asset_id]), "还在找。", "之前那份数据用不了了。"]
     run(r, "用沙箱读取之前数据", key="new")
     reply = result(r.model.calls[-1], "copy")
     assert reply["safe_code"] == "invalid_arguments" and reply["hint"] and asset_id not in str(reply)
-    assert "7" not in deliver(r).text
+    assert "value" not in reply and not reply.get("asset_ids")
+    assert deliver(r).text == "之前那份数据用不了了。"
 
 
 def test_local_computation_does_not_make_its_output_a_public_term(bench):
@@ -208,7 +209,7 @@ def test_final_model_exchange_can_select_an_existing_preview_without_an_extra_ca
     assert deliver(r).kind == "image" and not r.app.delivery.claim(ROOM, "desk")
 
 
-@pytest.mark.parametrize("trailing", ["", "图表已发送。", "\n我已经设置好了。"])
+@pytest.mark.parametrize("trailing", ["", "你想要的图还没附上。", "\n先给你算好的数。"])
 def test_partial_plot_keeps_computed_totals_and_confirms_only_the_committed_change(drawing, trailing):
     r = drawing
     conclusion = "青松馆 324 元，白鹭馆 330 元。选青松馆便宜 6 元。"
@@ -219,8 +220,8 @@ def test_partial_plot_keeps_computed_totals_and_confirms_only_the_committed_chan
     ]
     run(r, "青松馆60元打九折，白鹭馆55元，六人总价对比画张图，另外每月4号提醒发月报")
     text = deliver(r).text
-    assert text.startswith(conclusion) and "未完成预览" in text
-    assert not trailing or trailing.strip() not in text
+    assert text.startswith((conclusion + trailing).strip())
+    assert not attachment_choices(r.model.calls[-1])
     assert "已设置" in text and len(r.app.jobs(ROOM, ALICE)) == 1
     assert not r.app.delivery.claim(ROOM, "desk")
 
@@ -272,7 +273,7 @@ def test_x03_search_compare_discount_plot_preview_and_atomic_schedule(drawing):
         preview(r),
         pick(r),
         tools(("monthly", "schedule", dict(MONTH, evidence="每月4号提醒发月报"))),
-        "青松馆 324 元，白鹭馆 330 元。选青松馆便宜 6 元。",
+        "青松馆 324 元，白鹭馆 330 元。选青松馆便宜 6 元。\n[参考来源]",
     ]
     rid = run(
         r, "查下青松馆和白鹭馆官网周六成人票，我们六个人去哪家便宜？画张总价对比图，另外每月4号提醒发月报"
@@ -338,8 +339,8 @@ def test_older_version_cannot_be_selected_by_guessing_an_obsolete_handle(drawing
         hold,
         preview(r, "new", "second"),
         choose_old,
-        "已发",
-        "已发",
+        "刚才的版本已经失效了。",
+        "刚才的版本已经失效了。",
     ]
     run(r, DRAW)
     assert "invalid_asset" in str(r.model.calls[-1]) and "已发" not in deliver(r).text
@@ -374,8 +375,8 @@ def test_failed_redraw_followed_by_plain_calculation_never_sends_old_draft(drawi
         pick(r),
         calc("[['甲',8],['甲',10]]", "bad", outputs=PLOT),
         calc("8+10", "sum"),
-        "第一版已经发了。",
-        "第一版已经发了。",
+        "第一版失效了，新图没有生成。",
+        "第一版失效了，新图没有生成。",
     ]
     run(r, DRAW)
     assert result(r.model.calls[4], "bad")["safe_code"] == "chart_data"
@@ -404,8 +405,8 @@ def test_calculation_updates_invalidate_a_staged_plot_even_without_redrawing(dra
         preview(r),
         pick(r),
         calc(update, "updated"),
-        "改好了",
-        "改好了",
+        "数据更新了，新图没有生成。",
+        "数据更新了，新图没有生成。",
     ]
     run(r, DRAW)
     assert "没有生成" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
@@ -488,7 +489,7 @@ def test_wall_partial_keeps_grounded_total_without_estimating_a_second_price(dra
         FIND,
         CHECK_BOTH,
         lambda: calc("[['青松馆',60*6*9//10]]", inputs=[result(r.model.calls[-1], "pine")["evidence_id"]]),
-        "青松馆 324 元，白鹭馆还没读到原文，无法确定差价。",
+        "青松馆 324 元，白鹭馆还没读到原文，无法确定差价。\n[参考来源]",
     ]
     run(r, PRIMARY_PRICES.split("画张")[0])
     assert result(r.model.calls[2], "egret")["safe_code"] == "access_wall"
@@ -507,11 +508,12 @@ def test_public_snippet_cannot_supply_a_missing_primary_figure_even_with_specifi
         CHECK_BOTH,
         calc("[['青松馆',324],['白鹭馆',270]]", evidence_refs=["r2", "r1"], outputs=PLOT),
         "官网说省 54",
-        "官网说省 54",
+        "官网还缺一个报价，算不了差额。",
     ]
     run(r, PRIMARY_PRICES)
     assert result(r.model.calls[3], "calc")["safe_code"] == "invalid_arguments"
-    assert "54" not in deliver(r).text
+    assert "value" not in result(r.model.calls[3], "calc")
+    assert deliver(r).text == "官网还缺一个报价，算不了差额。"
     assert not list(r.app.store.root.glob("*.png")) and not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -530,7 +532,7 @@ def test_search_alias_of_a_blocked_page_does_not_repeat_the_external_read(drawin
     run(r, PRIMARY_PRICES)
     assert result(r.model.calls[3], "second")["items"][0]["ref"] == "hit2"
     assert result(r.model.calls[4], "again")["safe_code"] == "repeated_request"
-    assert len(r.web.calls) == 4 and "计算" in deliver(r).text
+    assert len(r.web.calls) == 4 and deliver(r).text == "报价缺失。"
 
 
 @pytest.mark.parametrize("position,expected", [("出", 10), ("入", 14)])
@@ -646,8 +648,9 @@ def test_ambiguous_table_never_silently_changes_the_data(bench, bad):
     r = bench
     ledger(r, LEDGER if bad == "second_source" else LEDGER.rstrip().rsplit("\t", 1)[0])
     body = BALANCE + ("\n品名\t件数\n杏\t5" if bad == "second_source" else "")
-    run(r, body, reply_to="data")
-    assert ("各有一张表" if bad == "second_source" else "缺列") in deliver(r).text
+    rid = run(r, body, reply_to="data")
+    assert r.app.status(ROOM, ALICE, rid)["reason"] == ("table_ambiguous" if bad == "second_source" else "table_shape")
+    assert deliver(r).kind == "text"
     assert not r.model.calls and not r.web.calls
 
 
@@ -805,7 +808,7 @@ def test_x03_selection_at_budget_edge_keeps_checked_totals_sources_and_one_recei
         tools(("a", "web_fetch", {"target": "link1"}), ("b", "web_fetch", {"target": "link2"})),
         lambda: calc("[['青松馆',60*6*9//10],['白鹭馆',55*6]]",
                      inputs=[result(r.model.calls[-1], k)["evidence_id"] for k in ("a", "b")], outputs=PLOT),
-        preview(r), pick(r), "青松馆 324 元，白鹭馆 330 元，青松馆便宜 6 元。",
+        preview(r), pick(r), "青松馆 324 元，白鹭馆 330 元，青松馆便宜 6 元。\n[参考来源]",
     ]
     run(r, "查 https://pine.example/ticket 和 https://egret.example/price 的周六票价，六个人去哪便宜？画张总价对比图，另外每月4号提醒发月报")
     assert len(r.model.calls) == limit and names(r.model.calls[4]) == {"attach"}

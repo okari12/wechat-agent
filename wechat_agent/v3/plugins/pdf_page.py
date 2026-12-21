@@ -25,7 +25,7 @@ class Page:
             "asset_id": {"type": "string", "enum": handles, "description": "当前 PDF 文件句柄。"},
             "page": {"type": "integer", "minimum": 1, "description": "原文页号，第一页为 1。"},
         })
-        yield Tool(spec, self.invoke, Policy(exclusive=True), bind_choices=True, on_split=self.output.reset,
+        yield Tool(spec, self.invoke, Policy(exclusive=True), bind_choices=True, on_refusal=self.output.reset,
                    intensive=lambda _: True)
 
     def invoke(self, args, timeout):

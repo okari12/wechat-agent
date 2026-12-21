@@ -1,7 +1,7 @@
 """No quote can borrow a speaker, a privileged author or an identifier from another group."""
 from wechat_agent.v3.contracts import Message, Scope
 
-from .support import ALICE, ROOM, ask, bind, deliver
+from .support import ALICE, ROOM, ask, bind, deliver, failed_delivery
 
 
 def save(rig, key, reply="", actor=ALICE, args=None, body="收藏我引用的这句", scope=ROOM):
@@ -19,7 +19,7 @@ def test_collect_exact_reply_and_duplicate_or_forged_reference_never_falls_back(
     save(rig, "again", "a")
     assert "编号 1" in deliver(rig).text
     save(rig, "fake", "unknown")
-    assert "没有找到" in deliver(rig).text
+    failed_delivery(rig, "missing_quote")
     ask(rig, "query", "找周会的金句", {"action": "quotes", "keyword": "周会"})
     result = deliver(rig).text
     assert "小甲" in result and result.count("周会提前") == 1 and "今天下雨" not in result
@@ -50,7 +50,7 @@ def test_rank_counts_speaker_identity_and_tracks_exclusions_and_deletions(rig):
     ask(rig, "del", "删掉编号2", {"action": "remove_quote", "number": 2})
     assert "已删除" in deliver(rig).text
     ask(rig, "del2", "删掉编号2", {"action": "remove_quote", "number": 2})
-    assert "没有找到" in deliver(rig).text
+    failed_delivery(rig, "missing_quote")
     ask(rig, "rank2", "谁贡献金句多", {"action": "quote_rank"})
     assert deliver(rig).text.count("同名") == 1
 

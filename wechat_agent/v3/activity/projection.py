@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
 from .. import goal_projection
 from ..calendar import display
 from ..diagnostic_codes import DELIVERY_CAUSES, TOOLS, WHY
@@ -81,20 +79,6 @@ _STEPS = {
     "render_card": "制作卡片",
     "sticker": "选择表情",
 }
-_STATUS = re.compile(
-    r"(?:你)?(?:刚才|刚刚|上次|刚|之前|这次|上一条|那条)?(?:你)?(?:到底)?"
-    r"(?:(?:的)?(?:那条|这个|那个)?(?:(?:这|那)?(?:两|三|几|[2-9])(?:个任务|项任务|件事|项)|"
-    r"(?:消息|群报|图片|图|提醒|日程|任务|回复|附件|查询|计算)(?:和(?:附件|提醒|查询|计算))?)?(?:都|分别)?"
-    r"(?:成功|完成|做好|办好|设好|设上|设置好|创建|建好|执行|发|发出去|发出来|发成功|收到回执|送到|送达)了?"
-    r"(?:吗|没|没有)|(?:都)?(?:做了什么|做了啥|干了什么|干了啥|执行了什么|发了什么|发了啥|做过什么|处理了什么|发的是什么))"
-    r"[？?。！!]*"
-)
-
-
-def status_question(text):
-    return len(text) <= 50 and bool(_STATUS.fullmatch(text.strip()))
-
-
 def delivery_label(state):
     return {"partial": "部分发送", "none": "无投递", **_STATES}.get(state, "送达未知")
 

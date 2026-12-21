@@ -6,8 +6,8 @@ from wechat_agent.v3.app import Message, Scope
 from wechat_agent.v3.runtime import claim_inline_share, claim_run, finish_run
 
 from .native_support import ARTICLE, FETCH, LINK
-from .support import ALICE, ROOM, bind
-from .test_shares import ALLOW, OK, READ, URL
+from .support import ALICE, ROOM
+from .test_shares import OK, URL
 from .test_shares import web as web  # noqa: PLC0414 - shared pytest fixture
 
 
@@ -25,9 +25,7 @@ def test_manual_transfer_waits_without_rerunning_selection(request, native):
         r.model.replies = [FETCH, FETCH, "周五"]
         reader = r.web
     else:
-        bind(r.app, ROOM, ALICE, "first", READ)
-        bind(r.app, ROOM, "eve", "other", READ)
-        r.model.replies = [ALLOW, OK]
+        r.model.replies = [FETCH, FETCH, OK["text"]]
         reader = r.reader
     question = "帮忙读一下 " + (LINK if native else URL)
     first = r.app.receive(ROOM, Message("first", ALICE, question, r.now[0], True))
@@ -38,7 +36,7 @@ def test_manual_transfer_waits_without_rerunning_selection(request, native):
     assert r.app.work_one() == second
     assert not reader.calls
     assert r.app.status(ROOM, "eve", second)["state"] == "queued"
-    assert len(r.model.calls) == (2 if native else 0)
+    assert len(r.model.calls) == 2
     assert r.app.work_one() is None
     with r.app.store.write() as db:
         assert db.execute("SELECT tick FROM dispatch_turn WHERE lane='share'").fetchone()[0] == 1
@@ -46,7 +44,7 @@ def test_manual_transfer_waits_without_rerunning_selection(request, native):
     assert r.app.work_one() == second
     assert len(reader.calls) == 1
     assert r.app.status(ROOM, "eve", second)["attempts"] == 1
-    assert len(r.model.calls) == (3 if native else 2)
+    assert len(r.model.calls) == 3
 
 
 def test_inline_transfer_owns_share_until_commit_and_releases_chat(trial):
@@ -114,4 +112,4 @@ def test_manual_transfer_yields_to_next_group_in_share_rotation(trial):
         assert winner["id"] == queued
         finish_run(db, winner, "cancelled", "user_cancelled", now)
     assert r.app.work_one() == second
-    assert len(r.web.calls) == 2 and len(r.model.calls) == 4
+    assert len(r.web.calls) == 1 and len(r.model.calls) == 4  # same authorized material, new turn

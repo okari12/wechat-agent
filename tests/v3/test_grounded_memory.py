@@ -150,7 +150,7 @@ def test_atomic_isolated_write_and_purpose_limited_self_lookup(book):
     assert evidence["items"][0]["quote"] == "我喜欢喝红茶"
     assert evidence["items"][0]["ref"] != own[0]["ref"]
     assert "红茶" in answer
-    evidence, answer = read(r, "c", "还记得我喜欢什么？", "你喜欢喝红茶。", actor="bob")
+    evidence, answer = read(r, "c", "还记得我喜欢什么？", "你还没告诉我呢。", actor="bob")
     assert evidence["items"] == [] and "红茶" not in answer
     assert "红茶" not in str(r.model.calls[-2:])
     r.model.replies = ["你好。"]
@@ -185,7 +185,7 @@ def test_meme_is_own_only_and_never_factual_or_for_attribution(book):
     r = book
     save(r, "a", "记住这个群梗：流星吃花卷")
     assert r.app.memories(ROOM, ALICE)[0]["drawer"] == "meme"
-    facts, answer = read(r, "b", "我平时喜欢吃什么？", "你喜欢吃花卷。")
+    facts, answer = read(r, "b", "我平时喜欢吃什么？", "我没找到你确认过的偏好。")
     assert facts["items"] == [] and "花卷" not in answer
     joke, answer = read(r, "c", "给我接个群梗", "流星来吃花卷了")
     assert joke["items"][0]["text"] == "流星吃花卷" and "梗" in answer
@@ -759,7 +759,9 @@ def test_decisions_never_open_a_bypass_around_history_access(book):
         "查不到。",
     ]
     run(r, "刚才谁说我们确定在北厅开会？", "check")
-    assert "周五在北厅开会" not in str(r.model.calls) and "权限" in deliver(r).text
+    assert "周五在北厅开会" not in str(r.model.calls)
+    from .support import failed_delivery
+    failed_delivery(r, "permission_denied", "missing_authorization")
 
 
 def test_prior_refs_are_ephemeral_and_do_not_authorize_a_stale_or_empty_edit(book):

@@ -31,7 +31,7 @@ def _allowed(run, action):
         return key.startswith("timer:") and (action in _REPORTS or
             action == "answer" and bool(run.get("bound_task")))
     if key.startswith("auto-share:"):
-        return action == "read_share" and run.get("_summary")
+        return action == "answer" and run.get("_summary")
     if key.startswith("join:"):
         return action == "interject"
     return key.startswith(("event:", "voice:", "follow:")) and action in _REPORTS | {"answer", "speak", "sticker", "chart"}

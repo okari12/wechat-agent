@@ -4,7 +4,7 @@ import pytest
 
 from wechat_agent.v3.contracts import Message
 
-from .native_support import tools
+from .native_support import last_tool, tools
 from .support import ALICE, ROOM, deliver
 from .test_speech import Speech, record, upload
 
@@ -155,10 +155,10 @@ def test_missing_time_in_speech_does_not_create(scheduling):
     r.speech.text = "明天提醒我开会"
     rid = wait(r)
     upload(r)
-    r.model.replies = [tools(("ask", "schedule", {"op": "create"})), "已设置明早九点"]
+    r.model.replies = [tools(("ask", "schedule", {"op": "create"})), "明早几点叫你？"]
     assert r.app.work_one() == rid
     packet = deliver(r)
-    assert "已设置" not in packet.text and "几点" in packet.text
+    assert last_tool(r)["safe_code"] == "reminder_missing_time" and packet.text == "明早几点叫你？"
     assert not r.app.jobs(ROOM, ALICE)
 
 
@@ -171,8 +171,8 @@ def test_quoted_voice_does_not_authorize_schedule(scheduling):
     rid = record(r, actor="bob")
     upload(r)
     assert r.app.work_one() == rid
-    r.model.replies = [plan(), "已设置"]
+    r.model.replies = [plan(), "那条是语音转述。"]
     question = Message("q", ALICE, "上面的语音说了什么？", r.now[0], True, reply_to="v")
     assert r.app.receive(ROOM, question) == r.app.work_one()
     assert not r.app.jobs(ROOM, ALICE) and not r.app.jobs(ROOM, "bob")
-    assert "已设置" not in deliver(r).text
+    assert last_tool(r)["safe_code"] != "ok" and "已设置" not in deliver(r).text

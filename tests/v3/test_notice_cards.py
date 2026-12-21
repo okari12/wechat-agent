@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from wechat_agent.v3 import assets, diagnostics, render
+from wechat_agent.v3 import assets, render
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.egress import Egress
 from wechat_agent.v3.illustration.render import Illustrator
@@ -13,7 +13,7 @@ from wechat_agent.v3.notices import source
 from wechat_agent.v3.notices.render import draw, layout
 from wechat_agent.v3.public_reader import Page
 
-from .native_support import names, result, run, tools
+from .native_support import last_tool, names, result, run, tools
 from .support import ALICE, ROOM, deliver
 from .test_workbench import pick, preview
 
@@ -61,7 +61,7 @@ def test_search_opens_original_before_offering_card_and_selects_its_actual_sourc
         paint("hit2"),
         preview(r, "card"),
         pick(r, "card"),
-        "总馆恢复时间更正为2月8日，少儿阅览室需预约。\n公告原文：https://library.example/news",
+        "总馆恢复时间更正为2月8日，少儿阅览室需预约。\n公告原文：[参考来源]",
     ]
     rid = run(r, REQUEST)
     assert [c[:2] for c in r.web.calls] == [("search", "南岸图书馆 春节开放安排"), ("read", PAGE.url)]
@@ -114,12 +114,12 @@ def test_missing_drawing_capability_still_delivers_readable_source_and_reason(ho
             r.app.native_read, **{"image_in" if state == "vision" else "actions": False}
         )
     r.web.pages = [PAGE]
-    r.model.replies = [READ, paint(), "海报已发送。"]
+    r.model.replies = [READ, paint(), PAGE.text + "海报暂时做不了。\n[参考来源]"]
     rid = run(r, DIRECT)
     assert all("render_card" not in names(c) for c in r.model.calls)
     text = deliver(r).text
     assert PAGE.text in text and PAGE.url in text and "已发送" not in text
-    assert diagnostics.requirement("illustrations", code) in text
+    assert last_tool(r)["safe_code"] == code and "海报暂时做不了" in text
     with r.app.store.read() as db:
         assert (
             db.execute(
@@ -138,11 +138,11 @@ def test_no_flyer_can_be_issued_from_a_teaser_a_wall_or_a_partial_page(host, sta
         if status == "snippet"
         else [replace(PAGE, status="partial" if status == "excerpt" else "login_required")]
     )
-    r.model.replies = [SEARCH if status == "snippet" else READ, "周六免费，我已经发了图。", "画好了"]
+    r.model.replies = [SEARCH if status == "snippet" else READ, "还缺原文，没法出海报。"]
     run(r, REQUEST if status == "snippet" else DIRECT)
     assert all("render_card" not in names(c) for c in r.model.calls)
     text = deliver(r).text
-    assert "画好了" not in text and "我已经" not in text and not r.app.delivery.claim(ROOM, "desk")
+    assert text == "还缺原文，没法出海报。" and not r.app.delivery.claim(ROOM, "desk")
 
 
 @pytest.mark.parametrize("mode", ["unchecked", "unselected", "redraw", "revoked"])
@@ -160,13 +160,14 @@ def test_a_new_draft_or_an_excluded_request_cannot_reuse_a_prior_send_permit(hos
     def stop():
         if mode == "revoked":
             r.app.exclude(ROOM, "request")
-        return "已发送图片。"
+        return "先核对海报。"
 
-    r.model.replies = [*ops, stop, "已发"]
+    r.model.replies = [*ops, stop, "图还没核实好。总馆改为2月8日恢复。"]
     run(r, DIRECT)
     if mode != "revoked":
         text = deliver(r).text
-        assert PAGE.text in text and "已发" not in text
+        assert text == "图还没核实好。总馆改为2月8日恢复。"
+        assert result(r.model.calls[1], "article")["items"][0]["text"] == PAGE.text
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -176,10 +177,11 @@ def test_a_new_draft_or_an_excluded_request_cannot_reuse_a_prior_send_permit(hos
 def test_dubious_and_oversized_articles_get_an_honest_explanation(host, bad, reason):
     r = host
     r.web.pages = [replace(PAGE, text=bad)]
-    r.model.replies = [READ, paint(), "图片发好了。", "图片发好了。"]
+    answer = "闭馆时间没定，先不做通知图。" if reason == "notice_uncertain" else "这篇太长了，一张图排不完。"
+    r.model.replies = [READ, paint(), answer]
     run(r, DIRECT)
     assert result(r.model.calls[2], "card")["safe_code"] == reason
-    assert diagnostics.WHY[reason] in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
+    assert deliver(r).text == answer and not r.app.delivery.claim(ROOM, "desk")
 
 
 def test_every_body_character_and_the_actual_source_fit_the_selected_layout(host):
@@ -231,13 +233,14 @@ def test_wrong_organization_with_same_dates_may_not_supply_a_card(host):
         paint("hit2"),
         preview(r, "card"),
         pick(r, "card"),
-        "总馆2月7日恢复，无需预约。",
+        "总馆改为2月8日恢复，少儿阅览室仅限预约。\n[参考来源]",
     ]
     run(r, REQUEST)
     assert "render_card" not in names(r.model.calls[2])
     text = deliver(r).text
     assert "2月8日" in text and "仅限预约" in text and "无需预约" not in text
     assert "north.example" not in text and "library.example" in text
+    assert result(r.model.calls[4], "card")["source_ref"] == "hit2"
     assert deliver(r).kind == "image"
 
 
@@ -253,9 +256,10 @@ def test_semantic_footer_correction_survives_html_to_selected_image(host):
     page = _resolve(PAGE.url, 200, "text/html", html)
     assert page.status == "ok" and "2月8日" in page.text and "站点导航" not in page.text
     r.web.pages = [page]
-    r.model.replies = [READ, paint(), preview(r, "card"), pick(r, "card"), "2月7日恢复。"]
+    r.model.replies = [READ, paint(), preview(r, "card"), pick(r, "card"), "留意最后的更正，总馆改为2月8日了。"]
     run(r, DIRECT)
     assert "改为2月8日" in deliver(r).text
+    assert "改为2月8日" in result(r.model.calls[1], "article")["items"][0]["text"]
     assert assets.load_image(r.app.store.root, deliver(r).asset) == draw(evidence(page=page), "jade")
 
 
@@ -282,7 +286,8 @@ def test_a_failed_redraw_or_reselection_never_commits_the_old_attachment(host, m
             again = ("rev", "attach", {"asset_ids": []})
         return tools(again, ("readagain", "web_fetch", {"target": key}))
 
-    r.model.replies = [READ, paint(), preview(r, "card"), pick(r, "card"), revise, "发好了。", "没有新图。"]
+    answer = "这次先说日期，改为2月8日了。"
+    r.model.replies = [READ, paint(), preview(r, "card"), pick(r, "card"), revise, answer, answer]
     rid = receive(r, DIRECT)
     if mode == "mixed_restart":
         original = Task.save
@@ -303,5 +308,7 @@ def test_a_failed_redraw_or_reselection_never_commits_the_old_attachment(host, m
         r.app.illustrator = Illustrator()
     assert r.app.work_one() == rid
     text = deliver(r).text
-    assert "2月8日" in text and "仅回复文字" in text and not r.app.delivery.claim(ROOM, "desk")
+    assert text == answer and not r.app.delivery.claim(ROOM, "desk")
+    with r.app.store.read() as db:
+        assert not db.execute("SELECT 1 FROM rendered_assets WHERE submitted=1").fetchone()
     assert len(r.web.calls) == 1

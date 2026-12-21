@@ -16,12 +16,6 @@ from ..storage import policy
 from . import aliases, ledger
 from .purpose import Purpose
 
-_MISSING = {
-    "fact": "没有找到你在这里确认过的相关记录。",
-    "decision": "本群还没有可核实的共同决定。",
-    "meme": "我这里还没记下你确认过的梗，给我个提示？",
-    "tentative": "没有查到还在有效期内的暂定计划。",
-}
 _STYLE = {"length": "usual_length", "order": "answer_order", "video_delivery": "video_delivery"}
 
 
@@ -157,14 +151,8 @@ class Notes:
             "items": items,
         }
 
-    def assess(self, observations):
-        read = next((o["result"] for o in reversed(observations) if o["result"].get("source") == "memory"), None)
-        if read and not any(o["result"].get("items") for o in observations):
-            return "", _MISSING[read["category"]]
-        return "", ""
-
     def disclose(self, text, can_retry, observations):
-        used = {o["result"].get("category") for o in observations if o["result"].get("source") == "memory"}
+        used = {o["result"].get("category") for o in observations if o["result"].get("source") == "memory" and o["result"].get("items")}
         if "tentative" in used and not re.search(
             "暂定|待定|还没定|还没(?:最终)?确定|未定|待确认|未确认|没确认", text
         ):

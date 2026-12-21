@@ -11,7 +11,7 @@ from io import BytesIO
 import httpx
 import pytest
 
-from wechat_agent.v3 import public_browser, public_http, share_media, share_sources
+from wechat_agent.v3 import public_browser, public_http, public_media, share_sources
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.egress import Egress
 from wechat_agent.v3.public_reader import PublicReader, Unsafe
@@ -189,7 +189,7 @@ def test_note_twelve_images_and_verified_cdn_path_only():
     assert len(page.images) == 12 and page.video_candidates == (CLIP, BACKUP)
     assert len(STEM) == 34
     sink = BytesIO()
-    share_media.download(
+    public_media.download(
         web, page, CLIP, sink, "video", 12, time.monotonic() + 2, Egress.bind("看看")
     )
     assert sink.getvalue() == b"movie"
@@ -199,7 +199,7 @@ def test_note_twelve_images_and_verified_cdn_path_only():
         Egress.bind("看看").open(CLIP + "q", route=page.media_request(CLIP))
     for fake, url in [(page, CLIP + "q"), (replace(page, url=HOST), CLIP)]:
         with pytest.raises(Rejected, match="egress_denied"):
-            share_media.download(
+            public_media.download(
                 web, fake, url, sink, "video", 12, time.monotonic() + 2
             )
     assert len(visited) == 2
@@ -227,7 +227,7 @@ def test_site_media_rejects_lookalikes_and_nonobject_secrets(url):
     web = reader(respond, sites=SITES, allow_media=True)
     page = web.read(NOTE)
     with pytest.raises(Rejected, match="egress_denied"):
-        share_media.download(
+        public_media.download(
             web, page, page.video, BytesIO(), "video", 12, time.monotonic() + 2
         )
     assert len(seen) == 1
@@ -257,7 +257,7 @@ def test_recheck_dns_and_policy_on_every_cdn_hop(location):
     )
     page = web.read(NOTE)
     with pytest.raises(Rejected, match="egress_denied"):
-        share_media.download(
+        public_media.download(
             web, page, CLIP, BytesIO(), "video", 12, time.monotonic() + 2
         )
     assert len(names) == (3 if location == BACKUP else 2)

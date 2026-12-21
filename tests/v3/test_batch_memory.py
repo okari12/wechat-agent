@@ -92,11 +92,11 @@ def test_batch_bad_evidence_discards_and_can_repair(book, retry):
 
 def test_rejected_middle_operation_discards_both_neighbors(book):
     book.model.replies = [tools(note(MEAL), note(entry("fact", "捏造"), key="bad"),
-                                note(WORK, key="later")), "已全部记录。"]
+                                note(WORK, key="later")), "有一项没对上，先不记。"]
     run(book, NOTE)
     assert all(result(book.model.calls[1], key)["proposal"] == "discarded" for key in ("bad", "later"))
     assert not book.app.memories(ROOM, ALICE)
-    assert "已全部记录" not in deliver(book).text
+    assert deliver(book).text == "有一项没对上，先不记。"
 
 
 @pytest.mark.parametrize("n", [8, 9])
@@ -247,8 +247,7 @@ def test_member_recurring_group_policy_and_specific_reason(book, mode, reason):
         r.model.replies = [tools(("j", "schedule", MONTH)), "收到"]
         run(r, REQUEST, "first")
         assert "已设置" in deliver(r).text
-    r.model.replies = ([tools(("j", "schedule", dict(MONTH, text="发总结"))), "请核实。"]
-                       if mode in ("limit", "deny") else ["已经设置好了。"] * 2)
+    r.model.replies = [tools(("j", "schedule", dict(MONTH, text="发总结"))), "这次没法设置，请核对权限和额度。"]
     rid = run(r, "每月4号提醒发总结", "second")
     assert r.app.status(ROOM, ALICE, rid)["reason"] == reason
     assert "已设置" not in deliver(r).text
@@ -286,7 +285,7 @@ def test_late_quota_rollback_preserves_verified_read(book):
     r.model.replies = [SEARCH, tools(note(MEAL, WORK)), reduce]
     run(r, "搜索 北京 行星。" + NOTE)
     text = deliver(r).text
-    assert "周五" in text and "已满" in text and "已记住" not in text
+    assert "周五" in text and "没能保存" in text and "已记住" not in text
     assert not r.app.memories(ROOM, ALICE) and len(r.web.calls) == 1
 
 
@@ -427,8 +426,9 @@ def test_approve_group_defaults_only_in_host_and_never_export_record_value(book)
 def test_unavailable_second_change_cannot_commit_first_object(book):
     r = book
     r.app.set_skill(ROOM, "schedules", enabled=False)
-    r.model.replies = [tools(note(MEAL)), tools(REMIND), "已全部办好"]
+    r.model.replies = [tools(note(MEAL)), tools(REMIND), "提醒没开，这批没办成。"]
     run(r, NOTE + REQUEST)
     assert not r.app.jobs(ROOM, ALICE) and not r.app.memories(ROOM, ALICE)
     packet = deliver(r)
-    assert "已全部办好" not in packet.text and "提醒" in packet.text
+    assert packet.text == "提醒没开，这批没办成。"
+    assert result(r.model.calls[-1], REMIND[0])["safe_code"] == "feature_disabled"

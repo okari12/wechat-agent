@@ -132,7 +132,7 @@ def test_renderer_needs_configuration_group_grant_actions_and_preview(prepared, 
         r.app.native_read = replace(r.app.native_read, image_in=False)
     if mode == "actions":
         r.app.native_read = replace(r.app.native_read, actions=False)
-    r.model.replies = [draw()]
+    r.model.replies = [draw(), "本地插画现在用不了。"]
     rid = run(r, BODY)
     assert r.app.status(ROOM, ALICE, rid)["reason"] == reason
     assert "create_image" not in names(r.model.calls[0]) and not r.web.calls
@@ -159,7 +159,7 @@ def test_unsupported_brief_is_explained_without_artifacts(prepared, body, reason
     r.model.replies = [draw(**invalid), "请核实。", "没有绘制。"]
     run(r, body)
     assert result(r.model.calls[1], "a")["safe_code"] == "invalid_arguments"
-    assert "插画" in deliver(r).text and not list(r.app.store.root.glob("*.png"))
+    assert deliver(r).text == "没有绘制。" and not list(r.app.store.root.glob("*.png"))
 
 
 def test_brief_panda_identity_and_copy_are_bound_to_literal_request():
@@ -233,12 +233,14 @@ def test_invalid_redraw_cannot_deliver_previous_selection(art):
         preview(r),
         pick(r),
         draw("b", bottom="改写文案"),
-        "我发出去了。",
-        "已经成功了。",
+        "新图还没画好，上一版先不发。",
+        "新图还没画好，上一版先不发。",
     ]
     run(r, BODY)
     assert "invalid_arguments" == result(r.model.calls[4], "b")["safe_code"]
-    assert "发出去" not in deliver(r).text
+    assert deliver(r).text == "新图还没画好，上一版先不发。"
+    with r.app.store.read() as db:
+        assert not db.execute("SELECT 1 FROM rendered_assets WHERE submitted=1").fetchone()
     assert not r.app.delivery.claim(ROOM, "desk")
 
 

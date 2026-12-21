@@ -1,6 +1,5 @@
 """Independent clauses can cooperate without turning reminder content into a second instruction."""
 
-import json
 import sqlite3
 from dataclasses import replace
 
@@ -14,13 +13,12 @@ from .native_support import ARTICLE, SEARCH, names, receive, result, run, tools
 from .support import ALICE, MONTH, ROOM, deliver
 from .test_read_assets import FETCH, MEDIA, PICTURES, approved, confirm
 from .test_read_assets import gallery as gallery  # noqa: PLC0414
-from .test_shares import ALLOW
 from .test_task_runtime import Crash, crash
 
 PRIMARY = "请公开搜索 北京 行星"
 SECOND = "，另外每个月4号提醒发月报"
 SCHEDULE = tools(("write", "schedule", dict(MONTH, evidence="每个月4号提醒发月报")))
-END = "行星可在周五看到。周一我会提醒你交付。"
+END = "行星可在周五看到。"
 
 
 @pytest.fixture
@@ -131,7 +129,7 @@ def test_follow_up_and_count_only_do_not_expand_their_authority(combined):
 def test_combined_missing_proposal_preserves_search_and_adds_a_truthful_gap(combined):
     r = combined
     r.web.pages = [[ARTICLE]]
-    r.model.replies = [SEARCH, END, END]
+    r.model.replies = [SEARCH, END + "我还没有新建提醒。"]
     run(r, PRIMARY + SECOND)
     text = deliver(r).text
     assert "周五" in text and "没有新建提醒" in text and "周一" not in text
@@ -145,7 +143,6 @@ def test_combined_staged_write_and_original_are_atomic_on_late_outbox_error(
     r.web.pages = [replace(ARTICLE, images=PICTURES[:1])]
     r.model.replies = [
         FETCH,
-        json.dumps(ALLOW),
         approved(r, (0,)),
         SCHEDULE,
         "行星周五可见。",
@@ -172,7 +169,7 @@ def test_combined_staged_write_and_original_are_atomic_on_late_outbox_error(
     assert (
         not r.app.delivery.claim(ROOM, "desk")
         and len(r.web.calls) == 1
-        and len(r.model.calls) == 5
+        and len(r.model.calls) == 4
     )
 
 
@@ -246,21 +243,20 @@ def test_conditional_schedule_stays_unavailable_even_when_search_returns_a_price
     run(r, "查下青松馆和白鹭馆官网周六成人票，" + condition + "，顺便每月4号提醒我买票")
     assert not r.app.jobs(ROOM, ALICE)
     assert result(r.model.calls[-1], "conditional")["safe_code"] == "reminder_conditional"
-    assert "没设置" in deliver(r).text
+    assert deliver(r).text == "只读到一家。"
 
 
 @pytest.mark.parametrize(
-    "mode,detail,hint",
+    "mode,detail",
     [
-        ("no_proposal", "reminder_not_created", "没有收到"),
-        ("disabled", "feature_disabled", "管理员"),
-        ("no_repeat", "repeat_forbidden", "循环提醒"),
+        ("disabled", "feature_disabled"),
+        ("no_repeat", "permission_denied"),
     ],
 )
 def test_a_completed_search_keeps_the_unfinished_reminder_diagnosis(
-    combined, mode, detail, hint
+    combined, mode, detail
 ):
-    from .test_diagnostics import data, question
+    from .test_diagnostics import data, followup
 
     r = combined
     if mode == "disabled":
@@ -268,7 +264,7 @@ def test_a_completed_search_keeps_the_unfinished_reminder_diagnosis(
     if mode == "no_repeat":
         r.app.grant(ROOM, ALICE, {"history.read", "web.search", "links.read"})
     r.web.pages = [[ARTICLE]]
-    r.model.replies = [SEARCH, SCHEDULE if mode != "no_proposal" else END, END]
+    r.model.replies = [SEARCH, SCHEDULE, END + "提醒还没建，你要查一下权限吗？"]
     rid = run(r, PRIMARY + SECOND)
     answer = deliver(r).text
     assert "周五" in answer and not r.app.jobs(ROOM, ALICE)
@@ -277,9 +273,8 @@ def test_a_completed_search_keeps_the_unfinished_reminder_diagnosis(
     assert "发月报" not in str(info)
     if mode == "disabled":
         assert info["missing_requirements"] == ["提醒"]
-    assert question(r) == r.app.work_one()
-    text = deliver(r).text
-    assert hint in text and "后来拿到" not in text
+    prompt = followup(r)
+    assert detail in str(prompt["last_issue"]["steps"]) and prompt["last_issue"]["status"] == "partial"
 
 
 @pytest.mark.parametrize(

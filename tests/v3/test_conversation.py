@@ -272,12 +272,14 @@ def test_rewrite_cannot_take_action_or_erase_the_only_usable_answer(trial, secon
         "refused": tools(("no", "schedule", MONTH)),
         "unavailable": unavailable,
         "still_long": "留意差额。" * 370 + "更正后是 324 元，便宜 6 元。",
-        "receipt": "我已设好明早的闹钟。",
+        "receipt": "你提到的「已设好」是哪个闹钟？",
     }
     trial.model.replies = [LONG, more[second]]
     run(trial, "对比两馆")
     assert len(trial.model.calls) == 2 and not trial.model.calls[-1]["tools"]
     text = deliver(trial).text
-    assert "已设好" not in text and not trial.app.jobs(ROOM, ALICE)
+    assert not trial.app.jobs(ROOM, ALICE)
+    if second == "receipt":
+        assert text == more[second]
     if second in {"unavailable", "still_long"}:
         assert len(text) <= 1800 and text.endswith("更正后是 324 元，便宜 6 元。")

@@ -139,17 +139,23 @@ def test_natural_reminders_only_commit_after_stop(native, message, args, hour):
 )
 def test_wrong_semantics_never_become_jobs(native, message, args):
     r = native
-    r.model.replies = [plan(args), "已设置"]
+    r.model.replies = [plan(args), "提醒内容对不上，再看看？"]
     run(r, message)
-    assert "已设置" not in deliver(r).text
+    if args.get("action") == "list":
+        assert result(r.model.calls[-1], "change")["operation"] == "list"
+        assert "已设置" not in deliver(r).text
+    else:
+        assert result(r.model.calls[-1], "change")["safe_code"] != "ok"
+        assert deliver(r).text == "提醒内容对不上，再看看？"
     assert not r.app.jobs(ROOM, ALICE)
 
 
 def test_schedule_permission_checked_before_proposal_and_commit(native):
     r = native
     r.app.grant(ROOM, ALICE, {"history.read"})
-    r.model.replies = [plan()]
+    r.model.replies = [plan(), "没有重复提醒权限。"]
     run(r, REQUEST)
+    assert result(r.model.calls[-1], "change")["safe_code"] in {"repeat_forbidden", "permission_denied"}
     assert "权限" in deliver(r).text and not r.app.jobs(ROOM, ALICE)
     r.app.grant(ROOM, ALICE, {"schedule.repeat"})
 
@@ -184,8 +190,9 @@ def test_proposal_abandoned_on_incomplete_or_second_action(native):
     r.model.replies = [plan(), plan()]
     run(r, REQUEST)
     assert "已设置" not in deliver(r).text
-    r.model.replies = [tools(("a", "schedule", MONTH), ("b", "schedule", MONTH))]
+    r.model.replies = [tools(("a", "schedule", MONTH), ("b", "schedule", MONTH)), "重复了，确认一下吧。"]
     run(r, REQUEST, key="b")
+    assert result(r.model.calls[-1], "b")["safe_code"] != "ok"
     assert "重复" in deliver(r).text and not r.app.jobs(ROOM, ALICE)
 
 
@@ -270,22 +277,23 @@ def test_memory_false_premise_or_other_person_never_saved(native, message):
                 },
             )
         ),
-        "已记住",
+        "这不一定是你的偏好，先不记。",
     ]
     run(r, message)
-    assert "已记住" not in deliver(r).text
+    assert result(r.model.calls[-1], "w")["safe_code"] != "ok"
+    assert deliver(r).text == "这不一定是你的偏好，先不记。"
     assert not r.app.memories(ROOM, ALICE)
 
 
 def test_unmounted_tool_and_no_false_receipt(native):
     r = native
     r.app.set_skill(ROOM, "schedules", enabled=False)
-    r.model.replies = ["已设置！"]
+    r.model.replies = ["还没开启提醒功能。"]
     run(r, REQUEST)
     assert all("schedule" not in names(c) for c in r.model.calls) and not r.app.jobs(
         ROOM, ALICE
     )
-    assert "已设置" not in deliver(r).text
+    assert deliver(r).text == "还没开启提醒功能。"
 
 
 @pytest.mark.parametrize(
@@ -368,7 +376,7 @@ def test_even_quoting_the_entire_ironic_sentence_cannot_establish_a_preference(
         ("用语音跟我说下午好。", "下午好。", True, True),
         ("用语音跟我说下午好。", "午安，今天也辛苦啦！", True, True),
         ("用语音回答，光合作用是什么？", "植物借助光能制造有机物。", True, True),
-        ("用语音回复我", "已发送视频", True, False),
+        ("用语音回复我", "看到已发送视频的提示了吗？", True, True),
         ("用语音回复我", "我知道你的号码是13800138000", True, False),
         ("用语音回复我", "字" * 121, True, False),
         ("把我刚发的语音转文字", "请大家转账", False, False),
@@ -439,7 +447,7 @@ def test_recovered_staged_voice_after_crash_cannot_pay_twice(native, monkeypatch
 
 
 @pytest.mark.parametrize("state", ["disabled", "unavailable", "denied", "ready"])
-def test_reminder_acknowledgement_requires_commit_even_for_a_new_paraphrase(
+def test_reminder_tools_mount_by_policy_and_words_do_not_create_jobs(
     native, state
 ):
     r = native
@@ -449,19 +457,10 @@ def test_reminder_acknowledgement_requires_commit_even_for_a_new_paraphrase(
         r.app.native_read = replace(r.app.native_read, actions=False)
     if state == "denied":
         r.app.grant(ROOM, ALICE, {"history.read"})
-    r.model.replies = [
-        "好，已经安排好了，每月4号早上九点提醒你发月报。",
-        "放心，交给我啦，到时候准时喊你。",
-    ]
+    r.model.replies = ["能再确认一下时间吗？"]
     run(r, REQUEST)
-    message = deliver(r).text
-    assert "安排好了" not in message and "准时喊你" not in message
-    assert {
-        "disabled": "开启",
-        "denied": "权限",
-        "unavailable": "服务",
-        "ready": "没有创建",
-    }[state] in message
+    assert ("schedule" in names(r.model.calls[0])) == (state in {"ready", "denied"})
+    assert deliver(r).text == "能再确认一下时间吗？"
     assert not r.app.jobs(ROOM, ALICE)
     assert not r.app.delivery.claim(ROOM, "desk")
 
@@ -470,9 +469,10 @@ def test_unfulfilled_explicit_schedule_can_get_one_second_chance_to_make_a_real_
     native,
 ):
     r = native
-    r.model.replies = ["我保证叫你", plan(), "好的"]
+    r.model.replies = [plan({"op": "create", "trigger": {"kind":"monthly", "day":5},"text":"发月报"}), tools(("corrected","schedule",MONTH)), "好的"]
     run(r, REQUEST)
     assert len(r.model.calls) == 3 and len(r.app.jobs(ROOM, ALICE)) == 1
+    assert result(r.model.calls[1], "change")["proposal"] == "discarded"
     assert "发月报" in deliver(r).text
 
 
@@ -506,11 +506,11 @@ def test_unsupported_or_missing_action_does_not_get_a_text_receipt(native, mode)
     else:
         r.app.set_skill(ROOM, "grounded_memory", enabled=True)
         prompt = "请记住我喜欢详细回复"
-    r.model.replies = ["这就都给你办妥了。", "你交待的事儿都搞定啦。"]
+    r.model.replies = ["你能把要求再说清楚点吗？"]
     run(r, prompt)
     assert mode in names(r.model.calls[0])
     text = deliver(r).text
-    assert "搞定" not in text and "办妥" not in text and "没有" in text
+    assert text == "你能把要求再说清楚点吗？" and len(r.model.calls) == 1
     if mode == "voice":
         assert not r.app.speech.tts
     with r.app.store.read() as db:

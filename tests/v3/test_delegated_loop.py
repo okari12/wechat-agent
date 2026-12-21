@@ -172,7 +172,7 @@ def test_x08_scheduled_history_search_compute_publish(drawing, blocked):  # noqa
         compute,
         preview(r),
         pick(r),
-        "A17 为 2999 元，低于预算 201 元。C31 为 3399 元，超 199 元。",
+        "A17 为 2999 元，低于预算 201 元。C31 为 3399 元，超 199 元。\n[参考来源]",
     ]
     rid = r.app.work_one()
     assert rid and len(r.model.calls) == 7

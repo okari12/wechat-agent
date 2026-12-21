@@ -8,7 +8,7 @@ import pytest
 from wechat_agent.v3.calendar import CN, display, stamp
 from wechat_agent.v3.contracts import Message
 
-from .native_support import names, receive, run, tools
+from .native_support import last_tool, names, receive, run, tools
 from .support import ALICE, MONTH, ROOM, deliver
 from .test_operator_commands import OTHER
 
@@ -146,9 +146,10 @@ def test_unconfirmed_stale_interrupted_or_ambiguous_answer_is_not_authority(cale
     rid = r.app.receive(target, event)
     if issue == "late_receipt":
         deliver(r)
-    r.model.replies = [WRITE, "已设置。"]
+    r.model.replies = [WRITE, "我还需要确认一下。"]
     assert r.app.work_one() == rid
     assert not r.app.jobs(ROOM, ALICE) and not r.app.jobs(target, actor)
+    assert last_tool(r)["safe_code"] != "ok"
     assert "已设置" not in deliver(r, scope=target).text
 
 
@@ -169,9 +170,10 @@ def test_quoted_casual_or_conflicting_reply_is_not_a_delegation(calendar, first,
     r = calendar
     receipt = question(r, first)
     r.now[0] += 1000
-    r.model.replies = [WRITE, "已设置。"]
+    r.model.replies = [WRITE, "我还需要确认一下。"]
     run(r, answer, reply_to=receipt.item)
     assert not r.app.jobs(ROOM, ALICE)
+    assert last_tool(r)["safe_code"] != "ok"
     assert "已设置" not in deliver(r).text
 
 

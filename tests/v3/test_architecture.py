@@ -2,7 +2,13 @@
 
 import pytest
 
-from scripts.v3_boundaries import audit, review, violations
+from scripts.v3_boundaries import audit, metrics, review, violations
+
+
+def test_metrics_include_migrated_spans_but_distinguish_formatting_from_intent(tmp_path):
+    (tmp_path / "read_projection.py").write_text("def albums():\n    pass\n\n# unrelated\n")
+    (tmp_path / "burst.py").write_text("import re\nre.match('a', 'a')\nre.search('@', 'b')\n")
+    assert metrics(tmp_path) == {"files": 2, "lines": 7, "orchestration": 2, "regex_total": 2, "admission": 1}
 
 
 def test_v3_dependencies_and_commit_ownership():
@@ -18,6 +24,13 @@ def test_v3_dependencies_and_commit_ownership():
         ("execution/task.py", "import wechat_agent.v3.public_tools"),
         ("execution/task.py", "from ..activity.view import previous"),
         ("activity/view.py", "from ..delivery import enqueue"),
+        ("public_media.py", "review(frames)"),
+        ("mcp/__init__.py", "turn.infer(image)"),
+        ("sites/new.py", "model.chat(page)"),
+        ("runner.py", "from .shares import summarize"),
+        ("catalog.py", "from . import reply_claims"),
+        ("service.py", "from . import progress"),
+        ("failures.py", "MESSAGES = {}"),
         ("activity/lookup.py", "db.execute('UPDATE jobs SET state=?', values)"),
         ("runner.py", "view = loop.session.replies.basket"),
         ("workbench/tool.py", "from ..delivery import enqueue as push"),

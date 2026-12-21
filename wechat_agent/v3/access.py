@@ -60,7 +60,7 @@ def grant(db, scope, actor, caps):
 
 
 def bind_local(store, scope, member, *, vision=False, web=False, auto=False, search=False, browser=False,
-               voice_input=False, voice_output=False, charts=False, share_media=False, llm_review=None, sandbox=False,
+               voice_input=False, voice_output=False, charts=False, share_media=False, sandbox=False,
                illustrations=False, grounded_memory=False, files=False):
     """Only a new single-scope rehearsal store receives the initial grant."""
     identifier(member)
@@ -104,8 +104,7 @@ def bind_local(store, scope, member, *, vision=False, web=False, auto=False, sea
             video.configure(db, scope.key, enabled=True)
             grants.add("links.media")
         if web or auto or search or browser:
-            share_sources.configure(db, scope.key, enabled=web, auto=auto, search=search, browser=browser,
-                                    llm_review=llm_review)
+            share_sources.configure(db, scope.key, enabled=web, auto=auto, search=search, browser=browser)
             grants.add("links.read")
             if browser and scope.kind == "group":
                 grants.add("links.render")

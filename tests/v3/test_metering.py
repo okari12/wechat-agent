@@ -11,7 +11,7 @@ from wechat_agent.v3 import metering
 from wechat_agent.v3.budget import Budget
 from wechat_agent.v3.contracts import Message
 
-from .support import ALICE, MONTH, ROOM, ask, deliver
+from .support import ALICE, MONTH, ROOM, ask, deliver, failed_delivery
 from .test_operator_commands import OTHER
 from .test_operator_commands import panel as panel  # noqa: PLC0414 - shared pytest fixture
 from .test_operator_preview import preview
@@ -107,7 +107,7 @@ def test_preview_shares_counters_and_group_money_ceiling_with_chat(panel):
     assert r.mac.show()["data"]["monitor"]["calls"] == 2
     rid = r.app.receive(ROOM, Message("x", ALICE, "再来", r.now[0], True))
     assert r.app.work_one() == rid
-    assert "费用" in deliver(r).text
+    failed_delivery(r, "cost_limit")
     assert r.app.status(ROOM, ALICE, rid)["model_calls"] == 0
     assert totals(r)["calls"] == 2
     r.now[0] += 86400000

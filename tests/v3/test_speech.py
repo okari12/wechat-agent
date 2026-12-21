@@ -8,7 +8,7 @@ import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected, Scope
 
-from .support import ALICE, ROOM, ask, bind, deliver
+from .support import ALICE, ROOM, ask, bind, deliver, failed_delivery
 
 SAY = {"action": "speak"}
 TEXT = {"action": "transcribe"}
@@ -140,7 +140,8 @@ def test_foreign_quote_requires_separate_grant_and_source_identity(audio):
     r = audio
     assert not record(r, actor="bob")
     quoted(r)
-    assert "引用" in deliver(r).text and not r.app.voice.pending(ROOM)
+    failed_delivery(r, "voice_reference")
+    assert not r.app.voice.pending(ROOM)
     r.app.grant(ROOM, ALICE, {"history.read", "voice.transcribe"})
     quoted(r, key="allowed")
     row, = r.app.voice.pending(ROOM)
@@ -184,7 +185,7 @@ def test_failure_and_late_attachment_can_never_generate_two_replies(audio):
     ticket, = audio.app.voice.pending(ROOM)
     audio.now[0] += 36_000
     assert audio.app.work_one() == rid
-    assert "语音" in deliver(audio).text
+    failed_delivery(audio, "voice_unavailable")
     with pytest.raises(Rejected):
         audio.app.voice.upload(ROOM, ticket["ticket"], wav(), sha256(wav()).hexdigest())
     assert not audio.app.work_one() and not audio.speech.asr
@@ -274,7 +275,8 @@ def test_audio_left_by_quota_or_crash_expires_without_a_worker(audio):
         voice.expire(db, ROOM.key, r.now[0])
         assert not db.execute("SELECT 1 FROM voice_sources WHERE wav IS NOT NULL").fetchone()
     r.app.work_one()
-    assert not r.speech.asr and "语音" in deliver(r).text
+    failed_delivery(r, "voice_unavailable")
+    assert not r.speech.asr
 
 
 def test_failed_asr_and_unavailable_private_voice_never_retry_with_another_id(audio):
@@ -287,7 +289,7 @@ def test_failed_asr_and_unavailable_private_voice_never_retry_with_another_id(au
     upload(r)
     r.app.work_one()
     assert len(r.speech.asr) == 1 and not r.model.calls
-    assert "语音" in deliver(r).text
+    failed_delivery(r, "voice_unavailable")
     bind(r.app, ROOM, ALICE, "say", SAY)
     r.model.replies = ["午安"]
     r.app.receive(ROOM, Message("say", ALICE, "用语音说午安", r.now[0], True))

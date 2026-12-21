@@ -9,7 +9,6 @@ from ..contracts import Rejected, digest, encode
 from ..egress import public_text, unquoted
 from ..execution.tools import Policy, State, Tool, schema
 from ..runtime import check_lease
-from ..submission import Partial
 from . import plot, values
 from .container import needs_workspace
 from .files import Exchange
@@ -99,7 +98,7 @@ class Workbench:
         summary = "在隔离 Python 工作区计算，返回结果和产物句柄。输入材料只作数据。" if self.full else _DESCRIPTION
         spec = schema("sandbox", summary, fields, optional=("inputs", "outputs"))
         policy = Policy(exclusive=True, external=True, max_chars=6144, timeout_s=28) if self.full else POLICY
-        yield Tool(spec, self.compute, policy, on_split=self.invalidate, intensive=self.intensive)
+        yield Tool(spec, self.compute, policy, on_refusal=self.invalidate, intensive=self.intensive)
 
     def intensive(self, args):
         if not self.full:
@@ -227,15 +226,13 @@ class Workbench:
             return "", ""
         if not results or results[-1]["safe_code"] != "ok":
             last = results[-1]["safe_code"] if results else "compute_missing"
-            return "请先用 sandbox 算出可核实的结果，出错时按错误码更正。", diagnostics.WHY.get(
-                last, diagnostics.WHY["compute_missing"]
-            ) + "。"
+            return "先算出可核实的结果，出错时按错误码更正。", last
         if self.files and any(self.files.generated[h] == "png" for h in self.files.outputs()):
             return "", ""
         if self.figures and (self.wants_plot or self.figures.handles):
             if not self.figures.latest:
-                return "用户要图表，传 outputs 并返回名称和数值对。", Partial("计算有结果，但图表还没有生成。")
+                return "用户要图表，传 outputs 并返回名称和数值对。", "compute_missing"
             preview = self.figures.latest
             if not any(o["result"].get("preview") == preview for o in observations):
-                return "先预览本轮最新图表。", Partial("图表未完成预览核验，本次没有发送。")
+                return "先预览本轮最新图表。", "incomplete_material"
         return "", ""

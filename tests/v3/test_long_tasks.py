@@ -4,7 +4,6 @@ from dataclasses import replace
 
 import pytest
 
-from wechat_agent.v3 import progress
 from wechat_agent.v3.contracts import Message, Rejected
 from wechat_agent.v3.delivery import enqueue
 from wechat_agent.v3.runtime import (
@@ -41,7 +40,7 @@ def packets(r, rid):
 
 def tick(r):
     with r.app.store.write() as db:
-        progress.tick(db, ROOM.key, r.now[0], enqueue)
+        r.app.delivery.recover(db, ROOM.key, r.now[0])
 
 
 def handoff(r, actor=ALICE, key="request"):
@@ -67,14 +66,6 @@ def finish(r, rid):
     assert r.app.work_one(lane="share") == rid
     assert row(r, rid)["state"] == "committed"
     assert "周六" in packets(r, rid)[0]["text"]
-
-
-def notice(r, rid):
-    r.now[0] += 11_000
-    tick(r)
-    child = row(r, rid)["notice"]
-    assert child and packets(r, child)[0]["state"] == "pending"
-    return child
 
 
 def test_cutoff_includes_initial_queue_renew_restart_and_revision(trial):
@@ -162,86 +153,31 @@ def test_slots_across_workers_keep_chat_lane_free_and_waiting_costs_time(trial):
     assert row(r, first)["phase"] == "done" and row(r, second)["phase"] == "held"
 
 
-@pytest.mark.parametrize(("stage", "expected"), [
-    ("computed", "算出一部分结果了，完成后回复。"),
-    ("prepared", "部分附件准备好了，完成后回复。"),
-    ("previewed", "已读取部分内容，还在整理，完成后回复。"),
-])
-def test_notice_uses_only_the_verified_stage(trial, stage, expected):
-    rid = parked(trial)
-    with trial.app.store.write() as db:
-        db.execute("UPDATE task_work SET stage=? WHERE run=?", (stage, rid))
-    notice(trial, rid)
-    assert deliver(trial).text == expected
-    assert len(trial.model.calls) == 1
-
-
-def test_single_progress_after_verified_checkpoint_and_restart(trial):
+@pytest.mark.parametrize("stage", ["computed", "prepared", "previewed", "material"])
+def test_timers_and_restart_stay_quiet_until_final_delivery(trial, stage):
     r = trial
     rid = parked(r)
-    r.now[0] += 10_999
-    tick(r)
-    assert not row(r, rid)["notice"]
-    r.now[0] += 1
-    tick(r)
-    child = row(r, rid)["notice"]
-    assert child and not packets(r, rid) and len(r.model.calls) == 1
-    assert r.app.status(ROOM, ALICE, child)["parent"] == rid
-    assert deliver(r).text == "查到一部分资料了，还在整理，完成后回复。"
+    with r.app.store.write() as db:
+        db.execute("UPDATE task_work SET stage=? WHERE run=?", (stage, rid))
+    for delta in (10_999, 1, 30_000):
+        r.now[0] += delta
+        tick(r)
+        assert not row(r, rid)["notice"] and not r.app.delivery.claim(ROOM, "desk")
     r.app.close()
     r.app = r.reopen()
     tick(r)
-    assert not r.app.delivery.claim(ROOM, "desk") and row(r, rid)["notice"] == child
-    with r.app.store.read() as db:
-        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 1
-        assert db.execute("SELECT 1 FROM trace WHERE run=? AND stage='view' AND code='activity'", (child,)).fetchone()
+    assert len(r.model.calls) == 1 and not r.app.delivery.claim(ROOM, "desk")
     finish(r, rid)
-    assert packets(r, rid)[0]["part"] == 0 and "周六" in deliver(r).text
+    assert "周六" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
 
 
-@pytest.mark.parametrize("mode", ["pending", "leased", "failed", "submitting", "uncertain", "confirmed"])
-def test_terminal_wins_except_already_submitted_notice(trial, mode):
+def test_manual_progress_only_when_asked(trial):
     r = trial
     rid = parked(r)
-    child = notice(r, rid)
-    d = r.app.delivery
-    if mode in {"uncertain", "confirmed"}:
-        deliver(r, "failed" if mode == "uncertain" else mode)
-    if mode == "failed":
-        failed = d.claim(ROOM, "desk")
-        assert d.receipt(ROOM, "desk", failed.attempt, "failed") == "failed"
-    if mode in {"leased", "submitting"}:
-        packet = d.claim(ROOM, "desk")
-        if mode == "submitting":
-            assert d.begin(ROOM, "desk", packet.attempt)
-    finish(r, rid)
-    expect = "cancelled" if mode in {"pending", "leased"} else mode
-    assert packets(r, child)[0]["state"] == expect
-    if mode == "leased":
-        assert not d.begin(ROOM, "desk", packet.attempt)
-    if mode == "submitting":
-        d.receipt(ROOM, "desk", packet.attempt, "confirmed")
-        assert packets(r, child)[0]["state"] == "confirmed"
-    assert "周六" in deliver(r).text and not d.claim(ROOM, "desk")
-
-
-@pytest.mark.parametrize("when", ["before", "pending", "leased", "confirmed"])
-def test_manual_progress_read_suppresses_auto_and_never_calls_model(trial, when):
-    r = trial
-    rid = parked(r)
-    ref = ""
-    if when != "before":
-        child = notice(r, rid)
-        if when == "leased":
-            packet = r.app.delivery.claim(ROOM, "desk")
-        if when == "confirmed":
-            deliver(r)
-            ref = packets(r, child)[0]["id"]
-    ask = receive(r, "到哪了？", "status", reply_to=ref)
+    r.now[0] += 11_000
+    tick(r)
+    ask = receive(r, "到哪了？", "status", reply_to="request")
     assert r.app.status(ROOM, ALICE, ask)["parent"] == rid
-    assert row(r, rid)["quiet"]
-    if when == "leased":
-        assert not r.app.delivery.begin(ROOM, "desk", packet.attempt)
     assert deliver(r).text == "查到一部分资料了，还在整理。"
     r.now[0] += 15_000
     tick(r)
@@ -250,26 +186,13 @@ def test_manual_progress_read_suppresses_auto_and_never_calls_model(trial, when)
     finish(r, rid)
 
 
-@pytest.mark.parametrize("when", ["pending", "leased", "submitting"])
-def test_stop_is_an_immediate_fence_for_execution_and_pending_progress(trial, when):
+def test_stop_is_an_immediate_fence_for_execution(trial):
     r = trial
     rid = parked(r)
-    child = notice(r, rid)
     d = r.app.delivery
-    if when != "pending":
-        packet = d.claim(ROOM, "desk")
-        if when == "submitting":
-            assert d.begin(ROOM, "desk", packet.attempt)
     control = receive(r, "停一下", "halt", reply_to="request")
     assert r.app.status(ROOM, ALICE, control)["parent"] == rid
     assert row(r, rid)["state"] == "cancelled" and not row(r, rid)["checkpoint"]
-    if when == "submitting":
-        assert packets(r, child)[0]["state"] == "submitting"
-        assert d.receipt(ROOM, "desk", packet.attempt, "confirmed") == "confirmed"
-    else:
-        assert packets(r, child)[0]["state"] == "cancelled"
-        if when == "leased":
-            assert not d.begin(ROOM, "desk", packet.attempt)
     assert "停止" in deliver(r).text
     r.now[0] += 17_000
     assert not r.app.work_one() and not d.claim(ROOM, "desk")
@@ -303,24 +226,6 @@ def test_late_stop_reports_exact_delivery_state(trial, mode):
         assert "还不能确认" in reply and "取消" not in reply
     else:
         assert "取消" in reply and packets(r, rid)[0]["state"] == "cancelled"
-
-
-@pytest.mark.parametrize("phase", ["before_claim", "before_begin"])
-def test_delivery_rechecks_parent_even_without_a_terminal_transition(trial, phase):
-    r = trial
-    rid = parked(r)
-    child = notice(r, rid)
-    d = r.app.delivery
-    if phase == "before_begin":
-        packet = d.claim(ROOM, "desk")
-    # Manual clarification hold keeps the original run active, but a notice would be stale.
-    with r.app.store.write() as db:
-        db.execute("INSERT INTO clarification_holds VALUES(?,?,?)", (ROOM.key, rid, child))
-    if phase == "before_begin":
-        assert not d.begin(ROOM, "desk", packet.attempt)
-    else:
-        assert d.claim(ROOM, "desk") is None
-    assert packets(r, child)[0]["state"] == "cancelled"
 
 
 @pytest.mark.parametrize("prefix", ["event:", "join:", "auto-share:", "follow:", "ambient:"])
@@ -367,12 +272,13 @@ def test_cancel_during_external_call_blocks_next_operation_and_final(trial):
 def test_explicit_authority_change_while_parked_discards_work_and_notice(trial):
     r = trial
     rid = parked(r)
-    child = notice(r, rid)
+    r.now[0] += 11_000
+    tick(r)
     r.app.grant(ROOM, ALICE, set())
     assert not r.app.delivery.claim(ROOM, "desk")
     assert not r.app.work_one()
     assert row(r, rid)["state"] == "cancelled"
-    assert packets(r, child)[0]["state"] == "cancelled" and len(r.web.calls) == 2
+    assert not packets(r, rid) and len(r.web.calls) == 2
 
 
 def test_ambiguous_same_owner_needs_quote_then_releases_other_task(trial):
@@ -408,16 +314,16 @@ def test_late_evidence_and_timer_use_real_workers(trial, monkeypatch):
     r.web.pages += [ARTICLE, LATER]
     assert r.app.work_one(lane="share") == rid
     checked = Event()
-    real = progress.tick
+    real = r.app.delivery.recover
 
     def check(*args):
         real(*args)
         checked.set()
 
-    monkeypatch.setattr(progress, "tick", check)
+    monkeypatch.setattr(r.app.delivery, "recover", check)
     with workers(r.app, ROOM, interval=0.02):
         assert checked.wait(timeout=3)
-    assert row(r, rid)["notice"] and "查到一部分资料" in deliver(r).text
+    assert not row(r, rid)["notice"] and not r.app.delivery.claim(ROOM, "desk")
     assert len(r.model.calls) == 1 and len(r.web.calls) == 2
 
 
@@ -468,19 +374,21 @@ def test_unknown_second_request_not_reissued_after_worker_lost(trial):
     assert row(r, rid)["phase"] == "done"
 
 
-def test_revision_suppresses_queued_notice_and_does_not_issue_another(trial):
+def test_revision_resets_verified_stage_and_stays_quiet(trial):
     r = trial
     rid = parked(r)
-    child = notice(r, rid)
+    r.now[0] += 11_000
+    tick(r)
+    r.web.pages = []
     correction = Message("fix", ALICE, "对比一下日期，" + REQUEST, r.now[0], True)
     assert r.app.amend(ROOM, rid, 1, correction) == 2
-    assert packets(r, child)[0]["state"] == "cancelled" and row(r, rid)["stage"] == ""
+    assert not packets(r, rid) and row(r, rid)["stage"] == ""
     r.model.replies += [PAIR]
-    r.web.pages += [ARTICLE, LATER]
+    r.web.pages += [LATER]  # First article is already in the scoped cache.
     assert r.app.work_one(lane="share") == rid
     assert row(r, rid)["stage"] == "material"
     tick(r)
-    assert row(r, rid)["notice"] == child and len(packets(r, child)) == 1
+    assert not row(r, rid)["notice"] and not packets(r, rid)
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -492,18 +400,6 @@ def test_ordinary_chat_keeps_original_budget_and_no_heavy_slot(trial):
         assert task["id"] == rid and not task["read"]["heavy"]
         assert read_deadline(task) == r.now[0] + 90_000
     assert row(r, rid)["phase"] == "light"
-
-
-def test_expired_notification_does_not_turn_into_a_second_one(trial):
-    r = trial
-    rid = parked(r)
-    child = notice(r, rid)
-    r.now[0] += progress.NOTICE_TTL
-    assert not r.app.delivery.claim(ROOM, "desk")
-    tick(r)
-    assert packets(r, child)[0]["state"] == "expired" and row(r, rid)["notice"] == child
-    finish(r, rid)
-    assert "周六" in deliver(r).text
 
 
 def test_committed_changes_keep_receipt_but_not_unsent_media(trial):
@@ -533,7 +429,7 @@ def test_manual_status_before_upgrade_stays_quiet_after_promotion(trial):
     assert r.app.work_one(lane="share") == rid
     r.now[0] += 11_000
     tick(r)
-    assert row(r, rid)["quiet"] and not row(r, rid)["notice"]
+    assert not row(r, rid)["notice"]
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -569,12 +465,11 @@ def test_concurrent_timer_writers_cannot_emit_duplicate_notices(trial):
     def issue(app):
         both.wait()
         with app.store.write() as db:
-            progress.tick(db, ROOM.key, r.now[0], enqueue)
+            app.delivery.recover(db, ROOM.key, r.now[0])
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(issue, (r.app, other)))
-    assert len(packets(r, row(r, rid)["notice"])) == 1
-    assert "一部分资料" in deliver(r).text
+    assert not row(r, rid)["notice"] and not packets(r, rid)
     assert not other.delivery.claim(ROOM, "desk")
 
 
@@ -611,9 +506,10 @@ def test_replayed_input_returns_parent_and_not_the_progress_child(trial):
     r = trial
     accepted = r.now[0]
     rid = parked(r)
-    child = notice(r, rid)
+    r.now[0] += 11_000
+    tick(r)
     duplicate = Message("request", ALICE, REQUEST, accepted, True)
-    assert r.app.receive(ROOM, duplicate) == rid != child
+    assert r.app.receive(ROOM, duplicate) == rid and not row(r, rid)["notice"]
     assert len(r.model.calls) == 1
 
 

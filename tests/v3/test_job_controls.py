@@ -47,8 +47,8 @@ def executed(trial_with_jobs):
 def test_status_reply_preserves_its_exact_task_target(executed, text, action):
     t = executed
     deliver(t)
-    run(t, "刚才你做了什么？", key="status")
-    assert "定时委托" in deliver(t).text
+    from .test_diagnostics import status_view
+    assert "定时委托" in str(status_view(t, "刚才你做了什么？", "status"))
     t.model.replies = [control(action), "收到"]
     rid = run(t, text, key="control")
     assert t.app.status(ROOM, ALICE, rid)["reason"] == action

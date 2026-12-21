@@ -9,7 +9,7 @@ from evals.v3.golden.replay import exercise
 from wechat_agent.v3.providers import NativeRead
 from wechat_agent.v3.public_reader import Page
 
-from .native_support import FETCH, LINK, WALL, run, tools
+from .native_support import FETCH, LINK, WALL, last_tool, run, tools
 from .support import deliver
 
 
@@ -24,9 +24,10 @@ from .support import deliver
 def test_source_fallback_preserves_a_second_missing_requirement(trial, text):
     r = trial
     r.web.pages = [WALL]
-    r.model.replies = [FETCH, "原文告诉我你没有产出。"]
+    r.model.replies = [FETCH, "原网页打不开，你先给我一点岗位和工作细节吧？"]
     run(r, text + LINK)
     answer = deliver(r).text
+    assert last_tool(r)["safe_code"] == "access_wall"
     assert "原网页" in answer and "岗位" in answer and "没有产出" not in answer
     assert "他" in text or "你" in answer
 
@@ -34,7 +35,7 @@ def test_source_fallback_preserves_a_second_missing_requirement(trial, text):
 def test_no_invented_missing_role_when_task_already_provides_it(trial):
     r = trial
     r.web.pages = [WALL]
-    r.model.replies = [FETCH, "这篇文章的内容很难理解。"]
+    r.model.replies = [FETCH, "原网页打不开，能发个截图吗？"]
     run(r, "我是做前端的，结合我的技能分析 " + LINK)
     answer = deliver(r).text
     assert "原网页" in answer and "岗位" not in answer
@@ -50,9 +51,8 @@ def test_second_restricted_hit_can_recover_with_a_shorter_approved_public_term(t
         FETCH,
         tools(("first", "web_search", {"query": "观测项目公告"})),
         tools(("detail", "web_fetch", {"target": "hit1"})),
-        "仅检索到摘要。",
         tools(("retry", "web_search", {"query": "观测项目"})),
-        "日期是周四。",
+        "摘要里说日期是周四。",
     ]
     run(r, "查观测项目公告 " + LINK)
     assert [name for name, *_ in r.web.calls] == ["read", "search", "read", "search"]

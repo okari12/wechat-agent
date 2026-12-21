@@ -83,14 +83,22 @@ def scripted_exchange(data, messages, tools):
     if results and "web_fetch" in offered and (retry := results[-1].get("same_article")):
         return call("web_fetch", **retry)
     items = [item for row in results for item in row.get("items", ())]
+    if any(g.get("safe_code") in {"media_too_large", "video_duration"} for r in results for g in r.get("gaps", [])):
+        return stop("视频超过了大小或时长限制，没法附上。")
     if items:
-        return stop("\n".join(i["text"] for i in items)[:1200])
+        prefix = "正文访问受限，卡片上写着：" if items[0].get("coverage") == "card" else ""
+        return stop(prefix + "\n".join(i["text"] for i in items)[:1200])
     searches = sum(o["tool"] == "web_search" for o in observed)
     if "web_search" in offered and "山谷" in question and "查" in question and searches < 2:
         if not searches:
             return call("web_search", query="山谷项目 0491" if "0491" in question else "山谷项目")
         if results[-1]["safe_code"] == "empty_result":
             return call("web_search", query="山谷")
+    codes = {r["safe_code"] for r in results}
+    if "read_timeout" in codes:
+        return stop("这次查资料超时了。")
+    if "access_wall" in codes:
+        return stop("页面需登录或验证，暂时没找到公开的原文。")
     if results:
         return stop("暂时没有可核实的材料。")
     return stop("目前没有足够的信息。")

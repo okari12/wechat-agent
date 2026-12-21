@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import json
-import re
-from dataclasses import dataclass
 
 from . import goal_projection
-from .activity import lookup, projection
+from .activity import lookup
 from .contracts import digest, encode
 from .diagnostic_codes import (
     _ALIASES,
@@ -37,21 +35,16 @@ __all__ = [
     "attempt",
     "code",
     "compact",
-    "explain",
     "previous",
     "reasons",
     "record",
     "requirement",
     "summary",
-    "target",
     "transport",
 ]
 
 TTL_MS = lookup.PROMPT_MS
 MAX_CONTEXT_BYTES = 300
-_CHANNEL_QUERY = re.compile(
-    r"(?:刚才|刚刚|上次|这次)(?:是|你)?(?:怎么查的|怎么搜的|用的什么搜索|用什么渠道查的|走的哪个渠道)[？?。]?"
-)
 
 
 def _safe_attempts(rows):
@@ -253,9 +246,9 @@ def _recent(db, s, actor, through, now, *, quote="", exceptional=True, automatic
     return row, info, last + TTL_MS, public
 
 
-def previous(db, run, now):
+def previous(db, run, now, *, quote=''):
     """Use one source for both execution and delivery, even if older receipts arrive late."""
-    return _recent(
+    recent = _recent(
         db,
         run["s"],
         run["actor"],
@@ -263,8 +256,13 @@ def previous(db, run, now):
         now,
         exceptional=False,
         automatic=True,
-        before=run["id"],
+        before=run["id"], quote=quote,
     )
+    bound = db.execute("SELECT source,revision,expires FROM diagnostic_refs WHERE s=? AND run=?",
+                       (run["s"],run["id"])).fetchone()
+    if bound and (not recent or now >= bound[2] or (recent[0]["id"],recent[0]["revision"]) != tuple(bound[:2])):
+        return None
+    return recent
 
 
 def compact(info):
@@ -288,134 +286,3 @@ def compact(info):
                 break
             summary.pop(remove, None)
     return result
-
-
-@dataclass(frozen=True)
-class Reference:
-    """An empty reference answers a direct status request without granting a fresh action."""
-
-    source: str = ""
-    revision: int = 0
-    expires: int = 0
-    public: bool = False
-
-    def bind(self, db, scope, run):
-        if self.source:
-            db.execute(
-                "INSERT INTO diagnostic_refs VALUES(?,?,?,?,?,?)",
-                (scope, run, self.source, self.revision, self.expires, int(self.public)),
-            )
-
-
-def target(db, s, msg, through, now, *, direct=False):
-    value = msg.text.strip()
-    bare = bool(re.fullmatch(r"[?？]{1,3}", value))
-    if not bare and not (direct or msg.addressed or msg.reply_to):
-        return None
-    status = projection.status_question(value)
-    if (
-        not bare
-        and not status
-        and not _CHANNEL_QUERY.fullmatch(value)
-        and not re.fullmatch(
-            r"(?:刚才|刚刚|上次|之前|这次|那条)?(?:为啥|为什么|怎么|咋|什么原因).{0,10}"
-            r"(?:没(?:有)?(?:成功|发|收到|回复|图|搜到|完成|结果|声音|回)|失败|跳过|报错|不行|发不出|做不到|回事).{0,10}",
-            value,
-        )
-    ):
-        return None
-    recent = _recent(
-        db,
-        s,
-        msg.actor,
-        through,
-        now,
-        quote=msg.reply_to,
-        exceptional=bare and not msg.reply_to,
-        automatic=not _CHANNEL_QUERY.fullmatch(value),
-    )
-    if recent:
-        row, _, expires, public = recent
-        return Reference(row["id"], row["revision"], expires, public)
-    if status and (direct or msg.addressed):
-        return Reference()
-    return None
-
-
-def explain(db, run, now):
-    ref = db.execute("SELECT * FROM diagnostic_refs WHERE s=? AND run=?", (run["s"], run["id"])).fetchone()
-    row = (
-        db.execute(
-            "SELECT * FROM runs WHERE s=? AND id=? AND revision=?", (run["s"], ref["source"], ref["revision"])
-        ).fetchone()
-        if ref
-        else None
-    )
-    if (
-        not row
-        or ref["expires"] <= now
-        or not lookup.visible(db, row, now)
-        or (not ref["public"] and row["actor"] != run["actor"])
-        or (ref["public"] and not lookup.public_visible(db, row, run["actor"]))
-    ):
-        return "没有可确认的近期任务记录。"
-    request = db.execute(
-        "SELECT body,reply_to FROM events WHERE s=? AND key=? AND NOT excluded", (run["s"], run["event"])
-    ).fetchone()
-    if not request:
-        return "没有可确认的近期任务记录。"
-    info = summary(db, row, public=ref["public"], item=request["reply_to"])
-    if info.get("status") == "pending":
-        return "刚才的任务还在处理，没有重新执行。"
-    if not ref["public"]:
-        body = request["body"]
-        if projection.status_question(body) or (
-            not _CHANNEL_QUERY.fullmatch(body.strip())
-            and (info.get("goals") or row["reason"] == "create" and row["state"] == "committed")
-        ):
-            return projection.explain(projection.describe(db, row, info))
-        if _CHANNEL_QUERY.fullmatch(body.strip()):
-            channels = []
-            for step in info["steps"]:
-                for attempt_row in step.get("provider_attempts", ()):
-                    if label := CHANNELS.get(attempt_row["provider"]):
-                        why = WHY.get(
-                            attempt_row["detail"],
-                            "有返回结果" if attempt_row["detail"] == "ok" else "结果不明",
-                        )
-                        channels.append(f"{label}（{why}）")
-            if channels:
-                return "，随后使用".join(dict.fromkeys(channels)) + "。"
-            return "刚才没有可核实的外部查询记录。"
-    parts = [WHY[c] for c in reasons(info)[:3]]
-    if not ref["public"]:
-        for step in info.get("steps", []):
-            attempts = [a for a in step.get("provider_attempts", ()) if a["provider"] in CHANNELS]
-            if len(attempts) > 1 and attempts[0]["detail"] != "ok" and attempts[-1]["detail"] == "ok":
-                parts.insert(0, f'{CHANNELS[attempts[0]["provider"]]} 未成功，已从 {CHANNELS[attempts[-1]["provider"]]} 取得结果')
-                break
-    if info.get("missing_requirements"):
-        parts.insert(0, "涉及的功能是" + info["missing_requirements"][0])
-    if parts:
-        recovered = False
-        prior_failure = False
-        for step in info.get("steps", []):
-            attempts = step.get("provider_attempts", ())
-            if step["safe_code"] == "ok" and (
-                prior_failure
-                or attempts
-                and attempts[-1]["detail"] == "ok"
-                and any(a["detail"] != "ok" for a in attempts[:-1])
-            ):
-                recovered = True
-            prior_failure = step["safe_code"] != "ok" or any(
-                a["provider"] == "local" and a["detail"] != "ok" for a in attempts
-            )
-        if not info["delivery"].get("failed_reason") and recovered and not prior_failure:
-            parts.append("后来拿到了可用材料")
-        return "。".join(parts) + "。"
-    return {
-        "confirmed": "这条回复有微信确认回执。",
-        "pending": "这条回复还在等待微信回执。",
-        "none": "没有找到这条任务的发送记录。",
-    }.get(info["delivery"]["state"], "暂时无法确认投递结果。")

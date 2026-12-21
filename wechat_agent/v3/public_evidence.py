@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from urllib.parse import urlsplit
 
 from . import diagnostics, public_passages, share_review
@@ -35,10 +36,11 @@ def _citation(url, sites=None):
     return sites.citation_url(url) if sites else parsed.geturl()
 
 
-def collect(public, pairs, attempts, *, search, primary=False, visual=False):
+def collect(public, pairs, attempts, *, search, primary=False, visual=False, cached=None):
     items, candidates, gaps, pages = [], [], [], {}
-    if not search and public.auto_clip and len(pairs) == 1 and pairs[0][1].video:
-        public.access.choose_clip()
+    end = time.monotonic() + public.timeout
+    video = not search and len(pairs) == 1 and (public.access.clip or public.auto_clip and pairs[0][1].video)
+    images = not video or public.album and pairs[0][1].images and not public.access.denial
     denied_x = excludes_x(public.routes.request)
     # Preserve original positions across pages and across restarts, not across independent links.
     source_key = "search" if search else pairs[0][0]
@@ -60,7 +62,7 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False):
         title, body = excerpt(title, 160), clean(body, None)
         text = clip(body, 450 if search and not primary else ARTICLE_CHARS)
         if not visual and (not text or text == title) and not (
-            public.fetch_media and (page.video if public.access.clip else page.images)
+            public.fetch_media and (video and page.video or images and page.images)
         ):
             continue
         host = urlsplit(url).hostname
@@ -80,7 +82,7 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False):
         )
         positions = page.image_ordinals or tuple(range(1, len(page.images) + 1))
         slots = page.image_slots or len(page.images)
-        if public.fetch_media and not public.access.clip:
+        if public.fetch_media and images:
             # Preserve holes in native attachment lists, even when one image URL is missing.
             for index, url in zip(positions[:MAX_SHARE_IMAGES], page.images[:MAX_SHARE_IMAGES]):
                 if denied_x and is_x(url):
@@ -96,34 +98,23 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False):
             public.offsets[source_key] = offset
     code = "ok" if items else "empty_result" if search else "title_only"
     passages = public_passages.project(public, items, search=search)
-    if items and public.review_text and share_review.review(public.turn, public.run, items):
-        return public.deny()
     public.passages.update(passages)
-    if items and not public.review_text:
-        share_review.mark(public.turn, public.run, "review", "text_review_disabled")
     reply = {
         "safe_code": code,
         "items": items,
         "attempts": attempts or [diagnostics.attempt(pairs[0][1].channel, code)],
     }
-    # Search returns candidates. Budget and download a clip only after a specific fetch.
-    if search and public.access.clip:
+    if items and cached is not None:
+        if cached:
+            reply.update(assets=cached, asset_ids=[a["asset_id"] for a in cached])
         return reply
-    denial = public.access.clip_denial if public.access.clip else public.access.denial
-    if items and public.include_media and denial:
-        gap = {"safe_code": denial}
-        if public.access.clip:
-            gap["kind"] = "video"
-        reply["gaps"] = [gap]
-    elif public.include_media and items and public.access.clip:
-        if not search and len(pairs) == 1:
-            public.media.gather_clip(*pairs[0], reply, public.timeout)
-        else:
-            reply["gaps"] = [{"kind": "video", "safe_code": "media_unavailable"}]
-    elif public.include_media and items:
-        public.media.gather(candidates, reply, public.timeout, search=search, pages=pages)
-        if gaps:
-            reply["gaps"] = (gaps + reply.get("gaps", []))[:MAX_SHARE_IMAGES]
+    if items and public.include_media:
+        if images and (not video or candidates):
+            public.media.gather(candidates, reply, public.timeout, search=search, pages=pages)
+            if gaps:
+                reply["gaps"] = (gaps + reply.get("gaps", []))[:MAX_SHARE_IMAGES]
+        if video:
+            public.media.gather_clip(*pairs[0], reply, max(0, end - time.monotonic()), inspect=public.inspect_clip)
     return reply
 
 
@@ -145,6 +136,7 @@ def article(public, ref, url, row, page):
     if code != "ok":
         result = {
             "safe_code": diagnostics.code(code),
+            "status": page.status,
             "attempts": [diagnostics.attempt(page.channel, code)],
         }
         if code in ("access_wall", "login_required") and ref.startswith("link") and row.get("description"):
@@ -155,11 +147,7 @@ def article(public, ref, url, row, page):
                 "title": excerpt(safe_text(row["title"]), 160),
                 "text": excerpt(safe_text(row["description"]), 500),
             }
-            if (
-                share_review.screen(public.turn, public.run, title=card["title"], text=card["text"])
-                or public.review_text
-                and share_review.review(public.turn, public.run, [card])
-            ):
+            if share_review.screen(public.turn, public.run, title=card["title"], text=card["text"]):
                 return public.deny()
             result["items"] = [card]
         return result

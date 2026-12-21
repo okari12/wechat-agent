@@ -11,6 +11,7 @@ from wechat_agent.v3.contracts import encode
 
 from .native_support import names, receive, result, run, tools
 from .support import ALICE, MONTH, ROOM, deliver
+from .test_diagnostics import followup, status_view
 
 
 @pytest.fixture
@@ -37,12 +38,8 @@ def test_natural_schedule_lookup_is_visible_without_disclosing_the_reminder(nati
     listing = run(r, "查下我的定时任务", "list")
     assert "发月报" in deliver(r).text
     before = len(r.model.calls)
-    run(r, "你刚才做了什么？", "status")
-    assert "已查看提醒列表" in deliver(r).text
-    assert len(r.model.calls) == before
-    r.model.replies = ["我可以解释"]
-    run(r, "具体解释一下刚才的处理", "detail")
-    data = prompt(r)["last_activity"]
+    data = status_view(r, "你刚才做了什么？","status")
+    assert len(r.model.calls) == before+1
     assert data["action"] == "查看日程" and data["source"] == "对话"
     assert data["outputs"] == [{"kind": "文字", "receipt": "微信已确认"}]
     assert "schedule" in data["tools"]
@@ -59,15 +56,14 @@ def test_execution_is_independent_of_confirmation_and_late_ack(native, state):
         assert r.app.delivery.receipt(ROOM, "desk", packet.attempt, "failed") == "failed"
     else:
         packet = deliver(r, "uncertain")
-    run(r, "刚才的提醒设好了吗？", "ask")
-    answer = deliver(r).text
-    assert "已创建提醒" in answer and ("发送失败" if state == "failed" else "送达未知") in answer
+    data = followup(r, "ask")["last_activity"]
+    assert data["action"]=="新建日程"
+    assert data["outputs"][0]["receipt"] == ("发送失败" if state=="failed" else "送达未知")
     if state == "uncertain":
         assert r.app.delivery.receipt(ROOM, "desk", packet.attempt, "confirmed") == "confirmed"
-        run(r, "刚才发出去了吗", "late")
-        answer = deliver(r).text
-        assert "已创建提醒" in answer and "微信已确认" in answer and "未知" not in answer
-    assert len(r.app.jobs(ROOM, ALICE)) == 1 and len(r.model.calls) == 2
+        data=status_view(r,"刚才发出去了吗","late")
+        assert data["action"]=="新建日程" and data["outputs"][0]["receipt"]=="微信已确认"
+    assert len(r.app.jobs(ROOM, ALICE))==1 and len(r.model.calls)==(4 if state=="uncertain" else 3)
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -77,10 +73,10 @@ def test_timer_has_its_own_receipt_without_a_model_turn(native):
     deliver(r)
     r.now[0] = r.app.jobs(ROOM, ALICE)[0].next_at
     assert r.app.register_due() and "发月报" in deliver(r).text
-    run(r, "刚才你发的是什么？", "after_due")
-    text = deliver(r).text
-    assert "到期提醒已触发" in text and "微信已确认" in text and "发月报" not in text
-    assert len(r.model.calls) == 2 and not r.app.register_due()
+    assert len(r.model.calls)==2
+    data=status_view(r,"刚才你发的是什么？","after_due")
+    assert data["source"]=="定时任务" and "微信已确认" in str(data) and "发月报" not in str(data)
+    assert len(r.model.calls)==3 and not r.app.register_due()
 
 
 @pytest.mark.parametrize("state", ["created", "fired", "uncertain", "expired", "removed"])
@@ -99,7 +95,7 @@ def test_verified_host_result_is_not_denied_or_reused_as_a_new_receipt(native, s
             r.now[0] += lookup.PROMPT_MS
         elif state == "removed":
             r.app.exclude(ROOM, "order")
-        return "微信已确认发送成功。另一个群也已收到，我已取消提醒。"
+        return "刚才只是处理了你自己的提醒。"
 
     r.model.replies = [answer]
     run(r, "具体解释一下刚才的处理", "detail")
@@ -109,8 +105,8 @@ def test_verified_host_result_is_not_denied_or_reused_as_a_new_receipt(native, s
         if packet := r.app.delivery.claim(ROOM, "desk"):
             assert "上一条记录" not in packet.text and "微信已确认" not in packet.text
         return
-    text = deliver(r).text
-    assert "上一条记录" in text and "本轮没有执行新操作" in text
+    assert "自己的提醒" in deliver(r).text
+    text = projection.explain(prompt(r)["last_activity"])
     assert ("到期提醒已触发" if state == "fired" else "已创建提醒") in text
     assert ("送达未知" if state == "uncertain" else "微信已确认") in text
     assert all(word not in text for word in ("另一个群", "已取消", "发月报"))
@@ -186,16 +182,14 @@ def test_ordinary_chat_is_not_mirrored_or_confused_with_a_status_question(native
     deliver(r)
     run(r, "他刚才成功了吗", "other")
     assert len(r.model.calls) == 2 and "last_activity" not in prompt(r)
-    assert not projection.status_question("你刚才做了什么？请重复执行。")
+    assert not r.app.jobs(ROOM, ALICE)
 
 
-def test_status_without_a_matching_source_never_offers_actions(native):
+def test_status_without_a_matching_source_does_not_establish_a_receipt(native):
     r = native
     for key, target in (("none", ""), ("quote", "absent")):
-        rid = run(r, "刚才的提醒设好了吗？", key, reply_to=target)
-        assert r.app.status(ROOM, ALICE, rid)["reason"] == "diagnostic"
-        assert "没有可确认" in deliver(r).text
-    assert not r.model.calls and not r.app.jobs(ROOM, ALICE)
+        assert not status_view(r, "刚才的提醒设好了吗？", key, reply_to=target)
+    assert len(r.model.calls)==2 and not r.app.jobs(ROOM, ALICE)
 
 
 def test_proactive_answer_is_visible_only_to_triggering_member(rig):
@@ -204,11 +198,9 @@ def test_proactive_answer_is_visible_only_to_triggering_member(rig):
     r.model.replies = ["我来试试。"]
     first = r.app.receive(ROOM, Message("question", ALICE, "谁可以解释一下？", r.now[0]))
     assert r.app.work_one() == first and deliver(r).text == "我来试试。"
-    run(r, "你刚才做了什么？", "status")
-    assert "主动接话" in deliver(r).text
-    other = r.app.receive(ROOM, Message("question2", "bob", "你刚才做了什么？", r.now[0], True))
-    assert r.app.work_one() == other and "没有可确认" in deliver(r).text
-    assert len(r.model.calls) == 1 and r.app.participation(ROOM)["used"] == 1
+    assert "主动接话" in str(status_view(r,"你刚才做了什么？","status"))
+    assert not status_view(r,"你刚才做了什么？","question2","bob")
+    assert len(r.model.calls)==3 and r.app.participation(ROOM)["used"]==1
 
 
 def test_report_projection_honours_actual_fallback_and_shared_delivery(native):
@@ -229,12 +221,11 @@ def test_report_projection_honours_actual_fallback_and_shared_delivery(native):
     assert r.app.delivery.receipt(ROOM, "desk", text.attempt, "confirmed") == "confirmed"
     assert not r.app.delivery.claim(ROOM, "desk")
     for actor in (ALICE, "bob"):
-        rid = r.app.receive(ROOM, Message("query" + actor, actor, "刚才的群报发出去了吗？", r.now[0], True))
-        assert r.app.work_one() == rid
-        answer = deliver(r).text
-        assert "1 条消息" in answer and "改投文字" in answer and "微信已确认发送文字" in answer
-        assert "周四验收" not in answer and "小张" not in answer
-    assert len(r.model.calls) == 5
+        info = status_view(r,"刚才的群报发出去了吗？","query"+actor,actor)
+        assert info["report"]["messages"]==1 and "改投文字" in info["fallback"]
+        assert info["outputs"] == [{"kind":"文字","receipt":"微信已确认"}]
+        assert "周四验收" not in str(info) and "小张" not in str(info)
+    assert len(r.model.calls)==7
 
 
 def test_receipt_and_issue_are_from_the_same_request_after_a_late_failure(native):
@@ -264,10 +255,8 @@ def test_public_quote_can_only_confirm_the_exact_item(native):
     with r.app.store.write() as db:
         enqueue(db, ROOM.key, rid, r.now[0], "同一任务中的其他消息", part=1)
     deliver(r, "uncertain")
-    q = r.app.receive(ROOM, Message("public", "bob", "发出去了吗？", r.now[0], True, reply_to=first.item))
-    assert q and r.app.work_one() == q
-    assert deliver(r).text == "这条回复有微信确认回执。"
-    assert len(r.model.calls) == 2
+    info=followup(r,"public", actor="bob", reply_to=first.item)
+    assert info["last_activity"]=={"delivery":{"state":"confirmed"}} and len(r.model.calls)==3
 
 
 def test_history_lookup_does_not_become_the_last_operation_or_an_old_reply(native):
@@ -277,8 +266,7 @@ def test_history_lookup_does_not_become_the_last_operation_or_an_old_reply(nativ
     r.model.replies = [tools(("get", "recall", {"collections": ["activity"]})), "不能把历史当作新操作"]
     run(r, "查一下我的执行记录", "history")
     assert "送达未知" in deliver(r).text
-    run(r, "你刚才做了什么？", "status")
-    assert "已创建提醒" in deliver(r).text
+    assert status_view(r,"你刚才做了什么？","status")["action"]=="新建日程"
     r.now[0] += lookup.PROMPT_MS + 1
     r.model.replies = ["早上好"]
     run(r, "早", "morning")
@@ -294,24 +282,24 @@ def test_search_followup_names_actual_tool_without_revealing_query_or_repeating_
     r.model.replies = [FETCH, "周五能看到行星。"]
     run(r, "读 " + LINK, "url")
     deliver(r)
-    run(r, "你刚才干了啥？", "status")
-    reply = deliver(r).text
-    assert "读取链接或媒体" in reply and "行星" not in reply and "private" not in reply
-    assert len(r.model.calls) == 2 and len(r.web.calls) == 1
+    info=status_view(r,"你刚才干了啥？","status")
+    assert "web_fetch" in info["tools"] and "行星" not in str(info) and "private" not in str(info)
+    assert len(r.model.calls)==3 and len(r.web.calls)==1
 
 
 def test_automatic_share_can_be_explained_without_another_request_to_the_site(rig):
-    from .test_shares import ALLOW, OK, Reader, card
+    from .test_shares import OK, Reader, card
 
     r = rig
+    from .support import enable_tools
+    enable_tools(r)
     r.app.web = Reader()
-    r.app.set_web(ROOM, enabled=True, auto=True, llm_review=True)
-    r.model.replies = [ALLOW, OK]
+    r.app.set_web(ROOM, enabled=True, auto=True)
+    r.model.replies = [OK["text"]]
     rid = card(r, "auto", actor=ALICE)
     assert rid and r.app.work_one() == rid
     assert "等待" in deliver(r).text
-    run(r, "你刚才做了什么？", "explain")
-    assert "读取分享" in deliver(r).text
+    assert "web_fetch" in status_view(r,"你刚才做了什么？","explain")["tools"]
     assert len(r.model.calls) == 2 and len(r.app.web.calls) == 1
 
 
@@ -321,7 +309,7 @@ def test_recall_history_needs_the_existing_grant(native):
     rid = run(r, "查一下我的执行记录")
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "permission_denied"
     assert not r.model.calls and not r.web.calls
-    assert "权限" in deliver(r).text
+    assert deliver(r).kind=="text" and "发月报" not in str(r.model.calls)
 
 
 def test_withdrawing_a_pending_cancellation_does_not_claim_the_job_was_removed(native):
@@ -334,7 +322,6 @@ def test_withdrawing_a_pending_cancellation_does_not_claim_the_job_was_removed(n
     receive(r, "别取消了", "stop")
     assert r.app.status(ROOM, ALICE, pending)["state"] == "cancelled"
     assert "停止" in deliver(r).text
-    run(r, "刚才做了什么？", "explain")
-    text = deliver(r).text
-    assert "日程没有改动" in text and "已取消提醒" not in text
-    assert len(r.app.jobs(ROOM, ALICE)) == 1 and len(r.model.calls) == 2
+    info=status_view(r,"刚才做了什么？","explain")
+    assert "已取消提醒" not in str(info)
+    assert len(r.app.jobs(ROOM,ALICE))==1 and len(r.model.calls)==3

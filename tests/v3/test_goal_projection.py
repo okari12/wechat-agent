@@ -11,7 +11,7 @@ from wechat_agent.v3.contracts import encode
 from .native_support import run
 from .support import ALICE, ROOM, deliver
 from .test_activity import prompt, schedule
-from .test_diagnostics import question
+from .test_diagnostics import followup, status_view
 
 
 @pytest.fixture
@@ -44,11 +44,10 @@ def test_bare_question_does_not_undo_schedule_when_packet_fails(native, multiple
             insert(db, rid, 2, "schedule", parts=[{"part": 0}])
     packet = r.app.delivery.claim(ROOM, "desk")
     r.app.delivery.receipt(ROOM, "desk", packet.attempt, "failed")
-    assert question(r) == r.app.work_one()
-    text = deliver(r).text
+    text = projection.explain(followup(r)["last_activity"])
     assert "已创建提醒" in text and "确认消息发送失败" in text
     assert ("查阅未完成" in text) == multiple
-    assert len(r.app.jobs(ROOM, ALICE)) == 1 and len(r.model.calls) == 2
+    assert len(r.app.jobs(ROOM, ALICE)) == 1 and len(r.model.calls) == 3
 
 
 def test_recent_private_goals_filter_revision_recheck_receipt_and_hide_on_public_quote(native):
@@ -66,10 +65,8 @@ def test_recent_private_goals_filter_revision_recheck_receipt_and_hide_on_public
     assert not any(x in encode(data) for x in ("private.invalid", "发月报", "computation", rid))
     r.app.delivery.receipt(ROOM, "desk", packet.attempt, "confirmed")
     assert all(g["receipt"] == "微信已确认" for g in inspect(r, rid)["goals"])
-    assert question(r, "public", actor="bob", reply_to=packet.item) == r.app.work_one()
-    assert deliver(r).text == "这条回复有微信确认回执。"
-    assert question(r, "own") == r.app.work_one()
-    assert "查阅部分完成" in deliver(r).text
+    assert followup(r,"public",actor="bob",reply_to=packet.item)["last_activity"]=={"delivery":{"state":"confirmed"}}
+    assert followup(r,"own")["last_activity"]["goals"][0]["result"]=="partial"
 
 
 def test_bundle_evidence_is_never_an_individual_receipt(native):
@@ -152,7 +149,6 @@ def test_status_for_two_goals_shows_held_schedule_without_replaying(native):
         insert(db, rid, 1, "reading", parts=[{"part": 0}])
         insert(db, rid, 2, "schedule", "failed", "repeat_forbidden")
     deliver(r)
-    run(r, "刚才的查询和提醒都完成了吗？", "status")
-    text = deliver(r).text
+    text=projection.explain(status_view(r,"刚才的查询和提醒都完成了吗？","status"))
     assert "查阅已完成" in text and "提醒未创建" in text and "循环提醒的权限" in text
-    assert len(r.model.calls) == 1 and not r.app.jobs(ROOM, ALICE)
+    assert len(r.model.calls) == 2 and not r.app.jobs(ROOM, ALICE)

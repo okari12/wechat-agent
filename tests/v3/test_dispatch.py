@@ -96,7 +96,7 @@ def test_manual_claim_uses_real_lane_and_rollback_does_not_advance_clock(trial):
     share = enqueue(trial, "share", actor="dan")
     later = enqueue(trial, "later", actor="joe")
     with trial.app.store.write() as db:
-        db.execute("UPDATE runs SET decision=? WHERE id=?", ('{"action":"read_share"}', share))
+        db.execute("UPDATE read_runs SET lane='share' WHERE run=?", (share,))
         db.execute("UPDATE read_runs SET lane='share' WHERE run=?", (later,))
     with pytest.raises(RuntimeError, match="rollback"), trial.app.store.write() as db:
         assert claim_run(db, now)["id"] == chat

@@ -15,6 +15,7 @@ from .native_support import (
     READ_OR_SEARCH,
     SEARCH,
     WALL,
+    last_tool,
     names,
     receive,
     result,
@@ -94,10 +95,12 @@ def test_recall_chains_by_native_id_without_replaying_assistant_draft(trial):
 def test_hidden_tools_never_run_or_fallback_to_old_planner(trial, first):
     r = trial
     r.app.grant(ROOM, ALICE, {"history.read"})
-    r.model.replies = [first, "已处理"]
+    r.model.replies = [first, "这项功能现在用不了。"]
     rid = run(r)
     assert r.app.status(ROOM, ALICE, rid)["reason"] != "answer"
-    assert not r.web.calls and not r.app.jobs(ROOM, ALICE) and len(r.model.calls) == 1
+    assert not r.web.calls and not r.app.jobs(ROOM, ALICE)
+    if len(r.model.calls) > 1:
+        assert len(r.model.calls) == 2 and last_tool(r)["safe_code"] in {"permission_denied", "service_unavailable", "feature_disabled"}
     assert "已处理" not in deliver(r).text
 
 
@@ -133,7 +136,7 @@ def test_wall_then_empty_then_new_query_returns_grounded_partial_once(trial):
         FETCH,
         SEARCH,
         tools(("refine", "web_search", {"query": "行星"})),
-        "周五能看到行星。",
+        "未读到原文，搜索摘要说周五能看到行星。\n[参考来源]",
     ]
     rid = run(r, READ_OR_SEARCH)
     assert [c[1] for c in r.web.calls] == [LINK, "行星 北京", "行星"]
@@ -161,10 +164,11 @@ def test_wall_then_empty_then_new_query_returns_grounded_partial_once(trial):
 
 def test_no_guess_if_stopped_before_required_fetch_repair_once(trial):
     r = trial
-    r.model.replies = ["我刚读了文章，定在周三", "我刚读了文章，定在周三"]
+    r.model.replies = ["我还没打开这篇。", "现在还没读到文章，发段原文吧？"]
     run(r, f"读一下 {LINK}")
     assert len(r.model.calls) == 2 and not r.web.calls
-    assert "周三" not in deliver(r).text
+    assert "指定来源还没读" in r.model.calls[-1]["instructions"]
+    assert deliver(r).text == "现在还没读到文章，发段原文吧？"
 
 
 @pytest.mark.parametrize(
@@ -220,16 +224,17 @@ def test_no_substitution_of_model_url_for_verified_link(trial):
     assert [c[1] for c in r.web.calls] == [LINK]
 
 
-def test_standalone_link_auto_route_does_not_intercept_long_text(trial):
+def test_link_with_long_text_retains_the_entire_question_in_the_shared_loop(trial):
     r = trial
     r.app.set_web(ROOM, enabled=True, auto=True)
-    assert (
-        r.app.receive(
-            ROOM, Message("aside", ALICE, "我想问另一件事。" * 20 + LINK, r.now[0])
-        )
-        is None
-    )
-    assert r.app.receive(ROOM, Message("link", ALICE, LINK, r.now[0]))
+    prompt = "我想问另一件事。" * 20
+    r.web.pages = [ARTICLE]
+    r.model.replies = ["先说你问的另一件事。"]
+    rid = r.app.receive(ROOM, Message("aside", ALICE, prompt + LINK, r.now[0]))
+    assert rid and r.app.work_one() == rid
+    assert prompt in str(r.model.calls[0]) and "private=token" not in str(r.model.calls)
+    assert deliver(r).text == "先说你问的另一件事。"
+    assert len(r.web.calls) == len(r.model.calls) == 1
 
 
 @pytest.mark.parametrize("mode", ["negative", "revised", "direct", "bare"])
@@ -362,11 +367,11 @@ def test_shared_transport_retry_limit_and_semantic_budget(trial):
         Page("unreadable", LINK, safe_code="upstream_503"),
         Page("restricted", LINK, safe_code="rate_limited"),
     ]
-    r.model.replies = [FETCH, "今天是周六"]
+    r.model.replies = [FETCH, "上游暂时限流了，稍后再试？"]
     rid = run(r, f"读一下 {LINK}")
     r.now[0] += 600
     assert r.app.work_one() == rid
-    assert len(r.web.calls) == 2 and "周六" not in deliver(r).text
+    assert len(r.web.calls) == 2 and deliver(r).text == "上游暂时限流了，稍后再试？"
     assert "upstream_503" in str(r.model.calls[1]) and "rate_limited" in str(
         r.model.calls[1]
     )
@@ -417,7 +422,7 @@ def test_recovery_never_delegates_text_to_an_index_or_admits_another_article(tri
         [Page("ok", PERMALINK + "1", "误入", "另一篇的内容")],
         [Page("ok", PERMALINK + "?secret=abc", "原帖", "同篇可查证的材料")],
     ]
-    r.model.replies = [FETCH, EXACT, NARROW, "得到了同篇可查证的材料。"]
+    r.model.replies = [FETCH, EXACT, NARROW, "只查到了同篇的摘要。"]
     run(r, "结合我的经历参考这篇文章 " + PERMALINK + "?tracking=OnlyMe")
     assert [q for action, q, _ in r.web.calls if action == "search"] == [
         '"https://x.com/i/article/930007"',
@@ -537,10 +542,10 @@ def test_card_with_login_wall_is_partial_evidence_not_proof_of_full_coverage(
         r.model.replies += [
             SEARCH,
             tools(("refine", "web_search", {"query": "行星"})),
-            "周五能看到行星。",
+            "卡片提到天气。原文未读到，搜索摘要说周五可以观测。",
         ]
     elif outcome == "card_only":
-        r.model.replies += [SEARCH, "卡片只说了注意天气。"]
+        r.model.replies += [SEARCH, "卡片只说了注意天气，搜索也没有收获。"]
     else:
         r.model.replies += ["卡片提到注意天气。"]
     run(r, request, reply_to="c")
@@ -676,7 +681,7 @@ def test_self_count_cannot_be_changed_to_a_text_query_by_model(trial):
 def test_failed_search_transport_closes_only_exhausted_route_after_resume(trial):
     r = trial
     r.web.pages = [TimeoutError(), TimeoutError()]
-    r.model.replies = [SEARCH, "没有任何结果"]
+    r.model.replies = [SEARCH, "请求超时了，暂时查不到。"]
     rid = run(r, "搜索 北京 行星")
     assert (
         len(r.web.calls) == 1
@@ -743,7 +748,7 @@ def test_x01_login_wall_rephrase_in_english_and_verify_article(trial):
             )
         ),
         tools(("notice", "web_fetch", {"target": "hit1"})),
-        "北京周五可以观测行星，其他日期未确认。",
+        "未读到指定原文，天文台公告说北京周五可以观测行星。\n[参考来源]",
     ]
     rid = run(r, "原帖打不开就换词查，周五北京能看到行星吗？ " + LINK)
     assert [c[1] for c in r.web.calls] == [

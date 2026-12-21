@@ -12,9 +12,9 @@ from .native_support import FETCH, result, run, tools
 from .support import ALICE, ROOM, deliver
 from .test_media import picture
 from .test_public_reader import BODY, reader
-from .test_share_media import FORWARD
+from .test_share_media import confirm_image, forward
 from .test_share_media import visual as visual  # noqa: PLC0414 - pytest fixture
-from .test_shares import ALLOW, OK, request
+from .test_shares import request
 from .test_shares import web as web  # noqa: PLC0414 - pytest fixture
 from .test_site_requests import BACKUP, CLIP, NOTE, SHARED, SITES, note, shared
 from .test_social_sources import ID, VIDEO, api
@@ -69,7 +69,7 @@ def test_douyin_mobile_short_link_reads_only_the_selected_video_and_preserves_or
         return httpx.Response(200, html=router())
 
     trial.app.web = reader(respond, sites=SITES)
-    trial.model.replies = [FETCH, "春季上新活动周五开始。"]
+    trial.model.replies = [FETCH, "春季上新活动周五开始。[参考来源]"]
     run(trial, "读一下 " + SHORT)
     assert calls == ["v.douyin.com", "www.iesdouyin.com"]
     item = result(trial.model.calls[1], "read")["items"][0]
@@ -134,7 +134,7 @@ def test_b23_model_observation_and_reply_cite_correct_part(trial):
         return api(calls)(req)
 
     trial.app.web = reader(respond, sites=SITES)
-    trial.model.replies = [FETCH, "第二部分讨论了读书方法。"]
+    trial.model.replies = [FETCH, "第二部分讨论了读书方法。[参考来源]"]
     run(trial, "读一下 https://b23.tv/test")
     item = result(trial.model.calls[1], "read")["items"][0]
     assert item["citation"] == VIDEO + "?p=2" and "示例" in item["title"]
@@ -151,7 +151,10 @@ def test_b23_cache_partitions_episodes(web):
 
     web.app.web = reader(respond, sites=SITES)
     for index, part in enumerate([2, 1, 2]):
-        request(web, key=f"q{index}", question=f"读一下 https://b23.tv/one?p={part}")
+        def summarize():
+            item = result(web.model.calls[-1],"read")["items"][0]
+            return item["title"] + item["text"] + "[参考来源]"
+        request(web, key=f"q{index}", question=f"读一下 https://b23.tv/one?p={part}", replies=[FETCH,summarize])
         text = deliver(web).text
         assert ("?p=2" in text) == (part == 2)
         assert ("示例" if part == 2 else "导言") in text
@@ -192,17 +195,11 @@ def test_twelve_note_images_can_be_reviewed_and_reused_with_one_download_each(vi
     visual.app.web = reader(respond, sites=SITES, allow_media=True)
     visual.app.set_video(ROOM, enabled=True, max_images=12)
     for index in (1, 2):
-        rid = request(
-            visual,
-            key=f"q{index}",
-            question="把原图发来 " + NOTE,
-            plan=FORWARD,
-            more=(ALLOW, ALLOW, OK),
-        )
+        rid = forward(visual, f"q{index}", layout="direct", focus="images", question="把原图发来 " + NOTE)
         assert len(visual.app.status(ROOM, ALICE, rid)["delivery"]) == 13
         assert deliver(visual).kind == "text"
-        assert [deliver(visual).kind for _ in range(12)] == ["image"] * 12
-    assert seen == [f"/{i}.png" for i in range(12)]
+        assert [confirm_image(visual).kind for _ in range(12)] == ["image"] * 12
+    assert sorted(seen) == sorted(f"/{i}.png" for i in range(12))
 
 
 def test_site_video_falls_back_once_only_after_unreadable_stream(visual, movies):
@@ -222,9 +219,7 @@ def test_site_video_falls_back_once_only_after_unreadable_stream(visual, movies)
         )
 
     visual.app.web = reader(respond, sites=SITES, allow_media=True)
-    request(
-        visual, question="把视频发来 " + SHARED, plan=FORWARD, more=(ALLOW, ALLOW, OK)
-    )
+    forward(visual, question="把视频发来 " + SHARED, focus="video", answer="见[参考来源]")
     assert seen == ["www.xiaohongshu.com", "sns-video-qc.xhscdn.com", "alt.xhscdn.net"]
     assert NOTE in deliver(visual).text
     assert deliver(visual).kind == "video"
@@ -273,8 +268,7 @@ def test_media_error_preserves_verified_text_and_citation(trial, mode, code):
     )
     trial.model.replies = [
         tools(("get", "web_fetch", {"target": "link1", "focus": "video"})),
-        "首批配有支架。",
-        "首批配有支架。",
+        "首批配有支架。视频没有发送，原帖在这儿：[参考来源]",
     ]
     run(trial, "概括正文并且发视频 " + NOTE)
     reply = result(trial.model.calls[1], "get")
@@ -291,12 +285,7 @@ def test_backup_shares_total_download_budget_with_primary(visual, movies):
         visual.reader.response, video=source, video_candidates=(source, BACKUP)
     )
     visual.files.update({source: b"incomplete", BACKUP: movies[1].read_bytes()})
-    request(
-        visual,
-        question="把视频发来 https://reading.example/post",
-        plan=FORWARD,
-        more=(ALLOW, ALLOW, OK),
-    )
+    forward(visual, focus="video")
     assert visual.transfers[0][1]["max_bytes"] - visual.transfers[1][1][
         "max_bytes"
     ] == len(b"incomplete")
@@ -334,7 +323,6 @@ def test_twelve_reviewed_images_pass_device_and_gateway_only_in_order(
     trial.app.set_video(ROOM, enabled=True, max_images=12)
     trial.model.replies = [
         tools(("media", "web_fetch", {"target": "link1", "focus": "images"})),
-        *([json.dumps(ALLOW)] * 3),
         approved(trial, tuple(range(12))),
         "",
     ]

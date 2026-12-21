@@ -34,7 +34,7 @@ def _suspended(db, profile):
     ).fetchone()
 
 
-def _headroom(db, turn, run, plan, review, current, now, *, selecting):
+def _headroom(db, turn, run, plan, current, now, *, selecting):
     """At discovery include the next model exchange. At dispatch it has already been charged."""
     profile, budget = turn.native_read, turn.budget
     port = profile.hosted
@@ -52,7 +52,7 @@ def _headroom(db, turn, run, plan, review, current, now, *, selecting):
     charge = port.max_input_tokens
     floor = budget.estimate("", '{"messages":[],"tools":[]}')
     estimate = budget.estimate("", encode(body))
-    remaining = 2 + int(review) + int(selecting)
+    remaining = 2 + int(selecting)
     if (
         type(floor) is not int
         or floor <= 0
@@ -69,7 +69,7 @@ def _headroom(db, turn, run, plan, review, current, now, *, selecting):
     return body, keep
 
 
-def preflight(db, turn, run, plan, review):
+def preflight(db, turn, run, plan):
     """Check affordability before advertising the tool. No ticket or network I/O here."""
     if db.execute(
         "SELECT 1 FROM model_usage WHERE s=? AND run=? AND stage=?", (run["s"], run["id"], STAGE)
@@ -78,7 +78,7 @@ def preflight(db, turn, run, plan, review):
         return
     now = turn.clock()
     current = check_lease(db, run, now)
-    _, keep = _headroom(db, turn, run, plan, review, current, now, selecting=True)
+    _, keep = _headroom(db, turn, run, plan, current, now, selecting=True)
     check_cost(db, turn, run, now, turn.native_read.hosted.capability.max_cost_nano + keep)
 
 
@@ -93,20 +93,20 @@ def check_cost(db, turn, run, now, required):
         raise Rejected("turn_budget")
 
 
-def authorize(turn, run, actions, plan, timeout, review):
+def authorize(turn, run, actions, plan, timeout):
     port = turn.native_read.hosted
     budget = turn.budget
     with turn.store.write() as db:
         now = turn.clock()
         current = renew_step(db, run, now)
-        for capability in ("hosted_search", "search", "read_share"):
+        for capability in ("hosted_search", "search", "web_fetch"):
             actions.require(db, run, capability)
         s, rid = run["s"], run["id"]
         if db.execute(
             "SELECT 1 FROM model_usage WHERE s=? AND run=? AND stage=?", (s, rid, STAGE)
         ).fetchone():
             raise Rejected("result_unknown")
-        body, keep = _headroom(db, turn, run, plan, review, current, now, selecting=False)
+        body, keep = _headroom(db, turn, run, plan, current, now, selecting=False)
         left = (min(current["until_ms"], read_deadline(run)) - now) / 1000
         if left < 9:
             raise Rejected("budget_exhausted")
@@ -165,9 +165,9 @@ def recover(turn, run, stage=STAGE):
         )
 
 
-def perform(turn, run, actions, plan, timeout, *, review):
+def perform(turn, run, actions, plan, timeout):
     try:
-        ticket, body, timeout = authorize(turn, run, actions, plan, timeout, review)
+        ticket, body, timeout = authorize(turn, run, actions, plan, timeout)
     except Rejected as exc:
         if str(exc) in ("cost_limit", "daily_limit", "turn_budget", "model_limit", "budget_exhausted"):
             return "budget_exhausted", ()

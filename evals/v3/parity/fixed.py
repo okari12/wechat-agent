@@ -135,7 +135,7 @@ def failure(case, provider, parts, confirmed, checks):
         return "unexpected_call"
     if case.kind == "tools" and not checks.get("job"):
         return "missing_job"
-    if case.kind == "links" and not (provider.saw_page and provider.reviewed and checks.get("fetch")):
+    if case.kind == "links" and not (provider.saw_page and checks.get("fetch") and checks.get("policy_ok", provider.reviewed)):
         return "missing_page_or_review"
     if case.kind == "reports":
         if not provider.saw_history or sum(kind == "image" and valid for kind, _, valid in parts) != 1:

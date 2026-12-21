@@ -1,7 +1,6 @@
 """All public addresses resolve to fixtures. No page, model, device or DNS service is contacted."""
 from __future__ import annotations
 
-import json
 import os
 import time
 from io import BytesIO
@@ -20,7 +19,6 @@ from .support import ALICE, ROOM, deliver
 from .test_media import picture
 from .test_public_reader import BODY, BROWSER_SITES, HOST, POST, reader, resolve
 from .test_read_assets import confirm
-from .test_shares import ALLOW, DENY
 
 
 def html(raw):
@@ -81,7 +79,7 @@ def exercise_screenshot(r):
         return tools(("pick", "attach", {"asset_ids": handles}))
 
     r.model.replies = [
-        fetch(screenshot=True, scroll=1, render=None, cursor="", range=[]), json.dumps(ALLOW),
+        fetch(screenshot=True, scroll=1, render=None, cursor="", range=[]),
         observe, select, "脚本正文对应的截图。"
     ]
     run(r, "把这个网页第二屏截图发到群里 " + HOST)
@@ -186,13 +184,13 @@ def test_explicit_render_honest_failure_no_fallback_no_screenshot(trial, monkeyp
     assert not item.get("asset_ids") and not attachment_choices(r.model.calls[-1])
 
 
-def test_image_review_denial_never_issues_an_asset(trial, monkeypatch):
-    monkeypatch.setattr(port, "render", lambda *a, **kw: port.Rendered("ok", HOST, "", BODY, picture()))
+def test_disallowed_page_never_issues_screenshot(trial, monkeypatch):
+    monkeypatch.setattr(port, "render", lambda *a, **kw: port.Rendered("ok", HOST, "", "未成年性暗示", picture()))
     r = browser_trial(trial, reader(lambda req: None, allow_media=True))
-    r.model.replies = [fetch(screenshot=True), json.dumps(DENY), "截图未通过审核。"]
+    r.model.replies = [fetch(screenshot=True), "不能转述。"]
     run(r, "页面截图 " + HOST)
     data = result(r.model.calls[-1], "view")
-    assert not data["asset_ids"] and data["gaps"][0]["safe_code"] == "policy_denied"
+    assert not data.get("asset_ids") and data["safe_code"] == "policy_denied"
     assert not attachment_choices(r.model.calls[-1])
 
 
@@ -494,7 +492,7 @@ def test_browser_flags_on_local_handle_never_leave_the_workspace(trial, monkeypa
         key = result(r.model.calls[-1], "view")["asset_ids"][0]
         return tools(("local", "web_fetch", {"target": key, "render": True}))
 
-    r.model.replies = [fetch(screenshot=True), json.dumps(ALLOW), attempt, "无法再次渲染本地图片。"]
+    r.model.replies = [fetch(screenshot=True), attempt, "无法再次渲染本地图片。"]
     run(r, "看看这个页面截图 " + HOST)
     assert calls == [HOST] and result(r.model.calls[-1], "local")["safe_code"] == "invalid_arguments"
 

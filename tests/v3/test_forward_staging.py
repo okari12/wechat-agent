@@ -23,13 +23,13 @@ from .support import ALICE, ROOM
 from .test_media import picture
 from .test_read_assets import MOVIE, PICTURES
 from .test_read_assets import gallery as gallery  # noqa: PLC0414
-from .test_share_media import CLIP, forward
+from .test_share_media import CLIP, forward, pick
 from .test_share_media import PICTURES as PICTURES_AUTO
 from .test_share_media import clips as clips  # noqa: PLC0414
 from .test_share_media import movies as movies  # noqa: PLC0414
 from .test_share_media import visual as visual  # noqa: PLC0414
 from .test_share_media import web as web  # noqa: PLC0414
-from .test_shares import ALLOW, OK
+from .test_shares import OK
 from .test_shares import card as incoming_card
 
 FORMATS = ("original_image", "forward_bundle", "native_media", "video")
@@ -170,7 +170,7 @@ def test_automatic_card_max_album_and_clip_one_target_and_cache_recheck(
         Device(tmp_path / "d", http, ROOM, "desk") as device,
     ):
         for n in (1, 2):
-            r.model.replies.extend([ALLOW, ALLOW, OK])
+            r.model.replies.extend([pick(r), OK["text"]])
             rid = incoming_card(r, f"new-{n}")
             assert rid and r.app.work_one() == rid
             assert device.poll(desk.ready, desk.submit, formats=FORMATS) == "confirmed"
@@ -231,9 +231,7 @@ def test_model_can_select_mixed_handles_in_either_order(gallery, movies, clip_fi
 
     r.model.replies = [
         fetch(modes[0]),
-        json.dumps(ALLOW),
         fetch(modes[1]),
-        json.dumps(ALLOW),
         select,
         "周五可见。",
     ]
@@ -252,7 +250,8 @@ def test_video_over_limit_keeps_caption_and_reviewed_photos(visual):
     r = visual
     grant(r)
     r.reader.response = replace(r.reader.response, video=CLIP, video_bytes=2**31)
-    forward(r)
+    forward(r, answer="新版减少了等待。视频超过上限，只附上图片。")
+    assert result(r.model.calls[-2], "read")["gaps"][-1]["safe_code"] == "media_too_large"
     p = r.app.delivery.claim(ROOM, "desk")
     assert p.kind == "forward_bundle" and "上限" in p.text and "新版" in p.text
     assert len(p.parts) == 3 and not p.asset
@@ -336,7 +335,7 @@ def test_single_original_is_never_staged(gallery, desk, tmp_path):
     r = gallery
     grant(r)
     r.web.pages = [replace(ARTICLE, images=PICTURES[:1])]
-    r.model.replies = [FETCH, json.dumps(ALLOW), approved(r, (0,)), ""]
+    r.model.replies = [FETCH, approved(r, (0,)), ""]
     run(r, MEDIA)
     with (
         running_gateway(r.app) as http,
@@ -449,7 +448,7 @@ def test_hidden_frames_never_travel_as_original_images():
 
     from PIL import Image
 
-    from wechat_agent.v3.share_media import original_image
+    from wechat_agent.v3.public_media import original_image
 
     data = BytesIO()
     with (

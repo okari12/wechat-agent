@@ -7,9 +7,9 @@ import pytest
 from wechat_agent.v3 import media
 from wechat_agent.v3.contracts import Message, Rejected
 
-from .support import ALICE, ROOM, ask, deliver
+from .support import ALICE, ROOM, ask, deliver, failed_delivery
 from .test_media import OTHER, inspect, offer, picture, put
-from .test_media import photos as photos
+from .test_media import photos as photos  # noqa: PLC0414
 
 
 def file(r, raw, scope=ROOM):
@@ -51,7 +51,8 @@ def test_missing_source_only_returns_confirmed_history_never_another_picture(pho
     response = deliver(r).text
     assert "原图当前不可读" in response and "改好路径" in response and "相似" not in response
     inspect(r, "read", reply="new", done=False)
-    assert "原图" in deliver(r).text and "data:image" not in str(r.model.calls)
+    failed_delivery(r, "media_unavailable")
+    assert "data:image" not in str(r.model.calls)
     put(r, offer(r, "restored"), raw)
     assert r.app.media.status(ROOM)["missing"] == 0
     assert r.app.media.similar(ROOM, ALICE, "restored")[0]["readable"] is True
@@ -122,7 +123,7 @@ def test_explicit_read_records_a_gap_but_authorized_historical_description_survi
     deliver(r)
     file(r, picture()).unlink()
     inspect(r, "missing", reply="saved", done=False)
-    assert "原图" in deliver(r).text
+    failed_delivery(r, "media_unavailable")
     assert r.app.media.status(ROOM)["missing"] == 1
     assert r.app.media.status(ROOM)["indexed"] == 0
     text = find(r, "history", ref="saved")

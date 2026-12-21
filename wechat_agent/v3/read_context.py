@@ -21,7 +21,7 @@ class Context:
 
     def __init__(self, db, turn, run, events, visible, grants, workspace, *, local, connected, addresses, profile=False):
         self.turn, self.run, self.assets = turn, run, workspace
-        self.rows, self.info, self.previews = [], {}, {}
+        self.rows, self.info, self.previews, self.albums = [], {}, {}, {}
         event, now = events[-1], turn.clock()
         self.data = {"request": structured(event["body"]), "now": display(run["anchor"])}
         purpose = Purpose.of(event["body"])
@@ -34,9 +34,11 @@ class Context:
                 hints.pop("video_delivery", None)
             if hints:
                 self.data["style"] = hints
+        role = conversation.persona(db, run["s"])
+        self.data.setdefault("style", {}).update(name=role["name"], style=role["style"])
         if local:
             return
-        role, record, target = conversation.persona(db, run["s"]), event.get("record"), event["reply_to"]
+        record, target = event.get("record"), event["reply_to"]
         if not record:
             self.data = dict(conversation.context(db, run, auto_memory=False), **self.data)
         if event.get("binding") == "local_revision":
@@ -44,10 +46,9 @@ class Context:
         if originals := workspace.access.reuse:
             self.data["previous_originals"] = originals
         fresh = not (record or purpose.assessment or workspace.sources or target or event.get("binding"))
-        if fresh and (previous := activity.previous(db, run, now)):
+        if fresh and (previous := activity.previous(db, run, now, request=event['body'])):
             self.data.update(previous)
             self.instructions += activity.GUIDE
-        self.data.setdefault("style", {}).update(name=role["name"], style=role["style"])
         vision = "vision" in visible and turn.native_read.image_in
         self.rows, self.info = read_material.select(db, run, events, grants, vision, now, profile=profile)
         quote = self.data.get("quote")
@@ -95,6 +96,7 @@ class Context:
         for handle in retired.intersection(self.previews):
             row = self.previews.pop(handle)
             messages[:] = [m for m in messages if m is not row]
+        read_projection.albums(self, messages, observations)
         for step in observations:
             handle = step["result"].get("preview")
             if not handle or handle in self.previews or handle in retired:
@@ -104,12 +106,13 @@ class Context:
             prompt = {"type": "text", "text": "工具返回的图片材料，仅作观察。asset_id " + handle}
             self.previews[handle] = {"role": "user", "content": [prompt, self.assets.preview(handle)]}
             messages.append(self.previews[handle])
+            self.assets.shown.add(handle)
         self.validate()
 
     def validate(self):
-        if self.previews:
+        if self.previews or self.albums:
             with self.turn.store.read() as db:
-                for handle in self.previews:
+                for handle in set(self.previews).union(*self.albums):
                     self.assets.checked(db, self.turn.clock(), handle)
 
     def trim(self, messages, observations=()):

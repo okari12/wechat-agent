@@ -1,37 +1,36 @@
 """Bind registered shares to visible events. Never accept URLs from the model or a forwarded caption."""
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from wechat_agent.core.links import ShareCard, extract_urls
 
-from . import features
+from . import artifacts, assets, features
 from .contracts import Rejected, digest
-from .sites.content import commercial_card
-from .storage import capabilities, invalidate, policy
+from .egress import redact
+from .excerpts import clean
+from .public_http import Unsafe, public_url
+from .public_http import redact as citation
+from .public_reader import Page
+from .runtime import check_lease
+from .storage import capabilities, invalidate, policy, trace
 
 RECENT_MS = 30 * 60_000
 TTL = 15 * 60_000
 MAX_PAGES = 64
 
 
-def llm_review_enabled(db, s):
-    return bool(db.execute("SELECT 1 FROM share_text_review WHERE s=? AND enabled", (s,)).fetchone())
-
-
-def configure(db, s, *, enabled, browser=False, search=False, auto=False, llm_review=None):
+def configure(db, s, *, enabled, browser=False, search=False, auto=False):
     group = policy(db, s)["kind"] == "group"
     if (any(type(v) is not bool for v in (enabled, browser, search, auto))
-            or (llm_review is not None and type(llm_review) is not bool)
             or (not enabled and (browser or search or auto)) or (auto and not group)):
         raise Rejected("invalid_share_settings")
-    changed = llm_review is not None and llm_review_enabled(db, s) != llm_review
-    if changed:
-        db.execute("INSERT OR REPLACE INTO share_text_review VALUES(?,?)", (s, llm_review))
     if db.execute(
         "INSERT INTO share_settings VALUES(?,?,?,?,?) ON CONFLICT(s) DO UPDATE SET enabled=excluded.enabled,"
         "auto=excluded.auto,browser=excluded.browser,search=excluded.search "
         "WHERE (enabled,auto,browser,search)!=(excluded.enabled,excluded.auto,excluded.browser,excluded.search)",
         (s, enabled, auto, browser, search),
-    ).rowcount or changed:
+    ).rowcount:
         db.execute("DELETE FROM share_cache WHERE s=?", (s,))
         invalidate(db, s)
 
@@ -52,10 +51,13 @@ def register(db, s, msg):
         if len(url) <= 2048:
             db.execute("INSERT INTO share_sources VALUES(?,?,?,?,?,?)",
                        (s, msg.key, ordinal, url, card.title if card else "", card.description if card else ""))
-    # Auto-reading is an opt-in for standalone shares. A URL inside someone's conversation is still
-    # registered so an explicit question can refer to it without a second unsolicited summary.
-    return bool(cfg["auto"] and len(urls) == 1 and len(urls[0]) <= 2048 and msg.actor != policy(db, s)["account"]
-                and (not commercial_card(card) if card else msg.text.strip().rstrip(".,;:!?，。；：！？") == urls[0]))
+    if not cfg["auto"] or len(urls) != 1 or msg.actor == policy(db, s)["account"]:
+        return False
+    try:
+        public_url(urls[0])
+    except Unsafe:
+        return False
+    return True
 
 
 def automatic(run):
@@ -136,26 +138,100 @@ def shared_request(reader, run, row):
     return sites.request(row["url"], event=(row["s"], row["event"], row["ordinal"]))
 
 
-def cache_key(url, config, reader_identity):
-    return digest("public-text-2", url, config["browser"], reader_identity)
+def cache_key(public, row, args, wire, route, browser):
+    """Only registered public inputs. A signed or unresolved link never authorizes another event."""
+    if not row.get("event") or args.keys() != {"ref"} or public.hosted or public.profile:
+        return ""
+    isolated = route and route.profile.share_parameters and (
+        route.private_fields(wire) or not route.profile.resource(urlsplit(wire)))
+    return digest("public-3", public.run["actor"], public.run["policy"], public.run["access"],
+                  route.binding if isolated else wire, getattr(public.turn.web, "cache_identity", ()), browser,
+                  public.include_media, public.album, public.fetch_media, public.auto, public.access.clip, public.inspect_clip)
 
 
 def cached(db, run, key, now):
     return db.execute(
         "SELECT c.* FROM share_cache c JOIN events e ON c.s=e.s AND c.event=e.key "
         "WHERE c.s=? AND c.cache_key=? AND c.expires>? AND c.created<=? AND NOT e.excluded "
+        "AND e.seq>coalesce((SELECT through_seq FROM conversation_resets WHERE s=e.s AND actor=?),0) "
         "AND (e.actor=? OR ?) LIMIT 1",
-        (run["s"], key, now, now, run["actor"], int("history.read" in capabilities(db, run["s"], run["actor"]))),
+        (run["s"], key, now, now, run["actor"], run["actor"], int("history.read" in capabilities(db, run["s"], run["actor"]))),
     ).fetchone()
 
 
-def save(db, s, key, source, page, now):
-    # Text-only cache rows have no share_payloads.coverage. Preserve partial coverage on replay.
+def lookup(public, key, ref):
+    """Rebind authorized bytes, never a previous answer, token or delivery decision."""
+    turn, run, space = public.turn, public.run, public.workspace
+    with turn.store.read() as db:
+        check_lease(db, run, now := turn.clock())
+        hit = cached(db, run, key, now)
+        if not hit:
+            return None
+        rows = db.execute(
+            "SELECT a.*,p.kind FROM share_payloads p LEFT JOIN artifacts a "
+            "ON a.s=p.s AND a.original=p.asset AND a.preview=p.preview "
+            "WHERE p.s=? AND p.cache_key=? ORDER BY p.part", (run["s"], key)).fetchall()
+    if rows and (not public.fetch_media or not space.access.matches(rows)):
+        return None
+    try:
+        for row in rows:
+            if not row["id"] or row["expires"] <= now:
+                return None
+            artifacts.verified(turn.store.root, row)
+            assets.load_image(turn.store.root, row["preview"])
+    except (Rejected, OSError, ValueError):
+        return None
+    issued = []
+    with turn.store.write() as db:
+        check_lease(db, run, now := turn.clock())
+        current = cached(db, run, key, now)
+        if not current or tuple(hit) != tuple(current):
+            return None
+        try:
+            verified = [artifacts.lookup(db, run, now, asset=row["id"]) for row in rows]
+        except Rejected:
+            return None
+        if rows and db.execute("SELECT 1 FROM media_reads WHERE s=? AND run=?", space.key[:2]).fetchone():
+            return None
+        for row in verified:
+            video = row["mime"] == "video/mp4"
+            space.access.authorize(db, video)
+            db.execute("INSERT INTO media_reads VALUES(?,?,?,?)",
+                       (*space.key[:2], "video" if video else row["id"], row["size"]))
+            handle = row["handle"] or artifacts.issue(db, run, row["id"])
+            item = {"ref": ref, "ordinal": row["ordinal"], "asset_id": handle}
+            if video:
+                item.update(kind="video", mime=row["mime"], coverage="sampled_frames")
+            issued.append(item)
+        trace(db, *space.key[:2], "share", "media_cache_hit" if rows else "cache_hit", now)
+    channel = hit["channel"]
+    page = Page("partial" if channel.startswith("partial:") else "ok", hit["url"], hit["title"],
+                hit["body"], channel.removeprefix("partial:"))
+    return page, issued
+
+
+def remember(public, key, source, page, reply):
+    turn, run = public.turn, public.run
+    with turn.store.write() as db:
+        check_lease(db, run, now := turn.clock())
+        s = run["s"]
+        url = getattr(turn.web, "redact", citation)(page.url)
+        if redact(url) != url:
+            return
+        save(db, s, key, source, page, now, url)
+        for i, h in enumerate(reply.get("asset_ids", ())):
+            row = public.workspace.checked(db, now, h)
+            kind = "video" if row["mime"] == "video/mp4" else "image"
+            db.execute("INSERT INTO share_payloads VALUES(?,?,?,?,?,?,?)",
+                       (s, key, i, kind, row["original"], row["preview"], page.status))
+
+
+def save(db, s, key, source, page, now, url):
     channel = "partial:" + page.channel if page.status == "partial" else page.channel
     db.execute("DELETE FROM share_cache WHERE s=? AND expires<=?", (s, now))
     db.execute(
         "INSERT OR REPLACE INTO share_cache VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (s, key, source["event"], source["ordinal"], page.url, page.title, page.text, channel, now, now+TTL),
+        (s, key, source["event"], source["ordinal"], url, clean(redact(page.title)), clean(redact(page.text), None), channel, now, now+TTL),
     )
     db.execute(
         "DELETE FROM share_cache WHERE s=? AND cache_key IN "

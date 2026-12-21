@@ -164,7 +164,6 @@ def test_user_can_mix_chat_and_public_evidence_and_attach_original_plus_chart(ga
 
     from .native_support import ARTICLE
     from .test_read_assets import PICTURES, confirm
-    from .test_shares import ALLOW
     from .test_workbench import GRANTS, image_id
 
     r = drawing
@@ -215,7 +214,6 @@ def test_user_can_mix_chat_and_public_evidence_and_attach_original_plus_chart(ga
     r.model.replies = [
         tools(("local", "recall", {"query": "A17", "collections": ["chat"]})),
         local_read_and_search,
-        json.dumps(ALLOW),
         compute,
         inspect_chart,
         select,

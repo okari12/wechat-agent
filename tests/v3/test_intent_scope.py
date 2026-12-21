@@ -78,14 +78,14 @@ def test_external_privacy_and_reported_actions(enabled, request_text):
 )
 def test_read_is_independent_but_change_requires_condition_after_restart(enabled, condition):
     r = enabled
-    r.model.replies = [SEARCH, WRITE, "周五可见。"]
+    r.model.replies = [SEARCH, WRITE, "周五可见，提醒得等你点头。"]
     rid = receive(r, LOOKUP + "，" + condition + "，" + REMINDER)
     assert r.app.work_one(lane="chat") == rid
     r.app = r.reopen(r.app.native_read)
     assert r.app.work_one(lane="share") == rid
     assert [call[1] for call in r.web.calls] == ["行星 北京"]
     assert not r.app.jobs(ROOM, ALICE) and len(r.model.calls) == 3
-    assert "没设置" in deliver(r).text
+    assert deliver(r).text == "周五可见，提醒得等你点头。"
     with r.app.store.read() as db:
         assert (
             db.execute(

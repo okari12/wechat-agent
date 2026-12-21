@@ -82,9 +82,10 @@ def test_post_binds_id_keeps_article_and_exact_order_drops_tracking(trial):
 def test_wrong_or_protected_post_is_not_available_to_model(trial, value):
     r = trial
     calls = provider(r, [value])
-    r.model.replies = [FETCH, "我看到了原文"]
+    r.model.replies = [FETCH, "这条我读不到。"]
     run(r, "读一下 " + STATUS)
     assert len(calls) == 1 and "我看到了" not in deliver(r).text
+    assert not result(r.model.calls[-1],"read").get("items")
     assert "周五" not in str(r.model.calls)
 
 
@@ -131,9 +132,10 @@ def test_cursor_does_not_authorize_different_account(trial):
 def test_external_daily_budget_includes_account_resolution(trial):
     r = trial
     calls = provider(r, [{"data": USER}], cap=1)
-    r.model.replies = [FETCH, "成功"]
+    r.model.replies = [FETCH, "当前超过限额了。"]
     run(r, "读一下这个账号最新推文 " + HOME)
-    assert len(calls) == 1 and "上限" in deliver(r).text
+    assert len(calls) == 1 and not result(r.model.calls[-1],"read").get("items")
+    assert "成功" not in deliver(r).text
 
 
 @pytest.mark.parametrize(
@@ -177,7 +179,8 @@ def test_x_and_tavily_have_separate_credentials_queries_and_coverage(trial):
     run(r, "搜索 城市 天气", key="second")
     assert len(other) == 1 and other[0].url.host == "api.tavily.com"
     assert json.loads(other[0].content)["include_answer"] is False
-    assert other[0].extensions["timeout"]["read"] >= 8 and "摘要" in deliver(r).text
+    assert other[0].extensions["timeout"]["read"] >= 8 and deliver(r).text == "查到了"
+    assert result(r.model.calls[-1],"two")["items"][0]["coverage"]=="snippet"
 
 
 @pytest.mark.parametrize("suffix", ["不要使用 X", "别用 Twitter", "排除推特", "without X"])
@@ -310,7 +313,7 @@ def test_never_send_an_uncorroborated_identifier(trial, handles):
     rid = run(r, PROFILE, reply_to="photo")
     assert ocr and not calls and not r.web.calls
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "ambiguous_account"
-    assert "主页链接" in deliver(r).text
+    assert deliver(r).kind=="text" and not r.app.delivery.claim(ROOM,"desk")
 
 
 @pytest.mark.parametrize(
@@ -348,7 +351,7 @@ def paired_sources(r, values):
 
 
 def test_two_upstream_503s_explicit_fallback_and_repeated_diagnosis_survive_restart(trial):
-    from .test_diagnostics import data, question
+    from .test_diagnostics import data, followup
 
     r = trial
     calls, other = paired_sources(r, [httpx.Response(503), httpx.Response(503)])
@@ -376,14 +379,13 @@ def test_two_upstream_503s_explicit_fallback_and_repeated_diagnosis_survive_rest
     assert len(calls) == 2 and len(other) == 1 and len(r.model.calls) == 3
     assert len(result(r.model.calls[-1], "second")["items"]) == 5
     text = deliver(r).text
-    assert "周四" in text and "摘要" in text
+    assert "周四" in text and all(i["coverage"] == "snippet" for i in result(r.model.calls[-1],"second")["items"])
     info = data(r, rid)
     assert info["status"] == "partial" and info["degraded"]
     for n in range(2):
-        assert question(r, f"why{n}") == r.app.work_one()
-        explanation = deliver(r).text
-        assert "503" in explanation and "拿到了" in explanation
-    assert len(r.model.calls) == 3 and len(calls) == 2 and len(other) == 1
+        info = followup(r,f"why{n}")["last_issue"]
+        assert "upstream_503" in str(info)
+    assert len(r.model.calls) == 5 and len(calls) == 2 and len(other)==1
 
 
 @pytest.mark.parametrize("mode", ["only", "unknown", "denied", "before", "different"])
@@ -496,14 +498,8 @@ def long_page():
     return page
 
 
-@pytest.mark.parametrize("review", ["off", "allow", "deny"])
-def test_long_page_keeps_all_posts_and_can_expand_just_one_without_refetching(trial, review):
-    from .test_shares import ALLOW, DENY
-
+def test_long_page_keeps_all_posts_and_can_expand_just_one_without_refetching(trial):
     r = trial
-    enabled = review != "off"
-    if enabled:
-        r.app.set_web(ROOM, enabled=True, llm_review=True)
     calls = provider(r, [{"data": USER}, long_page()])
 
     def choose_one():
@@ -517,22 +513,17 @@ def test_long_page_keeps_all_posts_and_can_expand_just_one_without_refetching(tr
 
     r.model.replies = [
         FETCH,
-        *([json.dumps(ALLOW)] if enabled else []),
         choose_one,
-        *([json.dumps(DENY if review == "deny" else ALLOW)] if enabled else []),
         "已核对第4篇中段证据4。",
     ]
     rid = run(r, "请阅读这个账号最近的帖子 " + HOME)
     assert not r.model.replies and len(calls) == 2 and not r.web.calls
     answer = deliver(r).text
     expanded = result(r.model.calls[-1], "open")
-    if review == "deny":
-        assert "证据4" not in answer and "证据4" not in str(r.model.calls[-1])
-        assert expanded["safe_code"] == "policy_denied"
-    else:
-        assert "证据4" in answer and "证据4" in expanded["items"][0]["text"]
-        assert "/status/404" in answer and "/status/400" not in answer
-        assert "证据5" not in str(expanded) and expanded["items"][0]["coverage"] == "article"
+    assert "证据4" in answer and "证据4" in expanded["items"][0]["text"]
+    assert expanded["items"][0]["citation"].endswith("/status/404") and "/status/" not in answer
+    assert "证据5" not in str(expanded) and expanded["items"][0]["coverage"] == "article"
+    assert len(r.model.calls) == 3
     with r.app.store.read() as db:
         assert db.execute("SELECT checkpoint FROM read_runs WHERE run=?", (rid,)).fetchone()[0] is None
 

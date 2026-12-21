@@ -8,7 +8,7 @@ from .native_support import ARTICLE, receive, run
 from .support import ALICE, ROOM, deliver
 from .test_compound_tasks import SCHEDULE, SECOND
 from .test_compound_tasks import combined as combined  # noqa: PLC0414
-from .test_diagnostics import data, question
+from .test_diagnostics import data, followup
 from .test_hosted_image import ALLOW, DRAW, ORDER, preview
 from .test_hosted_image import paid as paid  # noqa: PLC0414
 from .test_read_assets import MEDIA, approved, load
@@ -16,7 +16,7 @@ from .test_read_assets import gallery as gallery  # noqa: PLC0414
 from .test_task_goals import LOOKUP, PRICE, SEARCH_MUSEUM, results
 
 
-@pytest.mark.parametrize("caption", ["已成功发出原图，微信已确认。", "你已经收到了两张原图。", "发送成功！"])
+@pytest.mark.parametrize("caption", ["这是我挑的两张原图。", "提示里写着“发送成功”，别看漏了。", "你收到了吗？"])
 def test_original_caption_cannot_predict_a_wechat_confirmation(gallery, caption):
     r = gallery
     load(r, 2)
@@ -24,20 +24,19 @@ def test_original_caption_cannot_predict_a_wechat_confirmation(gallery, caption)
     rid = run(r, MEDIA)
     assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending", "pending"]
     message = deliver(r).text
-    assert caption not in message and "选" in message
+    assert message == caption
+    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["confirmed", "pending"]
 
 
 def test_generated_but_unselected_picture_explains_the_failure_on_follow_up(paid):
     r = paid
-    r.model.replies = [DRAW, ALLOW, preview(r), "已生成。", "图片送达。"]
+    r.model.replies = [DRAW, ALLOW, preview(r), "准备好了。", "还没选图，先不发。"]
     rid = run(r, ORDER)
-    assert "尚未选中" in deliver(r).text
+    assert deliver(r).text == "还没选图，先不发。"
     info = data(r, rid)
     assert info["status"] == "partial"
     assert any(s["safe_code"] == "attachment_unselected" for s in info["steps"])
-    assert question(r) == r.app.work_one()
-    answer = deliver(r).text
-    assert "未选" in answer and "未发送" in answer
+    assert "attachment_unselected" in str(followup(r)["last_issue"])
     assert len(r.paid) == 1 and not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -64,14 +63,14 @@ def test_unsubstantiated_price_cannot_complete_the_read_even_after_handoff(combi
     assert r.app.work_one(lane="share") == rid
     message = deliver(r).text
     assert "999" not in message.split("已设置")[0] and "免费" not in message
-    assert "核实" in message and "已设置" in message and len(r.app.jobs(ROOM, ALICE)) == 1
+    assert (response if "不知道" in response else "核实") in message
+    assert "已设置" in message and len(r.app.jobs(ROOM, ALICE)) == 1
     assert [(v["result"], v["safe_code"]) for v in results(r, rid)] == [
         ("failed", "price_unverified"),
         ("completed", "ok"),
     ]
-    assert question(r) == r.app.work_one()
-    followup = deliver(r).text
-    assert "价格" in followup and "已创建" in followup
+    ctx = followup(r)
+    assert ctx["last_activity"]["goals"] == data(r, rid)["goals"]
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -119,5 +118,4 @@ def test_wrong_currency_does_not_match_a_local_price_and_is_explainable(trial):
     message = deliver(r).text
     assert "美元" not in message and "核实价格" in message
     assert any(s["safe_code"] == "price_unverified" for s in data(r, rid)["steps"])
-    assert question(r) == r.app.work_one()
-    assert "核实价格" in deliver(r).text
+    assert "price_unverified" in str(followup(r)["last_issue"])

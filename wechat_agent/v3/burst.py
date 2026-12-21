@@ -13,6 +13,11 @@ MAX_PARTS = 6
 IMAGE_MS = 180_000
 
 
+def question(text):
+    marks = text.strip()
+    return bool(marks) and not marks.strip("?？")
+
+
 def follow_up(db,scope,msg,seq,now):
     """One same-speaker reply to the bot's last delivered question, never a standing invitation."""
     if (scope["kind"]!="group" or msg.kind!="text" or msg.addressed or directed_elsewhere(msg)

@@ -10,7 +10,7 @@ from wechat_agent.v3.providers import NativeRead
 
 from . import test_hosted_search as hosted_cases
 from .native_support import receive, run
-from .support import deliver
+from .support import deliver, failed_delivery
 from .test_hosted_contract import REQUEST
 
 hosted = hosted_cases.hosted
@@ -52,7 +52,7 @@ def test_insufficient_funds_hide_hosted_before_model(hosted, limit):
     hosted.model.replies = [hosted_cases.FIND]
     run(hosted, REQUEST)
     assert not hosted.model.calls and not hosted.paid
-    assert "预算" in deliver(hosted).text
+    failed_delivery(hosted, "turn_budget")
 
 
 @pytest.mark.parametrize("change", [{"model": "different"}, {"verification_id": "new"}, {"image_in": False}])
@@ -90,4 +90,4 @@ def test_meter_suspension_survives_contract_upgrade(hosted):
     hosted.model.calls.clear()
     run(hosted, REQUEST, "upgraded")
     assert not hosted.model.calls and len(hosted.paid) == 1
-    assert "暂停" in deliver(hosted).text
+    failed_delivery(hosted, "hosted_suspended")

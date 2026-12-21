@@ -39,7 +39,7 @@ def main():
         "candidate_rev": head,
         "fixture_rev": FIXTURE,
         "model_rev": "fixed-output",
-        "policy_rev": "no-merge,no-network,reviews-enabled",
+        "policy_rev": "no-merge,no-network,local-red-lines",
         "environment": {
             "python": sys.version.split()[0],
             "sqlite": sqlite3.sqlite_version,

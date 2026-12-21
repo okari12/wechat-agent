@@ -225,7 +225,8 @@ class Batch:
             self.items.clear()
             self.error = str(exc)
             detail = argument_hint(self.plugins[name][0], args, exc.field) if exc.field or self.error == "invalid_arguments" else ""
-            return {"safe_code": self.error, "proposal": "discarded", "hint": detail + "整批未执行，请修正后重新提交全部变更，最多八项。"}
+            hint = detail or diagnostics.WHY.get(self.error, "")
+            return {"safe_code": self.error, "proposal": "discarded", "hint": hint + "。整批未执行，可修正后重提，最多八项。"}
         extra = {"guide": guide(effects[0]["action"])} if (guide := self.plugins[name][3]) else {}
         self.error = ""
         self.items.append({"tool": name, "args": args, "effects": effects})

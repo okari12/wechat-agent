@@ -12,8 +12,8 @@ from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.providers import NativeRead, provider_for
 
 from .native_support import names, run
-from .support import deliver
-from .test_diagnostics import question
+from .support import failed_delivery
+from .test_diagnostics import followup
 from .test_native_protocol import CALL, SEARCH, sse
 
 PROFILE = NativeRead("responses", "sample", True, True, "fixture")
@@ -151,10 +151,10 @@ def test_isolated_hosted_search_accepts_only_matching_candidate_evidence(tmp_pat
 def test_unverified_hosted_search_cannot_be_redirected_and_question_works(trial, request_text):
     r = trial
     run(r, request_text)
-    assert "内置搜索" in deliver(r).text
-    assert question(r) == r.app.work_one()
-    assert "内置搜索" in deliver(r).text
-    assert not r.web.calls and not r.model.calls
+    failed_delivery(r, "hosted_unverified")
+    assert not r.model.calls
+    assert "hosted_unverified" in str(followup(r)["last_issue"])
+    assert not r.web.calls and len(r.model.calls) == 1
 
 
 def test_discussing_native_search_never_starts_it(trial):

@@ -121,10 +121,12 @@ def test_invalid_extractor_output_or_failure_keeps_verified_page():
 def test_disabled_or_revised_extension_never_reuses_enriched_material(rig):
     from wechat_agent.v3.sites import Adapter, Registry
 
+    from .support import enable_tools
     from .test_shares import ALICE, ROOM, deliver, request
+    enable_tools(rig)
 
     rig.app.grant(ROOM, ALICE, {"links.read"})
-    rig.app.set_web(ROOM, enabled=True, llm_review=True)
+    rig.app.set_web(ROOM, enabled=True)
     reads = []
 
     def serve(req):
@@ -169,7 +171,7 @@ def test_metadata_has_a_fixed_origin_and_cannot_redirect_or_retry_indefinitely()
 
 def test_no_site_specific_references_in_general_reading_or_video_configuration():
     root = Path(__file__).resolve().parents[2] / "wechat_agent" / "v3"
-    for name in ("public_reader", "public_http", "share_media", "video", "shares", "__main__"):
+    for name in ("public_reader", "public_http", "public_media", "video", "share_sources", "__main__"):
         src = (root / (name+".py")).read_text("utf8")
         assert all(fragment not in src for fragment in (
             ".sites.social", "bilibili", "xiaohongshu", "weibo", "social_sources",

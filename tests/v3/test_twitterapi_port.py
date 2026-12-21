@@ -90,7 +90,7 @@ def test_explicit_x_post_attribution_and_media_are_not_derived_from_tracking_fie
         feed(extendedEntities={"media": assets}),
     )
     trial.web.ports = Sources(x=x)
-    trial.model.replies = [FETCH, "发布者通知周五开幕。"]
+    trial.model.replies = [FETCH, "发布者通知周五开幕。\n[参考来源]"]
     run(trial, "看看这个帖子 " + DIRECT)
     item = result(trial.model.calls[1], "read")["items"][0]
     assert item["citation"] == "https://x.com/alice/status/[已隐藏]"
@@ -114,7 +114,7 @@ def test_article_blocks_become_primary_evidence_in_one_accounted_read(trial):
     }
     x, calls = service({"article": article})
     trial.web.ports = Sources(x=x)
-    trial.model.replies = [FETCH, "周五开幕，分两场。"]
+    trial.model.replies = [FETCH, "周五开幕，分两场。\n[参考来源]"]
     rid = run(trial, "看看这篇长文 " + ARTICLE)
     assert len(calls) == 1 and calls[0].path == "/twitter/article"
     assert dict(calls[0].params) == {"tweet_id": POST}

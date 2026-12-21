@@ -51,19 +51,6 @@ class Article:
         # Never separate an exception, correction or footnote from the original claim.
         return [s.strip() for s in re.split(r"(?<=[。！？])|(?<=\.)\s+(?=[A-Z])", self.body) if s.strip()]
 
-    def caption(self):
-        """Keep amendments together with their conditions. No new assertions from a draft caption."""
-        updated = [p for p in self.paragraphs() if UPDATED.search(p)]
-        if not updated:
-            return f"{self.title}\n{self.body}"
-        context = [
-            p
-            for p in self.paragraphs()
-            if p not in updated
-            and re.search(r"预约|仅限|需(?:要|持)|必须|须|除外|除非|不含|凭|限于|条件|不可|不得|仅对", p)
-        ]
-        return "\n".join([self.title, *updated, *context])
-
     def matches(self, terms):
         """A common holiday, date or generic 'opening hours' cannot identify the organization."""
         request = "".join(terms).casefold()
@@ -77,9 +64,6 @@ class Article:
             return False
         key = parts[0] if parts[0].isascii() else parts[0][: min(3, len(parts[0]))]
         return key in target and len(topic.intersection(tokens(target))) * 2 >= len(topic)
-
-    def fallback(self, note):
-        return f"{self.title}\n{self.body}\n来源 {self.citation}\n\n{note}"
 
 
 def candidates(observations, designated, terms):

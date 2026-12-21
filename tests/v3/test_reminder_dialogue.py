@@ -127,7 +127,7 @@ def test_recheck_entire_choice_set_and_lease_before_cancelling(native, mode):
     rid = say(r, reply)
     assert rid
     token = {"wrong_choice": "早上", "ambiguous": "晚上"}.get(mode, "下午")
-    r.model.replies = [cancel(token), alter if mode == "changed_during_turn" else "已取消"]
+    r.model.replies = [cancel(token), alter if mode == "changed_during_turn" else "提醒可能变了，再核对一下吧。"]
     assert r.app.work_one() == rid
     assert len(r.app.jobs(ROOM, ALICE)) == (4 if mode == "inserted" else 3)
     assert "已取消" not in deliver(r).text

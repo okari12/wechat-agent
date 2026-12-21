@@ -5,7 +5,7 @@ import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected, Scope
 
-from .support import ALICE, MONTH, ROOM, ask, bind, deliver
+from .support import ALICE, MONTH, ROOM, ask, bind, deliver, failed_delivery
 
 OTHER = Scope(ROOM.account, "group", "other")
 PREFERENCE = "我喜欢短回复"
@@ -117,7 +117,7 @@ def test_member_pins_use_a_unique_current_author_name_and_require_group_access(r
     assert "小明" in deliver(rig).text
     rig.app.receive(ROOM, Message("two", "person-b", "在", stamp, author="小明"))
     ask(rig, "x", "记一下小明也负责出图", {"action": "pin", "member": "小明", "text": "负责出图"})
-    assert "同名" in deliver(rig).text
+    failed_delivery(rig, "unknown_member")
     assert len(rig.app.memories(ROOM, ALICE, shared=True)) == 1
     with pytest.raises(Rejected):
         rig.app.grant(ROOM, "bob", {"memory.admin"})

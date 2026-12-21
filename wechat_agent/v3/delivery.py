@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 
-from . import addressing, artifacts, contracts, devices, participation, progress, scene
+from . import addressing, contracts, devices, participation, scene
 from .activity import assistant
 from .contracts import Packet, Rejected, encode, identifier, identity, parse
 from .documents.formats import MIME
@@ -115,8 +115,6 @@ def submit(db, run, now, plan, reply, rows, *, bundle=False):
     route = _resolve_route(db, run, now, selection.route if selection else Route())
     media_only = rows and selection.only and not plan.change
     text = plan.with_receipt(reply) if plan else reply.text
-    if bundle and reply.attachments:
-        rows = list(artifacts.bind_share(db, run, now, reply.attachments))
     files = any(row["mime"] in MIME.values() for row in rows)
     if bundle and rows and not files and not (plan and plan.change) and route.layout != "direct":
         return present(db, run, rows, now, part=0, route=route, caption="" if media_only else text)
@@ -125,13 +123,10 @@ def submit(db, run, now, plan, reply, rows, *, bundle=False):
         enqueue(db, run["s"], run["id"], now, text, reply.asset, kind=reply.kind, route=route,
                 deadline=run["deadline"] if run["job"] else None)
         part += 1
-    for extra in reply.attachments:
-        enqueue(db, run["s"], run["id"], now, extra.text, extra.asset, part=part, kind=extra.kind)
-        part += 1
     if rows:
         if files and len(rows) > 3:
             raise Rejected("invalid_asset")
-        groups = [(row,) for row in rows] if files or route.layout == "direct" and len(rows) <= 3 else [rows]
+        groups = [(row,) for row in rows] if files or route.layout == "direct" else [rows]
         for index, group in enumerate(groups, start=part):
             present(db, run, group, now, part=index, route=Route(route.layout) if index else route)
 
@@ -183,7 +178,7 @@ def _can_send(db, item, now):
     run = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (item["s"], item["run"])).fetchone()
     if (run["state"] != "committed" or not valid(db, run, now=now)
             or participation.candidate(run) and scene.overtaken(db, run)
-            or run["reason"] == "progress" and not progress.eligible(db, run["s"], now, run["id"])):
+            or run["reason"] == "progress"):
         return False
     try:
         request = parse(item["requested"]) if item["requested"] else {}

@@ -20,13 +20,13 @@ class MediaAccess:
         self.clip = False
         unavailable = not turn.native_read.image_in or not getattr(turn.web, "allow_media", False)
         self.denial = public_media.denial(db, run) or ("image_input_unavailable" if not turn.native_read.image_in else "service_unavailable" if unavailable else "")
-        self.clip_denial = public_media.denial(db, run, True) or ("service_unavailable" if unavailable else "")
+        self.clip_denial = public_media.denial(db, run, True) or ("image_input_unavailable" if not turn.native_read.image_in else "service_unavailable" if unavailable else "")
         limits = video.settings(db, run["s"])
         self.limit, self.search_limit = limits.max_images, limits.search_candidates or limits.max_images
         self.reuse = []
 
     def choose_clip(self):
-        if not self.can_deliver:
+        if not self.may_read:
             raise Rejected("invalid_arguments")
         self.clip = True
 
@@ -36,7 +36,7 @@ class MediaAccess:
 
     def matches(self, rows):
         videos = sum(r["mime"] == "video/mp4" for r in rows)
-        return not rows or self.can_deliver and videos <= 1 and len(rows) - videos <= self.limit
+        return not rows or self.can_deliver and videos <= 1 and len(rows) - videos <= self.limit and all(r["source"] != "inspection" for r in rows)
 
     def previous(self, db, workspace, event):
         if not self.can_deliver or self.denial or event.get("binding") or event.get("record"):
@@ -73,13 +73,13 @@ class Basket:
             return []
         prompt = "暂存本轮图片、视频、文件或表情包，随微信回复发送，可选直发、合并转发、引用或 @ 提醒。只发图或纯合并转发时选好附件后留空正文。"
         fields = {
-            "asset_ids": {"type": "array", "items": {"type": "string", "enum": handles} if handles else {"type": "string"}, "maxItems": limit, "description": "本轮 asset_id，生成图先预览。[] 清空。"},
+            "asset_ids": {"type": "array", "items": {"type": "string", "enum": handles} if handles else {"type": "string"}, "maxItems": limit, "description": "从本轮预览中选择已核实、可安全公开的 asset_id，存疑不选。[] 清空。"},
             "layout": {"type": "string", "enum": ["auto", "direct", "bundle"], "description": "自动、直发或合并转发。合并时可将最终正文和本轮所选图片、视频放进同一张卡片。"},
             "reply_to": {"type": "string", "maxLength": 8, "description": "填本轮 msg，none 关闭引用。"},
             "mention_user_ids": {"type": "array", "items": {"type": "string", "maxLength": 8}, "maxItems": 3, "description": "填本轮 uid，最多三人。"},
         }
         spec = schema("attach", prompt, fields, optional=tuple(fields))
-        return [Tool(spec, partial(self.select, spec, handles), SELECT, serial=bool(handles), terminal=bool(handles and not self.workspace.chosen), on_split=self.workspace.invalidate)]
+        return [Tool(spec, partial(self.select, spec, handles), SELECT, serial=bool(handles), terminal=bool(handles and not self.workspace.chosen), on_refusal=self.workspace.invalidate)]
 
     def select(self, spec, handles, args, timeout):
         try:

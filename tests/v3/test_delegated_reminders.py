@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from .native_support import names, receive, run, tools
+from .native_support import last_tool, names, receive, run, tools
 from .support import ALICE, MONTH, ROOM, WEEK, ask, deliver
 
 
@@ -56,9 +56,10 @@ def test_tail_qualification_is_not_part_of_message(trial, ending):
     r = trial
     r.app.native_read = replace(r.app.native_read, actions=True)
     r.app.grant(ROOM, ALICE, {"schedule.repeat"})
-    r.model.replies = [tools(("new", "schedule", dict(MONTH, text="发月报" + ending))), "已经设置好了"]
+    r.model.replies = [tools(("new", "schedule", dict(MONTH, text="发月报" + ending))), "先核实一下提醒内容。"]
     run(r, "每月4号提醒我发月报" + ending)
-    assert not r.app.jobs(ROOM, ALICE) and "已经设置" not in deliver(r).text
+    assert not r.app.jobs(ROOM, ALICE) and last_tool(r)["safe_code"] != "ok"
+    assert deliver(r).text == "先核实一下提醒内容。"
 
 
 @pytest.mark.parametrize(
@@ -70,14 +71,14 @@ def test_tail_qualification_is_not_part_of_message(trial, ending):
         "明早九点喊我一下去开会",
     ],
 )
-def test_explicit_creation_request_obliges_real_action(trial, prompt):
+def test_explicit_creation_without_action_preserves_the_question_not_a_receipt(trial, prompt):
     r = trial
     r.app.native_read = replace(r.app.native_read, actions=True)
-    r.model.replies = ["放心，明早九点准时叫你，包在我身上。"] * 2
+    r.model.replies = ["你希望我怎么叫你？"]
     rid = run(r, prompt)
     assert not r.app.jobs(ROOM, ALICE)
-    assert r.app.status(ROOM, ALICE, rid)["reason"] == "reminder_not_created"
-    assert "schedule" in names(r.model.calls[0]) and "没有创建" in deliver(r).text
+    assert r.app.status(ROOM, ALICE, rid)["reason"] == "answer"
+    assert "schedule" in names(r.model.calls[0]) and deliver(r).text == "你希望我怎么叫你？"
 
 
 @pytest.mark.parametrize(
@@ -114,7 +115,8 @@ def test_midnight_recovery_uses_the_intake_time_and_never_reschedules(trial, mon
     message = deliver(r).text
     jobs = r.app.jobs(ROOM, ALICE)
     if hour == "00:00":
-        assert not jobs and "时间已过" in message
+        assert not jobs and local not in message
+        assert r.app.status(ROOM, ALICE, rid)["reason"] not in {"create", "answer"}
     else:
         assert len(jobs) == 1 and jobs[0].next_at == stamp(datetime.fromisoformat(local).replace(tzinfo=CN))
         assert local in message

@@ -18,8 +18,8 @@ from wechat_agent.v3.public_reader import Page
 from wechat_agent.v3.runtime import NATIVE_LEASE_MS
 
 from .native_support import attachment_limit, names, receive, result, run, tools
-from .support import ALICE, ROOM, deliver
-from .test_diagnostics import data, question
+from .support import ALICE, ROOM, deliver, failed_delivery
+from .test_diagnostics import data, followup
 from .test_hosted_contract import HIT, MESSAGE, PROFILE, QUERY, REQUEST
 from .test_native_protocol import sse
 from .test_task_runtime import Crash
@@ -85,7 +85,7 @@ def test_mock_responses_to_candidate_to_html_to_receipt_has_one_metered_request(
         adapter._client.close()
         adapter._client = httpx.Client(transport=httpx.MockTransport(respond))
         r.send = lambda payload, timeout: adapter._send_sse({}, payload, timeout)
-        r.model.replies = [FIND, OPEN, "杭州周日有雨，气温18度。"]
+        r.model.replies = [FIND, OPEN, "杭州周日有雨，气温18度。\n[参考来源]"]
         rid = run(r, REQUEST)
     assert "web_search" in names(r.model.calls[0]) and "web_fetch" in names(r.model.calls[1])
     assert all("web_search" not in names(c) for c in r.model.calls[1:])
@@ -133,7 +133,7 @@ def test_no_retry_or_fallback_even_if_provider_may_have_been_paid(hosted, error)
         return replace(RESPONSE, usage_reported=False)
 
     r.send = send
-    r.model.replies = [FIND, "有雨，气温60度。"]
+    r.model.replies = [FIND, "模型内置搜索这次没给出可用来源。"]
     rid = run(r, REQUEST)
     assert len(r.paid) == 1 and not r.web.calls
     assert names(r.model.calls[1]) <= {"attach"} and attachment_limit(r.model.calls[1]) == 0
@@ -145,8 +145,8 @@ def test_no_retry_or_fallback_even_if_provider_may_have_been_paid(hosted, error)
     assert ticket["state"] == ("settled" if error == "empty" else "uncertain")
     if error != "empty":
         assert ticket["reserved"] == 14312 and ticket["nano"] == 0
-        assert question(r) == r.app.work_one()
-        assert "计费" in deliver(r).text and len(r.paid) == 1
+        assert "hosted" in str(followup(r)["last_issue"])
+        assert len(r.paid) == 1
 
 
 @pytest.mark.parametrize(
@@ -178,7 +178,7 @@ def test_connection_group_rights_and_cost_apply_before_dispatch(hosted, conditio
         run(r, REQUEST)
     assert not r.web.calls and not r.paid and not usage(r)
     if condition in ("cost", "quota"):
-        assert "预算" in deliver(r).text
+        failed_delivery(r, "turn_budget")
 
 
 @pytest.mark.parametrize("kind", ["before_return", "after_return", "after_checkpoint", "changed"])
@@ -221,7 +221,7 @@ def test_restart_never_repeats_a_hosted_call(hosted, monkeypatch, kind):
     r.app.budget = budget
     if kind == "changed":
         inject(r, version="network-2")
-    r.model.replies = [OPEN, "气温18度。"] if kind == "after_checkpoint" else ["已经查到60度。"]
+    r.model.replies = [OPEN, "气温18度。\n[参考来源]"] if kind == "after_checkpoint" else ["计费还挂着，先不再查了。"]
     assert r.app.work_one() == rid
     assert len(r.paid) == 1 and len(usage(r)) == 1
     if kind == "after_checkpoint":
@@ -241,10 +241,13 @@ def test_candidate_only_or_scope_change_is_never_accepted_as_evidence(hosted, ki
         r.web.pages = [replace(SOURCE, status="login_required")]
     if kind == "redirect":
         r.web.pages = [replace(SOURCE, url="https://elsewhere.example/news")]
-    r.model.replies = [FIND, *([OPEN] if kind != "no_fetch" else []), "气温60度。", "气温60度。"]
+    r.model.replies = [FIND, *([OPEN] if kind != "no_fetch" else []), "能从这条候选直接推断吗？", "我没读到可核实的天气。"]
     run(r, REQUEST)
-    text = deliver(r).text
-    assert "60度" not in text and len(r.paid) == 1 and len(usage(r)) == 1
+    if kind == "redirect":
+        failed_delivery(r, "search_scope_unavailable")
+    else:
+        assert deliver(r).text == "我没读到可核实的天气。"
+    assert len(r.paid) == 1 and len(usage(r)) == 1
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -267,15 +270,16 @@ def test_payment_and_site_constraints_apply_to_the_whole_request(hosted, qualifi
     r.model.replies = [FIND, OPEN, "查到了60度。"]
     run(r, "请用模型自带的搜索 杭州 天气，" + qualification)
     assert not r.paid and not r.web.calls and not usage(r)
-    assert expected in deliver(r).text
+    failed_delivery(r, "hosted_confirmation" if expected == "条件" else "search_scope_unavailable")
 
 
 def test_overage_hold_and_suspension_outlive_worker_and_rate_changes(hosted):
     r = hosted
     r.send = lambda *_: replace(RESPONSE, input_tokens=8192)
-    r.model.replies = [FIND, "已经查到60度了"]
+    r.model.replies = [FIND, "计费不明，我先停下。"]
     run(r, REQUEST)
-    assert "计费" in deliver(r).text
+    assert "hosted_meter_anomaly" in str(r.model.calls[-1])
+    assert deliver(r).text == "计费不明，我先停下。"
     (ticket,) = usage(r)
     assert ticket["state"] == "uncertain" and ticket["reserved"] == 8192 * 2 + 19 * 10 + FEE
     assert ticket["inputs"] == 8192 and ticket["outputs"] == 19
@@ -287,7 +291,8 @@ def test_overage_hold_and_suspension_outlive_worker_and_rate_changes(hosted):
     r.send = lambda *_: RESPONSE
     r.model.replies = [FIND, "已经查到60度了"]
     run(r, REQUEST, "suspended")
-    assert len(r.paid) == len(usage(r)) == 1 and "暂停" in deliver(r).text
+    failed_delivery(r, "hosted_suspended")
+    assert len(r.paid) == len(usage(r)) == 1
     inject(r, version="new-attestation")
     r.model.replies = [FIND, OPEN, "杭州18度。"]
     run(r, REQUEST, "reverified")
@@ -297,7 +302,7 @@ def test_overage_hold_and_suspension_outlive_worker_and_rate_changes(hosted):
 def test_page_description_is_not_primary_evidence(hosted):
     r = hosted
     r.web.pages = [replace(SOURCE, status="partial", text="网页摘要称60度，正文为空。")]
-    r.model.replies = [FIND, OPEN, "今天60度。", "今天60度。"]
+    r.model.replies = [FIND, OPEN, "今天60度。", "搜索只给了摘要，正文还得核实。"]
     run(r, REQUEST)
     assert all("网页摘要称" not in str(c) for c in r.model.calls)
     text = deliver(r).text

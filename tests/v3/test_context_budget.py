@@ -6,7 +6,7 @@ import pytest
 from wechat_agent.v3.budget import Budget
 from wechat_agent.v3.contracts import Message, Rejected
 
-from .support import ALICE, ROOM, deliver
+from .support import ALICE, ROOM, deliver, failed_delivery
 
 
 def test_question_quote_and_whole_pairs_survive_or_fail_together():
@@ -43,7 +43,8 @@ def test_one_request_budget_prevents_reusing_a_partly_charged_turn(trial):
     rig.model.replies = [tools(("recall", "recall", {"query": "天气"})), "不应调用第二次"]
     run = rig.app.receive(ROOM, Message("a", ALICE, "说点什么", rig.now[0], True))
     assert rig.app.work_one() == run
-    assert len(rig.model.calls) == 1 and "预算" in deliver(rig).text
+    failed_delivery(rig, "turn_budget", "model_limit")
+    assert len(rig.model.calls) == 1
     assert rig.app.status(ROOM, ALICE, run)["model_calls"] == 1
     with rig.reopen().store.read() as db:
         assert db.execute("SELECT reserved FROM run_budget WHERE run=?", (run,)).fetchone()[0] == 1632

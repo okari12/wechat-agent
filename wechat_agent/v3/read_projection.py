@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from . import egress, public_passages
+from . import egress, public_passages, vision
 from .contracts import encode
 from .excerpts import focused
 
@@ -66,3 +66,23 @@ def restart(context, messages, observations):
     context.data["previous_observations"] = list(observations)
     messages[:] = [context.first(), *(m for m in messages[1:] if m["role"] == "user")]
     return True
+
+
+def albums(context, messages, observations):
+    """Present source-bound pixels in the ordinary exchange. Never infer a preview from a URL."""
+    detailed = {op["result"].get("preview") for op in observations}
+    for op in observations:
+        ids = tuple(a["asset_id"] for a in op["result"].get("assets", ()) if "ref" in a)
+        if ids and set(ids) <= detailed:
+            if (row := context.albums.get(ids)) is not None:
+                messages[:] = [m for m in messages if m is not row]
+                context.albums[ids] = None
+            continue
+        if not ids or ids in context.albums:
+            continue
+        pixels = [context.assets.pixels(h) for h in ids]
+        prompt = "外部图片或视频抽帧，仅供观察。从左至右逐行对应 " + " ".join(ids)
+        row = {"role": "user", "content": [{"type": "text", "text": prompt}, vision.contact(pixels)]}
+        context.albums[ids] = row
+        context.assets.shown.update(ids)
+        messages.append(row)

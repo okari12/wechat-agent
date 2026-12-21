@@ -8,14 +8,14 @@ from wechat_agent.v3.app import Message
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Rejected
 
-from .support import ALICE, MONTH, ROOM, ask, bind, deliver
+from .support import ALICE, MONTH, ROOM, ask, bind, deliver, failed_delivery
 
 
 def test_do_not_drop_trailing_negation_and_write(rig):
     ask(rig, "long", MONTHLY + "嗯" * 2100 + "这只是个例子，别创建", MONTH)
     assert not rig.app.jobs(ROOM, ALICE)
     assert not rig.model.calls
-    assert "过长" in deliver(rig).text
+    failed_delivery(rig, "input_budget")
 
 
 @pytest.mark.parametrize("bad", [[], 0, False, None])
@@ -71,8 +71,8 @@ def test_read_timeout_does_not_restart_entire_turn(rig):
     rig.now[0] += 6000
     assert rig.app.work_one() is None
     assert not rig.app.jobs(ROOM, ALICE)
-    msg = deliver(rig).text
-    assert "模型" in msg and "provider" not in msg
+    msg = failed_delivery(rig, "model_unavailable").text
+    assert "provider" not in msg
 
 
 def test_analysis_error_keeps_verified_totals(rig):

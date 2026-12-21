@@ -23,16 +23,18 @@ def test_duplicate_replay_and_stale_ref_dont_change_jobs(rig):
     ask(rig, "m1", MONTHLY, MONTH)
     deliver(rig)
     job, = rig.app.jobs(ROOM, ALICE)
-    ask(rig, "m2", MONTHLY, MONTH)
-    assert "重复" in deliver(rig).text
+    rid = ask(rig, "m2", MONTHLY, MONTH)
+    assert rig.app.status(ROOM, ALICE, rid)["reason"] == "duplicate_job"
+    deliver(rig)
     assert rig.app.jobs(ROOM, ALICE) == [job]
     for action, state in [("pause", "paused"), ("resume", "active")]:
         current, = rig.app.jobs(ROOM, ALICE)
         ask(rig, action, "修改日程", {"action": action, "ref": current.ref})
         deliver(rig)
         assert rig.app.jobs(ROOM, ALICE)[0].state == state
-    ask(rig, "old", "取消", {"action": "cancel", "ref": job.ref})
-    assert "变更" in deliver(rig).text
+    rid = ask(rig, "old", "取消", {"action": "cancel", "ref": job.ref})
+    assert rig.app.status(ROOM, ALICE, rid)["reason"] == "stale_job"
+    deliver(rig)
     current, = rig.app.jobs(ROOM, ALICE)
     ask(rig, "del", "取消", {"action": "cancel", "ref": current.ref})
     assert "取消" in deliver(rig).text

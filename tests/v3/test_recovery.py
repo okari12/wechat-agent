@@ -9,7 +9,7 @@ from wechat_agent.v3.app import Message, Scope
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Rejected
 
-from .support import ALICE, ANALYSIS, MONTH, ROOM, ask, bind, deliver
+from .support import ALICE, ANALYSIS, MONTH, ROOM, ask, bind, deliver, failed_delivery
 
 
 def count(app, table):
@@ -171,7 +171,7 @@ def test_exclusion_fences_queued_report_and_cached_render(rig):
     assert rig.app.report(ROOM, run) is None
     assert rig.app.delivery.claim(ROOM, "desk") is None
     ask(rig, "again", "做成长图", {"action": "render"})
-    assert "没有找到" in deliver(rig).text
+    failed_delivery(rig, "no_report")
 
 
 def test_no_implicit_foreign_db_upgrade(tmp_path):

@@ -4,7 +4,7 @@ import pytest
 from wechat_agent.v3.calendar import DAY, display
 from wechat_agent.v3.contracts import Message, Rejected
 
-from .support import ALICE, MONTH, ROOM, bind, deliver
+from .support import ALICE, MONTH, ROOM, bind, deliver, failed_delivery
 
 MINUTE = 60_000
 ONCE = dict(MONTH, trigger={"kind": "at", "after_minutes": 30})
@@ -136,7 +136,8 @@ def test_expired_relative_during_planning_has_an_explicit_result(rig):
     run = rig.app.receive(ROOM, Message("at", ALICE, "一分钟后提醒发月报", rig.now[0], True))
     rig.now[0] += MINUTE + 1
     assert rig.app.work_one() == run
-    assert "已过" in deliver(rig).text and not rig.app.jobs(ROOM, ALICE)
+    failed_delivery(rig, "time_passed")
+    assert not rig.app.jobs(ROOM, ALICE)
 
 
 def test_manual_is_independent_idempotent_and_suppresses_overlapping_tick(rig):

@@ -72,8 +72,10 @@ class Loop:
                 if self.original and str(exc) in ("input_budget", "turn_budget", "daily_limit", "model_limit",
                                                    "cost_limit", "budget_exhausted", "model_unavailable"):
                     return self.original
-                if task and str(exc) == "model_unavailable" and session.batch.error:
-                    raise Rejected(session.batch.error) from exc
+                if task and str(exc) == "model_unavailable":
+                    last = task.observed[-1]["result"] if task.observed else {}
+                    if failure := session.batch.error or (last.get("safe_code") if last.get("requirement") else ""):
+                        raise Rejected(failure) from exc
                 if not task or str(exc) not in ("input_budget", "turn_budget") or not session.context.trim(self.messages, task.observed):
                     raise
 
@@ -113,6 +115,8 @@ class Loop:
             return CommitPlan(self.deadline, prepared=session.resolve(response.content))
         if task.state.get("stopped"):
             return session.prepare(task)
+        if not task.used and session.initial:
+            steps.accept(task, session.initial, task.tools.current(), self.messages)
         steps.drain(task)
         if task.observed:
             session.context.data["previous_observations"] = list(task.observed)

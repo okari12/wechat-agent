@@ -1,16 +1,16 @@
-"""Bound a page before review. A passage is a revision-local read, never a new network target."""
+"""Bound a page before projection. A passage is a revision-local read, never a new network target."""
 
 from __future__ import annotations
 
 from functools import partial
 
-from . import public_browser, share_review
+from . import public_browser
 from .contracts import Rejected, digest, encode
 from .excerpts import focused
-from .execution.tools import READ, REMOTE_READ, Policy, Tool, schema
+from .execution.tools import READ, REMOTE_READ, Tool, schema
 
 # A single public reader can return ten long texts. Allow for the
-# title, protocols, citations and the reviewer's instructions even on a full page.
+# title, protocols, citations and the current conversation even on a full page.
 PAGE_CHARS = 8_000
 PASSAGE_BYTES = 192 * 1024
 
@@ -45,12 +45,8 @@ def expand(public, actions, revisits, args, _timeout):
     entry = public.passages.get(handle) or revisits.get(handle)
     if not entry:
         return {"safe_code": "invalid_arguments"}
-    review = handle in public.passages and public.review_text
-    if public._check(actions, entry["search"], review=review) is None:
-        return {"safe_code": "budget_exhausted"}
+    public._check(actions, entry["search"])
     material = [entry["item"]]
-    if review and share_review.review(public.turn, public.run, material):
-        return public.deny()
     public.passages.pop(handle, None)
     return {"safe_code": "ok", "expanded_from": handle, "items": material}
 
@@ -133,8 +129,7 @@ def local(public, actions, spec, revisits, handles, args):
             return {"safe_code": "ok", "asset_ids": [issued], "preview": issued, "verified_original": True}
         return {"safe_code": "ok", "kind": kind, "data": value[limits] if limits else value, "asset_id": handle}
 
-    policy = Policy(external=True) if handle in public.passages and public.review_text else READ
-    return Tool(spec, read, policy, bind_choices=True, version=2, progress=lambda r: (r["data"],) if "data" in r else ())
+    return Tool(spec, read, READ, bind_choices=True, version=2, progress=lambda r: (r["data"],) if "data" in r else ())
 
 
 def offer(public, actions, observations):
@@ -163,7 +158,7 @@ def offer(public, actions, observations):
 
 def _read_group(public, args):
     ref = args.get("target")
-    if (public.profile or public.review_text or public.permalinks or public.blocked or public.access.clip
+    if (public.profile or public.permalinks or public.blocked or public.access.clip
             or set(args) != {"target"} or ref not in ("link1", "link2") or ref not in public.sources):
         return ""
     return public.routes.parallel_key(public.sources[ref]["url"])

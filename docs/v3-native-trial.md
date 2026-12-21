@@ -47,7 +47,7 @@
 | `--native-read` | 固定本次连接的原生调用模式。`--codex-auth` 走 Responses，`--base-url` 走 Chat Completions。模型名称不授予能力 |
 | `--native-effort`、`--chat-continuation`、`--verified-output-limit` | 分别确认低和中等推理档、指定 Chat 续接格式、输出上限。按实际连接逐项验证，互不推导 |
 | `--native-actions` | 让已开启且获权的业务工具参与原生循环。不会自动开群功能或授予成员权限 |
-| `--vision`、`--web`、`--search`、`--share-media` | 按实际需要配置。分享媒体需视觉和网页能力。`--review-link-text` 单独开启文本模型复审，强制规则和必要的视觉审核仍执行 |
+| `--vision`、`--web`、`--search`、`--share-media` | 按需配置。分享媒体需视觉和网页能力。主模型查看预览，发送前核验权限与选件。详见[公开分享](v3-shares.md) |
 | `--public-recovery` | 需原生读取、网页和搜索。仅当用户要求读取、原链接确有访问限制且未禁止外查时，用可识别的同一篇公开链接标识查索引。不能把整段群聊交给搜索引擎 |
 | `--public-source x` 或 `--public-source tavily` | 需原生读取、网页、搜索和正整数 `--source-daily`、`--source-per-scope`。只在宿主环境读取 `WECHAT_V3_X_BEARER` 或 `TAVILY_API_KEY`。按实际请求预留配额。Tavily 默认最多 10 秒，余量不足时缩短，当前仅取摘要 |
 | `--account-ocr` | 配合 X 来源和视觉，指定可信本地识别器的绝对路径。macOS 参考[实现](../scripts/v3_account_ocr.swift)。只把验证后的唯一账号交给站点 |

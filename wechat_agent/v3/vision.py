@@ -94,6 +94,25 @@ def normalized_png(raw, *, limit=1536):
         raise Rejected("media_unavailable") from None
 
 
+def contact(frames):
+    """One bounded visual per result. Originals remain individually accessible for close inspection."""
+    from math import ceil, sqrt
+
+    from PIL import Image
+    if len(frames) == 1:
+        return image_part(frames[0])
+    cols = ceil(sqrt(len(frames)))
+    edge = 1536 // cols
+    sheet = Image.new("RGB", (cols * edge, ceil(len(frames) / cols) * edge), "white")
+    for i, data in enumerate(frames):
+        with Image.open(BytesIO(data)) as img:
+            img.thumbnail((edge, edge))
+            sheet.paste(img, (i % cols * edge, i // cols * edge))
+    output = BytesIO()
+    sheet.save(output, format="PNG")
+    return image_part(output.getvalue())
+
+
 def image_part(data):
     return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64encode(data).decode()}}
 

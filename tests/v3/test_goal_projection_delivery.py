@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from wechat_agent.v3 import devices, diagnostics
+from wechat_agent.v3.activity import projection
 from wechat_agent.v3.contracts import encode
 from wechat_agent.v3.gateway import _Channel
 
@@ -12,7 +13,7 @@ from .native_support import run
 from .support import ROOM, deliver
 from .test_compound_tasks import SCHEDULE, SECOND
 from .test_compound_tasks import combined as combined  # noqa: PLC0414
-from .test_diagnostics import question
+from .test_diagnostics import followup
 from .test_goal_projection_commit import private
 from .test_read_assets import MEDIA, approved, load
 from .test_read_assets import gallery as gallery  # noqa: PLC0414
@@ -68,8 +69,7 @@ def test_device_evidence_is_explained_privately(combined, cause, phrase):
         r.app.delivery.receipt(ROOM, "desk", packet["attempt"], "confirmed")
     info = private(r, rid)
     assert diagnostics.reasons(info)[0] == cause
-    assert question(r) == r.app.work_one()
-    answer = deliver(r).text
+    answer = projection.explain(followup(r)["last_activity"])
     assert phrase in answer
     assert all(
         value not in answer + encode(info) for value in (original, checksum, lease, rid, "private=", "desk")
@@ -105,6 +105,5 @@ def test_default_bundle_fallback_does_not_guess_the_reason(gallery):
     assert r.app.delivery.begin(ROOM, "desk", text.attempt)
     r.app.delivery.receipt(ROOM, "desk", text.attempt, "confirmed")
     assert "forward_bundle_fallback" in diagnostics.reasons(private(r, rid))
-    assert question(r) == r.app.work_one()
-    answer = deliver(r).text
+    answer = projection.explain(followup(r)["last_activity"])
     assert "文字" in answer and "不支持" not in answer and "缺失" not in answer

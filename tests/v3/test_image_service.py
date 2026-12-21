@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from wechat_agent.v3 import diagnostics, metering
+from wechat_agent.v3 import metering
 from wechat_agent.v3.contracts import Rejected, digest
 from wechat_agent.v3.execution.tools import SINGLE_SEND_SECONDS, Policy
 from wechat_agent.v3.hosted import image_setup
@@ -23,7 +23,7 @@ from wechat_agent.v3.illustration.mandate import brief
 from wechat_agent.v3.providers import NativeRead
 
 from . import test_cli
-from .native_support import names, run, tools
+from .native_support import last_tool, names, run, tools
 from .support import ALICE, ROOM, deliver
 from .test_hosted_image import ALLOW, DRAW, ORDER, swatch
 from .test_hosted_image import paid as paid  # noqa: PLC0414
@@ -100,7 +100,7 @@ def test_prefer_verified_native_or_preselect_independent_once(api, route):
     item = output()
     packet = native({"type": "reasoning"}, item) if hosted else {"data": [{"b64_json": item["result"]}]}
     r.response = lambda req: httpx.Response(200, json=packet)
-    r.model.replies = [DRAW_LONG, ALLOW, preview(r), pick(r), "已送到"]
+    r.model.replies = [DRAW_LONG, ALLOW, preview(r), pick(r), "小猫上场了。"]
     rid = run(r, ORDER_LONG)
     (sent,) = r.calls
     body = json.loads(sent.content)
@@ -121,7 +121,7 @@ def test_prefer_verified_native_or_preselect_independent_once(api, route):
         assert body["prompt"] == TOPIC and body["n"] == 1 and body["model"] == "approved-image"
     assert "connection" not in repr(r.app.native_read.hosted_image.send_once)
     assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending", "pending"]
-    assert "以微信回执为准" in deliver(r).text
+    assert deliver(r).text == "小猫上场了。"
     assert deliver(r).kind == "image"
     with r.app.store.read() as db:
         account = metering.summary(db, ROOM.key, r.now[0], run=rid)
@@ -180,11 +180,12 @@ def test_never_replay_uncertain_generation_or_invoke_secondary(api, failure):
         return httpx.Response(200, json=body)
 
     r.response = respond
-    r.model.replies = [DRAW, "已生成", "已发送"]
+    r.model.replies = [DRAW, "这次计费还不确定，先不重试了。"]
     rid = run(r, ORDER)
     assert len(r.calls) == 1 and r.calls[0].url.path == "/v1/responses"
     reply = deliver(r).text
-    assert "计费" in reply and "private-provider-detail" not in reply
+    assert last_tool(r)["safe_code"] == "result_unknown"
+    assert "计费" in reply and "private-provider-detail" not in reply + str(r.model.calls)
     with r.app.store.read() as db:
         assert not db.execute("SELECT 1 FROM rendered_assets").fetchone()
         assert metering.summary(db, ROOM.key, r.now[0], run=rid)["uncertain"] == 1
@@ -276,7 +277,7 @@ def test_no_expansion_of_authorized_material(bad):
 def test_no_zero_cost_paid_port_or_unbounded_subscription(paid):
     port = paid.app.native_read.hosted_image
     assert isinstance(port, VerifiedImage)
-    for change in (dict(fee_nano=0), dict(billing="included", fee_nano=0), dict(daily=-1)):
+    for change in ({"fee_nano": 0}, {"billing": "included", "fee_nano": 0}, {"daily": -1}):
         with pytest.raises(ValueError):
             replace(port, **change)
 
@@ -295,12 +296,13 @@ def test_no_zero_cost_paid_port_or_unbounded_subscription(paid):
 )
 def test_upstream_refusals_stay_explainable_without_replay_or_leaking(api, status, code):
     api.response = lambda _: httpx.Response(status, text="not-a-public-message")
-    api.model.replies = [DRAW, "已生成", "已发送"]
+    api.model.replies = [DRAW, "没拿到图，先等等吧。"]
     rid = run(api, ORDER)
     assert len(api.calls) == 1
     text = deliver(api).text
     assert "not-a-public-message" not in text
-    assert (diagnostics.WHY[code] if status < 500 else "可能已计费") in text
+    assert last_tool(api)["safe_code"] == code and text == "没拿到图，先等等吧。"
+    assert "not-a-public-message" not in str(api.model.calls)
     with api.app.store.read() as db:
         row = db.execute("SELECT * FROM diagnostic_steps WHERE run=?", (rid,)).fetchone()
         assert code in tuple(row)
@@ -375,10 +377,12 @@ def test_configured_cli_starts_without_implicitly_granting_the_image_tool(tmp_pa
         ]
 
     monkeypatch.setattr(test_cli, "command", entry)
-    with test_cli.service(tmp_path, "http://127.0.0.1:1"):
-        with closing(sqlite3.connect(Path(tmp_path) / "v3.sqlite3")) as db:
-            assert "hosted.image" not in {row[2] for row in db.execute("SELECT * FROM grants")}
-            assert not db.execute("SELECT 1 FROM model_usage").fetchone()
+    with (
+        test_cli.service(tmp_path, "http://127.0.0.1:1"),
+        closing(sqlite3.connect(Path(tmp_path) / "v3.sqlite3")) as db,
+    ):
+        assert "hosted.image" not in {row[2] for row in db.execute("SELECT * FROM grants")}
+        assert not db.execute("SELECT 1 FROM model_usage").fetchone()
 
 
 @pytest.mark.parametrize("width", [1366, 390, 320])

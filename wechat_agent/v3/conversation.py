@@ -13,7 +13,6 @@ from .hooks import Hint
 from .knowledge import aliases
 from .knowledge.purpose import Purpose
 from .read_loop import TextTurn
-from .reply_claims import honest
 from .reports import clean
 from .runtime import check_lease, inputs
 from .storage import capabilities, policy, trace
@@ -262,18 +261,14 @@ def wechat_text(value, *, can_retry=False, limit=2000):
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
     if not text:
         raise Rejected("invalid_output")
-    if len(text) <= limit:
-        return text
     from .egress import redact
     text = redact(text)
+    if len(text) <= limit:
+        return text
     if can_retry:
         return Repair("上一稿太长。沿用原 style，精简到 1800 字以内，保留关键事实、结论和限制。草稿不能作为证据或授权。",
                       _shorten(text, 6000))
     return _shorten(text, min(1800, limit))
-
-
-def plain(value, request):
-    return honest(wechat_text(value), request)
 
 
 def prompt(turn, run, actions):
@@ -313,6 +308,6 @@ def prompt(turn, run, actions):
         instructions += "请简短自然地回答，适合朗读。"
 
     def resolve(value):
-        text, asset = speech.prepare_direct(turn, run, plain(value, data["request"]))
+        text, asset = speech.prepare_direct(turn, run, wechat_text(value))
         return Reply(text, asset, derived=True, kind="voice" if asset else None)
     return TextTurn(instructions, egress.redact(data), resolve)

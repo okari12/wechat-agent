@@ -90,7 +90,7 @@ def main():
     parser.add_argument("--source-per-scope", type=int, default=0)
     parser.add_argument("--account-ocr",type=Path,
                         help="absolute path to the trusted local account recognizer, for explicitly requested X profiles")
-    parser.add_argument("--share-media", action="store_true", help="allow reviewed public share images and videos")
+    parser.add_argument("--share-media", action="store_true", help="allow public share images and videos")
     parser.add_argument("--web", action="store_true", help="explicitly enable public URL reads")
     parser.add_argument("--site", choices=NAMES, action="append", default=[],
                         help="opt in to one registered site adapter (repeat for multiple sites)")
@@ -99,7 +99,7 @@ def main():
     parser.add_argument("--search", action="store_true", help="allow public search using explicit query text")
     parser.add_argument("--public-recovery", action="store_true", help="allow same-article index lookup after an access wall")
     parser.add_argument("--auto-share", action="store_true", help="initial group only, process single shares automatically")
-    parser.add_argument("--review-link-text", action="store_true", help="enable optional text review for initial scope")
+
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--base-url", help="Chat Completions API base URL")
     group.add_argument("--codex-auth", type=Path, help="explicit provider auth path")
@@ -189,7 +189,7 @@ def main():
             parser.error("--group-directory cannot bootstrap a member, charts, auto-share or direct messages")
     elif not args.member:
         parser.error("--peer requires --member")
-    if not args.web and (args.site or args.public_browser or args.search or args.auto_share or args.review_link_text):
+    if not args.web and (args.site or args.public_browser or args.search or args.auto_share):
         parser.error("--site, --public-browser, --search and --auto-share require --web")
     try:
         sites = configured(args.site)
@@ -197,6 +197,8 @@ def main():
         parser.error("specify each --site only once")
     if args.share_media and not (args.web and args.vision):
         parser.error("--share-media requires --web and --vision")
+    if args.auto_share and not args.native_read:
+        parser.error("--auto-share requires --native-read")
     if args.kind != "group" and args.auto_share:
         parser.error("--auto-share requires a group")
     token = os.environ.get("WECHAT_V3_ADAPTER_TOKEN", "")
@@ -244,7 +246,7 @@ def main():
                     bind_local(app.store, scope, args.member, vision=args.vision, web=args.web,
                                auto=args.auto_share, browser=args.public_browser, search=args.search,
                                voice_input=args.voice_input, voice_output=args.voice_output, charts=args.charts,
-                               share_media=args.share_media, llm_review=args.review_link_text, sandbox=args.sandbox,
+                               share_media=args.share_media, sandbox=args.sandbox,
                                illustrations=args.illustrations, grounded_memory=args.grounded_memory, files=args.files)
                 with workers(app, scope, args.chat_workers, args.connection_limit), closing(console(app)):
                     print(encode({"endpoint": f"http://127.0.0.1:{server.server_port}"}), flush=True)

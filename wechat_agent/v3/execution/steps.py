@@ -28,8 +28,6 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
                 with task.turn.store.read() as db:
                     task.tools.refusal(db, task.run, call.name)
             except MissingCapability as exc:
-                if not task.observed:
-                    raise
                 note = diagnostics.requirement(exc.feature, str(exc)) + "请只用本轮列出的工具。"
                 refusal = {"safe_code": str(exc), "hint": note, "requirement": exc.feature}
                 pending.append({"name": call.name, "id": call.call_id, "discarded": refusal})
@@ -62,8 +60,8 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
             raise Rejected("invalid_output")
         for op in pending:
             candidate = offered[op["name"]].resolve(op["args"])
-            if candidate.policy.exclusive and candidate.on_split:
-                candidate.on_split()
+            if candidate.policy.exclusive and candidate.on_refusal:
+                candidate.on_refusal()
         # The provider call is already metered. No tool in this rejected batch executed.
         note = f"上一批全部未执行。外查与写入、计算请分轮重新调用，{(exclusive or changes)[0]} 必须单独调用。"
         task.state.update(split_once=True, repair_note=note)
@@ -111,12 +109,15 @@ def _run(task, op):
         tool = tool.resolve(args)
     if not tool or op["binding"] != tool.binding:
         raise Rejected("missing_authorization")
-    if not op["offered"] or not tool.offered(args):
-        return {"safe_code": "invalid_arguments", "hint": argument_hint(tool.spec, args)}
-    if "buffered" in op:
+    valid = op["offered"] and tool.offered(args)
+    if valid and "buffered" in op:
         return op["buffered"]
-    key = tool.signature(args)
-    if not tool.policy.repeatable and key in task.state["seen"]:
+    key = tool.signature(args) if valid else None
+    if not valid or not tool.policy.repeatable and key in task.state["seen"]:
+        if tool.on_refusal:
+            tool.on_refusal()
+        if not valid:
+            return {"safe_code": "invalid_arguments", "hint": argument_hint(tool.spec, args)}
         return {"safe_code": "repeated_request"}
     reply = _attempt(task, op, tool)
     if reply["safe_code"] in ("invalid_arguments", "invalid_query") and not reply.get("hint"):

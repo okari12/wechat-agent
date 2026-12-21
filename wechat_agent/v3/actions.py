@@ -52,6 +52,9 @@ class Registry:
         if bound:
             grants &= bound["grants"]
         native = isinstance(run, dict) and run.get("read")
+        if native and share_sources.automatic(run):
+            self.require(db, run, "answer")
+            return {"dialogue", "shares"}, {"links.read"}
         return {
             k
             for k, h in self.handlers.items()
@@ -62,7 +65,7 @@ class Registry:
     def require(self, db, run, action):
         if run["request_key"].startswith("follow:") and action not in (
             "answer",
-            "read_share",
+            "web_fetch",
             "search",
         ):
             raise Rejected("missing_authorization")
@@ -72,12 +75,12 @@ class Registry:
         s = run["s"]
         grants = capabilities(db, s, run["actor"])
         if isinstance(run, dict) and (bound := run.get("bound_task")):
-            if not h or h.skill.name not in bound["skills"] or action not in {"answer", "recall", "search", "read_share", "sandbox", "chart"}:
+            if not h or h.skill.name not in bound["skills"] or action not in {"answer", "recall", "search", "web_fetch", "sandbox", "chart"}:
                 raise Rejected("permission_denied")
             grants &= bound["grants"]
         if share_sources.automatic(run):
             settings = share_sources.settings(db, s)
-            if action != "read_share" or not settings or not settings["auto"]:
+            if action not in {"answer", "web_fetch"} or not settings or not settings["auto"] or not run.get("read"):
                 raise Rejected("skill_disabled")
             grants.add("links.read")
         if not h or h.native_only and not (isinstance(run, dict) and run.get("read")):
@@ -88,7 +91,7 @@ class Registry:
             raise MissingCapability(code, h.skill.name)
 
     def explain_missing(self, discard, db, run, name):
-        bindings = {"web_search": "search", "web_fetch": "read_share", "schedule": "create", "memory": "record_memory"}
+        bindings = {"web_search": "search", "schedule": "create", "memory": "record_memory"}
         if name in ("schedule", "memory"):
             discard()
         action = bindings.get(name, name)

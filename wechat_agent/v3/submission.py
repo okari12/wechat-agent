@@ -9,19 +9,12 @@ from .contracts import Rejected
 
 
 @dataclass(frozen=True)
-class Partial:
-    """A missing deliverable. Keep independently verified material and append this explanation."""
-    notice: str
-
-
-@dataclass(frozen=True)
 class Reply:
     text: str = ""
     asset: str = ""
     report_id: str = ""
     derived: bool = False
     kind: str | None = None
-    attachments: tuple = ()
     on_commit: Callable | None = None
     shared: bool = False
 
@@ -80,6 +73,7 @@ class CommitPlan:
     selection: Selection | None = None
     summary: str = ""
     record_results: Callable | None = None
+    failure: str = ""
 
     def with_receipt(self, reply):
         if not self.summary:

@@ -42,6 +42,12 @@ def attachment_limit(call):
                  for t in call["tools"] if t["function"]["name"] == "attach"), 0)
 
 
+def last_tool(r):
+    """Inspect what the model actually learned, independent of its final wording."""
+    messages = r.model.calls[-1]["messages"]
+    return json.loads(next(m["content"] for m in reversed(messages) if m.get("role") == "tool"))
+
+
 def result(call, key):
     return json.loads(next(m["content"] for m in call["messages"] if m.get("tool_call_id") == key))
 

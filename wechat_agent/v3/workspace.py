@@ -11,8 +11,8 @@ class Workspace:
         self.turn, self.run, self.access = turn, run, access
         self.key = run["s"], run["id"], run["revision"]
         self.owner = digest("workspace-v2", self.key, run["actor"], run["policy"], run["access"], run["memory"])
-        self._data, self.sources = {}, {}
-        self.files = self.attribution = self.chosen = None
+        self._data, self.sources, self.shown = {}, {}, set()
+        self.files = self.chosen = None
         self.products = derived.Products(access.audience)
 
     def register(self, kind, value, *, version=""):
@@ -31,8 +31,9 @@ class Workspace:
                 if "value" in reply:
                     self.register("data", reply["value"])
         def restore(state):
+            self.shown.update(state.get("shown", ()))
             self.chosen = artifacts.restored(self.turn, self.run, state["chosen"])
-        return State("workspace", lambda: {"chosen": self.chosen}, restore, refresh)
+        return State("workspace", lambda: {"chosen": self.chosen, "shown": sorted(self.shown)}, restore, refresh)
 
     def data_ids(self):
         return tuple(self._data)
@@ -65,7 +66,7 @@ class Workspace:
             rows = db.execute(
                 "SELECT h.handle,a.source FROM read_handles h JOIN artifacts a ON a.s=h.s AND a.id=h.asset "
                 "WHERE h.s=? AND h.run=? AND h.revision=? AND a.expires>? ORDER BY h.rowid", (*self.key, now))
-            return [h for h, src in rows if src != "derived" or h in self.products.latest]
+            return [h for h, src in rows if src != "inspection" and (src != "derived" or h in self.products.latest)]
 
     def checked(self, db, now, handle):
         check_lease(db, self.run, now)
@@ -78,7 +79,7 @@ class Workspace:
             self.products.verify(db, row, handle)
         return row
 
-    def preview(self, handle):
+    def pixels(self, handle):
         with self.turn.store.read() as db:
             row = self.checked(db, self.turn.clock(), handle)
         try:
@@ -88,7 +89,10 @@ class Workspace:
         if row["source"] == "derived":
             with self.turn.store.write() as db:
                 derived.record_preview(db, self.checked(db, self.turn.clock(), handle), data)
-        return vision.image_part(data)
+        return data
+
+    def preview(self, handle):
+        return vision.image_part(self.pixels(handle))
 
     def choices(self, observations):
         latest = self.products.latest
@@ -105,6 +109,8 @@ class Workspace:
     def selection(self, db, now):
         rows = [self.checked(db, now, h) for h in self.chosen or ()]
         originals = [r for r in rows if r["source"] != "derived"]
+        if any(r["handle"] not in self.shown for r in originals):
+            raise Rejected("invalid_asset")
         if not self.access.matches(originals) or sum(r["mime"].startswith("image/") for r in rows) > MAX_SHARE_IMAGES:
             raise Rejected("invalid_asset")
         return rows

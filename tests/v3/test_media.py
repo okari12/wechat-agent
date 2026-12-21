@@ -7,7 +7,7 @@ import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected, Scope
 
-from .support import ALICE, ROOM, bind, deliver
+from .support import ALICE, ROOM, bind, deliver, failed_delivery
 
 OTHER = Scope("account", "group", "other")
 INSPECT = {"action": "inspect"}
@@ -120,15 +120,15 @@ def test_no_guessing_a_different_image_or_general_chat_picture(photos):
     rig = photos
     put(rig, offer(rig, "b", actor="bob"), picture("blue"))
     inspect(rig, "me", done=False)
-    assert "没有找到" in deliver(rig).text
+    failed_delivery(rig, "image_not_found")
     inspect(rig, "manual", "unavailable", {"action": "inspect", "which": "group"}, done=False)
-    assert "没有找到" in deliver(rig).text
+    failed_delivery(rig, "image_not_found")
     inspect(rig, "room", args={"action": "inspect", "which": "group"}, question="群里这张图是什么")
     assert images(rig.model.calls[-1]) == [(0, 0, 255)]
     deliver(rig)
     put(rig, offer(rig, "c", actor="c"), picture("green"))
     inspect(rig, "ambiguous", args={"action": "inspect", "which": "group"}, done=False)
-    assert "引用" in deliver(rig).text
+    failed_delivery(rig, "image_not_found")
 
 
 def test_only_confirmed_digest_and_decodable_pixels_accepted(photos):
@@ -150,7 +150,7 @@ def test_only_confirmed_digest_and_decodable_pixels_accepted(photos):
         put(rig, late, red)
     rig.app.exclude(ROOM, "one")
     inspect(rig, "after", "one", done=False)
-    assert "没有找到" in deliver(rig).text
+    failed_delivery(rig, "image_not_found")
 
 
 def test_direct_comparison_order_and_revocation_after_inference(photos):
@@ -169,7 +169,8 @@ def test_backend_without_vision_does_not_send_image_to_a_text_endpoint(photos):
     put(rig, offer(rig, "one"), picture())
     rig.model.supports_vision = False
     inspect(rig, "ask", "one", done=False)
-    assert not rig.model.calls and "看图" in deliver(rig).text
+    failed_delivery(rig, "vision_unavailable")
+    assert not rig.model.calls
 
 
 def test_backfill_is_metadata_only_and_never_schedules_upload_or_recognition(photos):
@@ -204,7 +205,7 @@ def test_forwarded_numbering_gaps_and_non_authoritative_text(photos):
     assert images(rig.model.calls[-1]) == [(0, 0, 255)]
     assert "1 张没能" in deliver(rig).text and not rig.app.jobs(ROOM, ALICE)
     inspect(rig, "tooMany", "card", dict(INSPECT, count=10), done=False)
-    assert "最多 9 张" in deliver(rig).text
+    failed_delivery(rig, "media_limit")
 
 
 def test_last_never_substituted_with_24th_when_record_is_longer(photos):
@@ -212,7 +213,7 @@ def test_last_never_substituted_with_24th_when_record_is_longer(photos):
     tickets = forwarded(rig, "long", 24, images_incomplete=True)
     put(rig, tickets[23]["ticket"], picture())
     inspect(rig, "last", "long", dict(INSPECT, ordinal="last"), done=False)
-    assert "没有找到" in deliver(rig).text
+    failed_delivery(rig, "image_not_found")
     inspect(rig, "twenty-four", "long", dict(INSPECT, ordinal=24))
     assert images(rig.model.calls[-1]) == [(255, 0, 0)]
 

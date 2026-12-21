@@ -8,7 +8,7 @@ from wechat_agent.v3.app import Message
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Rejected
 
-from .support import ALICE, MONTH, ROOM, ask, bind, deliver
+from .support import ALICE, MONTH, ROOM, ask, bind, deliver, failed_delivery
 
 REPORT = {"action": "report", "period": "previous_week"}
 
@@ -88,4 +88,4 @@ def test_do_not_render_an_older_report_when_latest_is_unconfirmed(rig):
     deliver(rig, "uncertain")
     run = ask(rig, "r3", "那份做成长图", {"action": "render"})
     assert rig.app.report(ROOM, run) is None
-    assert "没有找到" in deliver(rig).text
+    failed_delivery(rig, "no_report")

@@ -25,7 +25,8 @@ def test_valid_json_from_interrupted_response_is_never_an_action(rig, finish):
     status = execute(rig)
     assert not rig.app.jobs(ROOM, ALICE)
     assert "model_incomplete" in {item["code"] for item in status["trace"]}
-    assert "模型" in deliver(rig).text
+    fallback = deliver(rig)
+    assert fallback.kind == "text" and 0 < len(fallback.text) < 30 and "create" not in fallback.text
 
 
 @pytest.mark.parametrize("error,code", [

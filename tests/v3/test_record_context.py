@@ -13,7 +13,7 @@ from wechat_agent.v3 import diagnostics
 from wechat_agent.v3.app import Message
 
 from .native_support import names, run
-from .support import ALICE, ROOM, deliver
+from .support import ALICE, ROOM, deliver, failed_delivery
 from .test_media import images, offer, picture, put
 
 AUDIT = "帮我对一下这份团建账，能确认的先加起来，还缺哪张票告诉我。"
@@ -130,7 +130,8 @@ def test_never_choose_a_bystanders_unquoted_record_or_guess_between_two_cards(tr
     forwarded(r, server="9011")
     forwarded(r, server="9012")
     run(r, AUDIT, key="second")
-    assert "多份" in deliver(r).text and len(r.model.calls) == 1
+    failed_delivery(r, "ambiguous_record")
+    assert len(r.model.calls) == 1
 
 
 def test_newer_card_from_another_sender_does_not_select_our_old_record(trial):
@@ -139,7 +140,8 @@ def test_newer_card_from_another_sender_does_not_select_our_old_record(trial):
     forwarded(r)
     forwarded(r, actor="bob", server="10009")
     run(r, "算下乙刚发的这份团建账")
-    assert "请引用" in deliver(r).text and not r.model.calls
+    failed_delivery(r, "ambiguous_record")
+    assert not r.model.calls
 
 
 @pytest.mark.parametrize(

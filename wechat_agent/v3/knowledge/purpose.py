@@ -13,9 +13,6 @@ _ASSESS = re.compile(
 _PERSON = re.compile(
     r"评价(?:一下)?我|评估(?:一下)?我|我(?:的|实际|本人|现在|平时|以后|适合|能|该|有|在|日常|工作)|结合我|针对我|我该|给我.{0,8}打分|群里谁|群友|这人|这个人|他的|她的|他是|她是"
 )
-_BACKGROUND = re.compile(
-    r"我(?:的岗位是|的工作是|主要做|负责|从事|目前就职|是(?:一名|个|做)|在.{1,16}(?:负责|做))[^，,。\n]{2,}"
-)
 _SERIOUS = re.compile(
     r"属实|事实|真的|认真|正经|正式|工作|报告|日程|决定|确认|决策|建议|点餐|偏好"
 )
@@ -30,9 +27,7 @@ def assessment_language(text):
 @dataclass(frozen=True)
 class Purpose:
     assessment: bool
-    missing_background: bool
     mode: str
-    personal: bool
 
     @classmethod
     def of(cls, request):
@@ -44,11 +39,4 @@ class Purpose:
             mode = "fact"
         else:
             mode = "conversation"
-        return cls(assessment, assessment and not _BACKGROUND.search(text), mode, "我" in text)
-
-    def missing(self, reason):
-        if not self.missing_background:
-            return reason
-        if self.personal:
-            return reason + "我还不清楚你具体做什么工作。能说说你的岗位和平时最花时间的一两件事吗？"
-        return reason + "还缺具体的工作背景，单凭群聊判断不了。可以补充岗位和一两项日常任务吗？"
+        return cls(assessment, mode)

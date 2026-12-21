@@ -91,6 +91,20 @@ def deliver(rig, status="confirmed", device="desk", *, scope=ROOM):
     return row
 
 
+def failed_delivery(rig, *codes, scope=ROOM):
+    """Check the actual failure behind this packet, without pinning the public fallback wording."""
+    packet = deliver(rig, scope=scope)
+    with rig.app.store.read() as db:
+        reason = db.execute(
+            "SELECT r.reason FROM outbox o JOIN runs r ON r.s=o.s AND r.id=o.run WHERE o.s=? AND o.id=?",
+            (scope.key, packet.item),
+        ).fetchone()[0]
+    assert reason in codes, (reason, codes)
+    assert packet.kind == "text" and 0 < len(packet.text) <= 60
+    assert reason not in packet.text and not packet.asset
+    return packet
+
+
 def service_inputs(monkeypatch, module, select):
     """Exercise an evaluator's state and receipt checks with explicit host operations.
 

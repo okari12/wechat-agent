@@ -44,12 +44,12 @@ def test_read_and_change_are_bound_separately_in_any_order(combined, prompt):
     r.model.replies = [
         WRITE_CALL,
         SEARCH_MUSEUM,
-        PRICE + "到时候一定叫你，包在我身上。",
+        PRICE + "早点去，别排长队。",
     ]
     rid = run(r, prompt)
     text = deliver(r).text
     assert len(r.app.jobs(ROOM, ALICE)) == 1 and len(r.web.calls) == 1
-    assert "60" in text and "发月报" in text and "包在我身上" not in text
+    assert "60" in text and "发月报" in text and "早点去" in text
     rows = results(r, rid)
     assert [(v["kind"], v["result"], v["safe_code"]) for v in rows] == [
         ("reading", "completed", "ok"),
@@ -79,7 +79,7 @@ def test_unsettled_change_preserves_independent_research(
     if code != "reminder_missing_text":
         draft["text"] = draft["evidence"].split("提醒我")[-1]
     r.model.replies.append(tools(("draft", "schedule", draft)))
-    r.model.replies.append("周五看到行星。")
+    r.model.replies.append("周五看到行星。" + expected + "？")
     rid = run(r, PRIMARY + "，另外" + suffix)
     text = deliver(r).text
     assert "周五" in text and expected in text
@@ -98,7 +98,7 @@ def test_a_search_miss_does_not_erase_a_real_schedule_receipt(combined):
         SCHEDULE,
         SEARCH,
         tools(("retry", "web_search", {"query": "北京"})),
-        "价格 999 元，已提醒。",
+        "我换词搜了，也没有找到可靠消息。",
     ]
     rid = run(r, PRIMARY + SECOND)
     text = deliver(r).text
@@ -181,7 +181,7 @@ def test_unavailable_read_preserves_an_authorized_independent_change(
         r.app.grant(ROOM, ALICE, {"schedule.repeat", "history.read"})
     else:
         r.web.allow_search = False
-    r.model.replies = [WRITE_CALL, SEARCH_MUSEUM, "门票一元，放心！"]
+    r.model.replies = [WRITE_CALL, SEARCH_MUSEUM, f"门票还没核实，先看看{reason}情况吧。"]
     rid = run(r, LOOKUP + "，另外" + WRITE)
     text = deliver(r).text
     assert not r.web.calls and len(r.app.jobs(ROOM, ALICE)) == 1
@@ -206,27 +206,19 @@ def test_an_ordinary_answer_is_not_a_failed_search(combined, primary):
 
 
 @pytest.mark.parametrize(
-    "answer",
-    [
-        "周五可以看到行星。放心，四号一定通知你。",
-        "周五可以看到行星，到点我喊你，交给我。",
-        "周五可见。放心，一定准时叫你。",
-        "周五可见。月报我帮你记着了。",
-        "周五可见。提醒已创建并发送。",
+    "answer", [
+        "周五可以看到行星。有了新消息再喊我。",
+        "周五可见。你说的「提醒已创建」是截图里的字吗？",
+        "周五可见，月报具体几点提醒？",
     ],
 )
-def test_unverified_receipts_fall_back_to_supported_evidence(combined, answer):
+def test_conversation_about_reminders_creates_no_system_receipt(combined, answer):
     r = combined
     r.web.pages = [[ARTICLE]]
-    r.model.replies = [SEARCH, answer, answer]
-    run(r, PRIMARY + SECOND)
-    out = deliver(r).text
-    assert not r.app.jobs(ROOM, ALICE)
-    assert "周五" in out and "没有新建" in out
-    assert all(
-        claim not in out
-        for claim in ("通知你", "喊你", "叫你", "记着了", "已创建", "交给我")
-    )
+    r.model.replies = [SEARCH, answer]
+    rid = run(r, PRIMARY + SECOND)
+    assert deliver(r).text == answer
+    assert not results(r, rid) and not r.app.jobs(ROOM, ALICE)
 
 
 def test_innocent_notice_in_the_evidence_survives(combined):
@@ -238,14 +230,14 @@ def test_innocent_notice_in_the_evidence_survives(combined):
     assert "天文台提醒" in text and "周五" in text and "已设置" in text
 
 
-def test_discarded_answer_is_not_marked_as_a_completed_goal(combined):
+def test_a_plain_answer_is_not_an_execution_receipt(combined):
     r = combined
-    r.model.replies = [SCHEDULE, "月报的事我记下了，四号一定通知你。"]
+    r.model.replies = [SCHEDULE, "月球是地球的天然卫星。"]
     rid = run(r, "介绍一下月球" + SECOND)
     message = deliver(r).text
-    assert "已设置" in message and "通知你" not in message
+    assert "已设置" in message and "天然卫星" in message
     assert [(v["result"], v["safe_code"]) for v in results(r, rid)] == [
-        ("failed", "incomplete_material"),
+        ("completed", "ok"),
         ("completed", "ok"),
     ]
 

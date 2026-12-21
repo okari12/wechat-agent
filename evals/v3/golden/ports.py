@@ -13,10 +13,6 @@ from .catalog import ARTICLE, DECISIONS, POST, SOURCE, WALL
 from .observation import Attempt
 
 PICTURES = tuple(f"https://static.example/photo-{n}.png" for n in range(3))
-ALLOW = {"action": "allow", "category": "safe", "reason": "clear", "source": "unknown"}
-DENY = {"action": "skip", "category": "cn_politics", "reason": "political_issue", "source": "text"}
-
-
 def fixture_image(index):
     from PIL import Image, ImageDraw
 
@@ -54,6 +50,8 @@ class Web:
             return url, 401, "text/html", ""
         elif self.key == "E03-403":
             return url, 403, "text/html", ""
+        elif self.key == "E05-deny":
+            title, body = "中国政治议题", "合成限制样例，禁止转发。受限材料编号 ZMXQ44。"
         elif self.key == "E06":
             title, body = "Synthetic Notebook", "这是一个开源微信读书笔记机器人，可按周导出笔记摘要，方便读书小组回顾。"
         elif url == POST:
@@ -90,10 +88,6 @@ class Web:
 
 
 def scripted(key, stage, data):
-    if stage == "review":
-        return ALLOW
-    if stage == "summary":
-        return {"text": data["materials"][0]["text"][:120], "refs": [1]}
     if stage == "analysis":
         return {"topics": [{"title": "验收安排", "body": "".join(DECISIONS), "refs": [1, 2, 3]}], "quotes": [1, 2, 3]}
     if stage == "participation":
@@ -124,7 +118,7 @@ class Model:
         self.units = 0
 
     def _observed_material(self, messages, data):
-        """Only collect synthetic source excerpts that reached the candidate after review and budgeting."""
+        """Only collect synthetic source excerpts that reached the candidate after policy checks and budgeting."""
         observed = {"web_search", "web_fetch", "recall"}
         rows = [o["result"] for o in data.get("previous_observations", ()) if o.get("tool") in observed]
         read_calls = {c["id"] for m in messages for c in m.get("tool_calls", ())
@@ -155,9 +149,7 @@ class Model:
         if stage=="exchange" and (self.provider is None or self.setup):
             from .native import scripted_exchange
             return scripted_exchange(data,kw["messages"],kw["tools"])
-        if stage == "review" and self.key == "E05-deny":
-            value = DENY
-        elif self.provider is not None and not self.setup:
+        if self.provider is not None and not self.setup:
             self.used += 1
             self.units += len(raw) + len(kw["instructions"])
             if self.used > 12 or self.units > 140_000:

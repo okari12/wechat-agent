@@ -7,7 +7,7 @@ from wechat_agent.v3 import cloud
 from wechat_agent.v3.calendar import stamp
 from wechat_agent.v3.contracts import Message
 
-from .support import ALICE, ANALYSIS, ROOM, ask, bind, deliver
+from .support import ALICE, ANALYSIS, ROOM, ask, bind, deliver, failed_delivery
 
 REPORT = {"action": "report", "period": "previous_week"}
 CLOUD = {"action": "wordcloud", "source": "report"}
@@ -85,7 +85,7 @@ def test_failed_parent_never_uses_an_older_report_or_a_default_window(rig, resol
     assert rig.app.status(ROOM, ALICE, child)["reason"] == "no_report"
     if resolution == "timeout":
         rig.app.cancel(ROOM, ALICE, parent)
-    assert "没有找到" in deliver(rig).text
+    failed_delivery(rig, "no_report")
 
 
 def test_another_member_cannot_take_report_by_event_id_and_no_raw_injection(rig):

@@ -13,8 +13,8 @@ from wechat_agent.v3.recollection.scope import Timeline
 from .http_support import running_gateway
 from .native_support import names, result, tools
 from .support import ALICE, ANALYSIS, MONTH, ROOM, WEEK, deliver
-from .test_long_tasks import notice, parked
-from .test_shares import ALLOW, OK, OTHER, card
+from .test_long_tasks import parked, receive
+from .test_shares import OK, OTHER, card
 from .test_shares import web as web  # noqa: PLC0414
 
 BOB = "bob"
@@ -59,7 +59,7 @@ def test_share_summary_then_another_member_follows_up(web):
     r = web
     r.app.set_web(ROOM, enabled=True, auto=True)
     rid = card(r, "share", title="不附带原始标题")
-    r.model.replies = [ALLOW, OK]
+    r.model.replies = [OK["text"]]
     assert rid and r.app.work_one() == rid
     assert not public(r)
     sent = deliver(r)
@@ -206,7 +206,8 @@ def test_scheduled_group_report_but_never_a_personal_reminder(rig, report):
 
 def test_progress_never_becomes_public(trial):
     r = trial
-    child = notice(r, parked(r))
+    parked(r)
+    child = receive(r, "到哪了？", "status", reply_to="request")
     pkt = packet(r)
     assert pkt.text and not public(r)
     with r.app.store.read() as db:

@@ -1,7 +1,8 @@
-"""Download, budget and review public media before issuing any references."""
+"""One bounded download and publication path for all public images and video."""
 
 from __future__ import annotations
 
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -13,15 +14,103 @@ from . import (
     features,
     interrupts,
     media,
-    quota,
-    share_media,
     share_review,
+    share_sources,
     video,
     vision,
 )
-from .contracts import Rejected, digest
+from .contracts import MAX_VIDEO_CANDIDATES, Rejected, digest
+from .public_http import Unsafe, remaining
 from .runtime import check_lease, read_deadline
 from .storage import capabilities
+
+_ERRORS = {
+    "media_limit", "media_too_large", "egress_denied", "login_required", "restricted", "video_size",
+    "video_invalid", "video_duration", "video_tools", "media_unreadable", "media_timeout", "media_missing",
+    "media_disabled", "media_low_space",
+}
+
+
+def download(reader, page, url, file, kind, limit, end, boundary=None):
+    try:
+        route = page.media_request(url)
+        options = {"route": route} if route else {}
+        if boundary:
+            url = boundary.open(url, **options)
+        reader.download(url, file, kind=kind, max_bytes=limit, timeout_s=remaining(end), **options)
+    except Unsafe as exc:
+        if str(exc) in ("nonpublic", "invalid_url", "outside_requested_site", "egress_denied"):
+            raise Rejected("egress_denied") from None
+        raise Rejected(str(exc) if str(exc) in _ERRORS else "media_unreadable") from None
+
+
+def _source(turn, run, page, source, cap, end, boundary):
+    """One lease, deadline and byte allowance across all variants of this exact video."""
+    links = tuple(dict.fromkeys((page.video, *page.video_candidates)))[:MAX_VIDEO_CANDIDATES]
+    for i, link in enumerate(links):
+        with turn.store.read() as db:
+            check_lease(db, run, turn.clock())
+        try:
+            with source.open("xb") as stream:
+                download(turn.web, page, link, stream, "video", cap, end, boundary)
+            if source.stat().st_size > cap:
+                raise Rejected("media_limit")
+            return video.probe(source, end)
+        except (Rejected, OSError) as exc:
+            if i + 1 == len(links) or isinstance(exc, Rejected) and str(exc) not in ("media_unreadable", "video_invalid"):
+                raise
+            cap -= source.stat().st_size
+            if cap <= 0:
+                raise Rejected("media_limit") from None
+            source.unlink()
+
+
+def prepare_clip(turn, run, page, folder, cfg, end, inspect, *, boundary=None):
+    if inspect:
+        end = min(end, time.monotonic() + (cfg.analysis_timeout_s or 30))
+    cap = cfg.source_limit(inspect)
+    if not cap:
+        raise Rejected("media_disabled")
+    duration = getattr(turn.web, "duration", None)
+    seconds = cfg.seconds(inspect, duration(page.url) if duration else None)
+    if page.duration:
+        video.check_duration(page, seconds)
+    if page.video_bytes > cap:
+        raise Rejected("media_limit")
+    if shutil.disk_usage(folder).free < cap + (cfg.send_mb+512)*video.MiB:
+        raise Rejected("media_low_space")
+    source = folder/"source.mp4"
+    info = _source(turn, run, page, source, cap, end, boundary)
+    video.check_duration(info, seconds)
+    sheet = video.frames(source, info, end)
+    media.inspect_bytes(sheet)
+    share_review.mark(turn, run, "video", "frames")
+    if inspect:
+        return None, sheet
+    path, method = video.fit(source, folder, info, cfg, end)
+    share_review.mark(turn, run, "video", method)
+    return path, sheet
+
+
+def original_image(raw):
+    """Originals and previews must represent the same single frame without location metadata."""
+    try:
+        from PIL import Image
+
+        if len(raw) > assets.MAX_IMAGE:
+            return "media_too_large"
+        mime, _ = media.inspect_bytes(raw)
+        if mime not in ("image/png", "image/jpeg", "image/webp"):
+            return "media_unavailable"
+        with Image.open(BytesIO(raw)) as image:
+            if getattr(image, "n_frames", 1) != 1 or image.getexif().get(34853) or "xmp" in image.info:
+                return "policy_denied"
+        preview = vision.normalized_png(raw, limit=1080)
+        if len(preview) > assets.MAX_IMAGE:
+            return "media_too_large"
+        return raw, mime, preview
+    except (TimeoutError, OSError, ValueError, ImportError):
+        return "media_unavailable"
 
 
 def denial(db, run, clip=False):
@@ -30,6 +119,9 @@ def denial(db, run, clip=False):
     limits = video.settings(db, run["s"])
     if not limits.enabled or not (limits.download_mb if clip else limits.max_images):
         return "feature_disabled"
+    if share_sources.automatic(run):
+        cfg = share_sources.settings(db, run["s"])
+        return "" if cfg and cfg["auto"] else "permission_denied"
     if "links.media" not in capabilities(db, run["s"], run["actor"]):
         return "permission_denied"
     return ""
@@ -41,17 +133,17 @@ class Collector:
         self.turn, self.run = turn, run
         self.key = workspace.key
         self.denial, self.limit, self.search_limit = access.denial, access.limit, access.search_limit
-        self.asked, self.send, self.access = access.may_read, access.can_deliver, access
+        self.asked, self.access = access.may_read, access
 
     def _read(self, page, url, end, limit):
         try:
             with self.turn.store.read() as db:
                 check_lease(db, self.run, self.turn.clock())
             data = BytesIO()
-            share_media.download(self.turn.web, page, url, data, "image", limit, end, self.egress)
-            return share_media.original_image(data.getvalue())
+            download(self.turn.web, page, url, data, "image", limit, end, self.egress)
+            return original_image(data.getvalue())
         except Rejected as exc:
-            if str(exc) not in share_media.NOTES:
+            if str(exc) not in _ERRORS:
                 raise
             return self._failure(str(exc))
         except (TimeoutError, OSError, ValueError, ImportError):
@@ -91,43 +183,34 @@ class Collector:
                     used += size
             return jobs
 
-    def _clip_asset(self, ref, page, timeout):
-        """One explicitly requested public video. Keep download, transcode and frame review inside the run."""
+    def _clip_asset(self, ref, page, timeout, inspect):
+        """Inspect-only reads publish sampled pixels, never the video."""
         if self.access.clip_denial:
             return self.access.clip_denial
-        if not self.access.clip or not self.access.can_deliver or ref not in self.workspace.sources or not page or not page.video:
+        if not inspect and not self.access.can_deliver or ref not in self.workspace.sources or not page or not page.video:
             return "media_unavailable"
         with self.turn.store.write() as db:
             now = self.turn.clock()
-            live = check_lease(db, self.run, now)
+            check_lease(db, self.run, now)
             if code := denial(db, self.run, True):
                 return code
             cfg = video.settings(db, self.run["s"])
             timeout = min(timeout, (read_deadline(self.run) - now) / 1000 - 3)
-            if timeout < 1 or not quota.can_review(db, live, now, self.turn.budget, select=True, visual=True):
+            if timeout < 1:
                 return "budget_exhausted"
             if not db.execute("INSERT OR IGNORE INTO media_reads VALUES(?,?,'video',?)",
-                              (*self.key[:2], cfg.source_limit(False))).rowcount:
+                              (*self.key[:2], cfg.source_limit(inspect))).rowcount:
                 return "repeated_request"
         try:
             with TemporaryDirectory(dir=self.turn.store.root) as folder:
-                visual = share_media.prepare_clip(
-                    self.turn, self.run, page, Path(folder), cfg, time.monotonic() + timeout, False,
+                path, preview = prepare_clip(
+                    self.turn, self.run, page, Path(folder), cfg, time.monotonic() + timeout, inspect,
                     boundary=self.egress,
                 )
                 interrupts.check(self.turn, self.run)
-                if self.turn.clock() + 6000 >= read_deadline(self.run):
-                    return "budget_exhausted"
-                denied = share_review.review(
-                    self.turn,
-                    self.run,
-                    [{"ref": ref, "ordinal": 1}],
-                    images=[vision.image_part(visual.preview)],
-                    visual_sources=("video_frame",),
-                )
-                if denied:
-                    return "review_inconclusive" if denied == share_review.UNKNOWN else "policy_denied"
-                handle = self.workspace.publish(ref, 1, (visual.path, "video/mp4", visual.preview))
+                if inspect:
+                    return {"preview": self.workspace.publish("inspection", 1, (preview, "image/png", preview))}
+                handle = self.workspace.publish(ref, 1, (path, "video/mp4", preview))
                 return {
                     "ref": ref,
                     "ordinal": 1,
@@ -137,7 +220,7 @@ class Collector:
                     "coverage": "sampled_frames",
                 }
         except Rejected as exc:
-            if str(exc) not in share_media.NOTES:
+            if str(exc) not in _ERRORS:
                 raise
             return self._failure(str(exc))
         except TimeoutError:
@@ -145,12 +228,15 @@ class Collector:
         except (ValueError, OSError):
             return "media_unreadable"
 
-    def gather_clip(self, ref, page, reply, timeout):
-        result = self._clip_asset(ref, page, timeout)
+    def gather_clip(self, ref, page, reply, timeout, *, inspect=False):
+        result = self._clip_asset(ref, page, timeout, inspect)
         if isinstance(result, str):
-            reply["gaps"] = [{"ref": ref, "safe_code": result, "kind": "video"}]
+            reply.setdefault("gaps", []).append({"ref": ref, "safe_code": result, "kind": "video"})
+        elif inspect:
+            reply.update(result, coverage="sampled_frames")
         else:
-            reply.update(assets=[result], asset_ids=[result["asset_id"]])
+            reply.setdefault("assets", []).append(result)
+            reply.setdefault("asset_ids", []).append(result["asset_id"])
 
     def gather(self, candidates, reply, timeout, *, search=False, pages):
         if not self.asked or self.denial or not candidates:
@@ -171,9 +257,7 @@ class Collector:
         end = time.monotonic() + min(timeout, 12)
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="public-image") as pool:
             downloads = list(pool.map(lambda job: self._read(pages[job[:2]], job[2], end, size), jobs))
-        # A verified album must fit within the existing call budget. Never group unrelated hits.
-        album = not search and len(jobs) > 4 and all(pages[j[:2]].media_scope for j in jobs)
-        self._publish(candidates, jobs, downloads, reply, batch=4 if album else 1)
+        self._publish(candidates, jobs, downloads, reply)
 
     def reserve_screen(self, ref, ordinal, url, scroll):
         if not self.asked or self.denial or self.access.clip:
@@ -184,27 +268,11 @@ class Collector:
         return jobs
 
     def capture(self, jobs, png, reply):
-        self._publish(jobs, jobs, [share_media.original_image(png)], reply)
+        self._publish(jobs, jobs, [original_image(png)], reply)
 
-    def _review(self, batch):
-        with self.turn.store.read() as db:
-            now = self.turn.clock()
-            live = check_lease(db, self.run, now)
-            cost = self.turn.budget.estimate("", '{"messages":[],"tools":[]}') + 4096 * len(batch)
-            enough = quota.can_review(db, live, now, self.turn.budget, select=self.send, units=cost)
-        if not enough or now + (6000 if self.send else 3000) >= read_deadline(self.run):
-            return "budget_exhausted"
-        denied = share_review.review(
-            self.turn, self.run, [{"ref": ref, "ordinal": i} for ref, i, _ in batch],
-            images=[vision.image_part(data[2]) for _, _, data in batch],
-            visual_sources=("image",) * len(batch),
-        )
-        if denied:
-            return "review_inconclusive" if denied == share_review.UNKNOWN else "policy_denied"
-        return ""
-
-    def _publish(self, candidates, jobs, downloads, reply, *, batch=1):
-        images, pending = [], []
+    def _publish(self, candidates, jobs, downloads, reply):
+        interrupts.check(self.turn, self.run)
+        images = []
         reserved = {url for _, _, url in jobs}
         gaps = [{"ref": ref, "ordinal": ordinal, "safe_code": "budget_exhausted"}
                 for ref, ordinal, url in candidates if url not in reserved]
@@ -212,15 +280,6 @@ class Collector:
             if isinstance(result, str):
                 gaps.append({"ref": ref, "ordinal": ordinal, "safe_code": result})
             else:
-                pending.append((ref, ordinal, result))
-        for start in range(0, len(pending), batch):
-            interrupts.check(self.turn, self.run)
-            group = pending[start:start+batch]
-            code = self._review(group)
-            for ref, ordinal, data in group:
-                if code:
-                    gaps.append({"ref": ref, "ordinal": ordinal, "safe_code": code})
-                else:
-                    asset_id = self.workspace.publish(ref, ordinal, data)
-                    images.append({"ref": ref, "ordinal": ordinal, "asset_id": asset_id})
+                asset_id = self.workspace.publish(ref, ordinal, result)
+                images.append({"ref": ref, "ordinal": ordinal, "asset_id": asset_id})
         reply.update(assets=images, asset_ids=[i["asset_id"] for i in images], gaps=gaps)
