@@ -40,6 +40,7 @@ class Result:
     code: str = "ok"
     error: str = ""
     line: int = 0
+    outputs: tuple[bytes, ...] = ()
 
 
 class Backend(Protocol):

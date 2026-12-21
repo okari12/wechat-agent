@@ -6,9 +6,10 @@ import sqlite3
 from contextlib import contextmanager
 from threading import Condition, Event, Thread
 
-from . import dispatch, voice
+from . import dispatch, progress, voice
 from .calendar import DAY
 from .contracts import Rejected, Scope
+from .delivery import enqueue
 from .workspace import Workspace
 
 _LOG = logging.getLogger(__name__)
@@ -80,6 +81,7 @@ def workers(app, scope, chat_workers=2, connection_limit=None, *, interval=0.5):
                     for s in keys:
                         app.delivery.recover(db, s, now)
                         voice.expire(db, s, now)
+                        progress.tick(db, s, now, enqueue)
             except sqlite3.Error:
                 _LOG.warning("v3_timer_storage_busy")
             stop.wait(interval)
@@ -118,6 +120,8 @@ def workers(app, scope, chat_workers=2, connection_limit=None, *, interval=0.5):
 
     # Housekeeping is deliberately outside the scheduler and the write transaction.
     try:
+        with app.store.write() as db:
+            db.execute("DELETE FROM group_files WHERE expires<=?", (app.clock(),))
         Workspace.collect(app.store, before_ms=app.clock() - 30 * DAY)
     except (OSError, sqlite3.Error):
         _LOG.warning("v3_cache_sweep_failed")

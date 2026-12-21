@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .. import image_index, image_notes
+from ..activity import assistant
 from ..calendar import display
 from ..excerpts import excerpt
 from ..recollection.scope import Timeline
@@ -13,6 +14,14 @@ GUIDE = (
     "quote.ref 指向当前引用的那句话，沿 reply_to 查被回复的原话。member_ref 只区分本窗口同名成员。"
     "不要在回答中显示编号。缺失引用不能猜测，玩笑不能当真。图片说明只是当时生成的描述，不等于看过当前原图。"
 )
+
+
+def guidance(boundary, nearby):
+    if any("ref" in row for row in nearby):
+        boundary += GUIDE
+    if any(row.get("context_only") for row in nearby):
+        boundary += assistant.GUIDE
+    return boundary
 
 
 def _captions(db, view, keys):
@@ -54,10 +63,17 @@ def nearby(db, run, since, *, extended=True, target="", quote=None):
     # Plain chat retains its 40-row text view. An explicit quote can point to a row already
     # visible there. It cannot expand history, request a caption or bypass a disabled feature.
     links = extended or bool(quote and target and any(row["key"] == target for row in rows))
+    rows = assistant.mix(db, dict(run), view, rows, since, LIMIT if extended else 40, target)
     entries, refs, people = [], {}, {}
     parents = []
     previous = None
     for row in rows:
+        if isinstance(row, dict) and row.get("context_only"):
+            entries.append(row)
+            if links:
+                parents.append("")
+            previous = None
+            continue
         name = aliases.clean_name(row["author"], row["actor"])
         if not name and extended:
             name = aliases.public_name(db, view, row["actor"])
@@ -101,7 +117,7 @@ def nearby(db, run, since, *, extended=True, target="", quote=None):
         else:
             entry["quote_unavailable"] = True
     if quote and target in refs:
-        selected = next(e for e in entries if e["ref"] == refs[target])
+        selected = next(e for e in entries if e.get("ref") == refs[target])
         for key in ("ref", "member_ref", "reply_to", "quote_unavailable"):
             if key in selected:
                 quote[key] = selected[key]

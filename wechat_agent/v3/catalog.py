@@ -2,34 +2,17 @@
 
 from functools import partial
 
-from . import (
-    conversation,
-    diagnostics,
-    egress,
-    job_tasks,
-    media,
-    memory,
-    participation,
-    read_material,
-    recall_tool,
-    request_view,
-    revision,
-    scene,
-    schedule_receipts,
-    share_media,
-    share_sources,
-    shares,
-    skills,
-    vision,
-)
+from . import conversation, egress, media, memory, share_media, share_sources, skills
+from .activity import assistant
 from .activity import view as activity
 from .contracts import Rejected, digest
+from .documents import session as documents
 from .execution.task import Batch
 from .execution.tools import Toolset, schema
 from .illustration import tool as illustration
 from .knowledge import transaction, view
 from .notices import tool as cards
-from .plugins import fortune, quotes, reports, schedules
+from .plugins import FILE_PLUGINS, fortune, quotes, reports, schedules
 from .plugins import media as outputs
 from .public_tools import PublicTools
 from .read_assets import Basket, MediaAccess
@@ -44,11 +27,13 @@ from .workspace import Workspace
 
 
 def _share(app, run, args):
+    from . import shares
     result = shares.read(app, run, args)
     return Reply(getattr(result, "text", result), derived=True, attachments=getattr(result, "parts", ()))
 
 
 def _inspect(app, run, args):
+    from . import vision
     if args["action"] == "image_history":
         return Reply(vision.history(app, run, args), derived=True)
     text, note = vision.read(app, run, args)
@@ -78,7 +63,7 @@ HANDLERS = (
     Handler(Skill("hosted_search", "模型内置搜索", ("hosted_search",), ""), native_only=True,
             requires=("web.search", "links.read"), enabled_with=("shares", "search"), when=_can_search),
     Handler(Skill("sandbox", "隔离计算", ("sandbox",), ""), requires=("sandbox.run",), native_only=True),
-    fortune.FORTUNE_HANDLER,
+    documents.HANDLER, fortune.FORTUNE_HANDLER,
     Handler(skills.DIALOGUE, prepare=_dialogue, change=_control, examples=("我们重新聊吧",)),
     reports.CHARTS_HANDLER, outputs.TRANSCRIBE_HANDLER, outputs.SPEAK_HANDLER, outputs.STICKERS_HANDLER,
     Handler(skills.SHARE_MEDIA, prepare=_share, requires=("links.read", "links.media"), when=share_media.enabled,
@@ -98,10 +83,10 @@ HANDLERS = (
 )
 
 
-def local_tools(db, batch, visible, event):
+def local_tools(db, batch, visible, event, grants):
     """Register typed actions. Only evidence supplied directly by this speaker can authorize a write."""
     run, body = batch.run, event["body"]
-    if not batch.turn.native_read.actions or not body or egress.indirect_order(body):
+    if not batch.turn.native_read.actions or not body or egress.indirect_order(body) or assistant.addressed(db, run, event["reply_to"]):
         return
     if "group_insights" in visible and not event["reply_to"]:
         batch.register(reports.spec(), lambda db, n, a, p: [reports.output(body, a)])
@@ -112,7 +97,7 @@ def local_tools(db, batch, visible, event):
         def plan(db, now, args, prior):
             schedules.verify_current(fingerprint)
             return schedules.plan(db, run, event, now, args)
-        batch.register(schedules.spec(), plan, local=True, guide=partial(schedules.native_guidance, visible))
+        batch.register(schedules.spec(db, run, grants), plan, local=True, guide=partial(schedules.native_guidance, visible))
     if "grounded_memory" in visible:
         def save(db, now, args, prior):
             pending = (d for a in prior for d in a.get("plan", ()))
@@ -125,14 +110,14 @@ def local_tools(db, batch, visible, event):
 
 
 def assemble(turn, run, actions):
+    from . import job_tasks, participation, schedule_receipts
     if not run.get("read"):
         return (participation if participation.candidate(run) else conversation).prompt(turn, run, actions)
+    from . import diagnostics, read_material, recall_tool, request_view, scene
     with turn.store.write() as db:
-        now = turn.clock()
-        check_lease(db, run, now)
+        check_lease(db, run, now := turn.clock())
         run["budget"] = turn.budget
-        timer = run["job"]
-        if timer:
+        if timer := run["job"]:
             bound = run["bound_task"] = job_tasks.scope(db, run)
             events = [{"body": bound["task"]["objective"], "key": "", "reply_to": "", "binding": "timer"}]
             source = None
@@ -140,31 +125,33 @@ def assemble(turn, run, actions):
             events, source = request_view.capture(db, run)
         actions.require(db, run, "answer")
         visible, grants = actions.visible(db, run)
-        batch = Batch(turn, run, actions)
-        event, sheet, history, notes = events[-1], None, None, None
+        batch, event = Batch(turn, run, actions), events[-1]
+        sheet = history = notes = None
         if source:
             if source.continuing:
                 visible &= {"shares", "search", "dialogue"}
             event = read_material.bind_record(db, run, event, grants)
             if sheet := sheets.bind(db, run, event):
                 event = dict(event, body=sheet.task, binding=True)
-            events[-1] = event
+        space = Workspace(turn, run, MediaAccess(db, turn, run, event))
+        space.files = files = documents.load(db, space, actions, event, visible, FILE_PLUGINS)
+        if has_files := files and (files.inputs or files.waiting):
+            event = dict(event, binding="files")
+        events[-1] = event
         direct = source and not (source.bound or source.continuing or event.get("binding") or event.get("record"))
         body = event["body"]
         if direct:
-            local_tools(db, batch, visible, event)
-            history = None if event["reply_to"] else activity.requested(body) or scene.personal_request(body)
-            if history:
+            local_tools(db, batch, visible, event, grants)
+            if not event["reply_to"] and (history := activity.requested(body) or scene.personal_request(body)):
                 actions.require(db, run, "recall")
             elif "grounded_memory" in visible:
                 notes = view.bind(turn, run, event, actions, lambda: [d for a in batch.pending() for d in a.get("plan", ())])
         private = bool(history and (isinstance(history, activity.ActivityHistory) or getattr(history, "count_only", False)))
         targets = [] if private or timer else scene.reply_targets(db, run)
-        boundary = egress.Egress.bind(body, handles=(x[k] for x in targets for k in ("member", "reply_to") if k in x),
+        protected = {x[k] for x in targets for k in ("member", "reply_to") if k in x}
+        boundary = egress.Egress.bind(body, handles=protected.union(files.withheld if files else ()),
                 rows=sheet.rows if sheet else (), local=private or event.get("binding") == "local_revision")
-        access = MediaAccess(db, turn, run, event)
-        space = Workspace(turn, run, access)
-        access.previous(db, space, event)
+        space.access.previous(db, space, event)
         basket = Basket(space, targets)
         public = PublicTools(db, turn, run, event, grants, visible, space, actions, boundary)
         bench = workbench.enabled(db, turn, run, actions, visible, body, space, data_rows=sheet.rows if sheet else None)
@@ -172,8 +159,10 @@ def assemble(turn, run, actions):
         if art:
             art.mount(space)
         card = cards.bind(db, turn, run, actions, space) if "illustrations" in visible and direct else None
-        context = Context(db, turn, run, events, visible, grants, space, local=bool(timer or history or sheet or public.hosted),
+        context = Context(db, turn, run, events, visible, grants, space, local=bool(timer or history or sheet or public.hosted or has_files),
                         connected=bool(public.can_search or public.can_fetch or public.hosted), profile=public.profile)
+        if files:
+            files.context(context)
         if sheet:
             sheet.add_context(context)
             context.data["table_asset_id"] = space.register("table", sheet.rows)
@@ -186,7 +175,7 @@ def assemble(turn, run, actions):
                 context.data["confirmed_schedule_refs"] = [schedule_receipts.handle(run, r) for r in refs]
             if prior := schedule_receipts.supplement(db, run, event, now):
                 context.data["schedule_question"] = {"body": prior["body"], "anchor": prior["anchor"]}
-        scene_run = run if timer else revision.scene_view(db, run, event)
+        assistant.restrict(db, run, context.data, local=bool(history or sheet or has_files or event.get("record")))
     context.load()
     gap = read_material.gap(context.data)
     if gap or context.data.get("quote_unavailable"):
@@ -200,12 +189,12 @@ def assemble(turn, run, actions):
     public.bind_profile(context.images, context.info)
     context.data.update(public.hints())
     chat = context.allow_group_evidence and "archive" in visible
-    recall = recall_tool.Recall(turn, scene_run, actions, history, notes, chat=chat) if (chat or notes) and not (public.hosted or context.data.get("quote_unavailable")) else None
-    plugins = [p for p in (basket, batch, recall, bench, art, card) if p]
+    recall = recall_tool.Recall(turn, context.scene_run, actions, history, notes, chat=chat) if (chat or notes) and not (public.hosted or context.data.get("quote_unavailable")) else None
+    plugins = [p for p in (basket, batch, recall, bench, art, card, files) if p]
     states = [p.tracking() for p in (source, space, public, *plugins) if p]
     authority = digest(space.owner, bound["task"] if timer else None)
     tools = Toolset([partial(public.offer, actions), *(p.offer for p in plugins)], states=states, authority=authority, refusal=partial(actions.explain_missing, batch.items.clear))
     checks = tuple(p.assess for p in (notes, bench, art, card) if p)
     disclose = partial(read_material.disclose, gap, body) if gap else getattr(notes, "disclose", None)
     return Session(context, tools, batch, basket, public, checks, history, disclose,
-                   bool(timer or public.must_fetch or context.images or sheet), getattr(art, "selected_caption", None))
+                   bool(timer or public.must_fetch or context.images or sheet or has_files), getattr(art, "selected_caption", None))

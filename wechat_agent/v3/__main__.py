@@ -55,6 +55,10 @@ def main():
                         help="enable consent-based scoped memory on a new rehearsal store")
     parser.add_argument("--illustrations", action="store_true",
                         help="enable cartoon previews on a vision-capable connection without granting chat media access")
+    parser.add_argument("--heavy-seconds", type=int, default=300, help="total heavy task budget including queue time")
+    parser.add_argument("--files", action="store_true", help="group file access for a new rehearsal group")
+    parser.add_argument("--workspace", action="store_true", help="use the prebuilt local Docker image with --sandbox")
+    parser.add_argument("--workspace-workers", type=int, default=1, choices=range(1, 5))
     parser.add_argument("--sandbox", action="store_true",
                         help="enable isolated Monty calculations for a new test member (requires v3-sandbox)")
     parser.add_argument("--native-read", action="store_true",
@@ -114,6 +118,12 @@ def main():
             history_encoder = LocalEncoder(args.history_encoder, reranker=scorer)
         except (ValueError, ImportError, OSError, RuntimeError):
             parser.error("Check the pinned local encoder and reranker files and the v3-recall extra")
+    if not 1 <= args.heavy_seconds <= 86400:
+        parser.error("--heavy-seconds must be between 1 and 86400")
+    if args.files and not args.native_read:
+        parser.error("--files requires --native-read")
+    if args.workspace and not args.sandbox:
+        parser.error("--workspace requires --sandbox")
     sandbox = None
     if args.sandbox:
         if not args.native_read:
@@ -123,6 +133,12 @@ def main():
             sandbox = MontyBackend.installed()
         except ValueError:
             parser.error("Install the v3-sandbox extra under Python 3.11+ to enable isolated calculations")
+        if args.workspace:
+            from .workbench.container import DockerBackend
+            try:
+                sandbox = DockerBackend.installed(sandbox, args.workspace_workers)
+            except ValueError:
+                parser.error("--workspace requires local Docker with a prebuilt wechat-v3-workspace:1 image")
     if args.public_source and not (args.native_read and args.web and args.search):
         parser.error("--public-source requires --native-read --web --search")
     if args.public_recovery and not (args.native_read and args.web and args.search):
@@ -166,7 +182,7 @@ def main():
     if not 0 <= args.port <= 65535:
         parser.error("invalid port")
     try:
-        budget = Budget(rates=metering.load(args.model_pricing, args.model))
+        budget = Budget(rates=metering.load(args.model_pricing, args.model), heavy_ms=args.heavy_seconds * 1000)
     except (OSError, ValueError, ArithmeticError, RecursionError):
         parser.error("Check --model-pricing rates, limits and selected model")
     if (budget.rates.global_daily_nano or budget.rates.scope_daily_nano) and not args.verified_output_limit:
@@ -206,7 +222,7 @@ def main():
                                auto=args.auto_share, browser=args.public_browser, search=args.search,
                                voice_input=args.voice_input, voice_output=args.voice_output, charts=args.charts,
                                share_media=args.share_media, llm_review=args.review_link_text, sandbox=args.sandbox,
-                               illustrations=args.illustrations, grounded_memory=args.grounded_memory)
+                               illustrations=args.illustrations, grounded_memory=args.grounded_memory, files=args.files)
                 with workers(app, scope, args.chat_workers, args.connection_limit), closing(console(app)):
                     print(encode({"endpoint": f"http://127.0.0.1:{server.server_port}"}), flush=True)
                     server.serve_forever(poll_interval=0.2)

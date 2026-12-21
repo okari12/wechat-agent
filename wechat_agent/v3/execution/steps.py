@@ -15,7 +15,7 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
     # IDs pair messages inside a single provider history. Operation signatures survive a restart.
     ids = {c["id"] for msg in transcript if msg["role"] == "assistant" for c in msg["tool_calls"]}
     pending = []
-    external = False
+    external, cost = False, 0
     exclusive = []
     for call in calls:
         tool = offered.get(call.name) if isinstance(call.name, str) else None
@@ -52,6 +52,7 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
             }
         )
         external |= tool.policy.external
+        cost += tool.effort(args)
     # A local proposal conflicts with external work, but is not a second exclusive operation.
     changes = [op["name"] for op in pending if external and op["local_change"]]
     if (exclusive or changes) and len(calls) > 1:
@@ -69,15 +70,17 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
         task.save(split=True)
         return {"safe_code": "split_required", "hint": note}
     task.state.update(pending=pending, gained=False)
+    task.state["work"] = task.state.get("work", 0) + cost
+    promote = task.state["work"] >= 2 and not task.run["read"].get("heavy")
     transfer = False
-    if external and task.lane == "chat":
+    if (external or promote) and task.lane == "chat":
         if task.turn_lane is None:
             with task.turn.store.write() as db:
                 transfer = not claim_inline_share(db, task.run, task.turn.clock())
         else:
             transfer = True
         task.lane = "share"
-    task.save(len(calls), wake=task.turn.clock() if transfer else None)
+    task.save(len(calls), wake=task.turn.clock() if transfer else None, promote=promote)
 
 
 def _attempt(task, op, tool):
@@ -87,6 +90,8 @@ def _attempt(task, op, tool):
     if op.get("in_flight"):
         # The previous worker may already have crossed a paid boundary.
         return {"safe_code": "result_unknown"}
+    if tool.policy.external or tool.intensive:
+        task.resume_budget()
     if tool.policy.external:
         op["in_flight"] = True
         task.save()

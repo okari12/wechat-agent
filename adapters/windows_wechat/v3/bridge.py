@@ -10,6 +10,7 @@ import httpx
 
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.devices import READ_STATES
+
 from ..managed import CacheRetention
 from .inbound import Inbox, check_account
 from .media_worker import MediaPump
@@ -110,7 +111,7 @@ class Bridge(Loop):
             chat = self.inbox.chat
             check_account(chat, self.device.scope)
             return self.retention.step(getattr(chat, "account_dir", None))
-        except Exception:
+        except Exception:  # noqa: BLE001 - native SDK failures must not stop intake
             # Cleanup is optional. Never log a file name or stop message intake on failure.
             return {"errors": 1}
 
@@ -125,7 +126,7 @@ class Bridge(Loop):
             read = str(exc) if str(exc) in READ_STATES else "history_unavailable"
         except sqlite3.Error:
             read = "storage_failure"
-        except Exception:
+        except Exception:  # noqa: BLE001 - native SDK failures must not stop intake
             read = "history_unavailable"
         if read != "ok":
             self.media.cancel.set()
@@ -140,7 +141,7 @@ class Bridge(Loop):
         if read == "ok":
             uploaded = self.device.upload()
             if desktop == "ready":
-                formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"))
+                formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"), ("file", "file_enabled"))
                                 if getattr(self.desktop, flag, False))
                 delivery = self.device.poll(self.desktop.ready, self.desktop.submit, formats=formats)
                 if cache_allowed and not uploaded and delivery is None:

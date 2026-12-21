@@ -12,7 +12,7 @@ class Workspace:
         self.key = run["s"], run["id"], run["revision"]
         self.owner = digest("workspace-v2", self.key, run["actor"], run["policy"], run["access"], run["memory"])
         self._data, self.sources = {}, {}
-        self.attribution = self.chosen = None
+        self.files = self.attribution = self.chosen = None
         self.products = derived.Products(access.audience)
 
     def register(self, kind, value, *, version=""):
@@ -30,8 +30,9 @@ class Workspace:
                     reply["evidence_id"] = self.register("evidence", rows, version=index)
                 if "value" in reply:
                     self.register("data", reply["value"])
-        return State("workspace", lambda: {"chosen": self.chosen},
-                     lambda state: setattr(self, "chosen", state["chosen"]), refresh)
+        def restore(state):
+            self.chosen = artifacts.restored(self.turn, self.run, state["chosen"])
+        return State("workspace", lambda: {"chosen": self.chosen}, restore, refresh)
 
     def data_ids(self):
         return tuple(self._data)
@@ -92,7 +93,7 @@ class Workspace:
     def choices(self, observations):
         latest = self.products.latest
         count = self.access.limit if self.access.can_deliver and not self.access.denial else 0
-        seen = {o["result"].get("preview") for o in observations}
+        seen = {o["result"].get("preview") or o["result"].get("checked_file") for o in observations}
         handles = [h for h in self.handles() if (h in seen if h in latest else count)]
         capacity = max(count, int(self.access.can_deliver and not self.access.clip_denial))
         return handles, len(latest) + count if handles else self.products.capacity + capacity

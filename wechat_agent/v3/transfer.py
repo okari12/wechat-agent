@@ -7,6 +7,7 @@ import httpx
 
 from . import audio, video
 from .contracts import Rejected, digest, identifier
+from .documents import formats
 from .media import MAX_BATCH, MAX_BYTES
 
 LIMIT = 3
@@ -14,8 +15,11 @@ LIMIT = 3
 
 def accepted(device, message, result):
     source = message["key"]
-    rows = result.get("media", [])
+    files = message["kind"] == "file"
+    rows = result.get("files" if files else "media", [])
     allowed = ["1"] if message["kind"] == "image" else message.get("images", [])
+    if files:
+        allowed = [str(n+1) for n in range(len(message["files"]))]
     if (not isinstance(rows, list) or len(rows) > len(allowed)
             or any(not isinstance(r, dict) or r.get("part") not in allowed for r in rows)):
         raise Rejected("invalid_ticket")
@@ -36,7 +40,8 @@ def accepted(device, message, result):
                 db.execute("INSERT OR IGNORE INTO photo_origins VALUES(?,?,?)",
                            (binding, digest(device.generation, message["actor"], source), message["at"]))
             # Only retain the positions that the native source actually contained.
-            db.executemany("INSERT OR IGNORE INTO media_uploads(b,source,part) VALUES(?,?,?)",
+            queue = "file_uploads" if files else "media_uploads"
+            db.executemany(f"INSERT OR IGNORE INTO {queue}(b,source,part) VALUES(?,?,?)",
                            ((binding, source, r["part"]) for r in rows))
         db.execute("DELETE FROM uploads WHERE b=? AND source=?", (binding, source))
         db.commit()
@@ -64,32 +69,34 @@ def _send(device, ticket, data, channel="media"):
         error = exc.response.json().get("error")
         if error in ("invalid_ticket", "media_conflict"):
             return
-        if data and error in ("invalid_media", "invalid_audio", "media_limit", "too_large"):
+        if data and error in ("invalid_media", "invalid_audio", "media_limit", "too_large", "policy_denied"):
             return _send(device, ticket, None, channel)
         raise
 
 
-def step(device, export):
+def step(device, export, *, documents=False):
     """Reconcile one source. None allows a retry, a mapping is a final set of verified parts."""
     db, b = device.db, device.binding
+    channel, queue = ("files", "file_uploads") if documents else ("media", "media_uploads")
+    per_file, batch = (formats.MAX_BYTES, formats.MAX_BATCH) if documents else (MAX_BYTES, MAX_BATCH)
     row = db.execute(
-        "SELECT source,max(attempts) FROM media_uploads WHERE b=? GROUP BY source "
+        f"SELECT source,max(attempts) FROM {queue} WHERE b=? GROUP BY source "
         "ORDER BY max(attempts),min(rowid) LIMIT 1", (b,),
     ).fetchone()
     if not row:
         return
     key, attempts = row
     if attempts > LIMIT:
-        db.execute("DELETE FROM media_uploads WHERE b=? AND source=?", (b, key))
+        db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
         return
-    db.execute("UPDATE media_uploads SET attempts=attempts+1 WHERE b=? AND source=?", (b, key))
-    check = device.post("media/pending", {"source": key})["media"]
-    allowed = {r[0] for r in db.execute("SELECT part FROM media_uploads WHERE b=? AND source=?", (b, key))}
+    db.execute(f"UPDATE {queue} SET attempts=attempts+1 WHERE b=? AND source=?", (b, key))
+    check = device.post(channel + "/pending", {"source": key})[channel]
+    allowed = {r[0] for r in db.execute(f"SELECT part FROM {queue} WHERE b=? AND source=?", (b, key))}
     if not isinstance(check, list) or len(check) > 24:
         raise Rejected("invalid_ticket")
     tickets = {r["part"]: identifier(r["ticket"]) for r in check if r["part"] in allowed}
     if not tickets:
-        db.execute("DELETE FROM media_uploads WHERE b=? AND source=?", (b, key))
+        db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
         return
     try:
         files = export(key, tuple(tickets)) if attempts < LIMIT and export else {}
@@ -102,13 +109,13 @@ def step(device, export):
     total = 0
     for path, ticket in tickets.items():
         data = files.get(path)
-        if not isinstance(data, bytes) or not 0 < len(data) <= MAX_BYTES or total + len(data) > MAX_BATCH:
+        if not isinstance(data, bytes) or not 0 < len(data) <= per_file or total + len(data) > batch:
             data = None
         if data:
             total += len(data)
-        _send(device, ticket, data)
-        db.execute("DELETE FROM media_uploads WHERE b=? AND source=? AND part=?", (b, key, path))
-    db.execute("DELETE FROM media_uploads WHERE b=? AND source=?", (b, key))
+        _send(device, ticket, data, channel)
+        db.execute(f"DELETE FROM {queue} WHERE b=? AND source=? AND part=?", (b, key, path))
+    db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
 
 
 def voice_step(device, export):

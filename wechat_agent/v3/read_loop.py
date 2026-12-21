@@ -11,7 +11,7 @@ from .execution.tools import SELECT
 from .runtime import check_lease, read_deadline
 from .submission import CommitPlan, Repair
 
-FAST_MS, SOFT_MS, SOFT_TOOLS = 20_000, 75_000, 8
+FAST_MS, FINISH_MS, SOFT_TOOLS = 20_000, 15_000, 8
 
 
 def _assistant(response, profile):
@@ -52,22 +52,22 @@ class TextTurn:
 class Loop:
     def __init__(self, turn, run, actions, lane, assemble):
         self.turn, self.run = turn, run
-        if run.get("read"):
+        if native := run.get("read"):
             _check_connection(turn, run)
         self.session, self.messages = assemble(turn, run, actions), []
-        self.task = Task(turn, run, self.session.tools, lane) if run.get("read") else None
-        self.deadline = self.task.deadline if self.task else min(run["deadline"], turn.clock() + self.session.timeout_ms)
+        self.task = Task(turn, run, self.session.tools, lane) if native else None
+        self.deadline = min(run["deadline"], self.task.started + FAST_MS if native else turn.clock() + self.session.timeout_ms)
 
     def _exchange(self, instructions, tools=(), *, deep=False, serial=False, reserve=0):
         task, session, profile = self.task, self.session, self.turn.native_read
         effort = ("medium" if deep and not session.batch.closing else "low") if profile and profile.effort else None
-        until = min(self.deadline, task.started + FAST_MS) if task and not deep else self.deadline - reserve
+        until = task.deadline if deep else self.deadline
         while True:
             if task:
                 session.context.observe(self.messages, task.observed)
             try:
                 return self.turn.exchange(self.run, instructions, list(self.messages), tools,
-                                          effort=effort, deadline=until, serial=serial)
+                                          effort=effort, deadline=until - reserve, serial=serial)
             except Rejected as exc:
                 if task and str(exc) == "model_unavailable" and session.batch.error:
                     raise Rejected(session.batch.error) from exc
@@ -81,16 +81,16 @@ class Loop:
             now = self.turn.clock()
             used = check_lease(db, self.run, now)["model_calls"]
             left = quota.remaining(db, self.run["s"], now, self.turn.budget, used, run=self.run, planning=True)
-        elapsed, state = now - task.started, task.state
-        closed = session.batch.closing or task.used >= MAX_TOOLS or state["stall"] >= 2 or task.deadline - now < 6000
+        remaining, state = task.deadline - now, task.state
+        closed = session.batch.closing or task.used >= MAX_TOOLS or state["stall"] >= 2 or remaining < 6000
         offered = {} if closed else session.tools.current(task.observed)
         note = "请优先收尾。只补查影响结论的关键缺口。" if used >= 5 or task.used >= SOFT_TOOLS else ""
-        if closing := closed or left <= 1 or elapsed >= SOFT_MS:
+        if closing := closed or left <= 1 or remaining <= FINISH_MS:
             offered = {n: t for n, t in offered.items() if t.policy is SELECT and t.terminal}
             note = "请收尾。需要交付已核实的附件时现在选定，否则回复已核实的结论和缺口。"
         response = self._exchange(
             session.context.instructions + note + state.pop("repair_note", ""), [t.spec for t in offered.values()],
-            deep=bool(used or session.complex or elapsed >= FAST_MS),
+            deep=bool(used or session.complex or now - task.started >= FAST_MS),
             reserve=3000 if closing and offered and left > 1 else 0,
             serial=any(t.serial or state.get("split_once") and t.policy.exclusive for t in offered.values()))
         session.context.validate()

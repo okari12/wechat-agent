@@ -17,6 +17,7 @@ FEATURES = {
     "schedules": "提醒",
     "charts": "图表",
     "sandbox": "隔离计算",
+    "files": "群文件",
     "illustrations": "本地插画与通知卡",
     "stickers": "表情",
 }
@@ -82,6 +83,7 @@ TOOLS = frozenset(
         "group_report",
         "create_image",
         "render_card",
+        "render_page",
         "sticker",
     }
 )
@@ -185,6 +187,7 @@ CODES = (
             "cancelled",
             "image_fallback",
             "video_fallback",
+            "file_fallback",
             "voice_fallback",
             "not_found",
             "result_unknown",
@@ -344,6 +347,7 @@ WHY = {
     "batch_limit": "超过每批 8 项的上限",
     "duplicate_change": "变更重复或冲突",
     "image_fallback": "图片未能发送，已改用文字",
+    "file_fallback": "文件未能发送，已改用文字",
     "voice_fallback": "语音未能发送，已改用文字",
     "video_fallback": "视频未能发送，已改用文字",
     "unknown": "没有可核实的详细原因",

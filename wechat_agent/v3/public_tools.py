@@ -50,7 +50,7 @@ class PublicTools:
         text = unquoted(public_text(request))
         self.routes = external.Routes(turn, run, text)
         self.site = Site()
-        if not run["job"] and hosted_requested(request):
+        if not run["job"] and event.get("binding") != "files" and hosted_requested(request):
             if not egress.network:
                 mandate(request)
             self.hosted = HostedSearch(self, event)

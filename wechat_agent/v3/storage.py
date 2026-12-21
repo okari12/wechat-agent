@@ -6,6 +6,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from .activity import schema as activity_schema
 from .contracts import Rejected
 from .execution.schema import EXECUTION_SCHEMA, upgrade_receipts
 from .hooks import require_host
@@ -48,6 +49,13 @@ CREATE TABLE IF NOT EXISTS events(
  category TEXT NOT NULL, characters INTEGER NOT NULL,
  UNIQUE(s,key)
 );
+CREATE TABLE IF NOT EXISTS group_files(
+ s TEXT NOT NULL,event TEXT NOT NULL,part TEXT NOT NULL,ticket TEXT NOT NULL,ext TEXT NOT NULL,
+ expires INTEGER NOT NULL,policy INTEGER NOT NULL,access INTEGER NOT NULL,sha TEXT DEFAULT '',
+ content BLOB,meta TEXT,private TEXT,PRIMARY KEY(s,event,part),UNIQUE(s,ticket),
+ FOREIGN KEY(s,event) REFERENCES events(s,key) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS group_file_expiry ON group_files(expires);
 CREATE INDEX IF NOT EXISTS event_names ON events(s,author,seq);
 CREATE INDEX IF NOT EXISTS event_member ON events(s,actor,at,seq);
 CREATE INDEX IF NOT EXISTS replies ON events(s,reply_to,seq) WHERE reply_to!='';
@@ -310,6 +318,14 @@ CREATE TABLE IF NOT EXISTS clues(
  PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
 CREATE INDEX IF NOT EXISTS clues_per_day ON clues(s,day);
+CREATE TABLE IF NOT EXISTS file_wait(
+ s TEXT NOT NULL,run TEXT NOT NULL,event TEXT NOT NULL,revision INTEGER NOT NULL,
+ PRIMARY KEY(s,run),FOREIGN KEY(s,run) REFERENCES runs(s,id)
+);
+CREATE TRIGGER IF NOT EXISTS clear_file_wait AFTER UPDATE OF state,revision ON runs
+ WHEN NEW.state!='queued' OR NEW.revision!=OLD.revision BEGIN
+ DELETE FROM file_wait WHERE s=NEW.s AND run=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS media_wait(
  s TEXT NOT NULL, run TEXT NOT NULL, event TEXT NOT NULL, ordinal INTEGER NOT NULL,
  PRIMARY KEY(s,run,event,ordinal), FOREIGN KEY(s,run) REFERENCES runs(s,id),
@@ -503,7 +519,7 @@ CREATE VIEW IF NOT EXISTS open_jobs AS
    ))
  ));
 PRAGMA user_version=1;
-""" + EXECUTION_SCHEMA + MEMORY_SCHEMA + TEXT_INDEX_SCHEMA + knowledge_schema.SCHEMA
+""" + EXECUTION_SCHEMA + MEMORY_SCHEMA + TEXT_INDEX_SCHEMA + knowledge_schema.SCHEMA + activity_schema.SCHEMA
 
 
 class Store:
@@ -532,6 +548,7 @@ class Store:
             db.execute("PRAGMA foreign_keys=ON")
             db.executescript("BEGIN IMMEDIATE;\nPRAGMA application_id=0x57584133;\n" + _SCHEMA)
             knowledge_schema.upgrade_slots(db)
+            db.execute(activity_schema.PRIVATE_NOTE_TRIGGER)
             upgrade_receipts(db)
             # Old agent jobs have no provable permission ceiling. Never adopt today's grants.
             db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE state='active' AND format='agent' "

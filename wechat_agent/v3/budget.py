@@ -1,8 +1,8 @@
 """Joint prompt and action budgets independent of a provider's tokenizer."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 from .contracts import Rejected, encode
 from .metering import Rates
@@ -19,9 +19,12 @@ class Budget:
     reserve: int = 4096
     per_turn: int = 160_000
     estimate: Callable = conservative
-    rates: Rates = Rates()
+    rates: Rates = field(default_factory=Rates)
+    heavy_ms: int = 300_000
 
     def __post_init__(self):
+        if type(self.heavy_ms) is not int or not 0 < self.heavy_ms <= 86_400_000:
+            raise ValueError("invalid_budget")
         if (any(type(v) is not int or not 0 < v <= 10_000_000 for v in (self.window, self.reserve, self.per_turn))
                 or self.reserve >= self.window or not callable(self.estimate) or not isinstance(self.rates, Rates)):
             raise ValueError("invalid_budget")
@@ -30,7 +33,7 @@ class Budget:
         data = context
         if stage == "answer":
             data = dict(context)
-            for key in ("turns", "preferences", "group_notes"):
+            for key in ("nearby", "turns", "preferences", "group_notes"):
                 if key in context:
                     data[key] = list(context[key])
         while True:
@@ -43,6 +46,9 @@ class Budget:
             if len(payload) + len(instructions) <= 20_000 and units + self.reserve <= self.window:
                 return payload, units
             if stage == "answer":
+                if data.get("nearby"):
+                    data["nearby"].pop(0)
+                    continue
                 if data.get("turns"):
                     data["turns"].pop(0)
                     continue

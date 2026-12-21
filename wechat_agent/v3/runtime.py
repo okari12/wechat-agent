@@ -9,7 +9,7 @@ from .storage import policy, trace, valid
 RUN_LIMIT = 3
 MODEL_LIMIT = 12
 LEASE_MS = 120_000
-# A native worker can disappear between steps. Reclaim it within the original 90 s budget.
+# A renewable step lease never moves the persistent task deadline.
 NATIVE_LEASE_MS = 45_000
 NATIVE_MS = 90_000
 TURN_MS = LIVE_MS
@@ -68,7 +68,7 @@ def status(db, scope, actor, run_id):
     link = db.execute("SELECT parent FROM run_links WHERE s=? AND child=?", (s, run_id)).fetchone()
     result = outcome(delivery)
     if result == "confirmed" and any(
-        t["code"] in ("forward_bundle_fallback", "video_fallback", "voice_fallback", "image_fallback")
+        t["code"] in ("forward_bundle_fallback", "video_fallback", "voice_fallback", "image_fallback", "file_fallback")
         for t in timeline
     ):
         result = "partial"
@@ -137,13 +137,15 @@ def _next_candidate(db, now, lane, *, inline=(None, None)):
     return db.execute(
         f"""WITH eligible AS (
         SELECT r.rowid AS seq, r.s, r.ready,
-          CASE WHEN r.reason='waiting_share' OR coalesce(json_extract(r.decision,'$.action'),'') IN ({names})
+          CASE WHEN w.phase IN ('held','waiting') OR r.reason='waiting_share' OR coalesce(json_extract(r.decision,'$.action'),'') IN ({names})
             OR EXISTS (SELECT 1 FROM read_runs n WHERE n.s=r.s AND n.run=r.id AND n.lane='share')
             THEN 'share' ELSE 'chat' END AS queue
-        FROM runs r WHERE state='queued' AND (ready<=? OR EXISTS (
+        FROM runs r LEFT JOIN task_work w ON w.s=r.s AND w.run=r.id
+        WHERE state='queued' AND (ready<=? OR EXISTS (
             SELECT 1 FROM run_links l JOIN runs c ON l.s=c.s AND l.child=c.id
             WHERE l.s=r.s AND l.parent=r.id AND l.kind='candidate' AND l.until_ms=0 AND c.state='queued' AND c.attempts=0))
         AND (attempts<? OR reason IN {_WAIT_SQL})
+        AND NOT EXISTS(SELECT 1 FROM task_work busy WHERE w.phase='waiting' AND busy.s=r.s AND busy.phase='held')
         AND NOT EXISTS(SELECT 1 FROM clarification_holds h WHERE h.s=r.s AND h.parent=r.id)
         AND NOT EXISTS(SELECT 1 FROM run_links l JOIN runs p ON l.s=p.s AND l.parent=p.id
             WHERE l.s=r.s AND l.child=r.id AND l.kind='candidate' AND p.state IN ('queued','running'))
@@ -235,12 +237,15 @@ def claim_run(db, now, *, lane=None):
         native = db.execute("UPDATE read_runs SET started=coalesce(started,?) WHERE s=? AND run=?",
                             (now, row["s"], row["id"])).rowcount
         if native:
+            db.execute("UPDATE task_work SET phase='held' WHERE s=? AND run=? AND phase='waiting'",
+                       (row["s"], row["id"]))
             db.execute("UPDATE runs SET until_ms=min(deadline,?) WHERE s=? AND id=?",
                        (now + NATIVE_LEASE_MS, row["s"], row["id"]))
         run = dict(db.execute("SELECT * FROM runs WHERE s=? AND id=?", (row["s"], row["id"])).fetchone())
         if native:
             run["read"] = dict(db.execute(
-                "SELECT connection,started,tools,checkpoint,lane FROM read_runs WHERE s=? AND run=?",
+                "SELECT connection,started,tools,checkpoint,lane,coalesce(w.phase='held',0) AS heavy "
+                "FROM read_runs n LEFT JOIN task_work w USING(s,run) WHERE n.s=? AND n.run=?",
                 (row["s"],row["id"])).fetchone())
         if resume:
             run["resumed_from"] = row["reason"]
@@ -249,7 +254,26 @@ def claim_run(db, now, *, lane=None):
 
 def read_deadline(run):
     """All native steps, including visual moderation and revisions, share the initial clock."""
-    return min(run["read"]["started"] + NATIVE_MS, run["deadline"])
+    data = run["read"]
+    return run["deadline"] if data.get("heavy") else min(data["started"] + NATIVE_MS, run["deadline"])
+
+
+def reserve_work(db, run, now, limit_ms):
+    """Reserve the group's only slot, or checkpoint behind the owner even during its backoff."""
+    key = run["s"], run["id"]
+    db.execute("INSERT OR IGNORE INTO task_work(s,run,cutoff,quiet) VALUES(?,?,?,1)",
+               (*key, run["anchor"] + limit_ms))
+    end = db.execute(
+        "SELECT min(r.deadline,w.cutoff) FROM task_work w JOIN runs r ON r.s=w.s AND r.id=w.run "
+        "WHERE w.s=? AND w.run=?", key,
+    ).fetchone()[0]
+    if end <= now:
+        raise Rejected("budget_exhausted")
+    occupied = db.execute("SELECT 1 FROM task_work WHERE s=? AND phase='held' AND run!=?", key).fetchone()
+    db.execute("UPDATE task_work SET phase=? WHERE s=? AND run=?", ("waiting" if occupied else "held", *key))
+    db.execute("UPDATE runs SET deadline=?,until_ms=min(until_ms,?) WHERE s=? AND id=?", (end, end, *key))
+    run["read"]["heavy"], run["deadline"] = True, end
+    return not occupied
 
 
 def renew_step(db, run, now):
@@ -285,13 +309,15 @@ def cancel(db, scope, actor, run_id, now):
             if detached:
                 trace(db,scope.key,run_id,"delivery","cancelled",now)
             return detached
-        # Only reply-only native actions can be withdrawn after commit. Never hide a write receipt.
+        # A committed change keeps its receipt in part zero. Later media may still be stopped.
         changed = db.execute(
             "UPDATE outbox SET state='cancelled' WHERE s=? AND run=? AND state IN ('pending','leased') "
             "AND EXISTS (SELECT 1 FROM runs r WHERE r.s=outbox.s AND r.id=outbox.run AND r.actor=? "
             "AND r.event IS NOT NULL AND r.state='committed' AND (r.report_id IS NOT NULL OR "
             "(r.reason IN ('answer','speak','chart','sticker','wordcloud') AND EXISTS "
-            "(SELECT 1 FROM read_runs n WHERE n.s=r.s AND n.run=r.id))))",
+            "(SELECT 1 FROM read_runs n WHERE n.s=r.s AND n.run=r.id)) OR "
+            "(outbox.part>0 AND outbox.kind IN ('image','video','file','forward_bundle') AND EXISTS "
+            "(SELECT 1 FROM task_work w WHERE w.s=r.s AND w.run=r.id AND w.phase='done'))))",
             (scope.key, run_id, actor),
         ).rowcount
         if changed:

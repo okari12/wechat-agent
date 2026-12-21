@@ -34,7 +34,7 @@ def _packets(db, run):
         entry = {"part": part}
         if position is not None:
             entry["position"] = position
-        (media if kind in ("image", "video", "forward_bundle") else text).append(entry)
+        (media if kind in ("image", "video", "file", "forward_bundle") else text).append(entry)
     return text, media
 
 

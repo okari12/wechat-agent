@@ -107,11 +107,12 @@ class Message:
     description: str = ""
     group_card: str = ""
     nickname: str = ""
+    files: tuple[str, ...] = ()
 
     def payload(self):
         """Keep old envelopes stable when public profile metadata isn't available."""
         fields = asdict(self)
-        for key in ("group_card", "nickname"):
+        for key in ("group_card", "nickname", "files"):
             if not fields[key]:
                 fields.pop(key)
         return fields
@@ -144,7 +145,16 @@ class Message:
         ):
             raise Rejected("invalid_images")
         object.__setattr__(self, "images", tuple(self.images))
-        if self.kind not in ("text", "card", "bot", "system", "image", "sticker", "voice", "video"):
+        if type(self.files) not in (list, tuple) or bool(self.files) != (self.kind == "file"):
+            raise Rejected("invalid_media")
+        if self.files:
+            from .documents.formats import MAX_FILES, extension
+
+            if len(self.files) > MAX_FILES or self.text not in ("", "[文件]") or self.reply_to:
+                raise Rejected("invalid_media")
+            object.__setattr__(self, "files", tuple(f"{i}.{extension(name)}" for i, name in enumerate(self.files, 1)))
+            object.__setattr__(self, "text", "[文件]")
+        if self.kind not in ("text", "card", "bot", "system", "image", "sticker", "voice", "video", "file"):
             raise Rejected("invalid_kind")
         if type(self.at) is not int or not 0 <= self.at < 4_102_444_800_000:
             raise Rejected("invalid_time")

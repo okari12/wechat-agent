@@ -1,18 +1,20 @@
 """Private output cache. Never walk the WeChat archive or follow a link."""
 from __future__ import annotations
 
-from hashlib import sha256
-from io import BytesIO
 import os
-from pathlib import Path
 import re
 import stat
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
 
 from . import audio, video
 from .contracts import identity
+from .documents.formats import MAX_BYTES, MIME
 
 MAX_IMAGE = 4 * 1024 * 1024
 _NAME = re.compile(r"v3-(?:report|sticker|chart|share)-[0-9a-f]{32}-([0-9a-f]{64})\.png")
+_DOCUMENT = re.compile(r"v3-document-[0-9a-f]{32}-([0-9a-f]{64})\.([a-z]{3,4})")
 _VIDEO = re.compile(r"v3-video-[0-9a-f]{32}-([0-9a-f]{64})\.mp4")
 _VOICE = re.compile(r"v3-voice-[0-9a-f]{32}-([0-9a-f]{64})\.wav")
 _ORIGINAL = re.compile(r"v3-original-[0-9a-f]{32}-([0-9a-f]{64})\.(?:jpg|png|webp)")
@@ -49,6 +51,20 @@ def original(root, payload, mime):
     if not suffix or len(payload)>MAX_IMAGE:
         raise ValueError("invalid_image")
     return _publish(root, "original", suffix, payload)
+
+
+def document(root, payload, mime):
+    suffix = next((ext for ext, kind in MIME.items() if kind == mime), "")
+    if not suffix or not 0 < len(payload) <= MAX_BYTES:
+        raise ValueError("invalid_media")
+    return _publish(root, "document", suffix, payload)
+
+
+def load_document(root, name):
+    match = _DOCUMENT.fullmatch(name)
+    if not match or match[2] not in MIME or (root/name).lstat().st_nlink != 1:
+        raise ValueError("invalid_media")
+    return match[2], _load(root, name, _DOCUMENT, MAX_BYTES, "invalid_media")
 
 
 def publish_video(root: Path, source: Path):
@@ -149,7 +165,7 @@ def sweep(store, *, before_ms: int) -> int:
             keep.update(row)
     for file in store.root.glob("v3-*"):
         name = file.name.removesuffix(".part")
-        if not any(p.fullmatch(name) for p in (_NAME, _VOICE, _VIDEO, _ORIGINAL)) or file.name in keep:
+        if not any(p.fullmatch(name) for p in (_NAME, _VOICE, _VIDEO, _ORIGINAL, _DOCUMENT)) or file.name in keep:
             continue
         try:
             info = file.lstat()

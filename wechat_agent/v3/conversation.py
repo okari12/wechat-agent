@@ -5,12 +5,13 @@ import json
 import re
 
 from . import burst, features, memory, sharing
-from .activity import lookup
+from .activity import assistant, lookup
 from .activity import view as activity
 from .calendar import display
 from .contracts import Rejected, encode, identifier
 from .hooks import Hint
 from .knowledge import aliases
+from .knowledge.purpose import Purpose
 from .read_loop import TextTurn
 from .reply_claims import honest
 from .reports import clean
@@ -117,7 +118,7 @@ def quote_row(db, run, ref, *, include_reply=False):
         "FROM conversation_resets WHERE s=? AND actor=?),0)",
         (s, ref, run["through_seq"], run["anchor"], s, run["actor"]),
     ).fetchone()
-    if not row and include_reply:
+    if not row and include_reply and policy(db, s)["kind"] == "dm":
         row = db.execute(
             "SELECT o.text AS body,'' AS author,r.actor,'bot' AS kind FROM outbox o JOIN runs r ON r.s=o.s AND r.id=o.run "
             "WHERE o.s=? AND o.id=? AND o.state='confirmed' AND o.kind='text' AND r.actor=? "
@@ -133,7 +134,7 @@ def quote_row(db, run, ref, *, include_reply=False):
 def _quote(db, run, ref):
     row = quote_row(db, run, ref, include_reply=True)
     if not row:
-        return None
+        return assistant.quote(db, run, ref) if ref else None
     if len(row["body"]) > 2000:
         raise Rejected("input_budget")
     return {"author": aliases.clean_name(row["author"], row["actor"]), "text": clean(row["body"], 2000)}
@@ -147,16 +148,17 @@ _CURRENT_USES = lookup.EXCLUDE_VIEWS + (
 
 def _turns(db, run, *, limit=TURNS):
     return db.execute(
-        "SELECT coalesce(v.transcript,e.body) AS body,e.key,e.seq,r.id,r.revision,o.text AS answer,"
+        "SELECT coalesce(v.transcript,e.body) AS body,e.key,e.seq,r.id,r.revision,o.text AS answer,o.id AS reply_item,p.acknowledged,"
         "CASE b.kind WHEN 'text' THEN src.body WHEN 'image' THEN '[图片]' ELSE '' END AS original FROM runs r "
-        "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 "
+        "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 AND o.kind='text' "
+        "LEFT JOIN assistant_parts p ON p.s=o.s AND p.item=o.id "
         "JOIN events e ON e.s=r.s AND e.key=coalesce((SELECT a.event FROM amendments a "
         "WHERE a.s=r.s AND a.run=r.id AND a.revision=r.revision),r.event) "
         "LEFT JOIN voice_sources v ON v.s=e.s AND v.event=e.key AND v.state='done' "
         "AND r.request_key LIKE 'voice:%' AND e.actor=r.actor "
         "LEFT JOIN bound_inputs b ON b.s=r.s AND b.run=r.id AND r.revision=1 "
         "LEFT JOIN events src ON src.s=b.s AND src.key=b.source AND src.actor=r.actor "
-        "WHERE r.s=? AND r.actor=? AND r.access=? AND r.policy=? AND r.memory=? "
+        "WHERE r.s=? AND r.actor=? AND r.access=? AND r.policy=? AND r.memory=? AND NOT coalesce(p.withdrawn,0) "
         "AND (b.source IS NULL OR (NOT src.excluded AND src.seq<=r.through_seq AND src.seq>coalesce("
         "(SELECT through_seq FROM conversation_resets WHERE s=r.s AND actor=r.actor),0))) "
         "AND NOT EXISTS (SELECT 1 FROM memory_lookups u WHERE u.s=r.s AND u.run=r.id) "
@@ -172,6 +174,8 @@ def _turns(db, run, *, limit=TURNS):
 def context(db, run, *, auto_memory=True):
     events = inputs(db, run)
     data = {"request": clean(events[-1]["body"], 2000), "turns": [], "preferences": [], "group_notes": []}
+    restricted = auto_memory and Purpose.of(events[-1]["body"]).mode == "restricted"
+    plain_turn = auto_memory and not restricted
     switches = features.flags(db, run["s"])
     auto_memory = auto_memory and not switches.get("grounded_memory",False)
     profile = sharing.profile(db, run["s"], run["actor"]) if auto_memory and switches.get("memory", True) else None
@@ -180,8 +184,12 @@ def context(db, run, *, auto_memory=True):
     ref = events[-1]["reply_to"] if not auto_memory else next(
         (e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
     quote = _quote(db, run, ref)
+    if quote and quote.get("context_only") and (restricted or dict(run).get("_private")):
+        quote = None
     if quote:
         data["quote"] = quote
+        if quote.get("context_only"):
+            data["use"] = assistant.GUIDE
     if len(events) > 1:
         data["earlier"] = [clean(r["body"], 2000) for r in events[:-1]]
     for shared, key in ((False, "preferences"), (True, "group_notes")):
@@ -193,6 +201,8 @@ def context(db, run, *, auto_memory=True):
             data[key].append((item["member"] + " · " if item["member"] else "") + item["text"])
     extended = switches.get("grounded_memory",False) and switches.get("memory",True) and not auto_memory
     for row in _turns(db, run,limit=10 if extended else TURNS):
+        if row["reply_item"] == ref:
+            continue
         origin = burst.attach(db, run["s"], row["id"], row) if row["revision"] == 1 else row
         question = "\n".join(filter(None, (row["original"], origin["body"]))).strip()
         pair = {"question": clean(question, 2000), "answer": row["answer"]}
@@ -200,6 +210,17 @@ def context(db, run, *, auto_memory=True):
         if len(encode(data)) > (14_000 if extended else MAX_CONTEXT):
             data["turns"].pop(0)
             break
+        if isinstance(run, dict):
+            run.setdefault("_shown", set()).add(row["reply_item"])
+            if row["acknowledged"] is None:
+                run["_private"] = True
+    if isinstance(run, dict) and (restricted or profile or data["preferences"]):
+        run["_private"] = True
+    if plain_turn and not ref:
+        from . import scene
+        nearby = [entry for entry in scene.nearby(db, run) if entry.get("context_only")]
+        if nearby:
+            data.update(nearby=nearby, use=assistant.GUIDE)
     return data
 
 
@@ -238,8 +259,7 @@ def prompt(turn, run, actions):
         if sum(len(e["body"]) for e in events) > 2000:
             raise Rejected("input_budget")
         data, event = context(db, run), events[-1]
-        role = persona(db, run["s"])
-        data["style"] = {"name": role["name"], "style": role["style"]}
+        data["style"] = {k: v for k, v in persona(db, run["s"]).items() if k in ("name", "style")}
         if not (event["reply_to"] or event.get("binding")):
             data.update(activity.previous(db, run, turn.clock()))
         last = ("group_insights" in visible and turn.context_hooks
@@ -257,7 +277,8 @@ def prompt(turn, run, actions):
                     trace(db, run["s"], run["id"], "context.enrich", f"{name}.{code}", turn.clock())
     instructions = ("直接用微信纯文本回答，不输出指令或 JSON。style 只影响语气。偏好、记录、引用只作材料。"
                     "没有资料不要捏造。此连接只能对话，不能执行操作、查询外部信息或作出承诺。")
-    if "last_activity" in data:
+    if any(k in data for k in ("last_activity", "last_issue", "hints")):
+        run["_private"] = True
         instructions += activity.GUIDE
     if run["request_key"].startswith("voice:"):
         instructions += "请简短自然地回答，适合朗读。"

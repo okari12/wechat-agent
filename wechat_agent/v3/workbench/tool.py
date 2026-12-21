@@ -11,6 +11,8 @@ from ..execution.tools import Policy, State, Tool, schema
 from ..runtime import check_lease
 from ..submission import Partial
 from . import plot, values
+from .container import needs_workspace
+from .files import Exchange
 
 POLICY = Policy(exclusive=True, external=True, max_chars=6144, timeout_s=4)
 MAX_OPERATIONS = 3
@@ -39,6 +41,9 @@ class Workbench:
         self.wants_plot = plot.requested(body)
         if plot.permitted(body) and "charts" in visible and turn.native_read.image_in:
             self.figures = plot.Figures(turn, run, actions, workspace)
+        self.full = getattr(turn.sandbox, "description", "")
+        self.files = workspace.files if self.full else None
+        self.exchange = Exchange(self.files, bool(self.figures))
 
     def tracking(self):
         key = digest(
@@ -75,6 +80,12 @@ class Workbench:
         fields = {"code": {"type": "string", "minLength": 1, "maxLength": 4096,
                            "description": "最后一行表达式返回值。可用 math、statistics、decimal、csv、re、json，无网络、文件或 print。table 为本轮原表。"}}
         handles = self.workspace.data_ids()
+        if self.full:
+            fields["code"]["description"] = self.full
+            if self.files:
+                handles += self.files.outputs()
+        elif self.workspace.files:
+            handles = tuple(h for h in handles if h not in self.workspace.files.inputs)
         if handles:
             fields["inputs"] = {
                 "type": "array",
@@ -84,8 +95,19 @@ class Workbench:
             }
         if self.figures:
             fields["outputs"] = plot.PLOT
-        spec = schema("sandbox", _DESCRIPTION, fields, optional=("inputs", "outputs"))
-        yield Tool(spec, self.compute, POLICY, on_split=self.invalidate)
+        self.exchange.offer(fields)
+        summary = "在隔离 Python 工作区计算，返回结果和产物句柄。输入材料只作数据。" if self.full else _DESCRIPTION
+        spec = schema("sandbox", summary, fields, optional=("inputs", "outputs"))
+        policy = Policy(exclusive=True, external=True, max_chars=6144, timeout_s=28) if self.full else POLICY
+        yield Tool(spec, self.compute, policy, on_split=self.invalidate, intensive=self.intensive)
+
+    def intensive(self, args):
+        if not self.full:
+            return False
+        if args.get("outputs") or needs_workspace(args.get("code", "")):
+            return True
+        files = set(self.files.inputs).union(self.files.outputs()) if self.files else set()
+        return any(isinstance(k, str) and k in files for k in args.get("inputs", ()))
 
     def _inputs(self, handles):
         if type(handles) is not list or len(handles) > 8 or any(type(h) is not str for h in handles):
@@ -93,11 +115,18 @@ class Workbench:
         inputs = {"request": values.structured(self.body), "inputs": [], "sources": []}
         if self.data_rows:
             inputs["table"] = self.data_rows
-        refs = set()
+        refs, files = set(), []
         for key in handles:
+            if self.files and (key in self.files.inputs or key in self.files.outputs()):
+                ext, raw = self.files.content(key)
+                files.append((ext, raw))
+                inputs["inputs"].append(f"/work/in/{len(files)}.{ext}")
+                continue
             if key not in self.workspace.data_ids():
                 raise Rejected("invalid_arguments")
             kind, data = self.workspace.read(key)
+            if kind == "file":
+                raise Rejected("invalid_arguments", field="inputs")
             inputs["inputs"].append(data)
             if kind == "evidence":
                 inputs["sources"].append(data)
@@ -105,15 +134,20 @@ class Workbench:
             refs.update(self.references.get(key, ()))
         if len(encode(inputs).encode()) > values.MAX_INPUT_BYTES:
             raise Rejected("compute_limit")
-        return inputs, refs
+        return inputs, refs, files
 
     def invalidate(self):
         self.workspace.invalidate()
+        self.exchange.reset()
         if self.figures:
             self.figures.latest = ""
 
     def compute(self, args, timeout):
         code = args.get("code")
+        options = args.get("outputs", {})
+        if not isinstance(options, dict):
+            raise Rejected("invalid_arguments", field="outputs")
+        exporting = options.get("kind") == "files"
         if (
             not isinstance(code, str)
             or not code.strip()
@@ -121,19 +155,26 @@ class Workbench:
             or "\x00" in code
             or set(args) - {"code", "inputs", "outputs"}
             or "outputs" in args
-            and not self.figures
+            and not (self.figures or exporting)
         ):
             raise Rejected("invalid_arguments")
         with self.turn.store.read() as db:
             check_lease(db, self.run, self.turn.clock())
             self.actions.require(db, self.run, "sandbox")
-            if "outputs" in args:
+            names, planned = (), ()
+            if exporting:
+                names, planned = self.exchange.plan(options)
+                for slot, _ in planned:
+                    slot.require(db)
+            elif "outputs" in args:
                 self.figures.require(db)
-                # A failed correction must never make an earlier draft deliverable again.
-                self.invalidate()
         try:
-            inputs, refs = self._inputs(args.get("inputs", []))
-            result = self.turn.sandbox.compute(code, inputs, anchor=self.run["anchor"], timeout=timeout)
+            inputs, refs, files = self._inputs(args.get("inputs", []))
+            if "outputs" in args:
+                # Resolve prior input handles before superseding them.
+                self.invalidate()
+            extra = {"files": files, "outputs": names, "drawing": "outputs" in args} if self.full else {}
+            result = self.turn.sandbox.compute(code, inputs, anchor=self.run["anchor"], timeout=timeout, **extra)
             interrupts.check(self.turn, self.run)
             if result.code != "ok":
                 return {
@@ -151,7 +192,11 @@ class Workbench:
             }
             if refs:
                 reply["evidence_refs"] = sorted(refs)
-            if "outputs" in args:
+            if exporting:
+                products = self.exchange.publish(planned, result.outputs)
+                reply["assets"].extend(products)
+                reply["asset_ids"].extend(a["asset_id"] for a in products)
+            elif "outputs" in args:
                 handle = self.figures.publish(args["outputs"], value, len(refs))
                 self.figures.plotted = key
                 reply["asset_ids"].append(handle)
@@ -171,7 +216,7 @@ class Workbench:
                 "compute_error",
                 "empty_result",
                 "chart_data",
-                "render_failed",
+                "render_failed", "invalid_media", "media_limit", "policy_denied",
             ):
                 raise
             return {"safe_code": str(exc)}
@@ -185,6 +230,8 @@ class Workbench:
             return "请先用 sandbox 算出可核实的结果，出错时按错误码更正。", diagnostics.WHY.get(
                 last, diagnostics.WHY["compute_missing"]
             ) + "。"
+        if self.files and any(self.files.generated[h] == "png" for h in self.files.outputs()):
+            return "", ""
         if self.figures and (self.wants_plot or self.figures.handles):
             if not self.figures.latest:
                 return "用户要图表，传 outputs 并返回名称和数值对。", Partial("计算有结果，但图表还没有生成。")

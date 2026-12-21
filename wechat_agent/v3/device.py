@@ -15,6 +15,7 @@ import httpx
 from . import audio, transfer
 from .assets import MAX_IMAGE
 from .contracts import Message, Rejected, Scope, digest, encode, identifier, identity
+from .documents import formats as file_formats
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,8 @@ class Payload:
     video: Path | None = None
     originals: tuple[bytes, ...] = ()
     video_sha256: str = ""
+    document: Path | None = None
+    document_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,15 @@ def receipt_body(db, binding, attempt, result):
         ).fetchone()
         if proof:
             body["digests"] = json.loads(proof[0])
+    if result == "confirmed" and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_links'"
+    ).fetchone():
+        link = db.execute(
+            "SELECT l.item FROM reply_links l JOIN submissions s ON s.b=l.b AND s.item=l.item "
+            "WHERE s.b=? AND s.attempt=? AND s.result='confirmed' AND l.source!=''", (binding, attempt),
+        ).fetchone()
+        if link:
+            body["reply_item"] = link[0]
     return body
 
 
@@ -116,6 +128,9 @@ class Device(AbstractContextManager):
                 history INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(b,source)
             );
             CREATE TABLE IF NOT EXISTS media_uploads(
+                b TEXT, source TEXT, part TEXT, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(b,source,part)
+            );
+            CREATE TABLE IF NOT EXISTS file_uploads(
                 b TEXT, source TEXT, part TEXT, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(b,source,part)
             );
             CREATE TABLE IF NOT EXISTS photo_origins(
@@ -228,6 +243,12 @@ class Device(AbstractContextManager):
     def upload_media(self, export):
         transfer.step(self, export)
 
+    def files_pending(self):
+        return self.db.execute("SELECT count(*) FROM file_uploads WHERE b=?", (self.binding,)).fetchone()[0]
+
+    def upload_files(self, export):
+        transfer.step(self, export, documents=True)
+
     def upload_voice(self, export):
         return transfer.voice_step(self, export)
 
@@ -244,6 +265,11 @@ class Device(AbstractContextManager):
             (self.binding, source),
         ).fetchone()
         return row[0] if row else ""
+
+    def withdraw(self, source):
+        """Only call for a trusted withdrawal of this device's own confirmed message."""
+        item = self.resolve(source)
+        return bool(item and self.post("outbox/withdraw", {"item": item})["withdrawn"])
 
     def _record(self, payload, attempt, result):
         self.db.execute("BEGIN IMMEDIATE")
@@ -289,7 +315,19 @@ class Device(AbstractContextManager):
         attempt = identifier(packet["attempt"])
         with ExitStack() as pending:
             try:
-                if packet["kind"] == "video":
+                if packet["kind"] == "file":
+                    ext = packet["format"]
+                    if "file" not in formats or ext not in file_formats.MIME:
+                        raise Rejected("invalid_packet")
+                    raw = b64decode(packet["file"], validate=True)
+                    if not 0 < len(raw) <= file_formats.MAX_BYTES or sha256(raw).hexdigest() != packet["sha256"]:
+                        raise Rejected("invalid_packet")
+                    directory = pending.enter_context(TemporaryDirectory(prefix="v3-submit-", dir=self.path.parent))
+                    path = Path(directory) / ("output." + ext)
+                    path.write_bytes(raw)
+                    payload = Payload(self.scope, identifier(packet["item"]), "", b"", document=path,
+                                      document_sha256=packet["sha256"])
+                elif packet["kind"] == "video":
                     if "video" not in formats:
                         raise Rejected("unsupported_video")
                     directory = pending.enter_context(TemporaryDirectory(prefix="v3-submit-", dir=self.path.parent))

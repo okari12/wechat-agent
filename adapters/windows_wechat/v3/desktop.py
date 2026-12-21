@@ -13,6 +13,7 @@ from wechat_agent.v3.device import Confirmation, Payload
 
 from ..delivery import submit_group_text
 from ..voice import RecordingUnresolved
+from . import documents
 from .inbound import check_account, sequence
 from .messages import numeric, source_key
 
@@ -33,6 +34,8 @@ def _own(row, account):
 
 
 def _matches_payload(row, payload):
+    if payload.document:
+        return documents.confirmed(row, payload.document)
     if payload.video:
         return row.get("type") == "视频"
     if payload.wav:
@@ -74,7 +77,7 @@ class Desktop:
         self.settle = settle or (lambda: time.sleep(0.25))
         self.timeout = timeout
         self.play_voice = play_voice
-        self.video_enabled = False
+        self.video_enabled = self.file_enabled = False
         self.recording_unresolved = False
 
     def _focused(self):
@@ -171,6 +174,14 @@ class Desktop:
             return self._confirm(payload, before)
         return None
 
+    def _document(self, payload):
+        path = payload.document
+        if (not self.file_enabled or payload.video or payload.png or payload.wav or payload.text
+                or path.name != "output." + documents.extension(path.name) or not payload.document_sha256
+                or not 0 < path.stat().st_size <= documents.MAX_BYTES):
+            return None
+        return self._file(payload, path, self.gui.send_file, payload.document_sha256, documents.MAX_BYTES)
+
     def _video(self, payload):
         path = payload.video
         if (not self.video_enabled or payload.wav or payload.text or payload.png or path.name != "clip.mp4"
@@ -206,6 +217,8 @@ class Desktop:
         if payload.scope != self.scope or payload.originals or not self.ready():
             return None
         try:
+            if payload.document:
+                return self._document(payload)
             if payload.video:
                 return self._video(payload)
             if payload.wav:

@@ -6,7 +6,7 @@ from .. import egress, jobs, reminder_time, schedule_skip
 from .. import schedule_receipts as receipts
 from ..calendar import PERIODS, display, local
 from ..contracts import Rejected
-from ..execution.tools import choice, record, schema
+from ..execution.tools import choice, normalize, record, schema
 from ..jobs import JOB_ACTIONS
 from ..reports import clean
 from ..skills import Handler, Skill
@@ -52,7 +52,7 @@ def _schedule(db, run, args, now):
                              receipt_for=run["id"], budget=run.get("budget") if isinstance(run, dict) else None))
 
 
-def spec():
+def spec(db=None, run=None, grants=None):
     string = {"type": "string", "minLength": 1, "maxLength": 200}
     delta = {k: {"type": "integer", "description": label} for k, label in (
         ("hour", "北京时间 0–23 时"), ("minute", "分钟 0–59"), ("weekday", "每周一至日为 1–7"),
@@ -61,7 +61,7 @@ def spec():
     delta["local"] = {**string, "description": "一次提醒的北京时间，YYYY-MM-DD HH:MM。"}
     kind = choice("一次、每天、每周、每月或固定间隔。", ("at", "daily", "weekly", "monthly", "every"))
     fields = {
-        "op": choice("查本人的定时任务或提醒只传 list。创建时 text、task、report 三选一。改期用 edit。", JOB_ACTIONS),
+        "op": choice("查本人的定时任务或提醒只传 list。创建只选一种内容。改期用 edit。", JOB_ACTIONS),
         "trigger": record("仅创建时用，原文时间明确可省略。周期未定时刻默认 09:00。", {"kind": kind, **delta}, ["kind"]),
         "text": {**string, "description": "固定提醒的原文事项，到点直接发送。"},
         "task": record("到点需要重新取证或计算的委托。", {
@@ -76,7 +76,12 @@ def spec():
         "changes": record("仅改期时传变动字段。单次提醒改期给 local。", delta),
         "occurrence": choice("仅跳过时指定待发、下次或下月。", ["pending", "next", "next_month"]),
     }
-    return schema("schedule", "查询或管理本人的提醒、定时委托和群报。返回暂存结果，最终以提交回执为准。",
+    if grants is not None and "schedule.agent" not in grants:
+        del fields["task"]
+    if db is not None and not db.execute("SELECT 1 FROM open_jobs WHERE s=? AND owner=? LIMIT 1", (run["s"], run["actor"])).fetchone():
+        fields["op"] = choice("list 查询本人定时任务和提醒，create 创建一项。", ("create", "list"))
+        fields = {k: v for k, v in fields.items() if k not in ("target", "refs", "changes", "occurrence")}
+    return schema("schedule", "管理本人提醒、定时委托和群报。返回暂存结果，以提交回执为准。",
                   fields, optional=fields.keys() - {"op"})
 
 
@@ -202,7 +207,7 @@ def plan(db, run, event, now, args):
     target = args.get("target")
     if target and (not isinstance(target, str) or "留着" in body and target in body.split("，")[-1]):
         raise Rejected("ambiguous_job")
-    data = dict(args)
+    data = normalize(args, spec()["function"]["parameters"])
     data.pop("op")
     for key, active in (("trigger", "create"), ("changes", "edit")):
         if op != active and reminder_time.without_padding(data.get(key), {}) == {}:

@@ -79,11 +79,11 @@ def revisits(observations):
     return refs
 
 
-def bounds(value):
+def bounds(value, *, maximum=12000):
     if value is None:
         return None
     if not (isinstance(value, list) and len(value) == 2 and all(type(n) is int for n in value)
-            and 0 <= value[0] < value[1] <= 12000):
+            and 0 <= value[0] < value[1] <= maximum):
         raise Rejected("invalid_arguments", field="range")
     return slice(*value)
 
@@ -111,12 +111,15 @@ def local(public, actions, spec, revisits, handles, args):
     def read(a, timeout):
         if "cursor" in a:
             raise Rejected("invalid_arguments", field="cursor")
-        limits = bounds(a.get("range"))
+        document = workspace.files and workspace.files.is_document(handle)
+        limits = bounds(a.get("range"), maximum=768 << 10 if document else 12000)
         if not opaque:
             reply = expand(public, actions, revisits, {"ref": handle}, timeout)
             return slice_reply(reply, limits, a.get("focus", ""))
         if handle not in handles and handle not in workspace.data_ids():
             return {"safe_code": "invalid_asset", "local": True}
+        if document:
+            return workspace.files.view(handle, limits, a.get("focus", ""))
         kind, value = ("preview", handle) if handle in handles else workspace.read(handle)
         if limits and kind not in ("preview", "original") and not isinstance(value, (list, str)):
             raise Rejected("invalid_arguments", field="range")
@@ -129,7 +132,7 @@ def local(public, actions, spec, revisits, handles, args):
         return {"safe_code": "ok", "kind": kind, "data": value[limits] if limits else value, "asset_id": handle}
 
     policy = Policy(external=True) if handle in public.passages and public.review_text else READ
-    return Tool(spec, read, policy, bind_choices=True, version=2)
+    return Tool(spec, read, policy, bind_choices=True, version=2, progress=lambda r: (r["data"],) if "data" in r else ())
 
 
 def offer(public, actions, observations):
@@ -140,8 +143,8 @@ def offer(public, actions, observations):
         return
     fields = {"target": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "本轮 URL、ref、expand_ref 或 asset_id。"},
               "cursor": {"type": "string", "maxLength": 32, "description": "仅续页用上次游标，首次省略。"},
-              "range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2, "description": "文本区间，左闭右开。图片省略。"},
-              "focus": {"type": "string", "maxLength": 120, "description": "阅读重点，images 取图，video 取视频。"},
+              "range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2, "description": "从零起，左闭右开。文件按字符、数据行或页，图片省略。"},
+              "focus": {"type": "string", "maxLength": 120, "description": "阅读重点，metadata 查元信息，sheet:2 选第 2 张表，images 取图，video 取视频。"},
               "include_media": {"type": "boolean", "description": "同时提取图片或视频。"}}
     spec = schema("web_fetch", "读公开来源或本轮产物，返回正文、媒体句柄或预览。", fields, optional=fields.keys() - {"target"})
     yield Tool(spec, partial(public.run_one, actions, "web_fetch"), REMOTE_READ, bind_choices=True,

@@ -1,1 +1,5 @@
-"""Trusted in-tree business extensions. The host selects them explicitly in catalog.py."""
+"""Trusted in-tree extensions. File plugins only receive a scoped document session."""
+
+from .pdf_page import Page
+
+FILE_PLUGINS = (Page,)

@@ -45,7 +45,7 @@ def _messages(db, run, since, *, predicate="", params=(), limit=40, count_only=F
 
 
 def nearby(db, run, *, target="", quote=None):
-    if not _eligible(db, run):
+    if not _eligible(db, run) or quote and quote.get("context_only"):
         return []
     return window.nearby(
         db, run, run["anchor"] - NEARBY_MS, extended=aliases.active(db, run["s"]), target=target, quote=quote
@@ -200,6 +200,6 @@ def reply_targets(db, run):
 
 def project_targets(rows, nearby):
     """Attach routing handles without adding any names to the model's authorized window."""
-    visible = {(v["speaker"], v.get("at")) for v in nearby if v.get("speaker")}
+    visible = {(v["speaker"], v.get("at")) for v in nearby if v.get("speaker") and not v.get("context_only")}
     return [row if (row.get("speaker"), row.get("at")) in visible else
             {k: v for k, v in row.items() if k not in ("speaker", "at")} for row in rows]

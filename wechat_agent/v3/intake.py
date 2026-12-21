@@ -18,6 +18,7 @@ from . import (
 )
 from .contracts import Message, Rejected, Scope, Withdrawal, encode, identity
 from .delivery import enqueue
+from .documents import library as file_library
 from .history import classify
 from .knowledge import aliases
 from .runtime import (
@@ -39,8 +40,9 @@ def _active(db, scope, msg, now):
     """Only an explicit quote may select one of several same-actor active tasks."""
     s = scope["s"]
     rows = db.execute(
-        "SELECT r.*,n.started AS started,n.connection AS connection FROM runs r LEFT JOIN read_runs n "
-        "ON n.s=r.s AND n.run=r.id WHERE r.s=? AND r.actor=? AND (r.state='running' OR "
+        "SELECT r.*,n.started,n.connection,w.phase FROM runs r LEFT JOIN read_runs n "
+        "ON n.s=r.s AND n.run=r.id LEFT JOIN task_work w ON w.s=r.s AND w.run=r.id "
+        "WHERE r.s=? AND r.actor=? AND (r.state='running' OR "
         f"(r.state='queued' AND r.reason IN {_WAIT_SQL})) "
         "AND r.job IS NULL "
         "AND (?='' OR r.event=?) AND r.deadline>? AND r.policy=? AND r.memory=? AND r.access=? "
@@ -73,7 +75,7 @@ def _directed_edit(db, scope, msg, now, profile):
         or parent["anchor"] > msg.at
         or parent["connection"] != profile.key
         or parent["started"] is None
-        or parent["started"] <= now - NATIVE_MS
+        or (parent["phase"] not in ("held", "waiting") and parent["started"] <= now - NATIVE_MS)
         or parent["attempts"] >= RUN_LIMIT
         or parent["revision"] >= RUN_LIMIT
         or not valid(db, parent)
@@ -94,19 +96,9 @@ def _link_candidate(db, scope, msg, rid, now):
         parent = parents[0]["id"]
         db.execute("INSERT INTO run_links(s,child,parent,kind) VALUES(?,?,?,'candidate')", (s, rid, parent))
         if msg.reply_to:
-            db.execute(
-                "DELETE FROM clarification_holds WHERE s=? AND question IN "
-                "(SELECT question FROM clarification_holds WHERE s=? AND parent=?)",
-                (s, s, parent),
-            )
+            interrupts.release_hold(db, s, parent)
     elif len(parents) > 1 and re.search(r"停一下|停止|别发|不要发|别做|先别|取消|撤回|算了", msg.text):
-        # An ambiguous stop is never a new business command. Keep the original deadlines.
-        for row in parents:
-            db.execute("INSERT OR REPLACE INTO clarification_holds VALUES(?,?,?)", (s, row["id"], rid))
-            if row["state"] == "running":
-                finish_run(db, {"s": s, "id": row["id"]}, "queued", "waiting_target", now)
-        enqueue(db, s, rid, now, "有几件事还在处理，先暂停。请引用要停止的那条请求再告诉我。")
-        db.execute("UPDATE runs SET state='committed',reason='ambiguous_target' WHERE s=? AND id=?", (s, rid))
+        interrupts.hold(db, s, rid, parents, now)
         return True
     return False
 
@@ -122,6 +114,7 @@ def _accept(
     allow_auto=False,
     quiet=0,
     native_read=None,
+    heavy_ms=TURN_MS,
     resolve_reply=None,
     capture_request=None,
 ):
@@ -131,7 +124,7 @@ def _accept(
         if prior["digest"] != checksum:
             raise Rejected("source_conflict")
         row = db.execute(
-            "SELECT id FROM runs WHERE s=? AND event=? "
+            "SELECT id FROM runs WHERE s=? AND event=? AND request_key NOT LIKE 'progress:%' "
             "UNION ALL SELECT run FROM amendments WHERE s=? AND event=? "
             "UNION ALL SELECT run FROM fragments WHERE s=? AND event=?",
             (s, message.key, s, message.key, s, message.key),
@@ -188,12 +181,14 @@ def _accept(
     ):
         burst.remember_candidate(db, scope, message, now, handled=True)
         return merged
+    if native_read and fresh and not amendment and scope["kind"] == "group" and message.kind == "text":
+        directed = interrupts.control(db, scope, message, now)
     diagnosis = (
         diagnostics.target(db, s, message, cursor.lastrowid - 1, now, direct=request)
-        if fresh and not amendment and message.kind == "text"
+        if fresh and not amendment and message.kind == "text" and not directed
         else None
     )
-    if not diagnosis and fresh and not amendment and native_read and native_read.actions and resolve_reply:
+    if not (diagnosis or directed) and fresh and not amendment and native_read and native_read.actions and resolve_reply:
         directed = resolve_reply(db, scope, message, now)
     if diagnosis or directed:
         request = accepted = True
@@ -227,6 +222,8 @@ def _accept(
     auto = allow_auto and can_auto and fresh and not request and not amendment and not message.reply_to
     if fresh:
         media.register(db, s, message, now)
+        if message.files:
+            file_library.register(db, s, message, now)
     if amendment and not accepted:
         raise Rejected("invalid_amendment")
     mode = ""
@@ -252,6 +249,8 @@ def _accept(
         prefix = "ambient:" if ambient else "voice:"
     if diagnosis:
         prefix = "diagnostic:"
+    if isinstance(directed, interrupts.Control):
+        prefix = "control:"
     wait = quiet if accepted and not (role or diagnosis or directed) and (bound or burst.short(message)) else 0
     db.execute(
         "INSERT INTO runs(s,id,request_key,actor,event,anchor,through_seq,policy,memory,access,state,ready,deadline)"
@@ -273,6 +272,9 @@ def _accept(
     )
     if diagnosis:
         diagnosis.bind(db, s, run)
+    elif isinstance(directed, interrupts.Control):
+        directed.apply(db, scope, run, now)
+        return run
     elif isinstance(directed, Withdrawal):
         parent = db.execute(
             "SELECT * FROM runs WHERE s=? AND id=? AND actor=? "
@@ -301,6 +303,9 @@ def _accept(
         return run
     if native_read and prefix in ("event:", "follow:", "voice:"):
         db.execute("INSERT INTO read_runs(s,run,connection) VALUES(?,?,?)", (s, run, native_read.key))
+        explicit = scope["kind"] == "group" and prefix in ("event:", "voice:") and (message.addressed or bound)
+        db.execute("INSERT INTO task_work(s,run,cutoff,quiet) VALUES(?,?,?,?)",
+                   (s, run, now + heavy_ms, int(not explicit)))
     if mode:
         db.execute("INSERT INTO participation_runs VALUES(?,?,?,?)", (s, run, mode, now))
         trace(db, s, run, "admission", mode, now)
@@ -340,6 +345,7 @@ class Intake:
                 allow_auto=getattr(self, "web", None) is not None,
                 quiet=self.merge_ms,
                 native_read=getattr(self, "native_read", None),
+                heavy_ms=getattr(getattr(self, "budget", None), "heavy_ms", TURN_MS),
                 resolve_reply=self.resolve_reply,
                 capture_request=self.capture_request,
             )

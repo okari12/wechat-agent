@@ -1,16 +1,17 @@
 """Retrieve verified public image formats or a fresh export from the bound WeChat preview."""
 from __future__ import annotations
 
-from hashlib import md5, sha256
 import os
-from pathlib import Path
 import stat
+from hashlib import md5, sha256
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.media import MAX_BATCH, MAX_BYTES
+
 from ..managed import PhotoSource, RecordFiles, _redirect, message_anchors
-from . import records
+from . import documents, records
 from .desktop import _matches
 from .inbound import _aliases, check_account
 from .messages import numeric, row_key, source_key
@@ -102,6 +103,12 @@ class Capture:
             if self.verify and not self.verify(source, dict(row, server_id=sid)):
                 return None
             check_account(self.chat, self.scope)
+            if paths == ("1",) and self.scope.kind == "group" and documents.card(full.get("content")):
+                if not self.verify:
+                    return {}
+                result = documents.local(self.chat, row, full, _verified)
+                check_account(self.chat, self.scope)
+                return result
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
             if _redirect(self.root.lstat()):
                 return {}

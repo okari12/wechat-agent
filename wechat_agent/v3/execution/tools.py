@@ -152,6 +152,15 @@ class Tool:
     # Pure, local invalidation only. A refused mixed batch must not leave an older choice active.
     on_split: Callable[[], None] | None = None
     authority: str = ""
+    # A host-side estimate, never a parameter supplied by the model.
+    intensive: Callable[[dict], bool] | None = None
+
+    def effort(self, args):
+        if not self.matches_offer(args):
+            return 0
+        if self.intensive:
+            return 2 if self.intensive(args) else 0
+        return int(self.policy.external) * (2 if self.policy.timeout_s > 20 else 1)
 
     def resolve(self, args):
         """Bind a trusted, argument-specific implementation before accounting or dispatch."""

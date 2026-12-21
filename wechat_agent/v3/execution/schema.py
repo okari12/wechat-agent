@@ -15,6 +15,25 @@ CREATE TABLE IF NOT EXISTS read_runs(
  tools INTEGER NOT NULL DEFAULT 0, checkpoint TEXT, lane TEXT NOT NULL DEFAULT 'chat',
  PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
+-- The admission clock belongs to the request, not to a worker or revision.
+CREATE TABLE IF NOT EXISTS task_work(
+ s TEXT NOT NULL, run TEXT NOT NULL, cutoff INTEGER NOT NULL,
+ phase TEXT NOT NULL DEFAULT 'light' CHECK(phase IN ('light','waiting','held','done')),
+ stage TEXT NOT NULL DEFAULT '', quiet INTEGER NOT NULL DEFAULT 0, notice TEXT,
+ PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES read_runs(s,run) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_heavy_per_group ON task_work(s) WHERE phase='held';
+CREATE INDEX IF NOT EXISTS work_notices ON task_work(s,notice) WHERE notice IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS close_work AFTER UPDATE OF state,revision ON runs
+ WHEN (NEW.state NOT IN ('queued','running') OR NEW.revision!=OLD.revision)
+ AND EXISTS(SELECT 1 FROM task_work WHERE s=NEW.s AND run=NEW.id) BEGIN
+ UPDATE outbox SET state='cancelled' WHERE s=NEW.s AND state IN ('leased','pending')
+   AND run=(SELECT notice FROM task_work WHERE s=NEW.s AND run=NEW.id);
+ DELETE FROM task_work WHERE s=NEW.s AND run=NEW.id AND phase='light'
+   AND NEW.state NOT IN ('queued','running');
+ UPDATE task_work SET stage='', phase=CASE WHEN NEW.state IN ('queued','running') THEN phase ELSE 'done' END
+   WHERE s=NEW.s AND run=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS diagnostic_steps(
  s TEXT NOT NULL, run TEXT NOT NULL, revision INTEGER NOT NULL, step INTEGER NOT NULL,
  tool TEXT NOT NULL, safe_code TEXT NOT NULL, attempts TEXT NOT NULL,

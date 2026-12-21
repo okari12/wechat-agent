@@ -40,7 +40,7 @@ def configure(db, scope: Scope, *, enabled: bool):
 
 CAPABILITIES = frozenset({
     "chat.mention", "schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch", "history.read", "memory.manage",
-    "sandbox.run", "images.create", "hosted.image", "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.media", "web.search",
+    "files.read", "files.send", "sandbox.run", "images.create", "hosted.image", "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.media", "web.search",
 })
 
 
@@ -61,7 +61,7 @@ def grant(db, scope, actor, caps):
 
 def bind_local(store, scope, member, *, vision=False, web=False, auto=False, search=False, browser=False,
                voice_input=False, voice_output=False, charts=False, share_media=False, llm_review=None, sandbox=False,
-               illustrations=False, grounded_memory=False):
+               illustrations=False, grounded_memory=False, files=False):
     """Only a new single-scope rehearsal store receives the initial grant."""
     identifier(member)
     with store.write() as db:
@@ -85,6 +85,9 @@ def bind_local(store, scope, member, *, vision=False, web=False, auto=False, sea
         if illustrations:
             grants.add("images.create")
             db.execute("INSERT INTO features VALUES(?, 'illustrations', 1)", (scope.key,))
+        if files and scope.kind == "group":
+            grants.update(("files.read", "files.send"))
+            db.execute("INSERT INTO features VALUES(?, 'files', 1)", (scope.key,))
         if sandbox:
             grants.add("sandbox.run")
             db.execute("INSERT INTO features VALUES(?, 'sandbox', 1)", (scope.key,))

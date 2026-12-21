@@ -9,7 +9,7 @@ from xml.etree import ElementTree
 from wechat_agent.core.links import ShareCard
 from wechat_agent.v3.contracts import Message, Rejected, Scope, digest
 
-from . import records
+from . import documents, records
 
 _TYPES = {"图片": ("image", "[图片]"), "语音": ("voice", "[语音]"), "视频": ("video", "[视频]"),
           "动画表情": ("sticker", "[动画表情]"), "表情包": ("sticker", "[表情包]"),
@@ -184,7 +184,11 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
         raise Rejected("invalid_kind")
     reply, images, incomplete = "", (), False
     link, description = "", ""
-    if kind in _TYPES:
+    files = ()
+    if (scope.kind == "group" and kind in ("文件", "文件/链接/卡片", "卡片")
+            and (doc := documents.card(text))):
+        kind, text, files = "file", "[文件]", (doc.name,)
+    elif kind in _TYPES:
         kind, text = _TYPES[kind]
     elif kind in _CARDS:
         item = records.record(text)
@@ -210,5 +214,5 @@ def decode(scope: Scope, row, directory: Directory, *, resolve=lambda key: "") -
     card,nickname = directory.public_names.get(sender, ("",""))
     return Message(row_key(row), sender, text, timestamp(row), addressed=addressed, kind=kind,
                    reply_to=reply, author=directory.display(sender)[:256],
-                   group_card=card, nickname=nickname,
+                   group_card=card, nickname=nickname, files=files,
                    images=images, images_incomplete=incomplete, link=link, description=description)

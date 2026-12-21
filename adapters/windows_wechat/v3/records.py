@@ -75,6 +75,9 @@ def expand(chat, scope, row):
     if row.get("type") == "图片" and not row.get("server_id"):
         full = native_row(chat, scope, row)
         return dict(row, server_id=full["server_id"]) if full else row
+    if row.get("type") == "文件":
+        full = native_row(chat, scope, row)
+        return dict(row, content=content(full.get("content"))) if full else row
     if row.get("type") not in ("文件/链接/卡片", "聊天记录", "卡片"):
         return row
     raw = content(row.get("content"))

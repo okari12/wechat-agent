@@ -1,8 +1,10 @@
 """D7–D9. A lease is never evidence of submission or receipt."""
 from __future__ import annotations
 
-from . import devices, participation, scene
+from . import devices, participation, progress, scene
+from .activity import assistant
 from .contracts import Packet, Rejected, encode, identifier, identity, parse
+from .documents.formats import MIME
 from .storage import trace, valid
 from .submission import Route
 
@@ -117,7 +119,10 @@ def submit(db, run, now, plan, reply, rows):
         enqueue(db, run["s"], run["id"], now, extra.text, extra.asset, part=part, kind=extra.kind)
         part += 1
     if rows:
-        groups = [(row,) for row in rows] if route.layout == "direct" and len(rows) <= 3 else [rows]
+        files = any(row["mime"] in MIME.values() for row in rows)
+        if files and len(rows) > 3:
+            raise Rejected("invalid_asset")
+        groups = [(row,) for row in rows] if files or route.layout == "direct" and len(rows) <= 3 else [rows]
         for index, group in enumerate(groups, start=part):
             present(db, run, group, now, part=index, route=Route(route.layout) if index else route)
 
@@ -133,6 +138,8 @@ def present(db, run, rows, now, *, part, route=DEFAULT_ROUTE):
     fallback = "当前微信设备还不能核验原图发送。" if kind == "image" else "当前微信设备未支持原图合并转发，这次没有拆开发。"
     if generated and len(rows) == 1:
         fallback = "生成的图片未能发送。"
+    if kind == "image" and rows[0]["mime"] in MIME.values():
+        kind, fallback = "file", "文件未能发送，设备不支持或文件校验失败。"
     if any(row["mime"] == "video/mp4" for row in rows):
         if len(rows) != 1:
             raise Rejected("invalid_asset")
@@ -156,7 +163,8 @@ def _parts(db, row):
 def _can_send(db, item, now):
     run = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (item["s"], item["run"])).fetchone()
     if (run["state"] != "committed" or not valid(db, run, now=now)
-            or participation.candidate(run) and scene.overtaken(db, run)):
+            or participation.candidate(run) and scene.overtaken(db, run)
+            or run["reason"] == "progress" and not progress.eligible(db, run["s"], now, run["id"])):
         return False
     try:
         request = parse(item["requested"]) if item["requested"] else {}
@@ -242,7 +250,7 @@ class Delivery:
         with self.store.write() as db:
             now = self.clock()
             row = _get(db, s, device, attempt)
-            if (row["state"] != "leased" or row["kind"] not in ("image", "voice", "video","forward_bundle") or row["current"] != attempt
+            if (row["state"] != "leased" or row["kind"] not in ("image", "voice", "video", "file", "forward_bundle") or row["current"] != attempt
                     or row["until_ms"] <= now or not _can_send(db, row, now)):
                 return None
             source = db.execute(
@@ -312,13 +320,28 @@ class Delivery:
             _transition(db, row, "submitting", now)
             return True
 
-    def receipt(self, scope, device, attempt, result, *, digests=()):
+    def withdraw(self, scope, device, item, *, lease=None):
+        """Hide this part without rewriting the original delivery receipt."""
+        with self.store.write() as db:
+            s = scope.key
+            if lease is not None:
+                devices.require(db, s, device, lease, self.clock())
+            return bool(db.execute(
+                "UPDATE assistant_parts SET withdrawn=1 WHERE s=? AND item=? AND linked=1 AND EXISTS "
+                "(SELECT 1 FROM outbox o JOIN attempts a ON a.s=o.s AND a.id=o.current AND a.item=o.id "
+                "WHERE o.s=assistant_parts.s AND o.id=assistant_parts.item AND a.device=? AND o.state='confirmed')",
+                (s, item, device),
+            ).rowcount)
+
+    def receipt(self, scope, device, attempt, result, *, digests=(), reply_item=None):
         if result not in ("confirmed", "uncertain", "before_submit", "failed"):
             raise Rejected("invalid_receipt")
         s = scope.key
         with self.store.write() as db:
             now = self.clock()
             row = _get(db, s, device, attempt)
+            if reply_item is not None and (reply_item != row["id"] or result != "confirmed"):
+                raise Rejected("invalid_receipt")
             if row["begun"] is None and result in ("confirmed", "uncertain"):
                 raise Rejected("missing_begin")
             expected = _parts(db,row)
@@ -339,4 +362,6 @@ class Delivery:
             db.execute("UPDATE outbox SET receipt=? WHERE s=? AND id=?",
                        (encode({"attempt": attempt, "result": result, "state": state, "at": now}), s, row["id"]))
             _transition(db, row, state, now, ready=now + 1000 * row["attempts"] if state == "pending" else None)
+            if state == "confirmed":
+                assistant.confirmed(db, row, now, reply_item is not None)
             return state

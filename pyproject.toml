@@ -18,6 +18,13 @@ v3-recall = [
     "tokenizers>=0.20,<1",
     "numpy>=1.24,<3",
 ]
+v3-files = [
+    "Pillow>=10",
+    "defusedxml>=0.7,<1",
+    "openpyxl>=3.1,<4",
+    "pypdf>=6,<7",
+    "pypdfium2>=5,<6",
+]
 v3-sandbox = [
     "pydantic-monty==1.7.0; python_version >= '3.11'",
     "Pillow>=10.0.0",

@@ -13,8 +13,9 @@ from socketserver import ThreadingMixIn
 from threading import BoundedSemaphore
 
 from . import audio, devices, directory, media
-from .assets import load_image, load_voice, read_chunk, video_info
+from .assets import load_document, load_image, load_voice, read_chunk, video_info
 from .contracts import Message, Rejected, digest, encode, identifier, parse
+from .documents import formats as file_formats
 from .reports import as_text
 
 MAX_BODY = 256 * 1024
@@ -115,6 +116,15 @@ class _Channel:
             except (ValueError,OSError):
                 packet = delivery.downgrade(self.scope, self.device, packet.attempt, _fallback,
                                             reason=reason or "asset_unavailable")
+        if packet and packet.kind == "file":
+            try:
+                if "file" not in formats:
+                    raise ValueError("unsupported_file")
+                ext, data = load_document(self.app.store.root, packet.asset)
+                media = {"format": ext, "file": b64encode(data).decode("ascii"), "sha256": sha256(data).hexdigest()}
+            except (OSError, ValueError):
+                packet = delivery.downgrade(self.scope, self.device, packet.attempt, _fallback,
+                                            reason="asset_unavailable" if "file" in formats else "format_unsupported")
         if packet and packet.kind == "video":
             try:
                 if "video" not in formats:
@@ -149,8 +159,8 @@ class _Channel:
             return devices.require(db, self.scope.key, self.device, lease, now)
         return check
 
-    def upload(self, body, lease, ticket, checksum, *, voice=False):
-        channel = self.app.voice if voice else self.app.media
+    def upload(self, body, lease, ticket, checksum, *, path):
+        channel = {"/v3/voice": self.app.voice, "/v3/media": self.app.media, "/v3/files": self.app.files}[path]
         with self.decoders:
             state = channel.upload(self.scope, ticket, body, checksum, guard=self.guard(lease))
         return {"state": state}
@@ -169,7 +179,9 @@ class _Channel:
         if path == "/v3/events":
             message = _message(data)
             result = {"run": app.receive(scope, message, guard=self.guard(lease))}
-            if message.kind == "image" or message.images:
+            if message.files:
+                result["files"] = app.files.tickets(scope, message.key)
+            elif message.kind == "image" or message.images:
                 result["media"] = app.media.tickets(scope, message.key)
             elif result["run"] and message.kind == "text" and message.addressed and not message.text.strip():
                 with app.store.read() as db:
@@ -178,6 +190,10 @@ class _Channel:
                 if prior and app.media.tickets(scope, prior[0]):
                     result["retry_photo"] = prior[0]
             return result
+        if path == "/v3/files/pending" and set(data) == {"source"}:
+            return {"files": app.files.tickets(scope, data["source"])}
+        if path == "/v3/files/unavailable" and set(data) == {"ticket"}:
+            return {"state": app.files.unavailable(scope, data["ticket"], guard=self.guard(lease))}
         if path == "/v3/media/pending" and set(data) == {"source"}:
             return {"media": app.media.tickets(scope, data["source"])}
         if path == "/v3/voice/pending" and not data:
@@ -198,7 +214,7 @@ class _Channel:
             proof = data.get("original_proof", False)
             if (set(data) - {"formats", "original_proof"} != {"ready"} or not isinstance(formats, list)
                     or type(proof) is not bool
-                    or len(formats) > 4 or any(f not in ("voice", "video","original_image","forward_bundle") for f in formats)
+                    or len(formats) > 5 or any(f not in ("voice", "video", "file", "original_image", "forward_bundle") for f in formats)
                     or len(set(formats)) != len(formats)):
                 raise Rejected("invalid_claim")
             return self._claim(data["ready"], lease, formats, proof)
@@ -213,12 +229,15 @@ class _Channel:
             return {"permit": app.delivery.begin(scope, device, identifier(data["attempt"]), lease=lease,
                                                   originals=data.get("originals"),
                                                   verified=app.verified_original_devices)}
+        if path == "/v3/outbox/withdraw" and set(data) == {"item"}:
+            return {"withdrawn": app.delivery.withdraw(scope, device, identifier(data["item"]), lease=lease)}
         if path == "/v3/outbox/receipt":
             digests=data.get("digests",[])
-            if (set(data)-{"digests"} != {"attempt", "result"} or not isinstance(digests,list)
+            if (set(data)-{"digests", "reply_item"} != {"attempt", "result"} or not isinstance(digests,list)
                     or len(digests)>4 or any(not isinstance(h,str) or len(h)!=64 for h in digests)):
                 raise Rejected("invalid_receipt")
-            return {"state": app.delivery.receipt(scope, device, identifier(data["attempt"]), data["result"], digests=digests)}
+            return {"state": app.delivery.receipt(scope, device, identifier(data["attempt"]), data["result"],
+                                                  digests=digests, reply_item=data.get("reply_item"))}
         if path == "/v3/runs/amend":
             if set(data) != {"run", "revision", "event"}:
                 raise Rejected("invalid_amendment")
@@ -288,7 +307,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reject_unread(403 if str(exc) == "scope_disabled" else 409, str(exc))
         except sqlite3.Error:
             return self.reject_unread(503, "storage_unavailable")
-        raw = self.path in ("/v3/media", "/v3/voice")
+        raw = self.path in ("/v3/media", "/v3/voice", "/v3/files")
         expected = "application/octet-stream" if raw else "application/json"
         if self.headers.get_content_type() != expected or len(self.headers.get_all("Content-Type", [])) != 1:
             return self.reject_unread(415, "binary_required" if raw else "json_required")
@@ -297,7 +316,7 @@ class _Handler(BaseHTTPRequestHandler):
                 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0]) > 9):
             return self.respond(400, {"error": "invalid_length"})
         length = int(lengths[0])
-        limit = audio.MAX_WAV if self.path == "/v3/voice" else media.MAX_BYTES
+        limit = {"/v3/voice": audio.MAX_WAV, "/v3/files": file_formats.MAX_BYTES}.get(self.path, media.MAX_BYTES)
         if length > (limit if raw else MAX_BODY):
             return self.reject_unread(413, "too_large")
         leases = self.headers.get_all("X-V3-Lease", [])
@@ -317,7 +336,7 @@ class _Handler(BaseHTTPRequestHandler):
             if len(body) != length:
                 raise Rejected("incomplete")
             if raw:
-                result = channel.upload(body, lease, tickets[0], checksums[0], voice=self.path == "/v3/voice")
+                result = channel.upload(body, lease, tickets[0], checksums[0], path=self.path)
             else:
                 data = parse(body.decode("utf-8"), max_chars=MAX_BODY)
                 result = channel.dispatch(self.path, data, lease)

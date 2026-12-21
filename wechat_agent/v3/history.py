@@ -10,7 +10,7 @@ def classify(kind: str, body: str) -> tuple[str, int]:
         return "", 0
     if kind == "sticker" or value in ("[表情包]", "[动画表情]", "[表情]"):
         return "stickers", 0
-    if kind in ("image", "voice", "video") or value in ("[图片]", "[语音]", "[视频]"):
+    if kind in ("image", "voice", "video", "file") or value in ("[图片]", "[语音]", "[视频]"):
         return "media", 0
     if kind == "card" or "https://" in value.lower() or "http://" in value.lower():
         return "shares", 0

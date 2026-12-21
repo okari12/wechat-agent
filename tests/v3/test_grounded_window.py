@@ -194,7 +194,10 @@ def test_first_ever_bot_answer_can_be_quoted_only_after_actual_confirmation(tria
     r = trial
     r.model.replies = ["第一份答案", "跟进"]
     run(r, "第一条")
-    first = deliver(r, status=receipt)
+    d = r.app.delivery
+    first = d.claim(ROOM, "desk")
+    assert d.begin(ROOM, "desk", first.attempt)
+    d.receipt(ROOM, "desk", first.attempt, receipt, reply_item=first.item if receipt == "confirmed" else None)
     run(r, "你这句是什么意思", key="followup", reply_to=first.item)
     body = json.loads(r.model.calls[1]["messages"][0]["content"])
     if receipt == "confirmed":

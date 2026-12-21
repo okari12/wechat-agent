@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 
 from . import diagnostics, interrupts, participation, runtime, scene, share_sources
 from .actions import Registry
+from .activity import assistant
 from .contracts import MissingCapability, Rejected
 from .delivery import enqueue, submit
 from .failures import MESSAGES
@@ -47,8 +48,7 @@ class Runner:
             interrupts.check(turn, run)
         if resumed or candidate or key.startswith("diagnostic:"):
             with turn.store.write() as db:
-                now = turn.clock()
-                row = check_lease(db, run, now)
+                row = check_lease(db, run, now := turn.clock())
                 if key.startswith("diagnostic:"):
                     self.actions.require(db, run, "answer")
                     enqueue(db, s, rid, now, diagnostics.explain(db, run, now))
@@ -68,8 +68,7 @@ class Runner:
             action = args["action"]
             if lane != "share" and action in runtime.PUBLIC_ACTIONS:
                 with turn.store.write() as db:
-                    now = turn.clock()
-                    check_lease(db, run, now)
+                    check_lease(db, run, now := turn.clock())
                     if lane == "chat" or not runtime.claim_inline_share(db, run, now):
                         return finish_run(db, run, "queued", "waiting_share", now)
             if interrupts.interruptible(run):
@@ -105,7 +104,9 @@ class Runner:
                 submit(db, run, now, plan, reply, rows)
                 if plan and plan.record_results:
                     plan.record_results(db, run, action)
-                finish_run(db, run, "committed", "interject" if candidate else action, now)
+                outcome = "interject" if candidate else action
+                finish_run(db, run, "committed", outcome, now)
+                assistant.publish(db, run, outcome)
         except BaseException:
             if prepared and prepared.asset:
                 (turn.store.root / prepared.asset).unlink(missing_ok=True)

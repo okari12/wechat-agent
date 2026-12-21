@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from .. import diagnostics
+from .. import diagnostics, quota
 from ..contracts import Rejected, digest, encode
 from ..runtime import (
     Deferred,
@@ -12,12 +12,31 @@ from ..runtime import (
     finish_run,
     read_deadline,
     renew_step,
+    reserve_work,
     trace,
 )
 from .tools import LOCAL_CHANGE, STAGE, State, Tool, Toolset, argument_hint
 
 MAX_TOOLS = 10
 MAX_CHECKPOINT_BYTES = 512 * 1024
+
+
+def milestone(reply):
+    """Only persist a closed label for material returned by a successful, completed step."""
+    if reply.get("safe_code") != "ok" or "source" in reply:
+        return ""
+    if reply.get("value") is not None:
+        return "computed"
+    if reply.get("preview") or reply.get("checked_file"):
+        return "previewed"
+    if reply.get("asset_ids"):
+        return "prepared"
+    if any(isinstance(row, dict) and row.get("text") for row in reply.get("items") or ()):
+        return "material"
+    data = reply.get("data")
+    if isinstance(data, dict) and (data.get("text") or data.get("data")):
+        return "material"
+    return ""
 
 
 class Task:
@@ -46,6 +65,18 @@ class Task:
                 "pending": [],
             }
 
+    def resume_budget(self):
+        """Do not start more paid work if the remaining reply budget disappeared during suspension."""
+        budget, run = self.turn.budget, self.run
+        if not (run["read"].get("heavy") and run["read"]["checkpoint"]):
+            return
+        with self.turn.store.read() as db:
+            now = self.turn.clock()
+            used = check_lease(db, run, now)["model_calls"]
+            if (quota.remaining(db, run["s"], now, budget, used, run=run) <= 0
+                    or quota.headroom(db, run, budget) < budget.reserve):
+                raise Rejected("budget_exhausted")
+
     @property
     def observed(self):
         return self.state["observed"]
@@ -72,7 +103,7 @@ class Task:
         if not st["pending"]:
             st["stall"] = 0 if st["gained"] else st["stall"] + 1
 
-    def save(self, count=0, *, wake=None, recorded=False, split=False):
+    def save(self, count=0, *, wake=None, recorded=False, split=False, promote=False):
         self.tools.synchronize(self.observed)
         raw = encode(dict(self.state, extensions=self.tools.snapshot()))
         if len(raw.encode()) > MAX_CHECKPOINT_BYTES:
@@ -82,6 +113,10 @@ class Task:
             renew_step(db, self.run, now)
             if now >= self.deadline:
                 raise Rejected("budget_exhausted")
+            if promote:
+                if not reserve_work(db, self.run, now, self.turn.budget.heavy_ms):
+                    wake = now
+                self.deadline = read_deadline(self.run)
             key = self.run["s"], self.run["id"]
             if not db.execute(
                 "UPDATE read_runs SET tools=tools+?,checkpoint=?,lane=? WHERE s=? AND run=? AND tools=?",
@@ -95,6 +130,8 @@ class Task:
             if recorded:
                 last = self.observed[-1]
                 diagnostics.record(db, self.run, len(self.observed), last["tool"], last["result"])
+                if stage := milestone(last["result"]):
+                    db.execute("UPDATE task_work SET stage=? WHERE s=? AND run=?", (stage, *key))
             if stop := self.state.get("stopped"):
                 for offset, field in enumerate(("gap", "missing", "transfer_gap"), 1):
                     if (reason := stop[field]) and not any(o["result"]["safe_code"] == reason for o in self.observed):

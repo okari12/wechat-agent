@@ -15,13 +15,13 @@ from wechat_agent.v3.contracts import Rejected
 
 from .test_conversation import chat as converse
 from .test_directory import SECOND, account_server, toggle
-from .test_directory import catalog as catalog
+from .test_directory import catalog as catalog  # noqa: PLC0414 - shared pytest fixture
 
 
 class Rooms(Chat):
     def __init__(self):
         super().__init__()
-        self.additional = [dict(username=SECOND.peer, name=self.name, members=self.members)]
+        self.additional = [{"username": SECOND.peer, "name": self.name, "members": self.members}]
         self.other = []
         self.read = []
 
@@ -222,6 +222,8 @@ def test_closed_group_replays_the_same_receipt_without_resubmission(tmp_path, mo
             assert groups._closed_receipts() == int(failed)
             assert device.counters()["receipts"] == int(failed)
             expected = {"attempt": "attempt", "result": result}
+            if result == "confirmed":
+                expected["reply_item"] = "item"
             if hashes and result == "confirmed":
                 expected["digests"] = list(hashes)
             assert sent == [(device.binding, expected)] * 2

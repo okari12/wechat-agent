@@ -4,7 +4,7 @@ from __future__ import annotations
 from .contracts import Rejected
 from .storage import policy
 
-OPTIONAL = frozenset({"fortune", "sandbox", "illustrations", "hosted_search", "hosted_image", "grounded_memory"})
+OPTIONAL = frozenset({"files", "fortune", "sandbox", "illustrations", "hosted_search", "hosted_image", "grounded_memory"})
 
 
 def flags(db, s):
@@ -37,6 +37,8 @@ def configure(db, s, catalog, name, enabled):
     if not enabled and name in ("schedules", "group_insights"):
         db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active' "
                    "AND (? OR period!='')", (s, int(name == "schedules")))
+    if not enabled and name == "files":
+        db.execute("DELETE FROM group_files WHERE s=?", (s,))
     if not enabled and name == "archive":
         db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE s=? AND state='active' "
                    "AND format='wordcloud'", (s,))

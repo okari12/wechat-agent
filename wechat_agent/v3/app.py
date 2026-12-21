@@ -37,6 +37,7 @@ from .budget import Budget
 from .catalog import assemble
 from .contracts import Message, Rejected, Scope, identifier
 from .delivery import Delivery
+from .documents.library import Library as FileLibrary
 from .hooks import DEFAULT_HOOKS, ContextHooks
 from .intake import Intake
 from .recollection import indexing
@@ -105,6 +106,7 @@ class Application(Intake):
         self.web = web
         self.delivery = Delivery(self.store, clock)
         self.media = media.Library(self.store, clock)
+        self.files = FileLibrary(self.store, clock)
         self.voice = voice.Inbox(self.store, clock, handlers.availability["voice_input"])
 
     def close(self):

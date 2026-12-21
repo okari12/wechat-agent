@@ -5,7 +5,7 @@ from datetime import datetime
 
 import pytest
 
-from wechat_agent.v3 import assets
+from wechat_agent.v3 import assets, scene
 from wechat_agent.v3.app import Message
 from wechat_agent.v3.calendar import CN, stamp
 from wechat_agent.v3.public_reader import Page
@@ -118,6 +118,7 @@ def assigned(r):
 @pytest.mark.parametrize("blocked", ["", "revoke", "disable"])
 def test_x08_scheduled_history_search_compute_publish(drawing, blocked):  # noqa: F811
     r = drawing
+    r.app.grant(ROOM, "other", {"history.read"})
     assigned(r)
     if blocked:
         if blocked == "revoke":
@@ -184,6 +185,12 @@ def test_x08_scheduled_history_search_compute_publish(drawing, blocked):  # noqa
     assert assets.load_image(r.app.store.root, chart.asset).startswith(b"\x89PNG")
     assert not r.app.register_due() and not r.app.work_one() and not r.app.delivery.claim(ROOM, "desk")
     assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["confirmed", "confirmed"]
+    with r.app.store.read() as db:
+        through = db.execute("SELECT max(seq) FROM events WHERE s=?", (ROOM.key,)).fetchone()[0]
+        viewer = {"s": ROOM.key, "actor": "other", "anchor": r.now[0], "through_seq": through}
+        text, image = [row for row in scene.nearby(db, viewer) if row.get("context_only")]
+        assert "低于预算 201" in text["text"] and OBJECTIVE not in str(text)
+        assert image["kind"] == "image" and image["count"] == 1 and "text" not in image
 
 
 def test_new_grants_do_not_expand_a_scheduled_loop(bench):  # noqa: F811

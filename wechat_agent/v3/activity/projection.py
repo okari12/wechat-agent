@@ -231,7 +231,7 @@ def describe(db, row, info):
         data["superseded"] = True
     if db.execute(
         "SELECT 1 FROM trace WHERE s=? AND run=? AND stage='delivery' AND code IN "
-        "('image_fallback','forward_bundle_fallback','video_fallback','voice_fallback')",
+        "('image_fallback','forward_bundle_fallback','video_fallback','voice_fallback','file_fallback')",
         (s, owner),
     ).fetchone():
         data["fallback"] = "原媒体未发送，改投文字"

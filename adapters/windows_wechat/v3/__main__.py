@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import os
-from pathlib import Path
 import signal
+from contextlib import ExitStack
+from pathlib import Path
 from threading import Event
 
 from wechat_agent.v3.contracts import Rejected, Scope, encode, identifier
 from wechat_agent.v3.device import Device
+
 from .bridge import Bridge, client_for
 from .groups import Groups
 from .native import connect, create_desktop, enable_voice, export_factory, voice_factory
@@ -21,6 +22,7 @@ def notify(state):
 
 def _prepare(desktop, args):
     desktop.video_enabled = args.video and callable(getattr(desktop.gui, "send_file", None))
+    desktop.file_enabled = args.file_output and callable(getattr(desktop.gui, "send_file", None))
     enable_voice(desktop, args.data, enabled=args.voice_output)
     if desktop.recording_unresolved:
         notify({"voice": "recording_unresolved"})
@@ -32,6 +34,7 @@ def _prepare(desktop, args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="V3 desktop adapter for explicitly enabled groups")
     parser.add_argument("--mode", choices=["check", "receive", "duplex"], default="check")
+    parser.add_argument("--file-output", action="store_true", help="allow verified document delivery")
     parser.add_argument("--video", action="store_true", help="allow verified MP4 delivery in duplex mode")
     parser.add_argument("--voice-input", action="store_true", help="export requested local voice clips")
     parser.add_argument("--voice-output", action="store_true", help="allow native recording via VB-CABLE")
@@ -53,6 +56,8 @@ def main(argv=None):
         parser.error("--peer requires --title")
     if args.mode == "check" and args.voice_input:
         parser.error("check does not transfer voice clips")
+    if args.file_output and args.mode != "duplex":
+        parser.error("file output requires duplex")
     if args.video and args.mode != "duplex":
         parser.error("video output requires duplex")
     if args.voice_output and args.mode != "duplex":

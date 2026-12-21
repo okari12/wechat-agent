@@ -38,13 +38,16 @@ class MediaPump:
                     with handle as capture:
                         files = capture(key, paths) if capture else {}
                         return None if self.cancel.is_set() else files
-                except Exception:
+                except Exception:  # noqa: BLE001 - native SDK failures must not stop intake
                     return None
 
             if self.voice:
                 copy.upload_voice(export)
             else:
-                copy.upload_media(export)
+                if copy.files_pending():
+                    copy.upload_files(export)
+                else:
+                    copy.upload_media(export)
 
     def finish(self, *, timeout=None):
         if self.future:
@@ -56,11 +59,11 @@ class MediaPump:
             return
         try:
             self.finish()
-        except Exception:
+        except Exception:  # noqa: BLE001 - native SDK failures must not stop intake
             # Per-source attempts persist. A failed transfer must not stop ordinary intake.
             self.future = None
             return
-        pending = bool(self.factory) if self.voice else self.device.media_pending()
+        pending = bool(self.factory) if self.voice else self.device.media_pending() or self.device.files_pending()
         if pending:
             self.cancel.clear()
             self.future = self.executor.submit(self._transfer, self.device.lease)

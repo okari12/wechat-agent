@@ -5,10 +5,20 @@ from __future__ import annotations
 import re
 from contextlib import contextmanager
 
-from .contracts import Rejected, parse
+from . import progress
+from .activity.lookup import visible
+from .contracts import Rejected, Scope, parse
 from .delivery import enqueue
 from .reports import clean
-from .runtime import RUN_LIMIT, Deferred, check_lease, finish_run, inputs, revise
+from .runtime import (
+    RUN_LIMIT,
+    Deferred,
+    cancel,
+    check_lease,
+    finish_run,
+    inputs,
+    revise,
+)
 from .storage import trace, valid
 
 PROMPT = """判断同一个人针对一项正在进行中的任务又发来的消息，严格只输出 {"relation":"independent"} 这种对象。
@@ -136,3 +146,112 @@ def submission(app, run):
                 yield db, now
                 return
         check(app, run)
+
+
+def release_hold(db, s, parent):
+    db.execute(
+        "DELETE FROM clarification_holds WHERE s=? AND question IN "
+        "(SELECT question FROM clarification_holds WHERE s=? AND parent=?)", (s, s, parent),
+    )
+
+
+def hold(db, s, child, parents, now):
+    """Fence every possible target until a quote resolves the ambiguity."""
+    for row in parents:
+        db.execute("INSERT OR REPLACE INTO clarification_holds VALUES(?,?,?)", (s, row["id"], child))
+        if row["state"] == "running":
+            finish_run(db, row, "queued", "waiting_target", now)
+    enqueue(db, s, child, now, "有几件事还在处理，先暂停。请引用要停止的那条请求再告诉我。")
+    finish_run(db, {"s": s, "id": child}, "committed", "ambiguous_target", now)
+
+
+def _stop(db, scope, row, now):
+    s, rid = row["s"], row["id"]
+    release_hold(db, s, rid)
+    changed = cancel(db, Scope(scope["account"], "group", scope["peer"]), row["actor"], rid, now)
+    states = {x[0] for x in db.execute("SELECT state FROM outbox WHERE s=? AND run=?", (s, rid))}
+    if row["state"] in ("running", "queued"):
+        text = "已停止后续处理。"
+    elif changed:
+        text = "已取消尚未发送的部分。"
+        if states & {"pending", "leased"}:
+            text = "已提交的操作仍然生效，已取消尚未发送的附件。"
+    elif row["state"] == "committed":
+        text = "任务已提交，已生效的操作无法撤回。"
+    else:
+        text = "任务已结束。"
+    if "confirmed" in states:
+        text += "已有内容确认送达，无法撤回。"
+    if states & {"submitting", "uncertain"}:
+        text += "有内容已交给发送端，送达情况还不能确认。"
+    if states & {"pending", "leased"}:
+        text += "已提交操作的回执仍待发送。"
+    return text
+
+
+class Control:
+    """An exact host control is executed in the same transaction as its incoming event."""
+
+    def __init__(self, parents, stop):
+        self.parents, self.stop = parents, stop
+
+    def apply(self, db, scope, child, now):
+        s = scope["s"]
+        kind = "cancel" if self.stop else "status"
+        if len(self.parents) != 1:
+            progress.snapshot(db, s, child, None, kind, now)
+            if self.stop and any(row["phase"] != "done" for row in self.parents):
+                hold(db, s, child, self.parents, now)
+                return
+            text = "请引用你要操作的那条请求。" if self.parents else "无法匹配这条引用，请引用你自己的原请求。"
+        else:
+            row = self.parents[0]
+            progress.snapshot(db, s, child, row["id"], kind, now)
+            progress.silence(db, row)
+            if self.stop:
+                text = _stop(db, scope, row, now)
+            elif row["phase"] == "done":
+                text = "任务已结束。"
+            elif row["phase"] == "waiting":
+                text = "正在排队。"
+            else:
+                text = progress.STAGES.get(row["stage"], "还没有可确认的阶段结果。")
+        enqueue(db, s, child, now, text)
+        finish_run(db, {"s": s, "id": child}, "committed", kind, now)
+
+
+def control(db, scope, msg, now):
+    text = msg.text.strip().rstrip("？?。！!")
+    stop = bool(_VOICE_STOP.fullmatch(text))
+    if (msg.link or msg.files or not (stop or text in {"到哪了", "到哪儿了", "现在到哪了", "进度怎么样", "查进度"})):
+        return None
+    if not (msg.addressed or msg.reply_to or text in {"到哪了", "停一下"}):
+        return None
+    s, ref = scope["s"], msg.reply_to
+    target = None
+    if ref:
+        target = db.execute(
+            "SELECT coalesce(l.parent,o.run) FROM outbox o LEFT JOIN run_links l "
+            "ON l.s=o.s AND l.child=o.run AND l.kind IN ('progress','status') "
+            "WHERE o.s=? AND o.id=? AND o.state='confirmed' "
+            "UNION SELECT run FROM amendments WHERE s=? AND event=? "
+            "UNION SELECT run FROM fragments WHERE s=? AND event=?", (s, ref, s, ref, s, ref),
+        ).fetchone()
+    # Count ordinary active work when disambiguating. Never guess if a quote fails.
+    parent = target[0] if target else None
+    rows = db.execute(
+        "SELECT r.*,w.phase,w.stage,w.notice FROM task_work w JOIN runs r ON r.s=w.s AND r.id=w.run "
+        "WHERE r.s=? AND r.actor=? AND r.job IS NULL AND r.anchor<=? AND "
+        "((r.state IN ('running','queued') AND r.deadline>?) OR (w.phase='done' AND "
+        "(r.event=? OR r.id=? OR (? AND EXISTS(SELECT 1 FROM outbox WHERE s=r.s AND run=r.id "
+        "AND state IN ('pending','leased','submitting'))))))",
+        (s, msg.actor, msg.at, now, ref, parent, stop and not ref),
+    )
+    rows = [r for r in rows if interruptible(r) and visible(db, r, now)]
+    if not rows or not (text in {"到哪了", "停一下"} or any(r["phase"] != "light" for r in rows)):
+        return None
+    if ref:
+        rows = [r for r in rows if r["event"] == ref or r["id"] == parent]
+    elif active := [r for r in rows if r["phase"] != "done"]:
+        rows = active
+    return Control(rows, stop)

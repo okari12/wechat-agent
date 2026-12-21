@@ -1,10 +1,11 @@
 """Durable, conversation-scoped desktop intake. No window or clipboard dependency."""
 from __future__ import annotations
 
-from dataclasses import replace
 import time
+from dataclasses import replace
 
 from wechat_agent.v3.contracts import Rejected, digest
+
 from .messages import Directory, decode, numeric, source_key
 from .records import expand
 
@@ -191,6 +192,7 @@ class Inbox:
                 # A previous enrollment may have lost the final upload response before disable.
                 self.db.execute("UPDATE uploads SET history=1 WHERE b=?", (self.binding,))
                 self.db.execute("DELETE FROM media_uploads WHERE b=?", (self.binding,))
+                self.db.execute("DELETE FROM file_uploads WHERE b=?", (self.binding,))
                 self.db.execute("INSERT OR REPLACE INTO wx_generation VALUES(?,?,?)",
                                 (self.binding, digest("directory", self.scope.account, self.device.device),
                                  self.device.generation))

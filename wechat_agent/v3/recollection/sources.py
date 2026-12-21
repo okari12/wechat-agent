@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..activity import assistant
 from ..calendar import display
 from ..contracts import Rejected, digest
 from ..excerpts import clean, clip
@@ -207,6 +208,10 @@ class Sources:
                 return result
             if clean(query, None) != " ".join(query.split()) or "[已隐藏]" in query:
                 return result
+            if not position and not dict(self.run).get("job") and "speaker" not in filters:
+                context = assistant.recall(db, restricted, query.strip())
+                if context:
+                    result.update(assistant_context=context, use=BOUNDARY + assistant.GUIDE)
             focus, pending, state = self.search.page(db, restricted, query, **position)
             if state:
                 result["local_index"] = state

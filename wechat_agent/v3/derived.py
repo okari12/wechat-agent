@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from .contracts import Rejected
+from .documents.formats import MIME
 from .egress import unquoted
 
 _HOLD = re.compile(
@@ -54,7 +55,7 @@ def record_preview(db, row, data):
 def submitted(db, run, rows):
     if not all(
         row["source"] == "derived"
-        and row["mime"] == "image/png"
+        and row["mime"] in ("image/png", *MIME.values())
         and row["run"] == run["id"]
         and row["revision"] == run["revision"]
         for row in rows

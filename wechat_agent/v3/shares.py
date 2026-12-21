@@ -186,6 +186,7 @@ def read(app, run, args):
         reply, allowed = _summarize(app, run, clean(request, 2000), style, pages, label, items, visuals)
         if not allowed:
             return reply
+        run["_summary"] = True
         if material.note:
             return reply + "\n" + material.note
         if not search and (pages[0].status == "ok" or visuals):

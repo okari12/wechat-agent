@@ -6,6 +6,7 @@ from hashlib import sha256
 
 from . import assets
 from .contracts import Rejected, identity
+from .documents.formats import MIME
 from .runtime import check_lease
 from .storage import valid
 
@@ -36,6 +37,18 @@ def lookup(db, run, now, *, handle=None, asset=None):
     return row
 
 
+def restored(turn, run, selected):
+    """Check saved ownership, expiry and bytes before accepting an earlier selection."""
+    if selected:
+        with turn.store.read() as db:
+            now = turn.clock()
+            check_lease(db, run, now)
+            rows = [lookup(db, run, now, handle=h) for h in selected]
+        for row in rows:
+            verified(turn.store.root, row)
+    return selected
+
+
 def issue(db, run, asset):
     handle = identity()
     db.execute(
@@ -53,13 +66,16 @@ def publish(turn, run, ref, ordinal, downloaded, *, derivation=None):
     root = turn.store.root
     names = []
     try:
-        if mime == "video/mp4":
+        if mime in MIME.values() and derivation:
+            names.append(assets.document(root, raw, mime))
+            size, checksum = len(raw), sha256(raw).hexdigest()
+        elif mime == "video/mp4":
             names.append(assets.publish_video(root, raw))
             size, checksum = assets.video_info(root, names[0])
         else:
             names.append(assets.original(root, raw, mime))
             size, checksum = len(raw), sha256(raw).hexdigest()
-        names.append(assets.render_share(root, preview))
+        names.append(names[0] if mime in MIME.values() else assets.render_share(root, preview))
         with turn.store.write() as db:
             now = turn.clock()
             check_lease(db, run, now)
@@ -86,7 +102,12 @@ def verified(root, row):
             if assets.video_info(root, row["original"]) != (row["size"], row["sha"]):
                 raise Rejected("media_unavailable")
             return None
-        data = assets.load_image(root, row["original"])
+        if row["mime"] in MIME.values():
+            ext, data = assets.load_document(root, row["original"])
+            if MIME[ext] != row["mime"]:
+                raise Rejected("media_unavailable")
+        else:
+            data = assets.load_image(root, row["original"])
     except (OSError, ValueError):
         raise Rejected("media_unavailable") from None
     if len(data) != row["size"] or sha256(data).hexdigest() != row["sha"]:
