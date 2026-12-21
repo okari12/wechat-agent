@@ -81,4 +81,4 @@ def test_usage_and_activation_do_not_confuse_unavailable_services_with_switches(
     assert actor["source"] == "console"
     r.app.grant(ROOM, ALICE, set())
     actor, = r.mac.show()["data"]["members"]
-    assert not actor["source"]
+    assert actor["source"] == "service" and "schedule.repeat" in actor["explicit_denials"]

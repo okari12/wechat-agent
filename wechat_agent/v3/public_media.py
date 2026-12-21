@@ -119,10 +119,9 @@ def denial(db, run, clip=False):
     limits = video.settings(db, run["s"])
     if not limits.enabled or not (limits.download_mb if clip else limits.max_images):
         return "feature_disabled"
-    if share_sources.automatic(run):
-        cfg = share_sources.settings(db, run["s"])
-        return "" if cfg and cfg["auto"] else "permission_denied"
-    if "links.media" not in capabilities(db, run["s"], run["actor"]):
+    if share_sources.automatic(run) and not ((cfg := share_sources.settings(db, run["s"])) and cfg["auto"]):
+        return "permission_denied"
+    if not {"links.read", "links.media"} <= capabilities(db, run["s"], run["actor"]):
         return "permission_denied"
     return ""
 

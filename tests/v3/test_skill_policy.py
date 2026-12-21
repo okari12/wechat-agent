@@ -36,6 +36,8 @@ def test_disable_personal_memory_hides_material_but_preserves_it_on_disk(rig):
     rig.app.receive(ROOM, Message("q", ALICE, "我的偏好是？", rig.now[0], True))
     rig.app.work_one()
     assert "我偏爱绿色" not in str(rig.model.calls[-2:])
+    assert not rig.app.memories(ROOM, ALICE)
+    rig.app.set_skill(ROOM, "memory", enabled=True)
     assert rig.app.memories(ROOM, ALICE)
 
 
@@ -102,7 +104,7 @@ def test_fixed_reminder_pending_depends_only_on_its_grants_and_plan(rig, change)
     elif change in ("insights", "schedules"):
         app.set_skill(ROOM, "group_insights" if change == "insights" else change, enabled=False)
     else:
-        app.grant(ROOM, ALICE, set() if change == "revoke" else {"schedule.repeat"})
+        app.grant(ROOM, ALICE, set(), denied={"schedule.repeat"} if change == "revoke" else set())
     if change in ("revoke", "schedules"):
         assert not app.delivery.claim(ROOM, "desk")
     else:

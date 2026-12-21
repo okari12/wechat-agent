@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected, Scope
+
 from .support import ALICE, MONTH, ROOM, ask, deliver
 from .test_operator_access import login, owner, phone
 
@@ -23,7 +24,7 @@ class Client:
 
     def patch(self, key, revision, section, values, scope=ROOM):
         return self.request("PATCH", "/v3/scopes/"+scope.key,
-                            dict(request_id=key, revision=revision, section=section, values=values))
+                            {"request_id": key, "revision": revision, "section": section, "values": values})
 
 
 @pytest.fixture
@@ -56,7 +57,7 @@ def test_two_clients_cannot_overwrite_or_duplicate_a_committed_change(panel):
     client, name = [mac, phone][winner], ["角色甲", "角色乙"][winner]
     assert update(client, name) == replies[winner]
     assert update(client, "其他") == "request_conflict"
-    assert panel.app.persona(ROOM) == dict(name=name, style="干练", voice="approved")
+    assert panel.app.persona(ROOM) == {"name": name, "style": "干练", "voice": "approved"}
     assert panel.app.persona(OTHER)["name"] == "助手"
     assert mac.show()["revision"] == replies[winner]["revision"] != rev
     with panel.app.store.read() as db:
@@ -135,10 +136,11 @@ def test_permission_change_cancels_queued_plan_and_disabled_scope_keeps_its_iden
     panel.app.receive(ROOM, Message("listed", ALICE, "普通发言", panel.now[0], author="同名"))
     members = mac.show()["data"]["members"]
     assert {m["actor"] for m in members} >= {ALICE, "bob"}
-    mac.patch("grant-one", mac.show()["revision"], "grants", dict(actor="bob", capabilities=["media.read"]))
-    capabilities = {m["actor"]: m["capabilities"] for m in mac.show()["data"]["members"]}
-    assert capabilities["bob"] == ["media.read"] and "schedule.repeat" in capabilities[ALICE]
-    mac.patch("withdraw", mac.show()["revision"], "grants", dict(actor=ALICE, capabilities=[]))
+    mac.patch("grant-one", mac.show()["revision"], "grants", {"actor": "bob", "capabilities": ["media.read"]})
+    members = {m["actor"]: m for m in mac.show()["data"]["members"]}
+    assert members["bob"]["explicit_grants"] == ["media.read"]
+    assert "schedule.repeat" in members[ALICE]["capabilities"]
+    mac.patch("withdraw", mac.show()["revision"], "grants", {"actor": ALICE, "capabilities": []})
     assert panel.app.jobs(ROOM, ALICE)[0].state == "paused"
     off = mac.patch("close", mac.show()["revision"], "scope", {"enabled":False})
     assert not mac.show()["data"]["enabled"] and mac.show(OTHER)["data"]["enabled"]

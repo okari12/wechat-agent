@@ -17,7 +17,7 @@ SLOTS = sorted(ledger.UNIQUE | {"likes", "avoids", "fact", "joke", "plan", "deci
 def spec(schema):
     string = {"type": "string", "minLength": 1, "maxLength": 160}
     fields = {"slot": {"type": "string", "enum": SLOTS, "description": "address 仅本人确认的称呼。自述 fact，玩笑 joke，未定 plan，授权群决议 decision。"},
-              "value": {**string, "description": "有依据的值。length 为简短或详细，order 为结论在前或自然顺序，video_delivery 为 body、link 或 ask。"},
+              "value": {**string, "description": "有依据的值。length 为简短或详细，order 为结论在前或自然顺序，视频交付偏好 video_delivery 为 body（发视频本体）、link（只发链接）或 ask（先问）。"},
               "evidence": {**string, "description": "本人本次发言的原文片段。"}}
     entry = {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
     return schema("memory", "按本人明确授权保存、更正或遗忘记录，返回本批暂存结果。",

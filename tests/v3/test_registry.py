@@ -30,10 +30,11 @@ def test_registered_skill_uses_one_gate_for_discovery_help_and_execution(tmp_pat
     cmd, help_request = {"action": "proofread"}, {"action": "help"}
     with closing(Application(tmp_path, provider=model, extra_handlers=(extra,), merge_ms=0)) as app:
         app.configure(ROOM, enabled=True)
+        app.grant(ROOM, ALICE, set(), denied={"history.read"})
         allowed, text = run(app, model, ROOM, "a", help_request)
         assert "proofread" not in allowed and "核对事例" not in text
         assert run(app, model, ROOM, "b", cmd)[1] != "已核验"
-        app.grant(ROOM, ALICE, {"history.read"})
+        app.grant(ROOM, ALICE, set(), denied=set())
         allowed, text = run(app, model, ROOM, "c", help_request)
         assert "proofread" in allowed and "核对事例" in text
         assert run(app, model, ROOM, "d", cmd)[1] == "已核验"

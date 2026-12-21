@@ -240,7 +240,7 @@ def test_media_error_preserves_verified_text_and_citation(trial, mode, code):
     def respond(req):
         calls.append(req.headers["host"])
         if req.headers["host"].endswith("xiaohongshu.com"):
-            url = CLIP if mode != "private" else CLIP + "&phone=18612345678"
+            url = CLIP if mode != "private" else CLIP + "&authorization=internal"
             video = {
                 "media": {
                     "stream": {"h264": [{"masterUrl": url, "backupUrls": [BACKUP]}]}

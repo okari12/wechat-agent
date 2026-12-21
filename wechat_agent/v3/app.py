@@ -127,9 +127,9 @@ class Application(Intake):
         with self.store.write() as db:
             access.configure(db, scope, enabled=enabled)
 
-    def grant(self, scope, actor, caps):
+    def grant(self, scope, actor, caps, *, denied=None):
         with self.store.write() as db:
-            access.grant(db, scope, actor, caps)
+            access.grant(db, scope, actor, caps, denied=denied)
 
     def exclude(self, scope, event):
         """Invalidate derived views immediately, while retaining the archived message."""

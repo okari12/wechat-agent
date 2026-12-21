@@ -36,6 +36,7 @@ def test_relative_time_bound_to_reception_for_ordinary_member_across_restarts(ri
 
 
 def test_at_absolute_edit_revalidates_and_cancel_can_stop_pending_once(rig):
+    rig.app.grant(ROOM, "bob", set())
     absolute = {"kind": "at", "local": "2028-02-29 17:01"}
     args = dict(ONCE, trigger=absolute)
     assert rig.app.preview(ROOM, "bob", args)["cron"] is None
@@ -57,6 +58,7 @@ def test_at_absolute_edit_revalidates_and_cancel_can_stop_pending_once(rig):
 
 def test_once_overdue_paused_expired_and_cannot_become_a_recurring_plan(rig):
     app = rig.app
+    app.grant(ROOM, "bob", set())
     app.manage(ROOM, "bob", "a", ONCE)
     job, = app.jobs(ROOM, "bob")
     for patch in ({"kind": "daily"}, {"at_ms": rig.now[0]}, {"day": 5}):
@@ -76,6 +78,7 @@ def test_once_overdue_paused_expired_and_cannot_become_a_recurring_plan(rig):
 
 def test_fixed_interval_never_shifts_phase_or_backfills_a_burst(rig):
     app, start = rig.app, rig.now[0]
+    app.grant(ROOM, "bob", set(), denied={"schedule.repeat"})
     with pytest.raises(Rejected, match="repeat_forbidden"):
         app.manage(ROOM, "bob", "forged", INTERVAL)
     bind(app, ROOM, ALICE, "i", INTERVAL)
@@ -121,6 +124,8 @@ def test_canonical_cron_and_quotas_share_one_service(rig):
     with pytest.raises(Rejected, match="interval_too_short"):
         app.preview(ROOM, ALICE, dict(ONCE, trigger={"kind": "every", "minutes": 30}))
     app.manage(ROOM, ALICE, "a", MONTH)
+    app.grant(ROOM, "bob", set())
+    app.grant(ROOM, "other", set())
     app.manage(ROOM, "bob", "a", ONCE)
     for actor in (ALICE, "other"):
         with pytest.raises(Rejected, match="schedule_limit"):
@@ -176,7 +181,7 @@ def test_cannot_force_foreign_paused_revoked_or_expired_runs(rig):
     with pytest.raises(Rejected, match="stale_job"):
         app.run_job(ROOM, "bob", job.ref, "x")
     run = app.run_job(ROOM, ALICE, job.ref, "x")
-    app.grant(ROOM, ALICE, set())
+    app.grant(ROOM, ALICE, set(), denied={"schedule.repeat"})
     assert not app.delivery.claim(ROOM, "desk")
     with pytest.raises(Rejected, match="access_changed"):
         app.run_job(ROOM, ALICE, job.ref, "x")

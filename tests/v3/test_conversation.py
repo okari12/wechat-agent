@@ -116,6 +116,7 @@ def test_context_bound_and_unconfirmed_turns_do_not_leak(rig):
 
 
 def test_help_is_limited_to_allowed_actions_and_does_not_disclose_admin_tools(rig):
+    rig.app.grant(ROOM, "bob", set(), denied={"schedule.repeat", "history.read"})
     ask(rig, "h", "这里能做什么", {"action": "help"}, "bob")
     basic = deliver(rig).text
     assert "记住" in basic and "本周" not in basic and "管理员" not in basic
@@ -150,7 +151,7 @@ def test_no_special_grants_still_advertise_personal_actions_and_empty_lookup(rig
     ask(rig, "help", "可以做什么", {"action": "help"}, actor="bob")
     help_text = deliver(rig).text
     assert "记住" in help_text and "半小时" in help_text
-    assert "每个月" not in help_text and "总结" not in help_text
+    assert "每个月" in help_text and "总结" in help_text and "每周五晚上九点发本群周报" not in help_text
     ask(rig, "save", "记住我喜欢雨天", {"action": "remember", "text": "喜欢雨天"}, actor="bob")
     assert rig.app.memories(ROOM, "bob")[0]["text"] == "喜欢雨天"
 

@@ -168,7 +168,7 @@ def test_manual_video_inspection_never_authorizes_the_original(clips):
 def test_unavailable_media_does_not_block_verified_text(visual, disabled):
     r = visual
     if disabled == "member":
-        r.app.grant(ROOM, ALICE, {"links.read"})
+        r.app.grant(ROOM, ALICE, {"links.read"}, denied={"links.media"})
     elif disabled == "group":
         r.app.set_video(ROOM, enabled=False)
     else:
@@ -286,3 +286,40 @@ def test_new_install_explicit_defaults_and_disabled_runtime_never_fetches_media(
             assert not db.execute("SELECT 1 FROM grants WHERE capability='links.media'").fetchone()
     finally:
         app.close()
+
+
+def test_auto_share_default_member_can_choose_assets_without_layout_or_personal_grants(clips):
+    from .native_support import names
+
+    r = clips
+    r.app.set_web(ROOM, enabled=True, auto=True)
+    r.app.verified_original_devices = {(ROOM.key, "desk", "forward_bundle")}
+
+    def send():
+        return tools(("pick", "attach", {"asset_ids": seed(r)["asset_ids"]}))
+
+    r.model.replies = [send, "这段有意思。"]
+    rid = card(r, "auto", actor="new-member")
+    assert rid and r.app.work_one(lane="share") == rid
+    first = r.model.calls[0]
+    assert "attach" in names(first) and not names(first) & {"memory", "schedule", "create_image"}
+    assert "attach 选取 asset_id" in str(first["messages"]) and "layout 默认 auto" in str(first["messages"])
+    assert "视频抽帧=" in str(first["messages"]) and "图片=" in str(first["messages"])
+    assert len(attachment_choices(first)) == 3
+    packet = r.app.delivery.claim(ROOM, "desk")
+    assert packet.kind == "forward_bundle" and len(packet.parts) == 4
+
+
+def test_auto_share_cannot_skip_member_denials(visual):
+    r = visual
+    r.app.set_web(ROOM, enabled=True, auto=True)
+    r.app.grant(ROOM, "bob", {"links.read"}, denied={"links.read"})
+    assert card(r, "blocked") is None
+    assert not r.app.work_one(lane="share") and not r.reader.calls
+    r.app.grant(ROOM, "bob", {"links.media"}, denied={"links.media"})
+    r.model.replies = ["原文提到了队列。"]
+    rid = card(r, "readable")
+    assert rid and r.app.work_one(lane="share") == rid
+    assert r.reader.calls and not r.transfers and not attachment_choices(r.model.calls[0])
+    assert "attach 选取 asset_id" not in str(r.model.calls[0])
+    assert deliver(r).kind == "text" and not r.app.delivery.claim(ROOM, "desk")

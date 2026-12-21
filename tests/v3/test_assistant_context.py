@@ -100,7 +100,7 @@ def test_absent_provenance_or_unconfirmed_receipt_cannot_be_quoted(trial, mode):
     r = trial
     r.app.configure(OTHER, enabled=True)
     r.app.grant(OTHER, BOB, {"history.read"})
-    r.app.grant(ROOM, BOB, set() if mode == "denied" else {"history.read"})
+    r.app.grant(ROOM, BOB, set(), denied={"history.read"} if mode == "denied" else set())
     rid = say(r)
     if mode == "legacy":
         with r.app.store.write() as db:

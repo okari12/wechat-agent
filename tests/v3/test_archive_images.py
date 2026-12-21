@@ -56,7 +56,7 @@ def test_no_caption_retention_without_opt_in_or_when_authorization_is_lost(photo
     describe(rig, "good")
     deliver(rig)
     assert len(notes(rig)) == 1
-    rig.app.grant(ROOM, "bob", {"history.read"})
+    rig.app.grant(ROOM, "bob", {"history.read"}, denied={"media.read"})
     assert "命中 0 条" in find(rig, "bob", actor="bob")
     rig.app.set_skill(ROOM, "image_history", enabled=False)
     assert "命中 0 条" in find(rig, "blocked")

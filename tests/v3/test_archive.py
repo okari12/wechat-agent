@@ -68,6 +68,7 @@ def test_untrusted_parameters_cannot_expand_archive(rig, params):
 
 
 def test_unauthorized_member_never_gets_archive_or_prompt(rig):
+    rig.app.grant(ROOM, "bob", set(), denied={"history.read"})
     seed(rig, [("a", "another", "作者", "月报私密材料", START, "")])
     ask(rig, "h", "查月报", {"action": "history", "keyword": "月报"}, "bob")
     assert "私密材料" not in deliver(rig).text

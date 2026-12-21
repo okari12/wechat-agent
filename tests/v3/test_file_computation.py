@@ -149,6 +149,7 @@ def test_monty_only_does_not_advertise_unreadable_inputs(trial):
 @pytest.mark.parametrize("grant", ["files.send","files.read","sandbox.run","charts.draw"])
 def test_optional_file_outputs_need_capabilities(trial,tmp_path,grant):
     r = ready(trial, GRANTS - {grant})
+    r.app.grant(ROOM, ALICE, GRANTS - {grant}, denied={grant})
     r.app.sandbox = container.DockerBackend(r.app.sandbox, ("absent",), "test", tmp_path/"pool")
     r.model.replies = ["说明"]
     run(r,"计算并绘制图表")

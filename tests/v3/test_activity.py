@@ -305,7 +305,7 @@ def test_automatic_share_can_be_explained_without_another_request_to_the_site(ri
 
 def test_recall_history_needs_the_existing_grant(native):
     r = native
-    r.app.grant(ROOM, ALICE, set())
+    r.app.grant(ROOM, ALICE, set(), denied={"history.read"})
     rid = run(r, "查一下我的执行记录")
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "permission_denied"
     assert not r.model.calls and not r.web.calls

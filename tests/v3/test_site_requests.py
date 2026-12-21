@@ -208,11 +208,10 @@ def test_note_twelve_images_and_verified_cdn_path_only():
 @pytest.mark.parametrize(
     "url",
     [
-        CLIP.replace(STEM, "1234567890123456"),
         CLIP.replace("xhscdn.com", "xhscdn.com.not-cdn.example"),
-        CLIP.replace("stream", "1234567890123456"),
         CLIP + "&password=x",
-        CLIP + "&phone=18612345678",
+        CLIP + "&xsec_token=leak",
+        CLIP + "&api_key=leak",
     ],
 )
 def test_site_media_rejects_lookalikes_and_nonobject_secrets(url):
@@ -234,7 +233,7 @@ def test_site_media_rejects_lookalikes_and_nonobject_secrets(url):
 
 
 @pytest.mark.parametrize(
-    "location", [BACKUP, "https://evil.example/link", BACKUP + "?token=other"]
+    "location", [BACKUP, "https://evil.example/link", BACKUP + "?access_token=other"]
 )
 def test_recheck_dns_and_policy_on_every_cdn_hop(location):
     names = []
@@ -394,3 +393,83 @@ def test_challenge_header_wins_over_embedded_public_note():
         and not page.images
         and not page.video
     )
+
+
+def test_media_provenance_not_parameter_names_controls_disclosure():
+    url = (CLIP.replace(STEM, "1234567890123456").replace("/stream/", "/v3.1.6.0/")
+           + "&stamp=20261222071012345&future=13812345678&edge=10.99.0.1&token=CDN")
+    edge = url.replace("sns-video-qc.xhscdn.com", "edge.example.net") + "&opaque=98100203042288172"
+    requests = []
+    gate = Egress.bind("读分享", rows=(("采购价",), ("259",)))
+
+    def serve(req):
+        requests.append(req)
+        if len(requests) == 1:
+            return httpx.Response(200, html=note(
+                video={"media": {"stream": {"h264": [{"masterUrl": url}]}}}
+            ), headers={"set-cookie": "local=private"})
+        assert not ({"authorization", "cookie"} & req.headers.keys())
+        assert MARKER not in str(req.url) + str(req.headers)
+        if len(requests) == 2:
+            return httpx.Response(302, headers={"Location": edge, "set-cookie": "edge=private"})
+        return httpx.Response(200, content=b"movie", headers={"content-type": "video/mp4"})
+
+    web = reader(serve, sites=SITES, allow_media=True).for_task(gate)
+    page = web.read(SHARED, route=shared(SHARED))
+    stream = BytesIO()
+    public_media.download(web, page, url, stream, "video", 8, time.monotonic() + 3, gate)
+    assert stream.getvalue() == b"movie" and len(requests) == 3
+    assert requests[-1].headers["host"] == "edge.example.net"
+    assert requests[-1].url.query.decode() == edge.split("?")[1]
+
+    route = page.media_request(url)
+    for args in ({}, {"route": "site_media"}, {"route": replace(route, hops=(edge,))}):
+        with pytest.raises(Unsafe, match="egress_denied"):
+            gate.open(edge, **args)
+    for ref in [url, "https://public.example/cost/259"]:
+        with pytest.raises(Unsafe, match="egress_denied"):
+            gate.open(ref)
+    with pytest.raises(Unsafe):
+        web.read(url, route=route)
+    with pytest.raises(Rejected):
+        gate.release("查一下 259")
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize("reason", ["dns", "new_object", "stolen", "direct"])
+def test_edge_stays_pinned_to_one_object_with_no_credential_forwarding(reason):
+    hosts, requests = [], []
+    destination = CLIP.replace("sns-video-qc.xhscdn.com", "edge.example")
+    if reason == "new_object":
+        destination = destination.replace("259.mp4", "other.mp4")
+    elif reason == "stolen":
+        destination += "&blob=" + MARKER
+    elif reason == "direct":
+        destination = "http://127.0.0.1/file"
+
+    def dns(host, port, **kw):
+        hosts.append(host)
+        ip = "169.254.169.254" if host == "edge.example" else "93.184.216.34"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    def serve(req):
+        requests.append(req)
+        if len(requests) == 1:
+            return httpx.Response(200, html=note())
+        return httpx.Response(302, headers={"Location": destination})
+
+    web = PublicReader(sites=SITES, allow_media=True, resolve=dns, transport=httpx.MockTransport(serve))
+    page = web.read(SHARED, route=shared(SHARED))
+    with pytest.raises(Rejected, match="egress_denied"):
+        public_media.download(web, page, CLIP, BytesIO(), "video", 8, time.monotonic() + 3)
+    assert len(requests) == 2 and len(hosts) == (3 if reason == "dns" else 2)
+
+
+def test_numeric_event_token_is_not_a_model_secret_exception():
+    url = NOTE + "?xsec_token=hidden-91700001000000002"
+    seen = []
+    web = reader(lambda r: seen.append(r) or httpx.Response(200, html=note()), sites=SITES)
+    with pytest.raises(Unsafe, match="egress_denied"):
+        web.read(url)
+    page = web.read(url, route=shared(url))
+    assert len(seen) == 1 and page.url == NOTE and "91700001000000002" not in repr(page)

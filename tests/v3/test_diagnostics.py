@@ -179,7 +179,7 @@ def test_program_and_model_share_the_same_permission_reasons(trial):
         r.app.web = None if mode == "allowed" else r.web
         r.app.set_web(ROOM, enabled=mode != "off", search=mode != "off")
         if mode == "denied":
-            r.app.grant(ROOM, ALICE, {"history.read"})
+            r.app.grant(ROOM, ALICE, {"history.read"}, denied={"web.search"})
         r.model.replies = [SEARCH, "这个渠道现在还用不了。"]
         rid = run(r, "搜索 北京 行星", f"t{i}")
         assert result(r.model.calls[-1], "find")["safe_code"] == expected

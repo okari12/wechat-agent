@@ -76,11 +76,11 @@ def permit(db, s, actor, period, kind, rule, focus, fmt="text", *, job_id=None, 
                 raise Rejected("agent_forbidden")
         elif kind != "group" or not {"history.read", "schedule.report"} <= caps:
             raise Rejected("report_forbidden")
-    elif (not watching and rule["kind"] != "at" and "schedule.repeat" not in caps
-          and (kind != "group" or not db.execute(
-              "SELECT 1 FROM group_options WHERE s=? AND member_repeat", (s,)
-          ).fetchone())):
-        raise Rejected("repeat_forbidden")
+    elif not watching:
+        if "schedule.personal" not in caps:
+            raise Rejected("permission_denied")
+        if rule["kind"] != "at" and "schedule.repeat" not in caps:
+            raise Rejected("repeat_forbidden")
 
 
 def reconcile(db, s, actor):

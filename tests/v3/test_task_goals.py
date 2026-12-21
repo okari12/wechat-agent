@@ -178,7 +178,7 @@ def test_unavailable_read_preserves_an_authorized_independent_change(
     if unavailable == "off":
         r.app.set_skill(ROOM, "search", enabled=False)
     elif unavailable == "denied":
-        r.app.grant(ROOM, ALICE, {"schedule.repeat", "history.read"})
+        r.app.grant(ROOM, ALICE, {"schedule.repeat", "history.read"}, denied={"web.search"})
     else:
         r.web.allow_search = False
     r.model.replies = [WRITE_CALL, SEARCH_MUSEUM, f"门票还没核实，先看看{reason}情况吧。"]

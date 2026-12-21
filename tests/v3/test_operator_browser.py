@@ -149,10 +149,14 @@ def test_control_parity_on_real_browser(panel, width):
         go(p,7,"#memberActor")
         p.locator("#memberActor").select_option("bob")
         p.locator('[data-cap="media.read"]').check()
+        p.locator('[data-deny="history.read"]').check()
         action(p,"save-grants")
         p.locator('dialog button[value="ok"]').click()
         p.get_by_text("授权来源 · 控制台",exact=True).wait_for()
-        assert any(m["actor"]=="bob" and "media.read" in m["capabilities"] for m in r.mac.show()["data"]["members"])
+        bob = next(m for m in r.mac.show()["data"]["members"] if m["actor"] == "bob")
+        assert "media.read" in bob["explicit_grants"]
+        assert "history.read" in bob["explicit_denials"] and "history.read" not in bob["capabilities"]
+        assert p.locator('[data-deny="history.read"]').is_checked()
         p.locator("#v3Scope").select_option(PRIVATE.key)
         p.wait_for_function("id=>document.querySelector('#v3Scope').value===id", arg=PRIVATE.key)
         go(p,2,'[data-path="persona.name"]')

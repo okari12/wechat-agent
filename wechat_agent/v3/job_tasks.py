@@ -32,7 +32,7 @@ def permit(db, s, actor, task, rule):
     ):
         raise Rejected("invalid_arguments")
     caps = capabilities(db, s, actor)
-    if policy(db, s)["kind"] != "group" or "schedule.agent" not in caps:
+    if policy(db, s)["kind"] != "group" or not {"chat.reply", "schedule.agent"} <= caps:
         raise Rejected("agent_forbidden")
     if rule["kind"] != "at" and "schedule.repeat" not in caps:
         raise Rejected("repeat_forbidden")
@@ -44,7 +44,7 @@ def available(db, s, actor):
     """A timer can use read-only services and deliver its own outputs to the original room."""
     caps = capabilities(db, s, actor)
     web = share_sources.settings(db, s)
-    names = {"dialogue"}
+    names = {"dialogue"} if "chat.reply" in caps else set()
     if "history.read" in caps and features.allowed(db, s, "archive"):
         names.add("archive")
     if "sandbox.run" in caps and features.allowed(db, s, "sandbox"):
@@ -56,7 +56,7 @@ def available(db, s, actor):
             names.add("shares")
         if "web.search" in caps and web["search"] and features.allowed(db, s, "search"):
             names.add("search")
-    return names, caps & {"history.read", "web.search", "links.read", "sandbox.run", "charts.draw"}
+    return names, caps & {"chat.reply", "history.read", "web.search", "links.read", "sandbox.run", "charts.draw"}
 
 
 def _requirements(task, names):
@@ -90,7 +90,11 @@ def scope(db, run):
     names &= set(ceiling["skills"])
     _requirements(task, names)
     dates = window(task["window"], run["anchor"]) if task.get("window") else (0, run["anchor"] + 1)
-    return {"skills": names, "grants": grants & set(ceiling["grants"]), "start": dates[0], "end": dates[1], "task": task}
+    # Before chat.reply was named, the stored dialogue skill was its complete authority.
+    ceiling_grants = set(ceiling["grants"])
+    if "dialogue" in names:
+        ceiling_grants.add("chat.reply")
+    return {"skills": names, "grants": grants & ceiling_grants, "start": dates[0], "end": dates[1], "task": task}
 
 
 

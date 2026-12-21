@@ -33,7 +33,7 @@ from .runtime import (
     revise,
     status,
 )
-from .storage import grant_version, policy, trace, valid
+from .storage import capabilities, grant_version, policy, trace, valid
 
 
 def _active(db, scope, msg, now):
@@ -168,6 +168,11 @@ def _accept(
     )
     if not backfill and scope["kind"] == "group" and kind not in ("bot", "system"):
         aliases.observe(db, s, message, cursor.lastrowid)
+    # Remember the real event, but never start or amend an interaction for a muted actor.
+    if fresh and "chat.reply" not in capabilities(db, s, message.actor):
+        if amendment:
+            raise Rejected("access_changed")
+        return None
     bound = directed = None
     # A punctuation fragment belongs to an unstarted request. Later questions get a normal turn.
     question = fresh and not amendment and message.kind == "text" and burst.question(message.text)

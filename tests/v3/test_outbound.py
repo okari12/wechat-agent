@@ -290,7 +290,7 @@ def test_compact_first_turn_has_only_authorized_inline_addresses(trial, extended
     grants = {"chat.mention", "history.read", "media.read"}
     if network:
         grants.update({"web.search", "links.read"})
-    r.app.grant(ROOM, ALICE, grants)
+    r.app.grant(ROOM, ALICE, grants, denied=set() if network else {"links.read", "web.search"})
     if extended:
         r.app.set_skill(ROOM, "grounded_memory", enabled=True)
     for i in range(60):
@@ -371,7 +371,7 @@ def test_identical_names_and_times_never_bind_the_wrong_message_or_member(trial)
 
 def test_no_history_exposes_only_trigger_without_making_mention_or_identity_public(trial):
     r = trial
-    r.app.grant(ROOM, ALICE, {"chat.mention"})
+    r.app.grant(ROOM, ALICE, {"chat.mention"}, denied={"history.read", "links.read", "web.search"})
     history(r, 2)
     r.model.replies = ["你好"]
     run(r, author="提问者")

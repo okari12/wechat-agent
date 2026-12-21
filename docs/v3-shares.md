@@ -6,7 +6,7 @@
 
 服务默认不访问公开网页。开启原生读取使用 `--native-read --web`，公开搜索还需 `--search`。单群首次绑定可加 `--auto-share`。多群模式通过已有群设置开启自动处理，不能在 `--group-directory` 启动参数上追加 `--auto-share`。
 
-- 初次绑定时为测试成员授予 `links.read`，选择了搜索再授予 `web.search`。读取别人发来的卡片还需 `history.read`。在已有目录上重新启动不会增加群权限。宿主通过 `app.set_web(scope, enabled=True, auto=False, browser=True, search=False)` 管理群开关，程序会使旧策略下未发出的派生结果和缓存失效。
+- 群成员随群开关继承 `links.read` 和 `web.search`。读取别人发来的卡片还需 `history.read`。宿主通过 `app.set_web(scope, enabled=True, auto=False, browser=True, search=False)` 管理群开关，单独拒绝优先，见[群成员权限](v3-console.md#群成员权限)。
 - 浏览器是独立的可选依赖。按下文配置服务、群和成员三层授权。缺少依赖时，普通 HTTP 读取仍然可用。
 - 卡片、独立链接、含单个公开链接的分享口令和长问题共用 Agent 循环。自动回合只读本次来源、查看预览并选择附件，不开放搜索、浏览器、提醒、记忆写入和 MCP。引用别人或明确点名别人的消息不触发自动读取。
 - 本人明确提问时按授权开放读取和搜索。模型可组织公开检索词，不能用自填地址替代本轮来源。外发参数执行脱敏和目标检查。网页和视频在独立工作线程处理。
@@ -30,7 +30,11 @@
 
 新增站点只需在读取层实现适配器、登记域名和材料校验，并补充隔离测试。参与决策、模型工具目录、审核、摘要、缓存权限和微信投递沿用同一条流程。
 
-宿主区分三种出站来源。模型给出的词和网址执行完整敏感信息检查。群内分享只按原事件授权本次抓取，小红书的 `xsec_token` 仅用于对应笔记的 HTTPS 请求，浏览器、引用与正文缓存不保存它。网站媒体仅允许访问该页面实际给出的链接及其适配器允许的媒体域名。各跳均校验目标和公网地址。遇到登录或验证即停，媒体失败仍可返回已读正文和公开来源。
+宿主按来源约束请求，模型不能指定信任级别。
+
+- 模型生成的检索词和网址检查凭据、个人信息和本群私密字段。
+- 群分享只授权读取本次事件绑定的来源。小红书的 `xsec_token` 只用于对应笔记的 HTTPS 请求，不进入模型、浏览器、引用或正文缓存。
+- 媒体首跳必须是站点解析器从该页取得的原地址，且在允许的媒体域内。跨域边缘节点须保持同一路径。数值签名、版本号和时间戳不按聊天文本扫描。每跳重新校验公网目标与 DNS 绑定，不转发原站凭据。媒体失败仍可返回已读正文。
 
 升级时移除旧参数 `--review-link-text`、`set_web` 的 `llm_review` 参数和已停用的 `WECHAT_V3_RELAX_SCREEN`。分享不再调用独立审核模型。宿主对分享材料、来源和输出做本地红线筛查，拦截未成年人性化和中国国内政治内容。成人普法、科普等内容不会仅因出现成人词汇而被拦。新生成插画的安全校验独立保留。
 
@@ -47,7 +51,7 @@ python -m playwright install chromium
 ```
 
 - 安装中文字体（如 `fonts-noto-cjk`）。保证服务用户可读浏览器缓存、能在临时目录写入并运行启动器，系统允许 Chromium 沙箱启动。不要关闭 Chromium 沙箱。安装与运行使用相同的 `PLAYWRIGHT_BROWSERS_PATH`。已有经过验证的独立内核时，可以由宿主设置 `WECHAT_V3_CHROMIUM` 为可执行文件的绝对路径。
-- 在原有服务启动参数上增加 `--native-read --web --public-browser`。新演练群的初始成员会获得 `links.read` 和 `links.render`。已有群需在原配置上启用 `app.set_web(..., enabled=True, browser=True)`，保留原有搜索、自动摘要等选项，并将以上权限加入成员已有授权集合。自动分享、私聊和定时任务不能借用浏览器权限。
+- 在原有服务启动参数上增加 `--native-read --web --public-browser`。新演练群的初始成员会获得 `links.render`。已有群需在原配置上启用 `app.set_web(..., enabled=True, browser=True)`，保留原有搜索、自动摘要等选项，并为目标成员单独授权 `links.render`。自动分享、私聊和定时任务不能借用浏览器权限。
 - 截图另需 `--vision --share-media`、支持图片输入的连接、群内 `share_media`、`max_images > 0` 与成员 `links.media`。截图计入本轮图片额度，经过类型、字节、Workspace 处理后返回 `asset_id`，发送前须完成预览和授权复核。权限不足时不展示截图字段。
 
 ### 调用与限制
@@ -60,7 +64,7 @@ python -m playwright install chromium
 
 离线验收运行 `python -m pytest -q tests/v3/test_controlled_browser.py -rs`。真实内核用合成页面和本地 HTTP 夹具，检查动态正文、滚屏截图、存储隔离、重定向及卡死清理。缺少内核时核对跳过记录。首次上机还应检查并发拒绝、峰值内存和任务退出后的进程列表。
 
-静态 HTTP 对线上响应和解压后的正文分别限制 8 MiB，校验 gzip / deflate 完整性。Chromium 的单资源和累计预算保持独立。
+未压缩的普通 HTML 超过 8 MiB 时只读取前 8 MiB，提取可见正文并标明 `status="partial"`、`truncated=true`。截断内容不作为完整页面缓存，不据此下载附件。结构化响应和压缩流严格限制输入及解压后大小，校验 gzip / deflate 完整性。Chromium 的单资源和累计预算独立。遇验证地址、挑战响应、可见验证组件或登录墙时停止，页面加载安全 SDK 本身不触发阻断。
 
 ## 怎么判断没读到的原因
 
@@ -91,7 +95,9 @@ python -m playwright install chromium
 
 ## 公开附件与视频
 
-服务端同时指定 `--web --vision --share-media`，Windows 端在 `--mode duplex` 下指定 `--video` 才能发视频。自动处理按上文开启。新演练库会给指定测试成员 `links.media`。已有群通过 `app.set_video(scope, enabled=True, send_mb=56, duration_s=900)` 调整，主动解读或转发要求成员有 `links.read` 和 `links.media`。能力目录的 `share_media` 可单独关停。关闭会阻止新处理和未提交的旧结果。仅做文字解读不需要附件授权。
+服务端同时指定 `--web --vision --share-media`，Windows 端在 `--mode duplex` 下指定 `--video` 才能发视频。已有群通过 `app.set_video(scope, enabled=True, send_mb=56, duration_s=900)` 调整。提取媒体需要有效的 `links.read` 和 `links.media`。关闭 `share_media` 会阻止新处理和未提交的旧结果。仅做文字解读不需要附件授权。
+
+自动分享的预览会标明图片或视频抽帧对应的 `asset_id`。模型按本次要求和交付偏好选择合适的附件，实际发送仍须通过授权、预览和设备检查。
 
 | 群设置 | 初始值 | 含义 |
 |---|---|---|

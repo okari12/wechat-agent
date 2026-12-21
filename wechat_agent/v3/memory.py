@@ -17,6 +17,8 @@ SHARED_ACTIONS = ("pin", "unpin")
 def visible(db, s, actor, *, shared=False, now=None):
     identifier(actor)
     scope = policy(db, s)
+    if not shared and "memory.personal" not in capabilities(db, s, actor):
+        return []
     if shared and scope["kind"] != "group":
         return []
     if features.allowed(db, s, "grounded_memory"):

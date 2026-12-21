@@ -152,7 +152,7 @@ def trace_for_room(r):
 def test_preflight_denies_before_a_schema_is_exposed(publisher, switch):
     r = publisher
     if switch in CAPS:
-        r.app.grant(ROOM, ALICE, (CAPS - {switch}) | {"schedule.repeat"})
+        r.app.grant(ROOM, ALICE, (CAPS - {switch}) | {"schedule.repeat"}, denied={switch})
     else:
         r.app.set_skill(ROOM, switch, enabled=False)
     order = dict(WEEK, period="today", format="wordcloud", trigger={"kind": "daily", "hour": 21}) if switch == "archive" else WEEK

@@ -220,7 +220,7 @@ def test_group_role_whitelist_no_admin_or_cross_group(book):
     )
     assert not r.model.calls
     with r.app.store.read() as db:
-        assert not capabilities(db, ROOM.key, "bob")
+        assert not capabilities(db, ROOM.key, "bob") - {"chat.reply", "history.read", "links.read", "web.search", "memory.personal", "schedule.personal", "schedule.repeat"}
     with pytest.raises(Rejected):
         r.app.set_group_access(ROOM, defaults={"video_delivery": "all"})
 
@@ -343,6 +343,7 @@ def test_batch_ref_cannot_cross_run_or_member(book):
 
 def test_repeat_rejected_rolls_back_earlier_memory(book):
     r = book
+    r.app.grant(ROOM, ALICE, set(), denied={"schedule.repeat"})
     r.model.replies = [tools(note(MEAL), REMIND), "都成功了。"]
     run(r, "请记下我不吃香菜，另外" + REQUEST)
     assert not r.app.memories(ROOM, ALICE) and not r.app.jobs(ROOM, ALICE)

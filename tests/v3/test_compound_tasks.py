@@ -262,7 +262,7 @@ def test_a_completed_search_keeps_the_unfinished_reminder_diagnosis(
     if mode == "disabled":
         r.app.set_skill(ROOM, "schedules", enabled=False)
     if mode == "no_repeat":
-        r.app.grant(ROOM, ALICE, {"history.read", "web.search", "links.read"})
+        r.app.grant(ROOM, ALICE, {"history.read", "web.search", "links.read"}, denied={"schedule.repeat"})
     r.web.pages = [[ARTICLE]]
     r.model.replies = [SEARCH, SCHEDULE, END + "提醒还没建，你要查一下权限吗？"]
     rid = run(r, PRIMARY + SECOND)

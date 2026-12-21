@@ -14,6 +14,7 @@ from .contracts import MAX_SHARE_IMAGES
 from .diagnostics import attempt, transport
 from .excerpts import article
 from .public_http import (
+    Document,
     PublicHTTP,
     Unsafe,
     login_url,
@@ -23,7 +24,7 @@ from .public_http import (
     target,
 )
 from .sites import Registry
-from .sites.content import content_rule
+from .sites.content import challenge_url, content_rule
 from .sites.requests import MediaScope, Request
 from .sites.search import endpoints, search_rows
 
@@ -52,6 +53,7 @@ class Page:
     video_candidates: tuple[str, ...] = field(default=(), repr=False)
     media_scope: MediaScope | None = field(default=None, repr=False, compare=False)
     provenance: Request | None = field(default=None, repr=False, compare=False)
+    truncated: bool = False
 
     def media_request(self, url):
         return self.media_scope.request(self.url, url) if self.media_scope else None
@@ -61,7 +63,8 @@ class Page:
         links = (self.video, *self.video_candidates, *self.images)
         for value in sorted(fields, key=len, reverse=True):
             title, text = title.replace(value, "[已隐藏]"), text.replace(value, "[已隐藏]")
-        page = replace(self, title=title, text=text)
+        scope = replace(self.media_scope, private=frozenset(fields)) if self.media_scope else None
+        page = replace(self, title=title, text=text, media_scope=scope)
         if any(value in url for url in links for value in fields):
             return replace(page, video="", images=(), video_candidates=(), media_scope=None)
         return page
@@ -82,20 +85,36 @@ class _Article(HTMLParser):
         self.body = []
         self.description = ""
         self.meta_title = ""
-        self.heading = self.login_form = False
+        self.heading = self.login_form = self.widget = False
+        self.banner = ""
         self.depth = 0
         self.in_video = False
         self.clips, self.pictures = [], []
 
     def handle_starttag(self, tag, attrs):
-        # Semantic footers within an article can contain corrections and eligibility conditions.
-        if tag in ("script", "style", "nav", "noscript", "svg", "template", "iframe") or (tag == "footer" and not self.depth):
-            self.ignored.append(tag)
+        fields = dict(attrs)
         if self.ignored:
+            if tag == self.ignored[-1]:
+                self.ignored.append(tag)
             return
+        style = "".join((fields.get("style") or "").casefold().split())
+        hidden = ("hidden" in fields or fields.get("aria-hidden") == "true"
+                  or "display:none" in style or "visibility:hidden" in style)
+        if hidden or tag in ("script", "style", "nav", "noscript", "svg", "template") or (tag == "footer" and not self.depth):
+            if tag not in ("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"):
+                self.ignored.append(tag)
+            return
+        if tag == "iframe":
+            src = (fields.get("src") or "").casefold()
+            self.widget |= "captcha" in src or "challenges.cloudflare.com" in src
+            self.ignored.append(tag)
+            return
+        if tag in ("form", "div", "section", "main", "button", "dialog"):
+            classes = (fields.get("class") or "").casefold().split()
+            self.widget |= bool({"cf-turnstile", "h-captcha", "g-recaptcha"}.intersection(classes)
+                                or fields.get("id") == "challenge-form" or "data-sitekey" in fields)
         if tag == "title":
             self.heading = True
-        fields = dict(attrs)
         if tag == "input" and (fields.get("type") or "").casefold() == "password":
             self.login_form = True
         if tag == "form" and "login" in (fields.get("action") or "").casefold():
@@ -149,6 +168,8 @@ class _Article(HTMLParser):
             self.body.append(value)
             if self.depth:
                 self.article.append(value)
+            elif not self.article and len(self.banner) < 200:
+                self.banner += value.strip()[:200]
 
 
 def _assets(url, links):
@@ -167,7 +188,7 @@ def _assets(url, links):
 
 def _resolve(url, status, kind, raw):
     rule = content_rule(url)
-    if rule.blocked:
+    if challenge_url(url):
         return Page("restricted", redact(url))
     if status == 401 or login_url(url):
         return Page("login_required", redact(url))
@@ -178,6 +199,7 @@ def _resolve(url, status, kind, raw):
     if kind == "video/mp4":
         return Page("partial", url, channel="video", video=url)
     title, description, assets = "", "", {}
+    login_form, banner = False, ""
     if kind == "text/plain":
         structured = False
         text, shortened = article(raw)
@@ -187,8 +209,9 @@ def _resolve(url, status, kind, raw):
         data = _Article(rule.article_id)
         data.feed(raw)
         data.close()
-        if data.login_form:
-            return Page("login_required", url)
+        if data.widget:
+            return Page("restricted", redact(url))
+        login_form, banner = data.login_form, data.banner.casefold()
         assets = {"video": "" if rule.article_id else next(iter(_assets(url, data.clips)), ""),
                   "images": tuple(_assets(url, data.pictures)[:MAX_SHARE_IMAGES if rule.article_id else 4])}
         title = compact(" ".join(data.title) or data.meta_title, 180)
@@ -197,15 +220,19 @@ def _resolve(url, status, kind, raw):
         text, shortened = article(" ".join(data.article or data.body))
         if rule.article_id and (not structured or not text or rule.is_wall(text)):
             return Page("restricted", redact(url))
-    # Only ambiguous subject words get the benefit of substantial visible prose.
-    # Challenge widgets, verification prompts and gate-specific titles always win.
-    substantial = len(text) >= (120 if structured else 400)
-    if (_GATE_TITLE.fullmatch(title) or public_browser.challenge(raw, article=substantial)
-            or public_browser.challenge(title + "\n" + text, article=substantial)
-            or rule.is_interstitial(title, text)):
+    # Only the visible interstitial, never scripts, URLs in markup or article subject matter.
+    short = len(text) < (32 if structured else 400)
+    visible = (title + " " + text).strip().casefold()
+    gate = ("请先完成安全验证", "请完成验证", "请完成人机验证", "环境异常，请去验证",
+            "verify you are human", "checking your browser")
+    if (_GATE_TITLE.fullmatch(title) or banner.startswith(gate) or text.casefold().startswith(gate)
+            or rule.is_interstitial(title, text)
+            or short and any(marker in visible for marker in gate + (
+                "安全验证", "访问异常", "人机验证", "点击验证", "去验证", "访问过于频繁", "access denied",
+                "captcha", "cloudflare turnstile", "cf-turnstile", "data-sitekey"))):
         return Page("restricted", redact(url))
-    if _LIMITED.search(title) or (len(text) < 400 and _LIMITED.search(text)):
-        return Page("login_required", url)
+    if (short and (login_form or _LIMITED.search(visible))) or _LIMITED.match(text):
+        return Page("login_required", redact(url))
     if rule.article_id:
         return Page("ok" if len(text) >= 32 and not shortened else "partial", url, title, text, **assets)
     if len(text) < 32:
@@ -223,7 +250,7 @@ class PublicReader:
         self.sites = sites
         self.durations = sites.durations
         self.target, self.redact, self.duration = sites.fetch_url, sites.citation_url, sites.duration
-        self.cache_identity = ("article-5", sites.version, allow_browser, allow_media)
+        self.cache_identity = ("article-7", sites.version, allow_browser, allow_media)
         self.allow_media = allow_media
         self.http = PublicHTTP(transport=transport, resolve=resolve, referer=sites.referer)
         self.render = render
@@ -268,12 +295,12 @@ class PublicReader:
         initial = self.target(url)
         route = route or self.sites.request(initial)
         private = set()
-        status = 0
+        status, truncated = 0, False
         try:
             options = {"host_only": host_only} if host_only else {}
             if route:
                 options.update(route=route, private=private)
-            address, status, kind, raw = self.http.get(initial, end=end, **options)
+            address, status, kind, raw, truncated = Document(*self.http.get(initial, end=end, **options))
             if content_rule(address).blocked:
                 return Page("restricted", redact(address), safe_code="access_wall")
             site = self.sites.find(urlsplit(address).hostname)
@@ -286,7 +313,11 @@ class PublicReader:
                 return replace(page, safe_code="login_required")
             if status != 200:
                 page = replace(page, safe_code=transport(status))
-            if status == 200 and not host_only:
+            if truncated:
+                # Never recover media, script state, metadata or browser results from a cut document.
+                if page.status in ("ok", "partial"):
+                    page = Page("partial", self.redact(address), page.title, page.text, truncated=True)
+            elif status == 200 and not host_only:
                 page = self.sites.enrich(page, raw, self.http, end, self.allow_media and media in (None, True))
                 if page.status == "login_required":
                     return Page("login_required", self.redact(address), safe_code="login_required")
@@ -300,7 +331,7 @@ class PublicReader:
             page = Page("unreadable", self.redact(initial), safe_code="connection_error")
         except (ValueError, httpx.HTTPError, httpx.InvalidURL):
             page = Page("unreadable", self.redact(initial))
-        if (status == 200 and not host_only and browser and self.allow_browser and page.status in ("partial", "unreadable")
+        if (status == 200 and not truncated and not host_only and browser and self.allow_browser and page.status in ("partial", "unreadable")
                 and (known := self.sites.browser(page.url))):
             left = end - time.monotonic()
             if left > 1:
@@ -355,7 +386,9 @@ class PublicReader:
             # Leave time for an independent channel without broadcasting a query in parallel.
             deadline = end if left == 1 else now + min(3.0, (end - now) / left)
             try:
-                _, status, _, raw = self.http.get(link, end=deadline)
+                _, status, _, raw, truncated = Document(*self.http.get(link, end=deadline))
+                if truncated:
+                    status = 413
                 if status != 200:
                     attempts.append(attempt(channel, transport(status)))
                     continue

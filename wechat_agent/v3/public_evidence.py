@@ -80,6 +80,8 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
                 "citation": _citation(url, getattr(public.turn.web, "sites", None)),
             }
         )
+        if page.truncated:
+            items[-1]["truncated"] = True
         positions = page.image_ordinals or tuple(range(1, len(page.images) + 1))
         slots = page.image_slots or len(page.images)
         if public.fetch_media and images:
@@ -151,7 +153,10 @@ def article(public, ref, url, row, page):
                 return public.deny()
             result["items"] = [card]
         return result
-    return collect(public, [(ref, page)], [], search=False)
+    reply = collect(public, [(ref, page)], [], search=False)
+    if page.truncated and reply.get("items"):
+        reply.update(status="partial", truncated=True)
+    return reply
 
 
 def routed(public, provider, value, cursor, *, ref=""):

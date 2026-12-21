@@ -79,7 +79,7 @@ def load(r, n=3):
 def test_stalled_lookup_keeps_ready_selection_without_reopening_the_loop(gallery, network):
     r = gallery
     if not network:
-        r.app.grant(ROOM, ALICE, {"history.read", "links.read", "links.media"})
+        r.app.grant(ROOM, ALICE, {"history.read", "links.read", "links.media"}, denied={"web.search"})
     load(r, n=1)
     r.model.replies.extend([
         tools(("local1", "recall", {"query": "行星 北京"})),
@@ -222,7 +222,7 @@ def test_search_returns_real_images_in_one_call_and_invalid_item_never_gets_a_ha
 
 def test_no_media_grant_keeps_public_text_and_eligibility_gap(gallery):
     r = gallery
-    r.app.grant(ROOM, ALICE, {"web.search"})
+    r.app.grant(ROOM, ALICE, {"web.search"}, denied={"links.media"})
     r.web.pages = [[replace(ARTICLE, images=PICTURES)]]
     r.model.replies = [SEARCH, "周五能看到行星"]
     run(r, "请搜 聊天截图")
@@ -434,7 +434,7 @@ def test_video_gaps_before_download_and_no_implicit_transfers(gallery, mode):
     attr = {mode: 2**30} if mode in ("duration", "video_bytes") else {}
     r.web.pages = [replace(ARTICLE, video="" if mode == "missing" else MOVIE, **attr)]
     if mode == "no_grant":
-        r.app.grant(ROOM, ALICE, {"links.read"})
+        r.app.grant(ROOM, ALICE, {"links.read"}, denied={"links.media"})
     request = {
         "question": "我发的视频清楚吗 " + LINK,
         "negative": "不用转发视频 " + LINK,
@@ -824,7 +824,7 @@ def test_verified_article_and_reason_survive_missing_attachment_even_without_med
     if mode == "text_only":
         r.app.native_read = replace(r.app.native_read, image_in=False)
     elif mode == "no_grant":
-        r.app.grant(ROOM, ALICE, {"links.read"})
+        r.app.grant(ROOM, ALICE, {"links.read"}, denied={"links.media"})
     elif mode == "no_media":
         r.app.set_skill(ROOM, "share_media", enabled=False)
     else:
@@ -1046,7 +1046,7 @@ def test_search_hit_to_reviewed_video_and_single_outbox_item(gallery, movies, qu
 def test_search_hit_video_rechecks_consent_and_limits_before_download(gallery, blocked, auto):
     r = gallery
     if blocked == "permission":
-        r.app.grant(ROOM, ALICE, {"history.read", "links.read", "web.search"})
+        r.app.grant(ROOM, ALICE, {"history.read", "links.read", "web.search"}, denied={"links.media"})
     if blocked == "disabled":
         r.app.set_video(ROOM, enabled=False)
     _search_clip(r, replace(ARTICLE, video=MOVIE, duration=100_000 if blocked == "duration" else 5))
@@ -1127,3 +1127,29 @@ def test_requested_original_appends_reason_after_the_answer(gallery):
     text = deliver(r).text
     assert text == body and result(r.model.calls[-1], "read")["purpose"] == "deliver"
     assert not r.web.downloads and not r.app.delivery.claim(ROOM, "desk")
+
+
+def test_saved_video_preference_survives_restart_on_search_first_turn_without_grants(gallery, movies):
+    from .test_batch_memory import entry, note
+
+    r = gallery
+    r.app.native_read = replace(r.app.native_read, actions=True)
+    r.app.set_skill(ROOM, "grounded_memory", enabled=True)
+    r.app.set_group_access(ROOM, defaults={"video_delivery": "link"})
+    r.app.grant(ROOM, ALICE, set())
+    words = "以后搜视频直接把视频发群里"
+    r.model.replies = [tools(note(entry("video_delivery", "body", words))), "知道了。"]
+    run(r, words, key="save")
+    assert "已记住" in deliver(r).text
+    r.app = r.reopen()
+    r.model.calls.clear()
+    _search_clip(r, replace(ARTICLE, video=MOVIE))
+    r.web.files[MOVIE] = movies[0].read_bytes()
+    r.model.replies.extend([approved(r, (0,)), ""])
+    run(r, "搜一个 B 站演示视频", key="next")
+    initial = r.model.calls[0]
+    data = json.loads(initial["messages"][0]["content"])
+    assert data["style"]["video_delivery"] == "body"
+    assert "body 发视频本体" in initial["instructions"] and words not in str(initial)
+    assert r.web.calls[0][1] == "B 站 演示视频" and r.web.downloads == [MOVIE]
+    assert deliver(r).kind == "video"

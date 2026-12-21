@@ -9,7 +9,7 @@ from ..excerpts import article as article_text
 from ..external import Result
 from ..public_http import public_url
 from ..public_reader import Page
-from .requests import MediaScope, RequestProfile
+from .requests import MediaScope
 
 
 def valid_id(value):
@@ -112,20 +112,6 @@ def article(data, requested):
     return Result("ok", (page,), primary=True)
 
 
-def _media_path(parsed):
-    parts = parsed.path.split("/")
-    if (
-        parsed.hostname == "video.twimg.com"
-        and len(parts) >= 5
-        and parts[1] in ("ext_tw_video", "amplify_video", "tweet_video")
-        and valid_id(parts[2])
-        and parts[3] == "vid"
-    ):
-        parts[2] = "media-id"
-        return "/".join(parts)
-    return ""
-
-
 def _video(item):
     info = item.get("video_info") or {}
     clips = []
@@ -199,7 +185,6 @@ def _page(row, photo, owner):
         url,
         ("pbs.twimg.com", "video.twimg.com"),
         images + clips,
-        RequestProfile(resource=_media_path),
     )
     return Page(
         status,

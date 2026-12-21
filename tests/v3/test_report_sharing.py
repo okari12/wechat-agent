@@ -104,7 +104,7 @@ def test_detach_and_conservative_snapshot_sharing(trial, mode):
     if mode == "new_decision":
         r.app.receive(ROOM, Message("new", "lucy", "确认周五验收", r.now[0]))
     if mode == "grant":
-        r.app.grant(ROOM, "bob", {"history.read", "web.search"})
+        r.app.grant(ROOM, "bob", {"history.read", "chat.mention"})
     r.now[0] += 6000 if mode == "expired" else 2
     two = ask(r, "bob", "second")
     assert r.app.work_one() == two

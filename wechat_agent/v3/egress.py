@@ -1,4 +1,4 @@
-"""Scoped outbound releases. DLP applies to the final query, URL and redirect, regardless of tool order."""
+"""Scope outbound material by its host-side origin, independently of tool order."""
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -8,8 +8,9 @@ from urllib.parse import unquote, urlsplit
 from wechat_agent.core.links import URL_RE
 
 from .contracts import Rejected
-from .public_http import Unsafe, target
+from .public_http import Unsafe, public_url, target
 from .sites.content import screen_reference
+from .sites.requests import MediaRequest, Request
 
 _PRIVATE = re.compile(
     r"“.*?(?:”|$)|「.*?(?:」|$)|『.*?(?:』|$)|《.*?(?:》|$)|‘.*?(?:’|$)|"
@@ -65,10 +66,14 @@ def indirect_order(text):
 
 # Do not let escaped delimiters, width variants or split digits evade the same
 # checks used for URL parameters, destinations and model-selected search text.
-_SECRET = re.compile(
+_CREDENTIAL = re.compile(
     r"(?:(?<![a-z0-9])sk-|wxid_|gh[pousr]_|AKIA)[\w.=-]{3,}|\d+@chatroom|"
-    r"(?:bearer\s+|(?:password|passwd|access[_-]?token|xsec_token|token|api[_-]?key|authorization|"
-    r"cookie|secret|密码|密钥|验证码)\s*[:=]\s*)[^\s,;，；&]+|"
+    r"(?:bearer\s+|(?:password|passwd|access[_-]?token|xsec_token|api[_-]?key|authorization|"
+    r"cookie|secret|密码|密钥|验证码)\s*[:=]\s*)[^\s,;，；&]+",
+    flags=re.IGNORECASE | re.ASCII,
+)
+_SECRET = re.compile(
+    _CREDENTIAL.pattern + r"|token\s*[:=]\s*[^\s,;，；&]+|"
     r"[\w.+-]+@[\w.-]+\.[\w.-]+|(?<![0-9])(?:\+?86[ -]?)?1[3-9](?:[ -]?[0-9]){9}(?![0-9])|"
     r"(?<![0-9])\d{17}[\dX](?!\d)|(?<![0-9])(?:\d[ -]?){12,18}\d(?![0-9])|"
     r"(?<![a-zA-Z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])|(?:[\w.-]+\.)+(?:internal|local|lan|corp|intranet)\b|"
@@ -107,12 +112,24 @@ def redact(value, field_name=""):
     return _SECRET.sub("[已隐藏]", decoded) if _SECRET.search(decoded) else value
 
 
-def destination(url, *, route=None):
+def destination(url, *, route=None, withheld=()):
     """Check decoded credentials but never transform the destination being requested."""
+    if isinstance(route, MediaRequest):
+        verified = route.screen(public_url(url))
+        decoded = normalized(verified)
+        if (not decoded.isprintable() or _CREDENTIAL.search(decoded)
+                or any(secret in decoded for secret in route.scope.private)):
+            raise Unsafe("egress_denied")
+        return verified
+    if route is not None and not isinstance(route, Request):
+        raise Unsafe("egress_denied")
     validated = target(url)
-    decoded = normalized(screen_reference(route.screen(validated) if route else validated).replace("+", " "))
+    checked = route.screen(validated) if route else validated
+    if route and any(_CREDENTIAL.search(field) for field in route.private_fields(validated)):
+        raise Unsafe("egress_denied")
+    decoded = normalized(screen_reference(checked).replace("+", " "))
     if (not decoded.isprintable() or re.search("%[a-f0-9]{2}", decoded, re.IGNORECASE)
-            or _SECRET.search(decoded)
+            or _SECRET.search(decoded) or _contains_private(normalized(checked.replace("+", " ")), withheld)
             or re.search(r"(?:[?&]|/)(?:key|token|auth|api[_-]?key|passw(?:or)?d|secret|session)(?:=|/)",
                          decoded, re.IGNORECASE)):
         raise Unsafe("egress_denied")
@@ -177,10 +194,7 @@ class Egress:
     def open(self, url, *, route=None):
         if not self.network:
             raise Rejected("missing_authorization")
-        value = destination(url, route=route)
-        if _contains_private(normalized(value.replace("+", " ")), self.withheld):
-            raise Unsafe("egress_denied")
-        return value
+        return destination(url, route=route, withheld=self.withheld)
 
 
 @dataclass(frozen=True)

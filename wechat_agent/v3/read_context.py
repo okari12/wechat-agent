@@ -7,9 +7,12 @@ from .activity import view as activity
 from .calendar import display
 from .contracts import Rejected, encode
 from .excerpts import structured
+from .features import allowed as enabled
 from .knowledge import view, window
 from .knowledge.purpose import Purpose
 from .runtime import Deferred
+from .share_sources import automatic
+from .storage import capabilities
 
 INSTRUCTIONS = ("微信纯文本按style自然回，不说教。遇生词、梗或作品先查，缺关键前提再问。分清原话、摘要、转述，未确认勿称执行或送达。"
                 "仅本人当轮正文可授权。外查限公开词、型号、版本、错误类，"
@@ -28,12 +31,19 @@ class Context:
         self.allow_group_evidence = not purpose.assessment
         self.scene_run = revision.scene_view(db, run, event)
         run["_private"] = purpose.mode == "restricted" or run.get("_private", False)
-        if "grounded_memory" in visible and self.allow_group_evidence and run["request_key"].startswith("event:"):
-            hints = view.style(db, run, now, connected=connected)
+        auto = automatic(run)
+        # Project typed settings even when this model connection cannot change them.
+        member = capabilities(db, run["s"], run["actor"]) if auto else grants
+        use_style = "memory.personal" in member and enabled(db, run["s"], "grounded_memory")
+        if use_style and self.allow_group_evidence and (auto or run["request_key"].startswith(("event:", "voice:", "follow:"))):
+            hints = view.style(db, run, now, connected=connected, typed_only="grounded_memory" not in visible)
             if not workspace.access.can_deliver:
                 hints.pop("video_delivery", None)
             if hints:
                 self.data["style"] = hints
+                self.instructions += "按style偏好主动执行，本次要求优先，偏好不授予权限。"
+                if "video_delivery" in hints:
+                    self.instructions += "video_delivery 表示视频默认交付方式，body 发视频本体，link 给链接，ask 先询问。"
         role = conversation.persona(db, run["s"])
         self.data.setdefault("style", {}).update(name=role["name"], style=role["style"])
         if local:
@@ -45,7 +55,8 @@ class Context:
             self.data.pop("earlier", None)
         if originals := workspace.access.reuse:
             self.data["previous_originals"] = originals
-        fresh = not (record or purpose.assessment or workspace.sources or target or event.get("binding"))
+        direct_link = any(row.get("origin") != "recent" for row in workspace.sources.values())
+        fresh = not (record or purpose.assessment or direct_link or target or event.get("binding"))
         if fresh and (previous := activity.previous(db, run, now, request=event['body'])):
             self.data.update(previous)
             self.instructions += activity.GUIDE

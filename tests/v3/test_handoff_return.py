@@ -14,13 +14,13 @@ from wechat_agent.v3.storage import Store
 
 from .support import Model
 from .test_handoff import ALICE, OLD, ROOM, SEC, T, rows
-from .test_handoff import legacy as legacy
+from .test_handoff import legacy as legacy  # noqa: PLC0414 - shared pytest fixture
 from .test_handoff_jobs import add_job, seed_deliveries
 
 
 @contextmanager
 def switched(legacy):
-    old, source = legacy
+    old, _source = legacy
     time = [T]
     with closing(Application(old.parent / "isolated", provider=Model(), clock=lambda: time[0])) as app:
         _load(old, app.store, scopes=[ROOM], now=T, personas={}, quotes={(OLD, 1): "b"})
@@ -65,7 +65,7 @@ def test_return_applies_revocation_forgetting_cancel_and_new_events_once(legacy)
         app.receive(ROOM, message)
         app.manage(ROOM, ALICE, "cancel-a", {"action": "cancel", "ref": app.jobs(ROOM, ALICE)[0].ref})
         app.exclude(ROOM, source_key("100"))
-        app.grant(ROOM, ALICE, set())
+        app.grant(ROOM, ALICE, set(), denied={"schedule.repeat"})
         point = freeze(app)
     with returned(old, point) as (db, receipt):
         assert receipt["new_events"] == 1 and receipt["revoked"] == 1
@@ -92,7 +92,7 @@ def test_return_applies_revocation_forgetting_cancel_and_new_events_once(legacy)
 def test_unsettled_old_attempts_accept_late_confirmation_only_for_the_same_attempt(legacy):
     old, source = legacy
     ids = seed_deliveries(source)
-    with switched(legacy) as (app, time):
+    with switched(legacy) as (app, _time):
         point = freeze(app)
     with source.transaction() as db:
         db.execute("UPDATE outbound_commands SET status='sent',updated_at=? WHERE command_id=?", (SEC + 1, ids[1]))
@@ -144,7 +144,7 @@ def test_new_receipts_keep_their_occurrence_and_never_requeue(legacy):
 
 def test_missing_bindings_wrong_seal_and_changed_source_cannot_produce_a_return(legacy):
     old, source = legacy
-    with switched(legacy) as (app, time):
+    with switched(legacy) as (app, _time):
         point = freeze(app)
     with pytest.raises(Rejected, match="snapshot"), returned(old, (point[0], "0" * 64), "wrong"):
         pass
@@ -161,7 +161,7 @@ def test_missing_bindings_wrong_seal_and_changed_source_cannot_produce_a_return(
 
 
 def test_new_representable_jobs_are_paused_in_v2_and_no_new_attempts_are_lost(legacy):
-    old, source = legacy
+    old, _source = legacy
     with switched(legacy) as (app, time):
         app.manage(ROOM, ALICE, "one", {"action": "create", "text": "发月报", "trigger": {"kind": "monthly", "day": 4}})
         app.manage(
@@ -201,7 +201,7 @@ def test_attempt_and_outcome_must_agree_even_on_a_valid_seal(legacy):
 
 def test_more_recent_legacy_forgetting_and_revocation_win_over_a_stale_frozen_copy(legacy):
     old, source = legacy
-    with switched(legacy) as (app, time):
+    with switched(legacy) as (app, _time):
         point = freeze(app)
     with source.transaction() as db:
         db.execute("DELETE FROM member_grants")

@@ -60,7 +60,7 @@ def test_visible_media_caption_is_qualified_and_can_be_revoked(photos):
     r.app.exclude(ROOM, "ask-img")
     row = recent(r)[-1]
     assert "image_description" not in row and row["missing_description"]
-    r.app.grant(ROOM, ALICE, {"history.read"})
+    r.app.grant(ROOM, ALICE, {"history.read"}, denied={"media.read"})
     assert recent(r) == []
 
 
@@ -169,7 +169,7 @@ def test_quote_cannot_restore_excluded_content_or_disclose_a_hidden_parent(trial
     r = active(trial)
     same_name_replies(r)
     if mode == "no_history":
-        r.app.grant(ROOM, ALICE, set())
+        r.app.grant(ROOM, ALICE, set(), denied={"history.read"})
     elif mode == "archive_off":
         r.app.set_skill(ROOM, "archive", enabled=False)
     else:

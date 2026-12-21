@@ -34,7 +34,7 @@ def browser_trial(r, web, *, browser=True, render=True, media=True):
         grants.add("links.render")
     if media:
         grants.add("links.media")
-    r.app.grant(ROOM, ALICE, grants)
+    r.app.grant(ROOM, ALICE, grants, denied=set() if media else {"links.media"})
     return r
 
 
@@ -245,7 +245,7 @@ def test_dns_rebinding_second_hop_is_revalidated_and_cookie_never_forwarded():
     (200, "<div class='cf-turnstile'></div>", "blocked"),
     (200, "<div data-sitekey='gate'></div>", "blocked"),
     (200, '<iframe src="https://challenges.cloudflare.com/check"></iframe>', "blocked"),
-    (200, "<script src='/hcaptcha.js'></script>", "blocked"),
+    (200, "<iframe src='/hcaptcha/frame'></iframe>", "blocked"),
     (200, "<div class='g-recaptcha'></div>", "blocked"),
     (200, "Cloudflare Turnstile", "blocked"),
     (200, "安全验证", "blocked"), (200, "Verify you are human", "blocked"),
@@ -525,3 +525,36 @@ def test_chromium_distinguishes_article_topic_from_new_verification_prompt():
     gate = "<script>document.title = '安全' + '验证'</script>"
     web = reader(lambda req: html(article + gate), allow_media=True)
     assert web.browse(HOST, screenshot=True) == port.Rendered("blocked")
+
+
+def test_visible_page_state_not_sdk_names_controls_browser():
+    require_chromium()
+    requests = []
+
+    def serve(req):
+        requests.append(req.url.path)
+        if req.url.path.endswith(".js"):
+            return httpx.Response(200, text="window.captcha = true;", headers={"content-type": "application/javascript"})
+        return html('<script src="/captcha/vendor-341.js"></script><script>window.futureCaptcha=true</script>'
+                    '<div style="display:none"><div class="g-recaptcha">人机验证</div></div>'
+                    '<article>' + BODY + ' CAPTCHA 控件设计，登录后使用。</article>')
+
+    web = reader(serve)
+    view = web.browse(HOST)
+    assert view.status == "ok" and BODY in view.text and "/captcha/vendor-341.js" in requests
+    gate = ("<article>" + BODY * 4 + "</article><div id='form'> </div>"
+            "<script>document.getElementById('form').className='cf-turnstile'</script>")
+    assert reader(lambda _: html(gate)).browse(HOST).status == "blocked"
+
+
+@pytest.mark.parametrize("extra", [
+    "<script src='/never-seen-before/verify-captcha.js'></script>",
+    "<script>window.thirdParty = {name: 'challenge-form', prompt: '去验证'}</script>",
+    "<template><div class='h-captcha'></div></template>",
+    "<div hidden><iframe src='/captcha/start'></iframe></div>",
+    "<form action='/login'><input type='password'></form>",
+])
+def test_passive_security_widgets_and_sidebar_do_not_erase_visible_article(extra):
+    raw = extra + "<article>" + BODY + "短文也可以讨论 CAPTCHA 或安全验证。</article>"
+    page = reader(lambda _: html(raw)).read(HOST)
+    assert page.status == "ok" and BODY in page.text

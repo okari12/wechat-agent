@@ -108,11 +108,11 @@ def test_schedule_switch_pauses_existing_jobs_without_auto_resume(t):
 @pytest.mark.parametrize("cap", ["schedule.agent", "schedule.repeat"])
 def test_revoking_authority_pauses_and_blocks_resume(t, cap):
     change(t, **request(t))
-    t.app.grant(ROOM, ALICE, CAPS - {cap})
+    t.app.grant(ROOM, ALICE, CAPS - {cap}, denied={cap})
     assert current(t).state == "paused"
     with pytest.raises(Rejected):
         change(t, action="resume", ref=current(t).ref)
-    t.app.grant(ROOM, ALICE, CAPS)
+    t.app.grant(ROOM, ALICE, CAPS, denied=set())
     change(t, action="resume", ref=current(t).ref)
     assert current(t).state == "active"
 
@@ -126,7 +126,7 @@ def test_empty_period_does_not_bypass_delivery_access_snapshot(t):
         runtime.finish_run(db, run, "committed", "answer", t.now[0])
     packet = t.app.delivery.claim(ROOM, "fake")
     assert packet.text == "模拟执行结果"
-    t.app.grant(ROOM, ALICE, CAPS - {"history.read"})
+    t.app.grant(ROOM, ALICE, CAPS - {"history.read"}, denied={"history.read"})
     assert current(t).state == "active"
     assert not t.app.delivery.begin(ROOM, "fake", packet.attempt)
 
@@ -146,7 +146,7 @@ def test_broken_binding_never_falls_back_to_reminder_or_blocks_other_timers(t):
 
 
 def test_late_single_task_expires_without_enabling_repeat_or_model(t):
-    t.app.grant(ROOM, ALICE, CAPS - {"schedule.repeat"})
+    t.app.grant(ROOM, ALICE, CAPS - {"schedule.repeat"}, denied={"schedule.repeat"})
     change(t, **request(t, trigger=ONCE))
     t.now[0] = current(t).next_at + delivery.TTL
     assert t.app.register_due() == 1
@@ -162,9 +162,11 @@ def test_task_is_internal_group_only_with_bounded_objective(t):
         t.app.manage(ROOM, ALICE, "external", args)
     private = Scope("account", "dm", "person")
     t.app.configure(private, enabled=True)
-    t.app.grant(private, ALICE, CAPS)
+    with pytest.raises(Rejected, match="invalid_grants"):
+        t.app.grant(private, ALICE, CAPS)
+    t.app.grant(private, private.peer, CAPS)
     with pytest.raises(Rejected, match="agent_forbidden"):
-        t.app.preview(private, ALICE, request(t))
+        t.app.preview(private, private.peer, request(t))
     for override in [
         {"objective": ""},
         {"connection": ""},

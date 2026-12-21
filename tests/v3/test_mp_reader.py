@@ -10,26 +10,78 @@ from wechat_agent.v3.public_browser import Broker, Stop
 from wechat_agent.v3.public_http import LIMIT, Unsafe
 from wechat_agent.v3.sites import configured
 
+from .native_support import FETCH, result, run
+from .support import deliver
 from .test_public_reader import BODY, reader
 
 URL = "https://mp.weixin.qq.com/s/fixture"
 
 
-@pytest.mark.parametrize("compressed", [False, True])
-def test_article_over_limit_never_returns_partial_text(compressed):
+@pytest.mark.parametrize("kind", ["text/plain", "application/xml", "application/xhtml+xml", "application/rss+xml", "text/html"])
+def test_structured_and_compressed_responses_keep_hard_limits(kind):
     raw = b"x" * (LIMIT + 1)
+    compressed = kind == "text/html"
 
     def serve(req):
         return httpx.Response(
             200,
             headers={
-                "content-type": "text/html",
+                "content-type": kind,
                 "content-encoding": "gzip" if compressed else "identity",
             },
             stream=httpx.ByteStream(gzip.compress(raw) if compressed else raw),
         )
 
-    assert reader(serve).http.get(URL, end=time.monotonic() + 3)[1:] == (413, "", "")
+    doc = reader(serve).http.get(URL, end=time.monotonic() + 3)
+    assert doc.status == 413 and not doc.text and not doc.truncated
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_html_stops_at_8_mib_with_visible_text_no_unverified_media_or_browser(declared):
+    lead = ('<title>大文章</title><div id="js_content">' + BODY +
+            '<img src="https://i.qpic.cn/thumb.jpg"></div><script>').encode()
+    closed = []
+
+    class Large(httpx.SyncByteStream):
+        def __iter__(self):
+            yield lead
+            yield b"x" * (LIMIT - len(lead))
+            pytest.fail("read beyond the HTML budget")
+
+        def close(self):
+            closed.append(True)
+
+    def serve(req):
+        headers = {"content-type": "text/html"}
+        if declared:
+            headers["content-length"] = str(LIMIT * 10)
+        return httpx.Response(200, headers=headers, stream=Large())
+
+    web = reader(serve, sites=configured(["wechat"]), allow_media=True,
+                 render=lambda *_a, **_kw: pytest.fail("no browser retry"))
+    page = web.read(URL, browser=True)
+    assert page.status == "partial" and page.truncated and page.text == BODY
+    assert page.title == "大文章" and not page.images and not page.media_scope and closed
+
+
+def test_truncated_html_is_an_excerpt_in_the_model_turn_and_never_cached(trial):
+    lead = ('<title>大文章</title><div id="js_content">' + BODY + '</div><script>').encode()
+    tail = b"</script><p>unseen-tail</p>"
+
+    def serve(req):
+        return httpx.Response(200, headers={"content-type": "text/html"},
+                              stream=httpx.ByteStream(lead + b"x" * LIMIT + tail))
+
+    trial.app.web = reader(serve, sites=configured(["wechat"]))
+    trial.model.replies = [FETCH, "我读到了前半段，包装里提到电源和线。"]
+    run(trial, "帮我看一下 " + URL)
+    reply = result(trial.model.calls[-1], "read")
+    item, = reply["items"]
+    assert reply["status"] == "partial" and reply["truncated"] is True
+    assert item["coverage"] == "excerpt" and item["truncated"] and item["text"] == BODY
+    assert "前半段" in deliver(trial).text
+    with trial.app.store.read() as db:
+        assert not db.execute("SELECT 1 FROM share_cache").fetchone()
 
 
 @pytest.mark.parametrize("compressed", [False, True])

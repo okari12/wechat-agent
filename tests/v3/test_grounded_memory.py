@@ -752,7 +752,7 @@ def test_decisions_never_open_a_bypass_around_history_access(book):
     r = book
     r.app.grant(ROOM, ALICE, {"memory.manage", "history.read"})
     save(r, "decision", "记住本群决定周五在北厅开会")
-    r.app.grant(ROOM, ALICE, set())
+    r.app.grant(ROOM, ALICE, set(), denied={"history.read"})
     r.model.calls.clear()
     r.model.replies = [
         tools(("secret", "recall", {"collections": ["decisions"]})),

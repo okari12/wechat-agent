@@ -141,7 +141,7 @@ def test_an_inaccessible_quote_does_not_erase_or_impersonate_the_authorized_dire
     if invisible == "withdrawn":
         r.app.exclude(ROOM, "old")
     if invisible == "not_granted":
-        r.app.grant(ROOM, ALICE, {"links.read", "web.search"})
+        r.app.grant(ROOM, ALICE, {"links.read", "web.search"}, denied={"history.read"})
     r.web.pages = [NEW]
     r.model.replies = [FETCH, partial_answer(r)]
     run(r, QUOTED, reply_to="old")

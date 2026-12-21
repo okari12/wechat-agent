@@ -100,7 +100,7 @@ class Flow:
             app.illustrator = Illustrator()
             app.set_skill(ROOM, "illustrations", enabled=True)
             caps = caps | {"images.create"}
-        app.grant(ROOM, "alice", caps - {"web.search"} if self.key == "E03-card" else caps)
+        app.grant(ROOM, "alice", caps, denied={"web.search"} if self.key == "E03-card" else set())
         app.grant(ROOM, "bob", caps | ({"memory.manage"} if self.key == "E10" else set()))
         app.set_persona(ROOM, name="小春", style="像群友一样自然交流，简短直接。", voice=VOICE)
         app.set_web(ROOM, enabled=True, search=True, auto=self.key in ("E02", "E12"))

@@ -66,6 +66,18 @@ def content_rule(url: str) -> ContentRule:
     return rule(parsed.path) if rule else ContentRule()
 
 
+def challenge_url(url):
+    """An actual challenge destination, not an SDK name, query value or an article slug."""
+    target = urlsplit(url)
+    path = unquote(target.path).casefold().strip("/")
+    first = path.partition("/")[0]
+    return (content_rule(url).blocked or path.startswith("cdn-cgi/challenge-platform/")
+            or path == "cdn-cgi/challenge-platform"
+            or first in ("captcha", "recaptcha", "hcaptcha", "challenge", "verify")
+            or path.rpartition("/")[2] in ("captcha", "recaptcha", "hcaptcha")
+            or target.hostname == "challenges.cloudflare.com")
+
+
 def public_permalink(url):
     """Map only stable public article paths. Never send titles, query strings or fragments to an index."""
     try:

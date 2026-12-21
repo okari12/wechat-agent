@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from . import schedule_policy, share_sources, sharing, video, voice
 from .contracts import Rejected, Scope, identifier
-from .storage import capabilities, policy
+from .features import CAPABILITIES, INHERITED
+from .storage import grant_version, overrides, policy
 
 
 def configure(db, scope: Scope, *, enabled: bool):
@@ -38,25 +39,29 @@ def configure(db, scope: Scope, *, enabled: bool):
                    (scope.key,))
 
 
-CAPABILITIES = frozenset({
-    "mcp.write", "chat.mention", "schedule.repeat", "schedule.report", "schedule.agent", "schedule.watch", "history.read", "memory.manage",
-    "files.read", "files.send", "sandbox.run", "images.create", "hosted.image", "charts.draw", "voice.transcribe", "quotes.manage", "media.read", "links.read", "links.render", "links.media", "web.search",
-})
-
-
-def grant(db, scope, actor, caps):
+def grant(db, scope, actor, caps, *, denied=None):
+    """Replace explicit grants. Only an explicit denial list can clear an existing denial."""
     identifier(actor)
-    if not isinstance(caps, set) or caps - CAPABILITIES:
+    if (not isinstance(caps, set) or caps - CAPABILITIES
+            or denied is not None and (not isinstance(denied, set) or denied - CAPABILITIES)):
         raise Rejected("invalid_grants")
     s = scope.key
-    policy(db, s)
-    if capabilities(db, s, actor) == caps:
-        return
+    room = policy(db, s)
+    if actor in (room["account"], "notify@all") or scope.kind == "dm" and actor != scope.peer:
+        raise Rejected("invalid_grants")
+    old, blocked = overrides(db, s, actor)
+    denied = blocked if denied is None else denied
+    if (old, blocked) == (caps, denied) and grant_version(db, s, actor):
+        return False
     db.execute("DELETE FROM grants WHERE s=? AND actor=?", (s, actor))
     db.executemany("INSERT INTO grants VALUES(?,?,?)", ((s, actor, cap) for cap in caps))
+    if denied != blocked:
+        db.execute("DELETE FROM member_denials WHERE s=? AND actor=?", (s, actor))
+        db.executemany("INSERT INTO member_denials VALUES(?,?,?)", ((s, actor, cap) for cap in denied))
     db.execute("INSERT INTO members VALUES(?,?,1) ON CONFLICT(s,actor) "
                "DO UPDATE SET revision=revision+1", (s, actor))
     schedule_policy.reconcile(db, s, actor)
+    return True
 
 
 def bind_local(store, scope, member, *, vision=False, web=False, auto=False, search=False, browser=False,
@@ -110,4 +115,4 @@ def bind_local(store, scope, member, *, vision=False, web=False, auto=False, sea
                 grants.add("links.render")
             if search:
                 grants.add("web.search")
-        grant(db, scope, member, grants)
+        grant(db, scope, member, grants - INHERITED if scope.kind == "group" else grants)

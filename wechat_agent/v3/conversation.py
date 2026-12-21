@@ -55,7 +55,7 @@ def set_group_access(db, s, personas, repeat, defaults):
     if policy(db, s)["kind"] != "group":
         raise Rejected("invalid_policy")
     old = db.execute("SELECT personas,member_repeat,defaults FROM group_options WHERE s=?", (s,)).fetchone()
-    roles, enabled, hints = tuple(old) if old else ("{}", 0, "{}")
+    roles, enabled, hints = tuple(old) if old else ("{}", 1, "{}")
     if personas is not None:
         if not isinstance(personas, dict) or len(personas) > 24:
             raise Rejected("invalid_persona")
@@ -176,7 +176,8 @@ def context(db, run, *, auto_memory=True):
     restricted = auto_memory and Purpose.of(events[-1]["body"]).mode == "restricted"
     plain_turn = auto_memory and not restricted
     switches = features.flags(db, run["s"])
-    auto_memory = auto_memory and not switches.get("grounded_memory",False)
+    auto_memory = (auto_memory and not switches.get("grounded_memory", False)
+                   and "memory.personal" in capabilities(db, run["s"], run["actor"]))
     profile = sharing.profile(db, run["s"], run["actor"]) if auto_memory and switches.get("memory", True) else None
     if profile:
         data["profile"] = profile

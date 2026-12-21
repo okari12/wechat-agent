@@ -8,7 +8,8 @@ from wechat_agent.v3 import media
 from wechat_agent.v3.contracts import Rejected
 
 from .support import ALICE, ROOM
-from .test_media import OTHER, offer, photos, picture, put
+from .test_media import OTHER, offer, picture, put
+from .test_media import photos as photos  # noqa: PLC0414 - shared pytest fixture
 
 
 def test_exact_reuses_vector_but_not_occurrences_and_similar_never_crosses_groups(photos, monkeypatch):
@@ -38,7 +39,7 @@ def test_exact_reuses_vector_but_not_occurrences_and_similar_never_crosses_group
     hits = library.similar(ROOM, ALICE, "b")
     assert [(h["event"], h["match"]) for h in hits] == [("a", "exact"), ("similar", "visual")]
     assert not library.similar(OTHER, ALICE, "outside")
-    rig.app.grant(ROOM, ALICE, {"media.read"})
+    rig.app.grant(ROOM, ALICE, {"media.read"}, denied={"history.read"})
     assert [h["event"] for h in library.similar(ROOM, ALICE, "b")] == ["similar"]
     with pytest.raises(Rejected):
         library.similar(ROOM, ALICE, "a")
@@ -48,7 +49,7 @@ def test_exact_reuses_vector_but_not_occurrences_and_similar_never_crosses_group
     assert library.status(ROOM)["indexed"] == 2
     with pytest.raises(Rejected):
         library.similar(ROOM, ALICE, "b")
-    rig.app.grant(ROOM, ALICE, set())
+    rig.app.grant(ROOM, ALICE, set(), denied={"media.read"})
     with pytest.raises(Rejected):
         library.similar(ROOM, ALICE, "similar")
 
@@ -121,6 +122,7 @@ def test_old_ticket_invalid_when_reenabled_and_excluded_photo_never_exported(pho
 
 def test_reference_finds_prior_discussion_without_sending_the_picture(photos):
     from wechat_agent.v3.contracts import Message
+
     from .support import ask, deliver
 
     rig = photos
@@ -145,10 +147,9 @@ def test_backfill_yields_to_a_foreground_transaction_and_can_resume(photos):
     rig = photos
     put(rig, offer(rig, "old"), picture())
     rig.app.set_media(ROOM, enabled=True, indexing="all")
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with rig.app.store.write():
-            future = pool.submit(rig.app.media.reindex, ROOM)
-            assert future.result(timeout=1) == {"state":"busy", "processed":0}
+    with ThreadPoolExecutor(max_workers=1) as pool, rig.app.store.write():
+        future = pool.submit(rig.app.media.reindex, ROOM)
+        assert future.result(timeout=1) == {"state":"busy", "processed":0}
     assert rig.app.media.status(ROOM)["indexed"] == 0
     assert rig.app.media.reindex(ROOM) == {"state":"batch", "processed":1}
 
@@ -191,9 +192,8 @@ def test_rebuild_does_not_hold_the_writer_behind_an_external_busy_database(photo
     peer = rig.reopen()
     with rig.app.store.write() as db:
         initial = db.execute("PRAGMA busy_timeout").fetchone()[0]
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with peer.store.write():
-            assert pool.submit(rig.app.media.reindex, ROOM).result(timeout=1) == {"state":"busy", "processed":0}
+    with ThreadPoolExecutor(max_workers=1) as pool, peer.store.write():
+        assert pool.submit(rig.app.media.reindex, ROOM).result(timeout=1) == {"state":"busy", "processed":0}
     with rig.app.store.write() as db:
         assert db.execute("PRAGMA busy_timeout").fetchone()[0] == initial
     assert rig.app.media.reindex(ROOM)["processed"] == 1

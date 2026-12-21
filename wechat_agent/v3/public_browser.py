@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -23,7 +22,7 @@ import httpx
 from . import assets, media
 from .contracts import Rejected
 from .public_http import Unsafe, login_url, public_url, remaining
-from .sites.content import content_rule
+from .sites.content import challenge_url
 
 LIMIT = 2 << 20  # Per Chromium resource. The static reader handles large articles.
 MAX_SECONDS = 20
@@ -59,27 +58,8 @@ class Stop(Exception):
     """A closed status code. Never pass request, response, or exception details to the caller."""
 
 
-_PASSIVE_SDK = re.compile(
-    r"(?<![\w.-])risk-captcha-sdk/captchaloader\.js(?=$|[?&#'\"\s<>])"
-    r"|(?<![\w.-])sec_sdk_build/[\d.]+/captcha/index\.js(?=$|[?&#'\"\s<>])"
-    r"|window\.ttgcaptcha\b"
-)
-
-
-def challenge(value, *, article=False):
-    text = _PASSIVE_SDK.sub("", value.casefold())
-    if not article and ("安全验证" in text or "访问异常" in text):
-        return True
-    return any(marker in text for marker in (
-        "captcha", "cf-turnstile", "cloudflare turnstile", "challenges.cloudflare.com",
-        "challenge-form", "data-sitekey", "/cdn-cgi/challenge-platform/", "cf-chl-", "verify you are human",
-        "checking your browser", "人机验证", "请完成验证", "完成安全验证", "进行安全验证", "安全验证后继续",
-        "点击验证", "去验证", "访问过于频繁", "access denied",
-    ))
-
-
 def barrier(url):
-    if challenge(url):
+    if challenge_url(url):
         return "blocked"
     if login_url(url):
         return "login_required"
@@ -115,13 +95,11 @@ class Broker:
             remaining(self.end)
             self.guard()
             url = public_url(raw)
-            if content_rule(url).blocked:
-                raise Stop("blocked")
+            if kind == "document" and (reason := barrier(url)):
+                raise Stop(reason)
             url = self.http.destination(url)
             if kind == "document" and self.origin and urlsplit(url)[:2] != self.origin:
                 raise Stop("policy_denied")
-            if reason := barrier(url):
-                raise Stop(reason)
             self.count += 1
             if self.count > MAX_REQUESTS:
                 raise Stop("budget_exhausted")

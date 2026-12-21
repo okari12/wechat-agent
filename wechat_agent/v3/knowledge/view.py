@@ -26,20 +26,20 @@ def _track(db, run, rows):
     )
 
 
-def style(db, run, now, *, connected=False):
+def style(db, run, now, *, connected=False, typed_only=False):
     """Only typed presentation hints are automatic. No personal interest or anecdote leaks into style."""
     view = Timeline.bind(db, run)
     row = db.execute("SELECT defaults FROM group_options WHERE s=?", (view.s,)).fetchone()
     defaults = json.loads(row[0]) if row else {}
     hints = {_STYLE[k]: v for k, v in defaults.items() if v in ledger.PREFERENCES.get(k, ())}
-    name = aliases.public_name(db, view, view.actor, personal=not connected)
+    name = "" if typed_only else aliases.public_name(db, view, view.actor, personal=not connected)
     seen = []
     for r in ledger.records(db, view.s, view.actor, now, through=view.through):
         slot = r["slot"]
         if r["value"] in ledger.PREFERENCES.get(slot, ()):
             hints[_STYLE[slot]] = r["value"]
             seen.append(r)
-        elif not connected and slot == "address" and (not name or name == r["value"]):
+        elif not (connected or typed_only) and slot == "address" and (not name or name == r["value"]):
             name = r["value"]
             seen.append(r)
     if name:

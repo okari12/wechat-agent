@@ -63,6 +63,7 @@ def test_no_wordcloud_for_empty_window_or_wrong_scope(rig):
     assert "没有" in deliver(rig).text
     assert all(t["stage"] != "render" for t in rig.app.status(ROOM, ALICE, run)["trace"])
     populate(rig)
+    rig.app.grant(ROOM, "bob", set(), denied={"history.read"})
     ask(rig, "b", "看看上周词云", CMD, "bob")
     assert not deliver(rig).asset
 

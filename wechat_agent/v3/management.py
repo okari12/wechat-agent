@@ -3,11 +3,28 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from . import (access, clues, conversation, directory, features, job_tasks, jobs, media, participation, quota, schedule_policy,
-               share_sources, sharing, triggers, video, voice, watches)
+from . import (
+    access,
+    clues,
+    conversation,
+    directory,
+    features,
+    job_tasks,
+    jobs,
+    media,
+    participation,
+    quota,
+    schedule_policy,
+    share_sources,
+    sharing,
+    triggers,
+    video,
+    voice,
+    watches,
+)
 from .contracts import Rejected, Scope, digest, identifier
 from .recollection import indexing
-from .storage import capabilities, grant_version
+from .storage import capabilities, grant_version, member_scope, overrides
 
 _RIGHTS = {
     "scope": "scope", "persona": "persona", "voice": "voice", "grants": "grants",
@@ -79,8 +96,8 @@ def settings(app, db, operator, row):
         data.update(
             limits=quota.limits(db, s, app.budget),
             skills={k: flags.get(k, k not in features.OPTIONAL) for k in app.runner.actions.handlers},
-            web=_values(db, s, "share_settings", dict(enabled=False, auto=False, browser=False, search=False)),
-            media=_values(db, s, "media_policy", dict(enabled=False, indexing="off")),
+            web=_values(db, s, "share_settings", {"enabled": False, "auto": False, "browser": False, "search": False}),
+            media=_values(db, s, "media_policy", {"enabled": False, "indexing": "off"}),
             video=asdict(video.settings(db, s)), schedule_policy=schedule_policy.limits(db, s),
         )
         if row["kind"] == "group":
@@ -107,39 +124,47 @@ def members(db, row, args):
     rows = db.execute(
         "SELECT actor,(SELECT author FROM events e WHERE e.s=? AND e.actor=x.actor AND author!='' "
         "AND NOT excluded ORDER BY seq DESC LIMIT 1) AS name FROM ("
-        "SELECT actor FROM members WHERE s=? UNION SELECT actor FROM events WHERE s=? AND NOT excluded"
-        ") AS x WHERE actor>? AND actor!=? ORDER BY actor LIMIT ?", (s, s, s, after, row["account"], limit+1)).fetchall()
+        "SELECT actor FROM members WHERE s=? UNION SELECT actor FROM events WHERE s=? AND NOT excluded "
+        "AND origin='live' AND kind NOT IN ('bot','system')) AS x "
+        "WHERE actor>? AND actor!=? AND actor!='notify@all' ORDER BY actor LIMIT ?", (s, s, s, after, row["account"], limit+1)).fetchall()
     items = []
     for member in rows[:limit]:
         actor = member["actor"]
         caps = sorted(capabilities(db, s, actor))
         changed = db.execute("SELECT 1 FROM console_grants WHERE member=? AND revision=?",
                              (digest(s, actor), grant_version(db, s, actor))).fetchone()
-        source = ("console" if changed else "service") if caps else ""
-        items.append(dict(member, capabilities=caps, source=source))
+        grants, denied = overrides(db, s, actor)
+        source = ("console" if changed else "service") if grants or denied else "room"
+        items.append(dict(member, capabilities=caps, source=source,
+                          explicit_grants=sorted(grants), explicit_denials=sorted(denied)))
     return {"members": items, "after": items[-1]["actor"] if len(rows) > limit else None}
 
 
 def _member(db, row, identity):
     actor = identifier(identity)
-    if actor == row["account"] or not db.execute(
-            "SELECT 1 FROM members WHERE s=? AND actor=? UNION ALL "
-            "SELECT 1 FROM events WHERE s=? AND actor=? AND NOT excluded LIMIT 1",
-            (row["s"], actor, row["s"], actor)).fetchone():
+    if not member_scope(db, row["s"], actor):
         raise Rejected("invalid_grants")
     return actor
 
 
 def _grant(db, row, values):
-    if set(values) != {"actor", "capabilities"}:
+    if not {"actor", "capabilities"} <= values.keys() <= {"actor", "capabilities", "denied"}:
         raise Rejected("invalid_grants")
-    actor, rights = _member(db, row, values["actor"]), values["capabilities"]
-    if (not isinstance(rights, list) or any(not isinstance(k, str) for k in rights)
-            or len(set(rights)) != len(rights)):
-        raise Rejected("invalid_grants")
-    s = row["s"]
-    if capabilities(db, s, actor) != set(rights):
-        access.grant(db, target(row), actor, set(rights))
+    actor, s = _member(db, row, values["actor"]), row["s"]
+    rights, denials = values["capabilities"], values.get("denied", [])
+    for items in (rights, denials):
+        if (not isinstance(items, list) or not all(isinstance(k, str) for k in items)
+                or len(set(items)) != len(items)):
+            raise Rejected("invalid_grants")
+    grants, denied = set(rights), set(denials)
+    if "denied" not in values:
+        # Old panels submit a complete checkbox snapshot. Never materialize inherited
+        # checks as personal grants or erase a denial hidden by a disabled switch.
+        old, blocked = overrides(db, s, actor)
+        current = capabilities(db, s, actor)
+        denied = blocked | (current - features.PERSONAL - grants)
+        grants -= current - old
+    if access.grant(db, target(row), actor, grants, denied=denied):
         db.execute("INSERT OR REPLACE INTO console_grants VALUES(?,?)", (digest(s, actor), grant_version(db, s, actor)))
 
 
@@ -205,9 +230,9 @@ def plans(db, operator, s, *, connection):
         label = "主题监听" if rule["kind"] == "event" else triggers.stored(rule).label()
         if job.id in mismatched:
             label += " · " + job_tasks.BINDING_HINT
-        items.append(dict(id=job.id, ref=job.ref, rule=rule, label=label, revision=job.revision,
-                          state=job.state, owner=row["owner"], period=job.period, focus=job.focus,
-                          format=job.format, next_at=job.next_at))
+        items.append({"id": job.id, "ref": job.ref, "rule": rule, "label": label, "revision": job.revision,
+                      "state": job.state, "owner": row["owner"], "period": job.period, "focus": job.focus,
+                      "format": job.format, "next_at": job.next_at})
     return {"items": items, "actor": operator.actor}
 
 
@@ -231,11 +256,11 @@ def services(app, db, operator, row):
     result = {}
     if operator.permits(s, "voice"):
         usage = voice.usage(db, s, now)
-        result["voice"] = dict(input=voice.available(app.speech, "input"), output=voice.available(app.speech, "output"),
-                               used_asr=usage["used_asr"], used_tts=usage["used_tts"])
+        result["voice"] = {"input": voice.available(app.speech, "input"), "output": voice.available(app.speech, "output"),
+                           "used_asr": usage["used_asr"], "used_tts": usage["used_tts"]}
     if operator.permits(s, "settings"):
-        result["model"] = dict(vision=bool(getattr(app.provider, "supports_vision", False)), max_calls=quota.MODEL_LIMIT,
-                               per_turn=app.budget.per_turn, reserve=app.budget.reserve)
+        result["model"] = {"vision": bool(getattr(app.provider, "supports_vision", False)), "max_calls": quota.MODEL_LIMIT,
+                           "per_turn": app.budget.per_turn, "reserve": app.budget.reserve}
         if app.native_read and app.native_read.hosted_image:
             result["image_service"] = app.native_read.hosted_image.status(db, s, now)
         if row["kind"] == "group":
@@ -245,11 +270,11 @@ def services(app, db, operator, row):
             result["history_index"] = {"available": encoder is not None, "count": count}
             if getattr(encoder, "reranker", None) is not None:
                 result["history_index"]["reranker"] = True
-        result["web"] = dict(available=app.web is not None, durations=getattr(app.web, "durations", {}),
-                             media=bool(getattr(app.web, "allow_media", False)),
-                             browser=bool(getattr(app.web, "allow_browser", False)),
-                             search=bool(getattr(app.web, "allow_search", False)))
-        used = dict(schedules=schedule_policy.status(db, s)["used"], calls=quota.calls(db, s, now))
+        result["web"] = {"available": app.web is not None, "durations": getattr(app.web, "durations", {}),
+                         "media": bool(getattr(app.web, "allow_media", False)),
+                         "browser": bool(getattr(app.web, "allow_browser", False)),
+                         "search": bool(getattr(app.web, "allow_search", False))}
+        used = {"schedules": schedule_policy.status(db, s)["used"], "calls": quota.calls(db, s, now)}
         if row["kind"] == "group":
             watch = watches.status(db, s, now)
             joined = participation.usage(db, s, now)

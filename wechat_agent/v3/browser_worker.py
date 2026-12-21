@@ -35,17 +35,21 @@ SNAPSHOT = """() => {
     const visible = document.body?.innerText || "";
     const title = document.title || "";
     const screen = title + "\\n" + visible.slice(0,32000);
-    if (document.querySelector('input[type=password], form[action*="login" i]') ||
-        /请.{0,5}登[录陆]|登[录陆](?:后|即可|查看更多)|需要登录|(?:sign|log) in (?:to|for)|login required/i.test(screen))
-        return {status: "login_required"};
+    const shown = e => !!e?.getClientRects().length && getComputedStyle(e).visibility !== "hidden" &&
+        !e.closest('[hidden],[aria-hidden=true]');
+    const has = selectors => Array.from(document.querySelectorAll(selectors)).some(shown);
     const article = document.querySelector("#js_content,article,main,[role=main]");
-    const body = (article?.innerText || visible).trim().slice(0,32000);
-    const short = body.replace(/\\s+/g, " ").length < (article ? 120 : 400);
-    if (document.querySelector('.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey],#challenge-form,' +
-        'iframe[src*="captcha" i],script[src*="captcha" i],[src*="challenges.cloudflare.com" i]') ||
-        (short && /安全验证|访问异常/.test(screen)) || /^(?:微信|公众号|系统)?(?:安全验证|访问异常)$/.test(title.trim()) ||
-        /人机验证|请完成验证|完成安全验证|进行安全验证|安全验证后继续|点击验证|去验证|访问过于频繁/.test(screen) ||
-        /captcha|cloudflare turnstile|verify you are human|access denied|checking your browser/i.test(screen))
+    const body = (shown(article) && article.innerText || visible).trim().slice(0,32000);
+    const short = body.replace(/\\s+/g, " ").length < (shown(article) ? 32 : 400);
+    const login = /请.{0,5}登[录陆]|登[录陆](?:后|即可|查看更多)|需要登录|(?:sign|log) in (?:to|for)|login required/i;
+    if ((short && (has('input[type=password],form[action*="login" i]') || login.test(screen))) ||
+        body.search(login) === 0) return {status: "login_required"};
+    const gate = /^(?:请先完成安全验证|请完成验证|请完成人机验证|环境异常，请去验证|verify you are human|checking your browser)/i;
+    if (has('.g-recaptcha,.h-captcha,.cf-turnstile,[data-sitekey],#challenge-form,' +
+        'iframe[src*="captcha" i],iframe[src*="challenges.cloudflare.com" i]') ||
+        /^(?:微信|公众号|系统)?(?:安全验证|访问异常)$/.test(title.trim()) ||
+        gate.test(visible.trim()) || gate.test(body) ||
+        (short && /安全验证|访问异常|人机验证|请完成验证|点击验证|去验证|访问过于频繁|captcha|cloudflare turnstile|verify you are human|access denied|checking your browser/i.test(screen)))
         return {status: "blocked"};
     const links = document.querySelectorAll('a[rel~="next" i][href],link[rel~="next" i][href]');
     const urls = links.length <= 8 ? [...new Set(Array.from(links, el => el.href))] : [];

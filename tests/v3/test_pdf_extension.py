@@ -128,7 +128,7 @@ def test_no_offer_outside_authorized_inputs(trial,scenario):
     if scenario == "other_actor":
         actor="bob"
         r.app.grant(scope,actor,GRANTS)
-        r.app.grant(ROOM,ALICE,GRANTS-{"history.read"})
+        r.app.grant(ROOM,ALICE,GRANTS-{"history.read"}, denied={"history.read"})
     ingest(r,("pdf",pdf()),scope=scope,actor=actor)
     if scenario == "disabled":
         r.app.set_skill(ROOM,"files",enabled=False)

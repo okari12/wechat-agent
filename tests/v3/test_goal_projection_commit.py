@@ -126,7 +126,7 @@ def test_denied_schedule_does_not_hide_completed_search(combined):
     r = combined
     r.web.pages = [[ARTICLE]]
     r.model.replies = [SEARCH, SCHEDULE, END]
-    r.app.grant(ROOM, ALICE, {"links.read", "web.search"})
+    r.app.grant(ROOM, ALICE, {"links.read", "web.search"}, denied={"schedule.repeat"})
     rid = run(r, PRIMARY + SECOND)
     deliver(r)
     assert private(r, rid)["status"] == "partial"
@@ -170,7 +170,7 @@ def test_real_bundle_text_fallback_cannot_confirm_originals(combined):
 
 def test_repeat_permission_denied_does_not_hide_completed_search(combined):
     r = combined
-    r.app.grant(ROOM, ALICE, {"history.read", "links.read", "web.search"})
+    r.app.grant(ROOM, ALICE, {"history.read", "links.read", "web.search"}, denied={"schedule.repeat"})
     r.web.pages = [[ARTICLE]]
     r.model.replies = [SEARCH, SCHEDULE, END]
     rid = run(r, PRIMARY + SECOND)

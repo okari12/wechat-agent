@@ -200,7 +200,7 @@ class PublicTools:
                 return public_evidence.collect(self, [(ref, page)], [], search=False, cached=media, visual=bool(media))
             page = self.turn.web.read(wire, browser=browser, media=self.fetch_media, timeout_s=timeout, **options)
             reply = public_evidence.article(self, ref, url, row, page)
-            if key and reply["safe_code"] == "ok" and not (reply.get("gaps") or reply.get("preview")):
+            if key and not page.truncated and reply["safe_code"] == "ok" and not (reply.get("gaps") or reply.get("preview")):
                 share_sources.remember(self, key, row, page, reply)
             return reply
         return public_evidence.article(self, ref, url, row, page)

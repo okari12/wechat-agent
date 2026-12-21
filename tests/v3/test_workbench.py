@@ -619,7 +619,7 @@ def test_quoted_table_follows_the_original_event_through_delivery(drawing, when)
     ledger(r)
     if when in ("unavailable", "permission"):
         if when == "permission":
-            r.app.grant(ROOM, ALICE, GRANTS - {"history.read"})
+            r.app.grant(ROOM, ALICE, GRANTS - {"history.read"}, denied={"history.read"})
         else:
             r.app.exclude(ROOM, "data")
         r.model.replies = ["请重发表格。"]

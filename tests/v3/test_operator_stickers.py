@@ -5,9 +5,11 @@ import pytest
 
 from wechat_agent.v3 import media
 from wechat_agent.v3.contracts import Rejected
+
 from .support import ALICE, ROOM
 from .test_media import first_pixel, offer, picture, put
-from .test_operator_commands import OTHER, panel
+from .test_operator_commands import OTHER
+from .test_operator_commands import panel as panel  # noqa: PLC0414 - shared pytest fixture
 from .test_operator_records import scoped
 
 PATH = "/v3/stickers/" + ROOM.key
@@ -18,7 +20,7 @@ def source(r):
     put(r, offer(r, "source-key"), picture(size=(1024, 720)))
     item, = r.mac.request("POST", "/v3/history/"+ROOM.key, {"request_id":"h"})["data"]["items"]
     assert item["images"] == [1] and "source-key" not in str(item)
-    return dict(seq=item["cursor"], ordinal=1)
+    return {"seq": item["cursor"], "ordinal": 1}
 
 
 def test_selected_media_and_role_stay_fixed_even_after_a_new_message(panel):
@@ -36,7 +38,7 @@ def test_selected_media_and_role_stay_fixed_even_after_a_new_message(panel):
     assert r.app.stickers(ROOM) == ["开心"] and r.phone.show()["data"]["stickers"]["labels"] == ["开心"]
     r.app.set_persona(ROOM, name="新角色", style="简明")
     r.app.save_sticker(ROOM, "开心", "later")
-    delete = dict(request_id="del", action="remove", revision=saved["revision"], label="开心")
+    delete = {"request_id": "del", "action": "remove", "revision": saved["revision"], "label": "开心"}
     with pytest.raises(Rejected, match="stale_revision"):
         r.mac.request("POST", PATH+"/changes", delete)
     r.phone.request("POST", PATH+"/changes", dict(delete, revision=r.phone.show()["revision"]))
@@ -52,10 +54,11 @@ def test_selected_media_and_role_stay_fixed_even_after_a_new_message(panel):
 def test_media_and_history_authorization_rechecked_after_thumbnail_generation(panel, monkeypatch):
     r = panel
     args = dict(request_id="t", **source(r))
+    r.app.grant(ROOM, ALICE, {"history.read"}, denied={"media.read"})
     for user in (scoped(r, "history"), scoped(r, "stickers"), scoped(r, "stickers", "history")):
         with pytest.raises(Rejected, match="unavailable"):
             user.request("POST", PATH+"/thumbnail", args)
-    r.app.grant(ROOM, ALICE, {"history.read", "media.read"})
+    r.app.grant(ROOM, ALICE, set(), denied=set())
     manager = scoped(r, "stickers", "history")
     with pytest.raises(Rejected):
         manager.request("POST", PATH+"/thumbnail", dict(args,path="user.png"))

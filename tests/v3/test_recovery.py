@@ -89,16 +89,16 @@ def test_reclaimed_worker_cannot_commit_when_returning_late(rig):
 
 def test_authorization_is_rechecked_after_model_and_before_begin(rig):
     def revoke():
-        rig.app.grant(ROOM, ALICE, set())
+        rig.app.grant(ROOM, ALICE, set(), denied={"schedule.repeat"})
         return MONTH
 
     ask(rig, "m", MONTHLY, revoke)
     assert not rig.app.jobs(ROOM, ALICE)
     assert rig.app.delivery.claim(ROOM, "desk") is None
-    rig.app.grant(ROOM, ALICE, {"schedule.repeat"})
+    rig.app.grant(ROOM, ALICE, {"schedule.repeat"}, denied=set())
     ask(rig, "b", MONTHLY, MONTH)
     row = rig.app.delivery.claim(ROOM, "desk")
-    rig.app.grant(ROOM, ALICE, set())
+    rig.app.grant(ROOM, ALICE, set(), denied={"schedule.repeat"})
     assert not rig.app.delivery.begin(ROOM, "desk", row.attempt)
     rig.now[0] = rig.app.jobs(ROOM, ALICE)[0].next_at
     assert rig.app.register_due() == 0

@@ -54,7 +54,8 @@ class Registry:
         native = isinstance(run, dict) and run.get("read")
         if native and share_sources.automatic(run):
             self.require(db, run, "answer")
-            return {"dialogue", "shares"}, {"links.read"}
+            self.require(db, run, "web_fetch")
+            return {"dialogue", "shares"}, grants & {"links.read", "links.media"}
         return {
             k
             for k, h in self.handlers.items()
@@ -82,7 +83,6 @@ class Registry:
             settings = share_sources.settings(db, s)
             if action not in {"answer", "web_fetch"} or not settings or not settings["auto"] or not run.get("read"):
                 raise Rejected("skill_disabled")
-            grants.add("links.read")
         if not h or h.native_only and not (isinstance(run, dict) and run.get("read")):
             raise Rejected("invalid_skill")
         if code := self._denial(

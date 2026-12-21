@@ -260,7 +260,7 @@ def test_old_cursor_and_fresh_recall_enforce_current_timeline(room, hidden):
             db.execute("INSERT INTO conversation_resets SELECT s,?,seq FROM events WHERE key='old'", (who,))
     if hidden in ("archive", "grant"):
         if hidden == "grant":
-            r.app.grant(ROOM, ALICE, set())
+            r.app.grant(ROOM, ALICE, set(), denied={"history.read"})
         else:
             r.app.set_skill(ROOM, "archive", enabled=False)
         with pytest.raises(Rejected):

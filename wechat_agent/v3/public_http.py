@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager, nullcontext
 from threading import BoundedSemaphore
+from typing import NamedTuple
 from urllib.parse import unquote_plus, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -79,11 +80,22 @@ def trace_event_only(event, info):
         info.clear()
 
 
-def _read_bounded(response, end, limit):
+class Document(NamedTuple):
+    url: str
+    status: int
+    kind: str = ""
+    text: str = ""
+    truncated: bool = False
+
+
+def _read_bounded(response, end, limit, *, html=False):
     encoding = response.headers.get("content-encoding", "identity").lower().strip() or "identity"
     length = response.headers.get("content-length")
+    # Only uncompressed HTML has a usable prefix without an authentication trailer.
+    prefix = html and encoding == "identity"
     if (encoding not in ("identity", "gzip", "deflate") or length is not None
-            and (not length.isascii() or not length.isdecimal() or len(length) > 12 or int(length) > limit)):
+            and (not length.isascii() or not length.isdecimal() or len(length) > 12
+                 or not prefix and int(length) > limit)):
         return None
     body, raw_total = bytearray(), 0
     # Even an in-memory transport may cache decoded bytes before validating the gzip trailer.
@@ -95,6 +107,11 @@ def _read_bounded(response, end, limit):
     for chunk in chunks:
         remaining(end)
         raw_total += len(chunk)
+        if length is not None and raw_total > int(length):
+            return None
+        if prefix and raw_total >= limit and (length is None or int(length) > limit):
+            body.extend(memoryview(chunk)[:limit - len(body)])
+            return body, True
         if raw_total > limit:
             return None
         if codec:
@@ -110,7 +127,7 @@ def _read_bounded(response, end, limit):
     # eof includes verification of the checksum/trailer. flush() alone accepts truncated streams.
     if codec and not codec.eof or length is not None and raw_total != int(length):
         return None
-    return body
+    return body, False
 
 
 class PublicHTTP:
@@ -164,13 +181,15 @@ class PublicHTTP:
             with transport as http, closing(http.handle_request(request)) as response:
                 response.request = request
                 if redirects and response.is_redirect and "location" in response.headers:
-                    from .sites.content import content_rule
+                    from .sites.content import challenge_url
 
                     nxt = public_url(urljoin(url, response.headers["location"]))
                     # Stop here. Never submit a challenge token, including to the same host.
-                    if content_rule(nxt).blocked or login_url(nxt):
+                    if challenge_url(nxt) or login_url(nxt):
                         yield redact(nxt), response
                         return
+                    if private and urlsplit(nxt).hostname != host:
+                        raise Unsafe("egress_denied")
                     if route:
                         route = route.follow(nxt)
                     url = route.initial if route else nxt
@@ -180,24 +199,32 @@ class PublicHTTP:
         raise Unsafe("redirect_limit")
 
     def get(self, raw, *, end, host_only="", route=None, private=None):
+        from .sites.content import challenge_url
+        from .sites.requests import Request
+
+        if route is not None and not isinstance(route, Request):
+            raise Unsafe("egress_denied")
+        if challenge_url(public_url(raw)):
+            return Document(redact(raw), 403)
         with self.stream(raw, end=end, accept="text/html,text/plain,application/rss+xml",
                          host_only=host_only, route=route, private=private) as (url, response):
+            if challenge_url(url) or response.headers.get("cf-mitigated") == "challenge":
+                return Document(redact(url), 403)
             if response.status_code != 200:
-                return url, response.status_code, "", ""
-            if response.headers.get("cf-mitigated") == "challenge":
-                return url, 403, "", ""
+                return Document(url, response.status_code)
             kind = response.headers.get("content-type", "").partition(";")[0].lower().strip()
             if kind == "video/mp4":
-                return url, 200, kind, ""
+                return Document(url, 200, kind)
             if kind not in ("text/html", "text/plain", "application/xhtml+xml", "application/rss+xml",
                             "text/xml", "application/xml"):
-                return url, 415, "", ""
-            body = _read_bounded(response, end, LIMIT)
-            if body is None:
-                return url, 413, "", ""
+                return Document(url, 415)
+            data = _read_bounded(response, end, LIMIT, html=kind == "text/html")
+            if data is None:
+                return Document(url, 413)
+            body, partial = data
             encoding = (response.charset_encoding or "utf-8").lower()
             encoding = encoding if encoding in ("utf-8", "gb2312", "gbk", "gb18030", "big5") else "utf-8"
-            return url, 200, kind, body.decode(encoding, errors="replace")
+            return Document(url, 200, kind, body.decode(encoding, errors="ignore" if partial else "replace"), partial)
 
     def metadata(self, url, end):
         with self.stream(url, end=end, accept="application/json", redirects=False) as (final, response):
@@ -207,10 +234,14 @@ class PublicHTTP:
             data = _read_bounded(response, end, 256 * 1024)
             if data is None:
                 return {}
-            result = json.loads(data)
+            result = json.loads(data[0])
             return result if isinstance(result, dict) else {}
 
     def download(self, raw, file, *, end, kind, limit, route=None):
+        from .sites.requests import MediaRequest
+
+        if route is not None and not isinstance(route, MediaRequest):
+            raise Unsafe("egress_denied")
         types = {"video": ("video/mp4", "application/octet-stream"),
                  "image": ("image/jpeg", "image/png", "image/webp")}.get(kind)
         if not types or type(limit) is not int or not 0 < limit <= 200 * 1024**2:
@@ -218,7 +249,8 @@ class PublicHTTP:
         with self.stream(raw, end=end, accept=",".join(types), route=route) as (url, response):
             if response.status_code == 401 or login_url(url):
                 raise Unsafe("login_required")
-            if response.status_code in (403, 429) or response.headers.get("cf-mitigated") == "challenge":
+            from .sites.content import challenge_url
+            if challenge_url(url) or response.status_code in (403, 429) or response.headers.get("cf-mitigated") == "challenge":
                 raise Unsafe("restricted")
             mime = response.headers.get("content-type", "").partition(";")[0].lower().strip()
             if (response.status_code != 200 or mime not in types or response.headers.get("content-range")

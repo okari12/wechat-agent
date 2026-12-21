@@ -158,7 +158,7 @@ def test_connection_group_rights_and_cost_apply_before_dispatch(hosted, conditio
     if condition == "off":
         r.app.set_skill(ROOM, "hosted_search", enabled=False)
     elif condition in ("no_read", "no_search"):
-        r.app.grant(ROOM, ALICE, {"web.search"} if condition == "no_read" else {"links.read"})
+        r.app.grant(ROOM, ALICE, set(), denied={"links.read" if condition == "no_read" else "web.search"})
     elif condition == "quota":
         with r.app.store.write() as db:
             cfg = quota.limits(db, ROOM.key, r.app.budget)

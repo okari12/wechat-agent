@@ -9,7 +9,9 @@
   vision:'识图',voice_input:'语音输入',voice_output:'语音回复'
  };
  const rights={
-  'charts.draw':'绘图','images.create':'创建插画','hosted.image':'使用模型生图额度','sandbox.run':'使用隔离计算','history.read':'读取历史','links.media':'提取分享媒体','links.read':'读取链接',
+  'chat.reply':'对话与人设互动','chat.mention':'点名其他成员','memory.personal':'本人偏好与记忆','schedule.personal':'个人提醒',
+  'files.read':'读群文件','files.send':'发送文件','mcp.write':'外部服务写入',
+  'charts.draw':'绘图','images.create':'创建插画','hosted.image':'使用模型生图额度','sandbox.run':'使用隔离计算','history.read':'读取历史','links.media':'提取分享媒体','links.read':'读取链接','links.render':'使用受控浏览器',
   'media.read':'查看图片','memory.manage':'管理群记忆','quotes.manage':'管理金句','schedule.agent':'定时委托与问题跟进',
   'schedule.repeat':'循环提醒','schedule.report':'定时群报','schedule.watch':'事件监听','voice.transcribe':'转写他人语音','web.search':'网页搜索'
  };
@@ -187,11 +189,17 @@
  };
  function permissions(member){
   if(!member)return empty('没有已确认身份的成员');
-  const caps=new Set(member.capabilities);
+  const caps=new Set(member.explicit_grants),denied=new Set(member.explicit_denials),live=new Set(member.capabilities);
+  const items=scope().capabilities.map(k=>{
+   const state=live.has(k)?(caps.has(k)?'可用':'继承群设置'):(denied.has(k)?'已拒绝':'未生效');
+   return '<div class="stack"><strong>'+esc(rights[k]||k)+' · '+state+'</strong>'+row(
+    '<label class="check option"><input type="checkbox" data-cap="'+esc(k)+'" '+(caps.has(k)?'checked':'')+'>单独授权</label>'+
+    '<label class="check option"><input type="checkbox" data-deny="'+esc(k)+'" '+(denied.has(k)?'checked':'')+'>拒绝</label>')+'</div>';
+  });
   return '<div data-edit="grants" class="stack"><p>成员 ID　'+esc(member.actor)+'</p>'+
-   fields(scope().capabilities.map(k=>'<label class="check option"><input type="checkbox" data-cap="'+esc(k)+'" '+(caps.has(k)?'checked':'')+'>'+esc(rights[k]||k)+'</label>').join(''))+
-   between('<small>授权来源 · '+({console:'控制台',service:'服务配置'}[member.source]||'尚未授权')+'</small>',
-    row(btn('clearCaps','取消全选')+btn('save-grants','保存权限','primary')))+'</div>';
+   '<p>两项都不勾选时继承群设置。拒绝优先，单独授权不能打开群内已关闭的功能。</p>'+fields(items.join(''))+
+   between('<small>授权来源 · '+({console:'控制台',service:'服务配置',room:'群设置'}[member.source]||'尚未授权')+'</small>',
+    row(btn('clearCaps','恢复继承')+btn('save-grants','保存权限','primary')))+'</div>';
  }
  views[7]=s=>{
   if(!s.enabled)return empty('请先启用会话');
@@ -208,11 +216,13 @@
   v3.actor=t.value=actor;v3.pending();
   $('#grantEditor').innerHTML=permissions(scope().members.find(m=>m.actor===actor));
  };
- actions.clearCaps=()=>{document.querySelectorAll('[data-cap]').forEach(c=>c.checked=false);v3.pending('grants')};
+ actions.clearCaps=()=>{document.querySelectorAll('[data-cap],[data-deny]').forEach(c=>c.checked=false);v3.pending('grants')};
  actions['save-grants']=async()=>{
   const capabilities=[...document.querySelectorAll('[data-cap]:checked')].map(e=>e.dataset.cap);
-  if(!await ask('确认更新此成员的权限？',v3.actor+'\n'+(capabilities.map(k=>rights[k]||k).join('、')||'撤销全部权限')))return;
-  await patch('grants',{actor:v3.actor,capabilities});
+  const denied=[...document.querySelectorAll('[data-deny]:checked')].map(e=>e.dataset.deny);
+  const list=ks=>ks.map(k=>rights[k]||k).join('、')||'无';
+  if(!await ask('确认更新此成员的权限？',v3.actor+'\n单独授权 '+list(capabilities)+'\n拒绝 '+list(denied)+'\n其余按群设置执行'))return;
+  await patch('grants',{actor:v3.actor,capabilities,denied});
  };
  actions.loadMembers=async b=>{
   const s=scope(), reply=await get('/v3/members/'+s.id,{after:s.after});

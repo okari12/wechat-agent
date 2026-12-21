@@ -51,7 +51,7 @@ def register(db, s, msg):
         if len(url) <= 2048:
             db.execute("INSERT INTO share_sources VALUES(?,?,?,?,?,?)",
                        (s, msg.key, ordinal, url, card.title if card else "", card.description if card else ""))
-    if not cfg["auto"] or len(urls) != 1 or msg.actor == policy(db, s)["account"]:
+    if not cfg["auto"] or len(urls) != 1 or "links.read" not in capabilities(db, s, msg.actor):
         return False
     try:
         public_url(urls[0])
@@ -111,7 +111,7 @@ def access(db, run, *, search=False):
             cfg = dict(cfg, browser=0, search=int("search" in bound["skills"]))
     auto = automatic(run)
     permit = cfg and ((cfg["search"] and "web.search" in grants and not auto) if search else
-                      (cfg["auto"] if auto else "links.read" in grants))
+                      ("links.read" in grants and (not auto or cfg["auto"])))
     if not permit:
         raise Rejected("access_changed")
     if cfg["browser"] and not can_render(db, run, grants, cfg):

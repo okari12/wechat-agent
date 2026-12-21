@@ -7,6 +7,56 @@ from .storage import policy
 OPTIONAL = frozenset({"files", "fortune", "sandbox", "illustrations", "hosted_search", "hosted_image", "grounded_memory"})
 
 
+# The first three operations already belonged to each conversation. The remaining
+# defaults apply to verified group members only, never to a DM or a console login.
+PERSONAL = frozenset({"chat.reply", "memory.personal", "schedule.personal"})
+INHERITED = frozenset({"history.read", "files.read", "media.read", "links.read",
+                       "links.media", "web.search", "schedule.repeat"})
+_CAP_SKILLS = {
+    "chat.reply": ("dialogue",), "chat.mention": ("dialogue",),
+    "memory.personal": ("memory",), "memory.manage": ("group_notes",),
+    "history.read": ("archive",), "quotes.manage": ("quote_management",),
+    "schedule.personal": ("schedules",), "schedule.repeat": ("schedules",),
+    "schedule.report": ("schedules", "group_insights"), "schedule.agent": ("schedules",),
+    "schedule.watch": ("schedules",), "media.read": ("vision",), "voice.transcribe": ("voice_input",),
+    "files.read": ("files",), "files.send": ("files",), "sandbox.run": ("sandbox",),
+    "charts.draw": ("charts",), "images.create": ("illustrations",), "hosted.image": ("hosted_image",),
+    "links.read": ("shares",), "links.media": ("shares", "share_media"),
+    "links.render": ("shares",), "web.search": ("search",), "mcp.write": ("external_proposal",),
+}
+CAPABILITIES = frozenset(_CAP_SKILLS)
+
+
+def room_capabilities(db, room):
+    """Combine skill switches with actual per-room service settings, without granting a service."""
+    s = room["s"]
+    switches = dict(db.execute("SELECT name,enabled FROM features WHERE s=?", (s,)))
+    enabled = {cap for cap, names in _CAP_SKILLS.items()
+               if all(switches.get(k, k not in OPTIONAL) for k in names)}
+    # Local and provider-backed image generation share a base grant. Billing
+    # still requires hosted.image, the provider switch and the cost ledger.
+    if "hosted.image" in enabled:
+        enabled.add("images.create")
+    media, web, render, search, video, voice, repeat = db.execute(
+        "SELECT m.enabled,w.enabled,w.browser,w.search,json_extract(v.value,'$.enabled'),"
+        "a.input_enabled,coalesce(g.member_repeat,1) FROM scopes c "
+        "LEFT JOIN media_policy m USING(s) LEFT JOIN share_settings w USING(s) "
+        "LEFT JOIN video_settings v USING(s) LEFT JOIN voice_settings a USING(s) "
+        "LEFT JOIN group_options g USING(s) WHERE c.s=?", (s,),
+    ).fetchone()
+    for cap, on in (("media.read", media), ("voice.transcribe", voice), ("links.read", web),
+                    ("links.render", web and render), ("web.search", web and search),
+                    ("links.media", web and video)):
+        if not on:
+            enabled.discard(cap)
+    defaults = set(PERSONAL)
+    if room["kind"] == "group":
+        defaults.update(INHERITED)
+        if not repeat:
+            defaults.discard("schedule.repeat")
+    return defaults, enabled
+
+
 def flags(db, s):
     policy(db, s)
     return {r[0]: bool(r[1]) for r in db.execute("SELECT name,enabled FROM features WHERE s=?", (s,))}

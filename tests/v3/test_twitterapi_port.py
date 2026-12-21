@@ -102,7 +102,7 @@ def test_explicit_x_post_attribution_and_media_are_not_derived_from_tracking_fie
     page = x.post(POST, 8).pages[0]
     assert page.images == (PHOTO + "?name=orig",) and page.video_candidates == (VIDEO,)
     assert page.duration == 2.3
-    assert POST not in page.media_request(VIDEO).screen(VIDEO)
+    assert page.media_request(VIDEO).screen(VIDEO) == VIDEO
 
 
 def test_article_blocks_become_primary_evidence_in_one_accounted_read(trial):

@@ -548,6 +548,7 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA foreign_keys=ON")
             db.executescript("BEGIN IMMEDIATE;\nPRAGMA application_id=0x57584133;\n" + _SCHEMA)
+            _upgrade_permissions(db)
             knowledge_schema.upgrade_slots(db)
             knowledge_schema.install_topics(db)
             db.execute(activity_schema.PRIVATE_NOTE_TRIGGER)
@@ -628,8 +629,55 @@ def policy(db, s):
     return row
 
 
+def _upgrade_permissions(db):
+    """Old grants were positive-only. An edited, emptied list was a full revocation."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_denials'").fetchone():
+        return
+    from .features import INHERITED
+
+    db.execute("CREATE TABLE member_denials(s TEXT NOT NULL REFERENCES scopes, actor TEXT NOT NULL, "
+               "capability TEXT NOT NULL, PRIMARY KEY(s,actor,capability))")
+    db.executemany(
+        "INSERT INTO member_denials SELECT m.s,m.actor,? FROM members m JOIN scopes sc USING(s) "
+        "WHERE sc.kind='group' AND m.revision>0 AND NOT EXISTS "
+        "(SELECT 1 FROM grants g WHERE g.s=m.s AND g.actor=m.actor)",
+        ((cap,) for cap in INHERITED),
+    )
+
+
+def overrides(db, s, actor):
+    granted, denied = set(), set()
+    for cap, negative in db.execute(
+        "SELECT capability,0 FROM grants WHERE s=? AND actor=? UNION ALL "
+        "SELECT capability,1 FROM member_denials WHERE s=? AND actor=?", (s, actor, s, actor)
+    ):
+        (denied if negative else granted).add(cap)
+    return granted, denied
+
+
+def member_scope(db, s, actor):
+    """A live event or a host-bound member establishes identity only in this scope."""
+    if not actor or actor == "notify@all":
+        return None
+    return db.execute(
+        "SELECT * FROM scopes WHERE s=? AND enabled AND account!=? AND "
+        "((kind='dm' AND peer=?) OR (kind='group' AND ("
+        "EXISTS(SELECT 1 FROM members WHERE s=? AND actor=?) OR "
+        "EXISTS(SELECT 1 FROM events WHERE s=? AND actor=? AND NOT excluded "
+        "AND origin='live' AND kind NOT IN ('bot','system')))))",
+        (s, actor, actor, s, actor, s, actor),
+    ).fetchone()
+
+
 def capabilities(db, s, actor):
-    return {r[0] for r in db.execute("SELECT capability FROM grants WHERE s=? AND actor=?", (s, actor))}
+    from .features import room_capabilities
+
+    room = member_scope(db, s, actor)
+    if not room:
+        return set()
+    defaults, enabled = room_capabilities(db, room)
+    granted, denied = overrides(db, s, actor)
+    return ((defaults | granted) - denied) & enabled
 
 
 def grant_version(db, s, actor):

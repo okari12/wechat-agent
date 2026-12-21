@@ -176,7 +176,8 @@ def test_initial_grants_and_scope_are_one_transaction(tmp_path):
         app.grant(scope, "owner", set())
         bind_local(app.store, scope, "owner")
         with app.store.read() as db:
-            assert capabilities(db, scope.key, "owner") == set()
+            assert "schedule.report" not in capabilities(db, scope.key, "owner")
+            assert not db.execute("SELECT * FROM grants").fetchall()
         with pytest.raises(ValueError):
             bind_local(app.store, Scope("sample", "group", "another"), "owner")
         app.configure(scope, enabled=False)

@@ -69,6 +69,7 @@ def test_report_and_render_reuse_frozen_snapshot(rig):
 
 
 def test_no_writes_for_unauthorized_or_forged_target(rig):
+    rig.app.grant(ROOM, "bob", set(), denied={"schedule.repeat"})
     ask(rig, "other", MONTHLY, MONTH, "bob")
     assert not rig.app.jobs(ROOM, "bob")
     ask(rig, "forged", MONTHLY, dict(MONTH, target="other"))

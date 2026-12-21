@@ -278,7 +278,7 @@ def test_security_subject_with_real_article_body_is_not_a_challenge(host, tag, t
 
 @pytest.mark.parametrize("gate", [
     "<title>安全验证</title>", "<title>微信访问异常</title>", "请先完成安全验证后继续访问",
-    "环境异常，请去验证", "<div class='cf-turnstile'></div>", '<script src="hcaptcha.js"></script>',
+    "环境异常，请去验证", "<div class='cf-turnstile'></div>", '<form id="challenge-form"></form>',
     "<iframe src='https://challenges.cloudflare.com/test'></iframe>", "<div data-sitekey='key'></div>",
 ])
 def test_verification_signals_win_even_with_long_article_markup(gate):

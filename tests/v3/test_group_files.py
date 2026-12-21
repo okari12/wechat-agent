@@ -125,8 +125,8 @@ def test_ticket_hash_scope_expiry_and_revocation(trial):
         assert r.app.files.upload(ROOM, ticket, raw, checksum) == "ready"
     with pytest.raises(Rejected, match="media_conflict"):
         r.app.files.upload(ROOM, ticket, b"new", sha256(b"new").hexdigest())
-    r.app.grant(ROOM, ALICE, GRANTS - {"files.read"})
-    r.app.grant(ROOM, ALICE, GRANTS)
+    r.app.grant(ROOM, ALICE, GRANTS - {"files.read"}, denied={"files.read"})
+    r.app.grant(ROOM, ALICE, GRANTS, denied=set())
     with pytest.raises(Rejected, match="invalid_ticket"):
         r.app.files.upload(ROOM, ticket, raw, checksum)
     r.app.receive(ROOM, Message("late", ALICE, "", r.now[0], kind="file", files=("file.txt",)))
@@ -138,9 +138,10 @@ def test_ticket_hash_scope_expiry_and_revocation(trial):
 
 def test_permission_before_ingest_and_atomic_batch_limit(trial, monkeypatch):
     r = ready(trial, GRANTS - {"files.read"})
+    r.app.grant(ROOM, ALICE, set(), denied={"files.read"})
     r.app.receive(ROOM, Message("off", ALICE, "", r.now[0], kind="file", files=("a.txt",)))
     assert not r.app.files.tickets(ROOM, "off")
-    r.app.grant(ROOM, ALICE, GRANTS)
+    r.app.grant(ROOM, ALICE, GRANTS, denied=set())
     with pytest.raises(Rejected):
         Message("large", ALICE, "", r.now[0], kind="file", files=("x.txt",)*5)
     monkeypatch.setattr(formats, "MAX_BATCH", 10)

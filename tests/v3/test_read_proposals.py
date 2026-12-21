@@ -152,15 +152,15 @@ def test_wrong_semantics_never_become_jobs(native, message, args):
 
 def test_schedule_permission_checked_before_proposal_and_commit(native):
     r = native
-    r.app.grant(ROOM, ALICE, {"history.read"})
+    r.app.grant(ROOM, ALICE, {"history.read"}, denied={"schedule.repeat"})
     r.model.replies = [plan(), "没有重复提醒权限。"]
     run(r, REQUEST)
     assert result(r.model.calls[-1], "change")["safe_code"] in {"repeat_forbidden", "permission_denied"}
     assert "权限" in deliver(r).text and not r.app.jobs(ROOM, ALICE)
-    r.app.grant(ROOM, ALICE, {"schedule.repeat"})
+    r.app.grant(ROOM, ALICE, set(), denied=set())
 
     def revoke():
-        r.app.grant(ROOM, ALICE, set())
+        r.app.grant(ROOM, ALICE, set(), denied={"schedule.repeat"})
         return "已设置"
 
     r.model.replies = [plan(), revoke]

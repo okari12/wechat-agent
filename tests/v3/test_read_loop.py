@@ -94,7 +94,7 @@ def test_recall_chains_by_native_id_without_replaying_assistant_draft(trial):
 )
 def test_hidden_tools_never_run_or_fallback_to_old_planner(trial, first):
     r = trial
-    r.app.grant(ROOM, ALICE, {"history.read"})
+    r.app.grant(ROOM, ALICE, {"history.read"}, denied={"web.search", "links.read"})
     r.model.replies = [first, "这项功能现在用不了。"]
     rid = run(r)
     assert r.app.status(ROOM, ALICE, rid)["reason"] != "answer"
@@ -462,7 +462,7 @@ def test_recovery_requires_permission_explicit_read_a_wall_and_issued_reference(
     r = trial
     r.web.allow_recovery = mode != "off"
     if mode == "permission":
-        r.app.grant(ROOM, ALICE, {"links.read", "history.read"})
+        r.app.grant(ROOM, ALICE, {"links.read", "history.read"}, denied={"web.search"})
     text = {
         "no_search": "看看，不要搜",
         "original": "只读原文",
@@ -771,7 +771,7 @@ def test_x01_login_wall_rephrase_in_english_and_verify_article(trial):
 def test_first_empty_local_lookup_only_suggests_authorized_alternatives(trial, network):
     r = trial
     if not network:
-        r.app.grant(ROOM, ALICE, {"history.read"})
+        r.app.grant(ROOM, ALICE, {"history.read"}, denied={"web.search"})
     r.model.replies = [
         tools(("first", "recall", {"query": "青松馆"})),
         tools(("second", "recall", {"query": "青松"})),
@@ -822,7 +822,7 @@ def test_stall_does_not_extend_bad_or_local_only_lookups(trial, reason):
     elif reason == "invalid":
         second = tools(("bad", "recall", {"query": "   "}))
     elif reason == "revoked":
-        r.app.grant(ROOM, ALICE, {"history.read"})
+        r.app.grant(ROOM, ALICE, {"history.read"}, denied={"web.search"})
     elif reason == "budget":
         with r.app.store.write() as db:
             config = quota.limits(db, ROOM.key, r.app.budget)
