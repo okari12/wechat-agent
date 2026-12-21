@@ -126,8 +126,12 @@ class Request:
 
     def follow(self, url):
         src, dst = urlsplit(self.initial), urlsplit(url)
-        if not matches(dst.hostname, self.hosts):
-            raise Unsafe("egress_denied")
+        hosts = self.hosts
+        if not matches(dst.hostname, hosts):
+            if self.origin == "site_media" and dst.path and dst.path == src.path:
+                hosts = (dst.hostname,)
+            else:
+                raise Unsafe("egress_denied")
         # A short link may resolve once. A resolved post must retain its original identity.
         if (
             self.origin == "user_shared"
@@ -144,7 +148,7 @@ class Request:
             raise Unsafe("egress_denied")
         if self.profile.redirect:
             url = self.profile.redirect(self.initial, url)
-        return replace(self, initial=target(url))
+        return replace(self, initial=target(url), hosts=hosts)
 
     def private_fields(self, url):
         return (
