@@ -97,9 +97,11 @@ class _Article(HTMLParser):
             if tag == self.ignored[-1]:
                 self.ignored.append(tag)
             return
+        is_target_article = bool(self.article_id and not self.depth and fields.get("id") == self.article_id)
         style = "".join((fields.get("style") or "").casefold().split())
-        hidden = ("hidden" in fields or fields.get("aria-hidden") == "true"
-                  or "display:none" in style or "visibility:hidden" in style)
+        hidden = (not is_target_article
+                  and ("hidden" in fields or fields.get("aria-hidden") == "true"
+                       or "display:none" in style or "visibility:hidden" in style))
         if hidden or tag in ("script", "style", "nav", "noscript", "svg", "template") or (tag == "footer" and not self.depth):
             if tag not in ("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"):
                 self.ignored.append(tag)

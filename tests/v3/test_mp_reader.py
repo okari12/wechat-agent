@@ -150,3 +150,15 @@ def test_article_collects_at_most_twelve_pictures_from_body():
     assert page.media_request(pictures[0]).screen(pictures[0]) == pictures[0]
     with pytest.raises(Unsafe):
         page.media_request(pictures[-1])
+
+
+def test_mp_js_content_hidden_until_js_fade_in_is_still_extracted():
+    photo = "https://mmbiz.qpic.cn/mmbiz_png/pic/640"
+    html = (
+        '<title>前沿模型</title>'
+        f'<div class="rich_media_content" id="js_content" style="visibility: hidden; opacity: 0; ">'
+        f'<p>{BODY}</p><span style="display:none">hidden noise</span>'
+        f'<img data-src="{photo}"></div>'
+    )
+    page = reader(lambda _: httpx.Response(200, html=html), sites=configured(["wechat"])).read(URL)
+    assert page.status == "ok" and page.text == BODY and "hidden noise" not in page.text and page.images == (photo,)
