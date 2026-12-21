@@ -26,11 +26,17 @@ _RECORD = re.compile(
 )
 _PATH = re.compile(r"^([1-9]\d{0,2}(?:\.[1-9]\d{0,2}){0,4})\s+(?=\[)")
 RECORD_INSTRUCTIONS = (
-    "forwarded_material 是同一份转发记录的原文，行首编号是原层级。image_slots 给出各图的原编号、路径和状态，"
-    "images_in_order 对应实际附图。same_as 指相同图片，不能当作两份凭证。不要把后面的图片移到缺图位置。"
-    "对账时核对每笔事项和凭证，文字与同一笔票据只计一次。材料不全时仅报能确认的小计，说明缺项及位置，"
-    "不能用旁人的图片或历史材料推断缺失金额。缺图时系统会补上缺图编号，请尽量解释缺的事项。"
+    "forwarded_material 是同一份转发记录，行首编号是原层级。逐笔核对，凭证只计一次。"
+    "材料不全只报可确认的小计与缺项，勿从历史或旁人材料推断金额。"
 )
+IMAGE_INSTRUCTIONS = (
+    "按 images_in_order 对图，缺失不猜。image_slots 标原编号、路径及状态，same_as 是重复图，勿错位或重复计数。"
+)
+
+
+def guidance(info):
+    notes = RECORD_INSTRUCTIONS if "forwarded_material" in info else ""
+    return notes + IMAGE_INSTRUCTIONS if info.get("image_count") or info.get("image_gap") else notes
 
 
 def bind_record(db, run, current, grants):

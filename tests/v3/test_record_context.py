@@ -64,6 +64,7 @@ def test_nested_material_boundaries_and_original_order(trial, quote):
     r.model.replies = [ANSWER]
     rid = run(r, AUDIT, reply_to=record if quote else "")
     view = data(r.model.calls[0])
+    assert "images_in_order" in r.model.calls[0]["instructions"]
     assert "64元" in view["forwarded_material"] and "2.1" in view["forwarded_material"]
     assert view["images_in_order"] == [{"ordinal": 2, "path": "2.2"}, {"ordinal": 3, "path": "2.3"}]
     assert view["image_slots"][0] == {"ordinal": 1, "path": "2.1", "state": "unavailable"}
@@ -104,6 +105,7 @@ def test_quoted_long_record_with_disabled_vision_preserves_the_end_of_the_text(t
     view = data(r.model.calls[0])
     assert "64元" in view["forwarded_material"] and view["text_incomplete"]
     assert view["image_gap"] == "vision_unavailable" and "image_url" not in str(view)
+    assert "images_in_order" in r.model.calls[0]["instructions"] and "缺失不猜" in r.model.calls[0]["instructions"]
     assert "64元" in deliver(r).text
 
 

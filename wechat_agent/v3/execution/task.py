@@ -199,7 +199,7 @@ class Batch:
             self.items.clear()
             self.error = str(exc)
             detail = argument_hint(self.plugins[name][0], args, exc.field) if exc.field or self.error == "invalid_arguments" else ""
-            return {"safe_code": self.error, "proposal": "discarded", "hint": detail + "整批未执行，请修正后重新提交全部变更。"}
+            return {"safe_code": self.error, "proposal": "discarded", "hint": detail + "整批未执行，请修正后重新提交全部变更，最多八项。"}
         guide = self.plugins[name][3]
         extra = {"guide": guide(effects[0]["action"])} if guide else {}
         self.error = ""

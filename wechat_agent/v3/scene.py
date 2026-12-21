@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from base64 import b32encode
 from dataclasses import dataclass
 
 from . import features
@@ -45,11 +46,11 @@ def _messages(db, run, since, *, predicate="", params=(), limit=40, count_only=F
     )
 
 
-def nearby(db, run, *, target="", quote=None):
+def nearby(db, run, *, target="", quote=None, addresses=None):
     if not _eligible(db, run) or quote and quote.get("context_only"):
         return []
     return window.nearby(
-        db, run, run["anchor"] - NEARBY_MS, extended=aliases.active(db, run["s"]), target=target, quote=quote
+        db, run, run["anchor"] - NEARBY_MS, extended=aliases.active(db, run["s"]), target=target, quote=quote, addresses=addresses
     )
 
 
@@ -186,10 +187,9 @@ def reply_targets(db, run, *, device=False):
         if (row["excluded"] or (not current and (row["seq"] > view.through or row["at"] > view.end or not history))
                 or not user or user in ("notify@all", room["peer"]) or view.only and user != actor):
             continue
-        entry = {"source": row["key"], "actor": user} if device else {}
-        entry["reply_to"] = _token(run, "message", row["key"])
-        if current:
-            entry["trigger"] = True
+        entry = {"reply_to": _token(run, "message", row["key"]), "trigger": current}
+        if device:
+            entry.update(source=row["key"], actor=user)
         name = aliases.clean_name(row["author"], user)
         if name and redact(name) == name and not any(c in name for c in "@＠\r\n") and name.casefold() not in RESERVED_NAMES:
             entry.update(speaker=name, at=display(row["at"]))
@@ -199,8 +199,13 @@ def reply_targets(db, run, *, device=False):
     return result
 
 
-def project_targets(rows, nearby):
-    """Attach routing handles without adding any names to the model's authorized window."""
-    visible = {(v["speaker"], v.get("at")) for v in nearby if v.get("speaker") and not v.get("context_only")}
-    return [row if (row.get("speaker"), row.get("at")) in visible else
-            {k: v for k, v in row.items() if k not in ("speaker", "at")} for row in rows]
+def project_targets(rows):
+    """Encode the run-bound selectors once. A collision must never redirect a reply."""
+    fields = (("msg", "reply_to"), ("uid", "member"))
+    code = {t: k[0] + b32encode(bytes.fromhex(t))[:7].decode().lower()
+            for r in rows for k, key in fields if (t := r.get(key))}
+    wire = {short: token for token, short in code.items()}
+    if len(wire) != len(code):
+        raise Rejected("invalid_arguments")
+    return {r["source"]: {k: code[r[f]] for k, f in fields if f in r and (k == "msg" or r.get("speaker"))}
+            for r in rows}, wire

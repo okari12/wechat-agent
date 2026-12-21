@@ -9,19 +9,7 @@ from ..excerpts import excerpt
 from ..recollection.scope import PUBLISHED, Timeline
 from . import aliases, signals
 
-LIMIT = 48
-GUIDE = (
-    "quote.ref 指向当前引用的那句话，沿 reply_to 查被回复的原话。member_ref 只区分本窗口同名成员。"
-    "不要在回答中显示编号。缺失引用不能猜测，玩笑不能当真。图片说明只是当时生成的描述，不等于看过当前原图。"
-)
-
-
-def guidance(boundary, nearby):
-    if any("ref" in row for row in nearby):
-        boundary += GUIDE
-    if any(row.get("context_only") for row in nearby):
-        boundary += assistant.GUIDE
-    return boundary
+LIMIT = 20
 
 
 def _captions(db, view, keys):
@@ -52,18 +40,17 @@ def _rows(db, view, since, media):
     ).fetchall()[::-1]
 
 
-def nearby(db, run, since, *, extended=True, target="", quote=None):
+def nearby(db, run, since, *, extended=True, target="", quote=None, addresses=None):
     view = Timeline.bind(db, run)
     if extended:
         rows = _rows(db, view, since, image_notes.allowed(db, view.s, view.actor))
         captions = _captions(db, view, [r["key"] for r in rows if r["kind"] == "image"])
     else:
-        rows = view.select(db, since=since, predicate="AND origin='live'").fetchall()[::-1]
+        rows = view.select(db, since=since, predicate="AND origin='live'", limit=LIMIT).fetchall()[::-1]
         captions = {}
-    # Plain chat retains its 40-row text view. An explicit quote can point to a row already
-    # visible there. It cannot expand history, request a caption or bypass a disabled feature.
+    # An explicit quote can link an existing row, never expand the visible window.
     links = extended or bool(quote and target and any(row["key"] == target for row in rows))
-    rows = assistant.mix(db, dict(run), view, rows, since, LIMIT if extended else 40, target)
+    rows = assistant.mix(db, dict(run), view, rows, since, LIMIT, target)
     entries, refs, people = [], {}, {}
     parents = []
     previous = None
@@ -96,12 +83,17 @@ def nearby(db, run, since, *, extended=True, target="", quote=None):
             else:
                 entry["missing_description"] = True
         signature = row["actor"], row["author"], row["body"], row["reply_to"]
+        address = (addresses or {}).get(row["key"], {})
         if kind == "text" and entries and previous == signature:
+            # Fold exact repeats, but never confuse a quoted occurrence with its twin.
+            if row["key"] == target or ("msg" not in entries[-1] and not target):
+                entries[-1].update(address)
             entries[-1]["occurrences"] = entries[-1].get("occurrences", 1) + 1
             if links:
                 refs[row["key"]] = entries[-1]["ref"]
             continue
         previous = signature if kind == "text" else None
+        entry.update(address)
         entries.append(entry)
         if not links:
             continue

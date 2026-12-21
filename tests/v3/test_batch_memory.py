@@ -108,6 +108,9 @@ def test_limit_counts_objects_across_native_calls(book, n):
     assert result(r.model.calls[-1], "b")["safe_code"] == (
         "ok" if n == 8 else "batch_limit"
     )
+    if n > 8:
+        hint = result(r.model.calls[-1], "b")["hint"]
+        assert "整批未执行" in hint and "八项" in hint
     assert len(r.app.memories(ROOM, ALICE)) == (n if n == 8 else 0)
 
 

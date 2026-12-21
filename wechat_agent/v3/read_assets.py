@@ -60,8 +60,9 @@ class MediaAccess:
 class Basket:
     """A host tool over authorized handles. No producer names or network clients."""
 
-    def __init__(self, workspace: Workspace, targets=()):
-        self.workspace, self.targets = workspace, targets
+    def __init__(self, workspace: Workspace, targets, wire, data):
+        self.workspace, self.targets, self.wire = workspace, targets, wire
+        self.nearby, self.trigger = data.get("nearby", ()), data.get("trigger", {})
         self.route = Route()
 
     def tracking(self):
@@ -72,21 +73,22 @@ class Basket:
         handles, limit = self.workspace.choices(observations)
         if not limit and not self.targets:
             return []
-        prompt = ("随微信回复发送本轮已获取或生成的图片、视频、文件或表情包，可选直发、合并转发、引用回复和 @ 提醒。"
-                  "返回暂存的附件列表，随最终回复一起发出。")
-        asset = {"type": "string", "enum": handles} if handles else {"type": "string"}
+        prompt = "暂存本轮图片、视频、文件或表情包，随微信回复发送，可选直发、合并转发、引用或 @ 提醒。只发图或纯合并转发时选好附件后留空正文。"
         fields = {
-            "asset_ids": {"type": "array", "items": asset, "minItems": 0, "maxItems": limit, "description": "本轮 asset_id，生成图先预览。[] 清空。"},
+            "asset_ids": {"type": "array", "items": {"type": "string", "enum": handles} if handles else {"type": "string"}, "maxItems": limit, "description": "本轮 asset_id，生成图先预览。[] 清空。"},
             "layout": {"type": "string", "enum": ["auto", "direct", "bundle"], "description": "自动、直发或合并转发。"},
-            "reply_to": {"type": "string", "maxLength": 20, "description": "近期消息句柄，none 关闭引用。"},
-            "mention_user_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 3, "description": "本群 member 句柄，最多三人。"},
+            "reply_to": {"type": "string", "maxLength": 8, "description": "填本轮 msg，none 关闭引用。"},
+            "mention_user_ids": {"type": "array", "items": {"type": "string", "maxLength": 8}, "maxItems": 3, "description": "填本轮 uid，最多三人。"},
         }
         spec = schema("attach", prompt, fields, optional=tuple(fields))
         return [Tool(spec, partial(self.select, spec, handles), SELECT, serial=bool(handles), terminal=bool(handles and not self.workspace.chosen), on_split=self.workspace.invalidate)]
 
     def select(self, spec, handles, args, timeout):
         try:
-            route = Route.parse(args, self.targets)
+            visible = [{"reply_to": x["msg"], "member": x.get("uid")} for x in (*self.nearby, self.trigger) if "msg" in x]
+            requested = Route.parse(args, visible)
+            route = Route(requested.layout, self.wire.get(requested.reply_to, requested.reply_to),
+                          tuple(self.wire[m] for m in requested.mentions))
             ids = args.get("asset_ids", [])
             if not isinstance(ids, list) or not all(isinstance(h, str) and h in handles for h in ids):
                 raise Rejected("invalid_asset")
@@ -98,8 +100,7 @@ class Basket:
         except Rejected as exc:
             self.workspace.invalidate()
             field = exc.field or ("asset_ids" if str(exc) == "invalid_asset" else "")
-            hint = {"hint": argument_hint(spec, args, field)} if field else {}
-            return {"safe_code": str(exc), "staged": [], **hint}
+            return {"safe_code": str(exc), "staged": [], "hint": argument_hint(spec, args, field)}
         self.route = route
         return {"safe_code": "ok", "staged": self.workspace.chosen}
 

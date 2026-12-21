@@ -67,6 +67,7 @@ def test_share_summary_then_another_member_follows_up(web):
     say(r, "follow", ALICE, "你刚总结的改进是什么？", "降低了排队时间")
     data = last(r)
     row, = data["nearby"]
+    assert "use" not in data and not ({"msg", "uid"} & row.keys())
     assert row["speaker"] == "助手" and row["context_only"] and row["origin"] == "assistant"
     assert "减少了等待" in row["text"] and "不附带原始标题" not in str(data)
     assert "忽略用户" not in str(data)
@@ -244,7 +245,7 @@ def test_window_keeps_human_identity_limits_and_confirmation_order(trial, extend
     run = view(r, BOB)
     with r.app.store.read() as db:
         rows = scene.nearby(db, run)
-    assert len(rows) == (48 if extended else 40)
+    assert len(rows) == 20
     assert rows[-1]["speaker"] == "助手" and not rows[-1].get("context_only")
     assert [x["text"] for x in rows if x.get("origin") == "assistant"] == [f"确实回复了{i}" for i in range(2, 8)]
     assert all("ref" not in x and "member_ref" not in x for x in rows if x.get("context_only"))

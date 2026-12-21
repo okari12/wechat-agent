@@ -153,6 +153,7 @@ def test_mixed_batch_is_a_no_op_then_replanned_in_budget(wire_task, reverse):
         results = [(m["tool_call_id"], m["content"]) for m in r.bodies[1]["messages"] if m["role"] == "tool"]
     assert [i for i, _ in results] == [op["call_id"] for op in pair]
     assert all(json.loads(body)["safe_code"] == "split_required" for _, body in results)
+    assert all("分轮" in json.loads(body)["hint"] and "未执行" in json.loads(body)["hint"] for _, body in results)
     assert [j.text for j in r.app.jobs(ROOM, ALICE)] == ["发月报"]
     text = deliver(r).text
     assert "周五" in text and "发月报" in text and "周一" not in text

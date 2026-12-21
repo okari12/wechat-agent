@@ -118,16 +118,15 @@ def assemble(turn, run, actions):
     with turn.store.write() as db:
         check_lease(db, run, now := turn.clock())
         run["budget"] = turn.budget
+        source = sheet = history = notes = None
         if timer := run["job"]:
             bound = run["bound_task"] = job_tasks.scope(db, run)
             events = [{"body": bound["task"]["objective"], "key": "", "reply_to": "", "binding": "timer"}]
-            source = None
         else:
             events, source = request_view.capture(db, run)
         actions.require(db, run, "answer")
         visible, grants = actions.visible(db, run)
         batch, event = Batch(turn, run, actions), events[-1]
-        sheet = history = notes = None
         if source:
             if source.continuing:
                 visible &= {"shares", "search", "dialogue"}
@@ -141,19 +140,17 @@ def assemble(turn, run, actions):
         direct = source and not (source.bound or source.continuing or event.get("binding") or event.get("record"))
         writable = direct and local_tools(db, batch, visible, event, grants)
         body = event["body"]
-        if direct:
-            if not event["reply_to"] and (history := activity.requested(body) or scene.personal_request(body)):
-                actions.require(db, run, "recall")
-            elif "grounded_memory" in visible:
-                notes = view.bind(turn, run, event, actions, lambda: [d for a in batch.pending() for d in a.get("plan", ())])
+        if direct and not event["reply_to"] and (history := activity.requested(body) or scene.personal_request(body)):
+            actions.require(db, run, "recall")
+        elif direct and "grounded_memory" in visible:
+            notes = view.bind(turn, run, event, actions, lambda: [d for a in batch.pending() for d in a.get("plan", ())])
         private = bool(history and (isinstance(history, activity.ActivityHistory) or getattr(history, "count_only", False)))
-        targets = [] if private or timer else scene.reply_targets(db, run)
-        protected = {x[k] for x in targets for k in ("member", "reply_to") if k in x}
-        boundary = egress.Egress.bind(body, handles=protected.union(files.withheld if files else ()),
+        targets = [] if private or timer else scene.reply_targets(db, run, device=True)
+        addresses, wire = scene.project_targets(targets)
+        boundary = egress.Egress.bind(body, handles=set(wire).union(wire.values(), files.withheld if files else ()),
                 rows=sheet.rows if sheet else (), local=private or event.get("binding") == "local_revision")
         extra = turn.extension.bind(db, space, boundary, batch, writable) if turn.extension else None
         space.access.previous(db, space, event)
-        basket = Basket(space, targets)
         public = PublicTools(db, turn, run, event, grants, visible, space, actions, boundary)
         bench = workbench.enabled(db, turn, run, actions, visible, body, space, data_rows=sheet.rows if sheet else None)
         art = illustration.enabled(db, turn, run, actions, event) if direct and not history else None
@@ -161,7 +158,10 @@ def assemble(turn, run, actions):
             art.mount(space)
         card = cards.bind(db, turn, run, actions, space) if "illustrations" in visible and direct else None
         context = Context(db, turn, run, events, visible, grants, space, local=bool(timer or history or sheet or public.hosted or has_files),
-                        connected=bool(extra or public.can_search or public.can_fetch or public.hosted), profile=public.profile)
+                        connected=bool(extra or public.can_search or public.can_fetch or public.hosted), profile=public.profile, addresses=addresses)
+        if (trigger := addresses.get(run["event"])) and all(r.get("msg") != trigger["msg"] for r in context.data.get("nearby", ())):
+            context.data["trigger"] = trigger
+        basket = Basket(space, targets, wire, context.data)
         if files:
             files.context(context)
         if sheet:
@@ -182,8 +182,8 @@ def assemble(turn, run, actions):
         with turn.store.write() as db:
             check_lease(db, run, turn.clock())
             diagnostics.record(db, run, 0, "record", {"safe_code": "incomplete_material" if gap else "quote_unavailable"})
-    if targets:
-        context.data["reply_targets"] = scene.project_targets(targets, context.data.get("nearby", ()))
+    if public.can_search or public.can_fetch or public.hosted or space.sources:
+        context.instructions += "默认附来源，可用[参考来源]定位，勿复制网址。"
     if event.get("corrected"):
         context.data["last_correction"] = event["corrected"]
     public.bind_profile(context.images, context.info)

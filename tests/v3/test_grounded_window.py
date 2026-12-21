@@ -38,7 +38,7 @@ def test_bound_window_has_stable_reply_handles_and_never_merges_two_people(trial
     r.app.receive(ROOM, Message("b", "account1", "同意", r.now[0] - 40, author="阿蓝", reply_to="raw-51"))
     r.app.receive(ROOM, Message("c", "account2", "同意", r.now[0] - 20, author="蓝叶", reply_to="raw-1"))
     data = recent(r)
-    assert len(data) == 47
+    assert len(data) == 19  # 20 visible messages with one folded repeat
     assert data[-2]["occurrences"] == 2 and data[-1]["speaker"] == "蓝叶"
     assert data[-2]["reply_to"] == data[-4]["ref"]
     assert data[-1]["quote_unavailable"]

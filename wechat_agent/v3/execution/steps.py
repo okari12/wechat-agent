@@ -30,7 +30,7 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
             except MissingCapability as exc:
                 if not task.observed:
                     raise
-                note = diagnostics.requirement(exc.feature, str(exc))
+                note = diagnostics.requirement(exc.feature, str(exc)) + "请只用本轮列出的工具。"
                 refusal = {"safe_code": str(exc), "hint": note, "requirement": exc.feature}
                 pending.append({"name": call.name, "id": call.call_id, "discarded": refusal})
                 break
@@ -65,7 +65,7 @@ def accept(task: Task, calls, offered: dict[str, Tool], transcript):
             if candidate.policy.exclusive and candidate.on_split:
                 candidate.on_split()
         # The provider call is already metered. No tool in this rejected batch executed.
-        note = f"上一批全部未执行。请分轮重新调用，{(exclusive or changes)[0]} 必须单独调用。"
+        note = f"上一批全部未执行。外查与写入、计算请分轮重新调用，{(exclusive or changes)[0]} 必须单独调用。"
         task.state.update(split_once=True, repair_note=note)
         task.save(split=True)
         return {"safe_code": "split_required", "hint": note}

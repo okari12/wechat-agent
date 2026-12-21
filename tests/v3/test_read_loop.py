@@ -501,7 +501,8 @@ def test_scene_retains_group_voices_and_only_folds_exact_same_actor_repeats(tria
     rows = data["nearby"]
     assert [x["speaker"] for x in rows] == ["小栩", "小新", "小新", "小新"]
     assert rows[0]["occurrences"] == 2 and "occurrences" not in rows[1]
-    assert "bob" not in str(rows) and "人物评价" in data["use"]
+    assert "bob" not in str(rows) and "use" not in data
+    assert "人物评价" in r.model.calls[0]["instructions"]
 
 
 @pytest.mark.parametrize(

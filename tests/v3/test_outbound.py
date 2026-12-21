@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from wechat_agent.v3 import delivery
+from wechat_agent.v3 import delivery, scene
 from wechat_agent.v3.contracts import Message, Rejected
 from wechat_agent.v3.storage import Store
 
@@ -29,7 +29,15 @@ def rows(r, rid):
 def addresses(r):
     call = r.model.calls[-1]
     assert any("attach" in names(entry) for entry in r.model.calls)
-    return json.loads(call["messages"][0]["content"])["reply_targets"]
+    data = json.loads(call["messages"][0]["content"])
+    assert "reply_targets" not in data and "use" not in data
+    return [data["trigger"], *reversed(data.get("nearby", []))]
+
+
+def wire_targets(r, rid):
+    with r.app.store.read() as db:
+        task = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (ROOM.key, rid)).fetchone()
+        return scene.reply_targets(db, task, device=True)
 
 
 def test_30_scoped_targets_true_mention_requires_capability_and_downgrades_once(trial):
@@ -40,10 +48,10 @@ def test_30_scoped_targets_true_mention_requires_capability_and_downgrades_once(
 
     def choose():
         view = addresses(r)
-        assert len(view) == 30 and view[0]["trigger"] and view[-1]["speaker"] == "同学6"
+        assert len(view) == 21 and set(view[0]) == {"msg", "uid"} and view[-1]["speaker"] == "同学15"
         assert "secret-event-" not in str(view) and "wxid_" not in str(view)
         target = view[1]
-        selected.update(reply_to=target["reply_to"], mention_user_ids=[target["member"]])
+        selected.update(reply_to=target["msg"], mention_user_ids=[target["uid"]])
         return tools(("a", "attach", dict(selected, mention_user_ids=selected["mention_user_ids"] * 2,
                                            layout="bundle")))
 
@@ -51,7 +59,12 @@ def test_30_scoped_targets_true_mention_requires_capability_and_downgrades_once(
     rid = run(r, "引用刚刚那条，提醒他下午见", author="本人")
     row, = rows(r, rid)
     request = json.loads(row["requested"])
-    assert request == dict(selected, asset_ids=[], layout="bundle")
+    live = wire_targets(r, rid)
+    assert len(live) == 30 and live[0]["trigger"] and live[-1]["speaker"] == "同学6"
+    assert live[1]["source"] == "secret-event-34" and live[1]["actor"] == "wxid_contact_34"
+    assert request == {"reply_to": live[1]["reply_to"], "mention_user_ids": [live[1]["member"]],
+                           "asset_ids": [], "layout": "bundle"}
+    assert request["reply_to"] != selected["reply_to"] and request["mention_user_ids"] != selected["mention_user_ids"]
     assert row["kind"] == "text" and row["state"] == "pending" and not row["receipt"]
     actual = json.loads(row["actual"])
     assert actual["mention_user_ids"] == [] and actual["reply_to"] == "none" and actual["layout"] == "direct"
@@ -76,8 +89,8 @@ def test_refused_replacement_never_retains_old_address_or_attachment(trial, bad)
 
     def first():
         view = addresses(r)
-        assert "member" not in view[1]
-        return tools(("first", "attach", {"reply_to": view[1]["reply_to"]}))
+        assert "uid" not in view[1]
+        return tools(("first", "attach", {"reply_to": view[1]["msg"]}))
 
     r.model.replies = [first, tools(("bad", "attach", bad)), "只发文字"]
     rid = run(r, "回复他")
@@ -109,7 +122,8 @@ def test_auto_anchor_is_original_speaker_and_none_is_a_real_opt_out(trial, mode)
     if mode in ("none", "short"):
         assert request.get("reply_to", "none") == "none" and packet.text == "答复"
     else:
-        assert request["reply_to"] == addresses(r)[0]["reply_to"] and packet.text == "@甲 答复"
+        trigger = next(t for t in wire_targets(r, rid) if t.get("trigger"))
+        assert request["reply_to"] == trigger["reply_to"] and packet.text == "@甲 答复"
 
 
 @pytest.mark.parametrize("invalid", ["four", "stale", "withdraw", "revoke", "expired"])
@@ -127,7 +141,7 @@ def test_member_limit_prior_run_exclusion_revocation_and_window_expiry(trial, in
     def pick():
         view = old or addresses(r)
         return tools(("route", "attach", {"mention_user_ids": [
-            v["member"] for v in view[1:5 if invalid == "four" else 2]
+            v["uid"] for v in view[1:5 if invalid == "four" else 2]
         ]}))
 
     r.model.replies = [pick, "下一轮"]
@@ -213,8 +227,8 @@ def test_exactly_three_unique_members_keep_order_without_a_fourth_auto_mention(t
 
     def choose():
         view = addresses(r)
-        ids = [entry["member"] for entry in view[1:]]
-        return tools(("a", "attach", {"mention_user_ids": ids, "reply_to": view[0]["reply_to"]}))
+        ids = [entry["uid"] for entry in view[1:]]
+        return tools(("a", "attach", {"mention_user_ids": ids, "reply_to": view[0]["msg"]}))
 
     r.model.replies = [choose, "见面时间改到十点"]
     rid = run(r, "告诉刚才三位同学", author="提问者")
@@ -265,3 +279,146 @@ def test_numeric_portions_of_opaque_handles_are_not_redacted_as_phones():
     fields = {"ref": "g-" + handle, "refs": [handle], "target": handle, "member": handle, "reply_to": handle}
     assert redact(fields) == fields
     assert "13800000000" not in redact(handle)
+
+
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("network", [False, True])
+def test_compact_first_turn_has_only_authorized_inline_addresses(trial, extended, network):
+    from wechat_agent.v3.read_context import INSTRUCTIONS
+
+    r = trial
+    grants = {"chat.mention", "history.read", "media.read"}
+    if network:
+        grants.update({"web.search", "links.read"})
+    r.app.grant(ROOM, ALICE, grants)
+    if extended:
+        r.app.set_skill(ROOM, "grounded_memory", enabled=True)
+    for i in range(60):
+        r.app.receive(ROOM, Message(f"event-{i}", f"wxid_speaker_{i%8}",
+                                    f"周末去公园的计划，第{i+1:02d}条讨论，大家觉得几点集合？",
+                                    r.now[0] - (60-i)*15000, author=f"同学{i%8+1}"))
+    r.model.replies = ["是周六还是周日？"]
+    rid = run(r, "你觉得呢？", key="hidden-question-key", author="小白")
+    call, = r.model.calls
+    body = call["messages"][0]["content"]
+    data = json.loads(body)
+    items = data["nearby"]
+    assert len(items) == 20 and items[0]["text"].startswith("周末去公园的计划，第41条")
+    assert len(body) < 4000 and len(INSTRUCTIONS) <= 130
+    assert not {"reply_targets", "use"} & data.keys()
+    assert len({v["msg"] for v in items}) == 20 and len({v["uid"] for v in items}) == 8
+    assert all(1 < len(v["msg"]) <= 8 and v["msg"].startswith("m") for v in items)
+    assert all(1 < len(v["uid"]) <= 8 and v["uid"].startswith("u") for v in items)
+    assert set(data["trigger"]) == {"msg", "uid"}
+    assert all(row[k] not in body for row in wire_targets(r, rid) for k in ("reply_to", "member", "source", "actor"))
+    prompt = call["instructions"]
+    assert ("[参考来源]" in prompt) == network
+    assert not any(s in prompt for s in ("images_in_order", "分轮", "八个", "留空正文", "列出的工具"))
+    attach = next(t["function"] for t in call["tools"] if t["function"]["name"] == "attach")
+    assert "留空正文" in attach["description"]
+    assert "msg" in attach["parameters"]["properties"]["reply_to"]["description"]
+    assert "uid" in attach["parameters"]["properties"]["mention_user_ids"]["description"]
+
+
+@pytest.mark.parametrize("change", ["s", "id", "revision", "actor", "wire", "outside", "fake", "all"])
+def test_short_selector_requires_a_visible_row_in_this_revision(trial, change):
+    r = trial
+    r.app.grant(ROOM, ALICE, {"history.read", "chat.mention"})
+    history(r, 27)
+
+    def choose():
+        with r.app.store.read() as db:
+            current = dict(db.execute("SELECT * FROM runs WHERE s=?", (ROOM.key,)).fetchone())
+        source = "secret-event-0" if change == "outside" else "secret-event-26"
+        if change in {"s", "id", "revision", "actor"}:
+            current[change] = 21 if change == "revision" else "another"
+        raw = {"reply_to": scene._token(current, "message", source), "source": source}
+        msg = scene.project_targets([raw])[0][source]["msg"]
+        if change == "wire":
+            msg = raw["reply_to"]
+        elif change == "fake":
+            msg = "m1"
+        elif change == "all":
+            return tools(("bad", "attach", {"mention_user_ids": ["@所有人"]}))
+        return tools(("bad", "attach", {"reply_to": msg}))
+
+    r.model.replies = [choose, "普通回复"]
+    rid = run(r, "说一声", author="甲")
+    assert result(r.model.calls[-1], "bad")["safe_code"] != "ok"
+    assert "reply_to" not in json.loads(rows(r, rid)[0]["requested"])
+    assert deliver(r).text == "普通回复"
+
+
+def test_identical_names_and_times_never_bind_the_wrong_message_or_member(trial):
+    r = trial
+    r.app.grant(ROOM, ALICE, {"history.read", "chat.mention"})
+    for i in range(2):
+        r.app.receive(ROOM, Message("key-" + str(i), "actor-" + str(i), "同意", r.now[0], author="同名"))
+
+    def choose():
+        _, recent, earlier = addresses(r)
+        assert recent["msg"] != earlier["msg"] and recent["uid"] != earlier["uid"]
+        return tools(("a", "attach", {"reply_to": earlier["msg"], "mention_user_ids": [recent["uid"]]}))
+
+    r.model.replies = [choose, "收到"]
+    rid = run(r, "回复第一位，提醒第二位", author="甲")
+    live = wire_targets(r, rid)
+    requested = json.loads(rows(r, rid)[0]["requested"])
+    assert requested["reply_to"] == live[2]["reply_to"] and live[2]["source"] == "key-0"
+    assert requested["mention_user_ids"] == [live[1]["member"]] and live[1]["actor"] == "actor-1"
+
+
+def test_no_history_exposes_only_trigger_without_making_mention_or_identity_public(trial):
+    r = trial
+    r.app.grant(ROOM, ALICE, {"chat.mention"})
+    history(r, 2)
+    r.model.replies = ["你好"]
+    run(r, author="提问者")
+    call, = r.model.calls
+    data = json.loads(call["messages"][0]["content"])
+    assert "nearby" not in data and set(data["trigger"]) == {"msg", "uid"}
+    assert "同学" not in str(data) and "wxid_" not in str(data) and "secret-event" not in str(data)
+    assert "images_in_order" not in call["instructions"] and "[参考来源]" not in call["instructions"]
+
+
+@pytest.mark.parametrize("field", ["uid", "msg"])
+def test_projected_address_cannot_be_exported_as_a_public_query(trial, field):
+    r = trial
+    r.app.grant(ROOM, ALICE, {"chat.mention", "history.read", "web.search", "links.read"})
+    history(r)
+    r.model.replies = [lambda: tools(("s", "web_search", {"query": "查询 " + addresses(r)[1][field]})), "无法核实"]
+    run(r, "查一下公开资料", author="提问者")
+    assert not r.web.calls and result(r.model.calls[-1], "s")["safe_code"] != "ok"
+
+
+def test_folded_echo_keeps_the_specific_quoted_occurrence(trial):
+    r = trial
+    r.app.grant(ROOM, ALICE, {"history.read", "chat.mention"})
+    for i in range(2):
+        r.app.receive(ROOM, Message(f"echo-{i}", "same", "同意", r.now[0]-2+i, author="小李"))
+
+    def choose():
+        _, folded = addresses(r)
+        assert folded["occurrences"] == 2
+        return tools(("a", "attach", {"reply_to": folded["msg"]}))
+
+    r.model.replies = [choose, "收到"]
+    rid = run(r, "就回这条", reply_to="echo-1", author="甲")
+    source = next(t for t in wire_targets(r, rid) if t["source"] == "echo-1")
+    assert json.loads(rows(r, rid)[0]["requested"])["reply_to"] == source["reply_to"]
+
+
+def test_reserved_group_name_grants_no_mention_handle(trial):
+    r = trial
+    r.app.grant(ROOM, ALICE, {"history.read", "chat.mention"})
+    r.app.receive(ROOM, Message("reserved", "member", "路过", r.now[0], author="所有人"))
+    r.model.replies = ["你好"]
+    run(r)
+    _, member = addresses(r)
+    assert "uid" not in member and "msg" in member
+
+
+def test_alias_collision_fails_closed(monkeypatch):
+    monkeypatch.setattr(scene, "b32encode", lambda value: b"AAAAAAA")
+    with pytest.raises(Rejected, match="invalid_arguments"):
+        scene.project_targets([{"reply_to": token*20, "source": token} for token in ("a", "b")])

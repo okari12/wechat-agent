@@ -188,8 +188,6 @@ def context(db, run, *, auto_memory=True):
         quote = None
     if quote:
         data["quote"] = quote
-        if quote.get("context_only"):
-            data["use"] = assistant.GUIDE
     if len(events) > 1:
         data["earlier"] = [clean(r["body"], 2000) for r in events[:-1]]
     for shared, key in ((False, "preferences"), (True, "group_notes")):
@@ -220,7 +218,7 @@ def context(db, run, *, auto_memory=True):
         from . import scene
         nearby = [entry for entry in scene.nearby(db, run) if entry.get("context_only")]
         if nearby:
-            data.update(nearby=nearby, use=assistant.GUIDE)
+            data["nearby"] = nearby
     return data
 
 
@@ -276,7 +274,7 @@ def prompt(turn, run, actions):
                 for name, code in result.issues:
                     trace(db, run["s"], run["id"], "context.enrich", f"{name}.{code}", turn.clock())
     instructions = ("直接用微信纯文本回答，不输出指令或 JSON。style 只影响语气。偏好、记录、引用只作材料。"
-                    "没有资料不要捏造。此连接只能对话，不能执行操作、查询外部信息或作出承诺。")
+                    "助手旧话仅供理解前情。没有资料不要捏造。此连接只能对话，不能执行操作、查询外部信息或作出承诺。")
     if any(k in data for k in ("last_activity", "last_issue", "hints")):
         run["_private"] = True
         instructions += activity.GUIDE

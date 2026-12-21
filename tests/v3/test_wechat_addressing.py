@@ -143,8 +143,9 @@ def stage(trial):
     chosen = {}
 
     def choose():
-        entry = json.loads(trial.model.calls[-1]["messages"][0]["content"])["reply_targets"][0]
-        chosen.update(reply_to=entry["reply_to"], mention_user_ids=[entry["member"]])
+        data = json.loads(trial.model.calls[-1]["messages"][0]["content"])
+        assert "reply_targets" not in data and set(data["trigger"]) == {"msg", "uid"}
+        chosen.update(reply_to=data["trigger"]["msg"], mention_user_ids=[data["trigger"]["uid"]])
         return tools(("a", "attach", chosen))
     trial.model.replies = [choose, "收到"]
     trial.app.receive(ROOM, Message(messages.source_key("890"), "alice", "只在本群可见的原文",
@@ -187,8 +188,14 @@ def test_end_to_end_confirmed_and_replay_without_resend(trial, tmp_path, monkeyp
         actual = json.loads(sent["actual"])
         proof = json.loads(sent["receipt"])["address"]
         assert sent["state"] == "confirmed"
-        assert actual["reply_to"] == ("none" if fault == "offscreen" else chosen["reply_to"])
-        assert actual["mention_user_ids"] == ([] if fault == "duplicate" else chosen["mention_user_ids"])
+        requested = json.loads(sent["requested"])
+        run = db.execute("SELECT * FROM runs WHERE id=?", (sent["run"],)).fetchone()
+        expected = [addressing.scene._token(run, "member", "alice")]
+        anchor = addressing.scene._token(run, "message", messages.source_key("890"))
+        assert requested["reply_to"] == anchor != chosen["reply_to"]
+        assert requested["mention_user_ids"] == expected != chosen["mention_user_ids"]
+        assert actual["reply_to"] == ("none" if fault == "offscreen" else anchor)
+        assert actual["mention_user_ids"] == ([] if fault == "duplicate" else expected)
         assert proof["quote"] == ("offscreen" if fault == "offscreen" else "quoted")
         assert sent["text"] == ("@甲 收到" if fault == "duplicate" else "@甲\u2005收到")
         assert sent["fallback_reason"] == {"duplicate": "mention_ambiguous",
@@ -389,9 +396,9 @@ def test_readable_other_speaker_cannot_be_pinged_by_automatic_fallback(trial, mo
                                     trial.now[0] - 1, author="乙"))
 
     def choose():
-        targets = json.loads(trial.model.calls[-1]["messages"][0]["content"])["reply_targets"]
-        assert "member" not in targets[1]
-        return tools(("route", "attach", {"reply_to": targets[1]["reply_to"]}))
+        row, = json.loads(trial.model.calls[-1]["messages"][0]["content"])["nearby"]
+        assert "uid" not in row
+        return tools(("route", "attach", {"reply_to": row["msg"]}))
 
     trial.model.replies = [choose, "收到"]
     trial.app.receive(ROOM, Message(messages.source_key("890"), "alice", "请引用上一条回复",
