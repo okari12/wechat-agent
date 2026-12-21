@@ -28,15 +28,15 @@ class MediaAccess:
     def choose_clip(self):
         if not self.can_deliver:
             raise Rejected("invalid_arguments")
-        self.clip, self.denial, self.limit = True, self.clip_denial, 1
+        self.clip = True
 
-    def authorize(self, db):
-        if not self.may_read or self.denial or public_media.denial(db, self.run, self.clip):
+    def authorize(self, db, clip=False):
+        if not self.may_read or (self.clip_denial if clip else self.denial) or public_media.denial(db, self.run, clip):
             raise Rejected("permission_denied")
 
     def matches(self, rows):
-        return not rows or (self.can_deliver and len(rows) <= self.limit and
-            all((r["mime"] == "video/mp4") == self.clip for r in rows))
+        videos = sum(r["mime"] == "video/mp4" for r in rows)
+        return not rows or self.can_deliver and videos <= 1 and len(rows) - videos <= self.limit
 
     def previous(self, db, workspace, event):
         if not self.can_deliver or self.denial or event.get("binding") or event.get("record"):
@@ -50,7 +50,7 @@ class MediaAccess:
             "ORDER BY r.through_seq DESC,o.part DESC LIMIT 1) "
             "SELECT p.asset,p.position FROM last l JOIN presentations p ON p.s=l.s AND p.item=l.id "
             "JOIN artifacts a ON a.s=p.s AND a.id=p.asset WHERE l.kind!='text' AND l.state='confirmed' AND a.expires>? "
-            "AND a.source!='derived' ORDER BY p.position",
+            "AND a.source NOT IN ('derived','automatic') AND a.mime!='video/mp4' ORDER BY p.position",
             (self.run["s"], self.run["actor"], self.run["through_seq"], ref, ref, ref, workspace.turn.clock()))
         self.reuse = [{"target": workspace.register("original", asset), "ordinal": i} for asset, i in rows]
 
@@ -74,7 +74,7 @@ class Basket:
         prompt = "暂存本轮图片、视频、文件或表情包，随微信回复发送，可选直发、合并转发、引用或 @ 提醒。只发图或纯合并转发时选好附件后留空正文。"
         fields = {
             "asset_ids": {"type": "array", "items": {"type": "string", "enum": handles} if handles else {"type": "string"}, "maxItems": limit, "description": "本轮 asset_id，生成图先预览。[] 清空。"},
-            "layout": {"type": "string", "enum": ["auto", "direct", "bundle"], "description": "自动、直发或合并转发。"},
+            "layout": {"type": "string", "enum": ["auto", "direct", "bundle"], "description": "自动、直发或合并转发。合并时可将最终正文和本轮所选图片、视频放进同一张卡片。"},
             "reply_to": {"type": "string", "maxLength": 8, "description": "填本轮 msg，none 关闭引用。"},
             "mention_user_ids": {"type": "array", "items": {"type": "string", "maxLength": 8}, "maxItems": 3, "description": "填本轮 uid，最多三人。"},
         }

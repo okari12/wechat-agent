@@ -58,7 +58,8 @@ def _match(nodes, recent, position, document):
         text = records.content(target.get("content"))
         text = text.removeprefix(str(target.get("sender_username")) + ":\n")
         text = text.strip()
-        matches = [i for i, (kind, name) in enumerate(rows) if kind == TEXT and name.strip() == text]
+        matches = [i for i, (kind, name) in enumerate(rows)
+                   if kind in (TEXT, "mmui::ChatBubbleItemView") and name.strip().replace("\r\n", "\n") == text]
         if not matches:
             return None, "offscreen"
         if len(matches) != 1 or not text:
@@ -88,19 +89,27 @@ def _match(nodes, recent, position, document):
     return None, "unsupported"
 
 
+def _recent(chat, scope):
+    """Resolve server and local aliases against the same bounded, chat-scoped rows."""
+    for row in chat.get_messages(scope.peer, limit=96) or ():
+        if not numeric(row.get("server_id")) and (full := records.native_row(chat, scope, row)):
+            row = dict(row, server_id=full["server_id"], content=full.get("content") or row.get("content"))
+        yield dict(row, content=records.content(row.get("content")).replace("\r\n", "\n"))
+
+
 def visible(desktop, source, *, sender=None, document=None):
     """Resolve an opaque source and sender against this room's local history only."""
     if not desktop.ready():
         return None, "unavailable"
     scope, chat = desktop.scope, desktop.chat
-    recent = chat.get_messages(scope.peer, limit=96) or []
+    recent = list(_recent(chat, scope))
     hits = [i for i, r in enumerate(recent) if source in _sources(scope, r)]
     if len(hits) != 1:
         return None, "ambiguous" if hits else "offscreen"
     position = hits[0]
     row = recent[position]
     sid = numeric(row.get("server_id"))
-    if not sid or any(row.get(k) not in (None, "", scope.peer) for k in ("talker", "conversation_id")):
+    if not sid or any(row.get(k) not in (None, "", scope.peer) for k in ("talker", "conversation_id", "conversationId")):
         return None, "unavailable"
     if document:
         full = records.native_row(chat, scope, row)

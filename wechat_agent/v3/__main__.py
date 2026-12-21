@@ -23,8 +23,21 @@ from .sites.profiles import LocalRecognizer
 from .sites.services import Sources
 
 
+def verified_devices(args):
+    grants = set()
+    for entry in args.verified_device:
+        device, sep, peer = entry.partition(":")
+        peer = peer if sep else args.peer
+        if (device != args.device or args.kind != "group" or not peer
+                or (args.peer and args.peer != peer) or not peer.endswith("@chatroom")):
+            raise ValueError("invalid_verified_device")
+        scope = Scope(args.account, "group", peer)
+        grants.update((scope.key, device, fmt) for fmt in ("original_image", "forward_bundle"))
+    return grants
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Run the isolated V3 development gateway on 127.0.0.1")
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="Run the isolated V3 development gateway on 127.0.0.1")
     parser.add_argument("--data", type=Path, required=True, help="dedicated development directory")
     parser.add_argument("--account", required=True)
     parser.add_argument("--kind", choices=("group", "dm"), default="group")
@@ -32,6 +45,8 @@ def main():
     target.add_argument("--peer")
     target.add_argument("--group-directory", action="store_true", help="discover groups for owner activation")
     parser.add_argument("--device", required=True)
+    parser.add_argument("--verified-device", action="append", default=[], metavar="DEVICE[:PEER]",
+                        help="allow original media for this device and group only. Repeat with :PEER in directory mode")
     parser.add_argument("--member", help="initial test member with schedule and report rights")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--connection-limit", type=int,
@@ -216,7 +231,7 @@ def main():
               speech_for(args.voice_input, args.voice_output) as speech,
               closing(Application(args.data, provider=provider, budget=budget, speech_service=speech,
                                   native_read=native, sandbox=sandbox, illustrator=illustrator,
-                                  history_encoder=history_encoder, mcp=mcp)) as app):
+                                  history_encoder=history_encoder, mcp=mcp, verified_original_devices=verified_devices(args))) as app):
             provider.supports_vision = args.vision or args.illustrations
             provider.verified_output_limit = args.verified_output_limit
             if args.web:

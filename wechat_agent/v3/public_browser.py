@@ -22,8 +22,10 @@ import httpx
 
 from . import assets, media
 from .contracts import Rejected
-from .public_http import LIMIT, Unsafe, login_url, public_url, remaining
+from .public_http import Unsafe, login_url, public_url, remaining
+from .sites.content import content_rule
 
+LIMIT = 2 << 20  # Per Chromium resource. The static reader handles large articles.
 MAX_SECONDS = 20
 MAX_SCROLL = 3
 MAX_PNG = min(media.MAX_BYTES, assets.MAX_IMAGE)
@@ -108,7 +110,10 @@ class Broker:
         for _ in range(6):
             remaining(self.end)
             self.guard()
-            url = self.http.destination(public_url(raw))
+            url = public_url(raw)
+            if content_rule(url).blocked:
+                raise Stop("blocked")
+            url = self.http.destination(url)
             if kind == "document" and self.origin and urlsplit(url)[:2] != self.origin:
                 raise Stop("policy_denied")
             if reason := barrier(url):

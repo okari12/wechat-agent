@@ -113,3 +113,15 @@ def verified(root, row):
     if len(data) != row["size"] or sha256(data).hexdigest() != row["sha"]:
         raise Rejected("media_unavailable")
     return data
+
+
+def bind_share(db, run, now, attachments):
+    """Bind reviewed automatic-share bytes to this run, never mint a selectable handle."""
+    for position, value in enumerate(attachments, 1):
+        asset = identity()
+        preview = value.asset if value.kind == "image" else ""
+        db.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (run["s"], asset, run["id"], run["revision"], "automatic", position,
+                    value.asset, preview, value.sha, value.mime, value.size, now + TTL))
+        yield {"source": "automatic", "mime": value.mime, "original": value.asset,
+               "handle": "", "id": asset, "sha": value.sha}

@@ -6,6 +6,7 @@ from itertools import islice
 
 from .. import features
 from ..calendar import display
+from ..contracts import parse
 from ..excerpts import excerpt
 from ..recollection.scope import Timeline
 from ..storage import capabilities, policy
@@ -81,7 +82,7 @@ def _parts(db, view, *, since=0, item="", query=""):
     elif query:
         condition, args = "AND o.kind='text' AND instr(lower(o.text),lower(?))>0 ", (query,)
     rows = db.execute(
-        "SELECT r.*,p.item,p.acknowledged,o.kind,o.text,o.part,"
+        "SELECT r.*,p.item,p.acknowledged,o.kind,o.text,o.part,o.actual,"
         "(SELECT count(*) FROM presentations WHERE s=o.s AND item=o.id) AS amount "
         "FROM assistant_parts p JOIN outbox o ON o.s=p.s AND o.id=p.item AND o.run=p.run "
         "JOIN runs r ON r.s=p.s AND r.id=p.run AND r.revision=p.revision "
@@ -107,7 +108,8 @@ def _entry(row, size):
         if len(row["text"]) > size:
             entry["excerpt"] = True
     else:
-        entry.update(kind=row["kind"], count=row["amount"] or 1)
+        caption = row["kind"] == "forward_bundle" and row["actual"] and parse(row["actual"]).get("caption")
+        entry.update(kind=row["kind"], count=(row["amount"] or 1) + int(bool(caption)))
     return entry
 
 

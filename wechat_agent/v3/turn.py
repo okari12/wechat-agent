@@ -27,6 +27,7 @@ class Turn:
     illustrator: object | None = None
     context_hooks: object | None = None
     extension: object | None = None
+    bundle_rooms: frozenset[str] = frozenset()
 
     def infer(self, run, stage, instructions, context, *, timeout_s=30.0, images=()):
         payload, units = self.budget.fit(stage, instructions, context, image_count=len(images))

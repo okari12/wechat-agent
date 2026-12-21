@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from threading import BoundedSemaphore
 
-from . import audio, devices, directory, media
+from . import audio, devices, directory, media, video
 from .assets import load_document, load_image, load_voice, read_chunk, video_info
 from .contracts import (
     MAX_SHARE_IMAGES,
@@ -24,6 +24,7 @@ from .contracts import (
     parse,
 )
 from .documents import formats as file_formats
+from .media import MAX_BATCH
 from .reports import as_text
 
 MAX_BODY = 256 * 1024
@@ -106,18 +107,33 @@ class _Channel:
         packet = delivery.claim(self.scope, self.device, ready=ready, lease=lease, native_address="addressing" in formats)
         media = {}
         if packet and packet.parts:
-            fmt="original_image" if len(packet.parts)==1 else "forward_bundle"
+            fmt = "original_image" if packet.kind == "image" else "forward_bundle"
+            mixed = any(not path or path.endswith(".mp4") for path, _ in packet.parts)
             reason = ("format_unsupported" if fmt not in formats else
+                      "format_unsupported" if mixed and "native_media" not in formats else
+                      "format_unsupported" if mixed and packet.asset and "video" not in formats else
                       "proof_unsupported" if not original_proof else
                       "device_unverified" if (self.scope.key, self.device, fmt) not in self.app.verified_original_devices
                       else "")
             try:
                 if reason:
                     raise ValueError(reason)
-                ordered=[]
-                for path,expected in packet.parts:
-                    data=load_image(self.app.store.root,path)
-                    if sha256(data).hexdigest()!=expected:
+                ordered, left = [], MAX_BATCH
+                for path, expected in packet.parts:
+                    if not path:
+                        ordered.append({"kind": "text", "sha256": expected})
+                        continue
+                    if path.endswith(".mp4"):
+                        size, checksum = video_info(self.app.store.root, path)
+                        with self.app.store.read() as db:
+                            cfg = video.settings(db, self.scope.key)
+                        if path != packet.asset or checksum != expected or not cfg.enabled or size > cfg.send_mb * video.MiB:
+                            raise ValueError("invalid_video")
+                        ordered.append({"kind": "video", "sha256": expected, "size": size})
+                        continue
+                    data = load_image(self.app.store.root, path)
+                    left -= len(data)
+                    if left < 0 or sha256(data).hexdigest() != expected:
                         raise ValueError("changed_file")
                     ordered.append({"kind":"image","sha256":expected,"image":b64encode(data).decode("ascii")})
                 media={"originals":ordered}
@@ -228,7 +244,7 @@ class _Channel:
             proof = data.get("original_proof", False)
             if (set(data) - {"formats", "original_proof"} != {"ready"} or not isinstance(formats, list)
                     or type(proof) is not bool
-                    or len(formats) > 6 or any(f not in ("voice", "video", "file", "original_image", "forward_bundle", "addressing") for f in formats)
+                    or len(formats) > 7 or any(f not in ("voice", "video", "file", "original_image", "forward_bundle", "addressing", "native_media") for f in formats)
                     or len(set(formats)) != len(formats)):
                 raise Rejected("invalid_claim")
             return self._claim(data["ready"], lease, formats, proof)
@@ -245,12 +261,16 @@ class _Channel:
                                                   verified=app.verified_original_devices)}
         if path == "/v3/outbox/withdraw" and set(data) == {"item"}:
             return {"withdrawn": app.delivery.withdraw(scope, device, identifier(data["item"]), lease=lease)}
+        if path == "/v3/outbox/staging" and set(data) == {"attempt"}:
+            return {"active": app.delivery.staging(scope, device, identifier(data["attempt"]), lease,
+                                                   app.verified_original_devices)}
         if path == "/v3/outbox/receipt":
             digests=data.get("digests",[])
-            if (set(data)-{"digests", "reply_item", "address"} != {"attempt", "result"} or not isinstance(digests,list)
+            if (set(data)-{"digests", "reply_item", "address", "native"} != {"attempt", "result"} or not isinstance(digests,list)
                     or len(digests) > MAX_SHARE_IMAGES or any(not isinstance(h,str) or len(h)!=64 for h in digests)):
                 raise Rejected("invalid_receipt")
             return {"state": app.delivery.receipt(scope, device, identifier(data["attempt"]), data["result"],
+                                                  native=data.get("native"), verified=app.verified_original_devices,
                                                   digests=digests, reply_item=data.get("reply_item"), address=data.get("address"))}
         if path == "/v3/runs/amend":
             if set(data) != {"run", "revision", "event"}:

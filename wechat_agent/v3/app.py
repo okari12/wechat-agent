@@ -324,5 +324,6 @@ class Application(Intake):
             self.illustrator,
             self.context_hooks,
             self.extension,
+            frozenset(s for s, _, fmt in self.verified_original_devices if fmt == "forward_bundle"),
         )
         return self.runner.step(turn, lane=lane)

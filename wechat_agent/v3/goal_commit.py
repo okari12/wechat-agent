@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .contracts import Rejected, encode
+from .contracts import Rejected, encode, parse
 from .diagnostic_codes import CODES
 
 _KINDS = {"reading", "answer", "computation", "schedule", "attachment"}
@@ -20,8 +20,8 @@ class Outcome:
 
 def _packets(db, run):
     text, media = [], []
-    for part, kind, position in db.execute(
-        "SELECT o.part,o.kind,p.position FROM outbox o LEFT JOIN presentations p "
+    for part, kind, position, actual in db.execute(
+        "SELECT o.part,o.kind,p.position,o.actual FROM outbox o LEFT JOIN presentations p "
         "ON p.s=o.s AND p.item=o.id WHERE o.s=? AND o.run=? ORDER BY o.part,p.position",
         (run["s"], run["id"]),
     ):
@@ -32,6 +32,8 @@ def _packets(db, run):
         ):
             raise Rejected("invalid_packet")
         entry = {"part": part}
+        if position == 1 and kind == "forward_bundle" and actual and parse(actual).get("caption"):
+            text.append(entry.copy())
         if position is not None:
             entry["position"] = position
         (media if kind in ("image", "video", "file", "forward_bundle") else text).append(entry)

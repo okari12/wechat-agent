@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from . import public_browser
+from .contracts import MAX_SHARE_IMAGES
 from .diagnostics import attempt, transport
 from .excerpts import article
 from .public_http import (
@@ -111,7 +112,8 @@ class _Article(HTMLParser):
         if tag in ("source", "video") and self.in_video and len(self.clips) < 8:
             self.clips.append(fields.get("src"))
         if tag == "img" and self.depth and len(self.pictures) < 16:
-            self.pictures.append(fields.get("src"))
+            lazy = fields.get("data-src") if self.article_id else None
+            self.pictures.append(lazy or fields.get("src"))
         if tag == "meta":
             name = (fields.get("property") or fields.get("name") or "").lower()
             value = fields.get("content") or ""
@@ -187,8 +189,8 @@ def _resolve(url, status, kind, raw):
         data.close()
         if data.login_form:
             return Page("login_required", url)
-        assets = {"video": next(iter(_assets(url, data.clips)), ""),
-                  "images": tuple(_assets(url, data.pictures)[:4])}
+        assets = {"video": "" if rule.article_id else next(iter(_assets(url, data.clips)), ""),
+                  "images": tuple(_assets(url, data.pictures)[:MAX_SHARE_IMAGES if rule.article_id else 4])}
         title = compact(" ".join(data.title) or data.meta_title, 180)
         description = compact(data.description, 500)
         structured = bool(data.article)
@@ -272,6 +274,8 @@ class PublicReader:
             if route:
                 options.update(route=route, private=private)
             address, status, kind, raw = self.http.get(initial, end=end, **options)
+            if content_rule(address).blocked:
+                return Page("restricted", redact(address), safe_code="access_wall")
             site = self.sites.find(urlsplit(address).hostname)
             if site and site.login:
                 return Page("login_required", redact(address), safe_code="login_required")

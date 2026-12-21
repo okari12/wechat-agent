@@ -1,7 +1,9 @@
 """D7–D9. A lease is never evidence of submission or receipt."""
 from __future__ import annotations
 
-from . import addressing, devices, participation, progress, scene
+from hashlib import sha256
+
+from . import addressing, artifacts, contracts, devices, participation, progress, scene
 from .activity import assistant
 from .contracts import Packet, Rejected, encode, identifier, identity, parse
 from .documents.formats import MIME
@@ -46,7 +48,7 @@ def _prefix(rows, route):
     ))
 
 
-def _put(db, s, rid, now, part, kind, text, asset, *, route, handles=(), deadline=None):
+def _put(db, s, rid, now, part, kind, text, asset, *, route, handles=(), deadline=None, caption=False):
     """Persist the requested form separately from the device-safe rendering."""
     requested = {**route.declaration(), "asset_ids": list(handles)}
     reasons = []
@@ -59,6 +61,8 @@ def _put(db, s, rid, now, part, kind, text, asset, *, route, handles=(), deadlin
         reasons.append("mention_unsupported")
     actual = {"kind": kind, "layout": layout, "asset_ids": list(handles),
               "mention_user_ids": [], "reply_to": "none"}
+    if caption:
+        actual["caption"] = True
     if kind == "text" and ("reply_unsupported" in reasons or route.mentions):
         run = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (s, rid)).fetchone()
         prefix = _prefix(scene.reply_targets(db, run), route)
@@ -105,14 +109,19 @@ def _get(db, s, device, attempt):
     return row
 
 
-def submit(db, run, now, plan, reply, rows):
+def submit(db, run, now, plan, reply, rows, *, bundle=False):
     """Only the first packet may address anyone. The transaction covers all parts."""
     selection = plan.selection if plan else None
     route = _resolve_route(db, run, now, selection.route if selection else Route())
-    media_only = bool(rows and selection.only and not plan.change)
+    media_only = rows and selection.only and not plan.change
+    text = plan.with_receipt(reply) if plan else reply.text
+    if bundle and reply.attachments:
+        rows = list(artifacts.bind_share(db, run, now, reply.attachments))
+    files = any(row["mime"] in MIME.values() for row in rows)
+    if bundle and rows and not files and not (plan and plan.change) and route.layout != "direct":
+        return present(db, run, rows, now, part=0, route=route, caption="" if media_only else text)
     part = 0
     if not media_only and not reply.shared:
-        text = plan.with_receipt(reply) if plan else reply.text
         enqueue(db, run["s"], run["id"], now, text, reply.asset, kind=reply.kind, route=route,
                 deadline=run["deadline"] if run["job"] else None)
         part += 1
@@ -120,7 +129,6 @@ def submit(db, run, now, plan, reply, rows):
         enqueue(db, run["s"], run["id"], now, extra.text, extra.asset, part=part, kind=extra.kind)
         part += 1
     if rows:
-        files = any(row["mime"] in MIME.values() for row in rows)
         if files and len(rows) > 3:
             raise Rejected("invalid_asset")
         groups = [(row,) for row in rows] if files or route.layout == "direct" and len(rows) <= 3 else [rows]
@@ -128,27 +136,30 @@ def submit(db, run, now, plan, reply, rows):
             present(db, run, group, now, part=index, route=Route(route.layout) if index else route)
 
 
-def present(db, run, rows, now, *, part, route=DEFAULT_ROUTE):
+def present(db, run, rows, now, *, part, route=DEFAULT_ROUTE, caption=""):
     """Only verified, selected originals form the packet. Never import a history item."""
     generated = [row for row in rows if row["source"] == "derived"]
     if generated:
         from . import derived
 
         derived.submitted(db, run, generated)
-    kind = "image" if len(rows) == 1 else "forward_bundle"
+    kind = "image" if len(rows) == 1 and not caption else "forward_bundle"
     fallback = "当前微信设备还不能核验原图发送。" if kind == "image" else "当前微信设备未支持原图合并转发，这次没有拆开发。"
     if generated and len(rows) == 1:
         fallback = "生成的图片未能发送。"
     if kind == "image" and rows[0]["mime"] in MIME.values():
         kind, fallback = "file", "文件未能发送，设备不支持或文件校验失败。"
-    if any(row["mime"] == "video/mp4" for row in rows):
-        if len(rows) != 1:
-            raise Rejected("invalid_asset")
+    video = next((row["original"] for row in rows if row["mime"] == "video/mp4"), "")
+    if kind == "forward_bundle":
+        contracts.native_media((["text"] if caption else []) +
+                     ["video" if r["mime"] == "video/mp4" else "image" for r in rows])
+    elif video:
         kind, fallback = "video", "设备暂时无法发送这段视频。"
-    item = _put(db, run["s"], run["id"], now, part, kind, fallback,
-                rows[0]["original"] if len(rows) == 1 else "", route=route,
-                handles=[row["handle"] for row in rows])
-    if kind != "video" and not (generated and len(rows) == 1):
+    item = _put(db, run["s"], run["id"], now, part, kind, caption or fallback,
+                video if kind == "forward_bundle" else rows[0]["original"], route=route,
+                handles=[row["handle"] for row in rows if row["handle"]], caption=bool(caption),
+                deadline=run["deadline"] if run["job"] else None)
+    if kind != "video" and not (generated and kind == "image"):
         db.executemany("INSERT OR IGNORE INTO presentations VALUES(?,?,?,?,?)",
                        ((run["s"],item,i,row["id"],row["sha"]) for i,row in enumerate(rows,1)))
 
@@ -156,9 +167,16 @@ def present(db, run, rows, now, *, part, route=DEFAULT_ROUTE):
 def _parts(db, row):
     if row["kind"] not in ("image","forward_bundle"):
         return ()
-    return tuple((item["original"],item["sha"]) for item in db.execute(
+    caption = row["actual"] and parse(row["actual"]).get("caption")
+    prefix = (("", sha256(row["text"].encode()).hexdigest()),) if caption else ()
+    return prefix + tuple((item["original"],item["sha"]) for item in db.execute(
         "SELECT a.original,p.sha FROM presentations p JOIN artifacts a ON a.s=p.s AND a.id=p.asset "
         "WHERE p.s=? AND p.item=? ORDER BY p.position",(row["s"],row["id"])))
+
+
+def _proof(parts):
+    return contracts.native_media("text" if not path else "video" if path.endswith(".mp4") else "image"
+                        for path, _ in parts)
 
 
 def _can_send(db, item, now):
@@ -277,6 +295,8 @@ class Delivery:
                 text = "当前设备无法核验原图内容和顺序，本次未发送原图。"
             elif reason == "asset_unavailable" and _parts(db, row):
                 text = "原图文件缺失或校验失败，本次未发送原图。"
+            if row["kind"] == "forward_bundle" and parse(row["actual"]).get("caption"):
+                text = row["text"][:1980] + "\n附件未能合并转发。"
             if row["kind"] == "voice":
                 text = "语音通道暂不可用，先发文字。\n" + text
             reason = reason if reason in ("proof_unsupported", "format_unsupported", "device_unverified",
@@ -295,7 +315,8 @@ class Delivery:
             now, s = self.clock(), scope.key
             row = _get(db, s, device, attempt)
             if (not devices.require(db, s, device, lease, now) or row["state"] != "leased" or
-                    row["kind"] != "video" or row["current"] != attempt or row["until_ms"] <= now or
+                    row["kind"] not in ("video", "forward_bundle") or not row["asset"].endswith(".mp4") or
+                    row["current"] != attempt or row["until_ms"] <= now or
                     not db.execute("SELECT 1 FROM attempt_leases WHERE s=? AND attempt=? AND lease=?",
                                    (s, attempt, lease)).fetchone() or not _can_send(db, row, now)):
                 raise Rejected("invalid_chunk")
@@ -324,13 +345,35 @@ class Delivery:
                 if parts or originals is not None or row["kind"] == "forward_bundle":
                     fmt = "original_image" if row["kind"] == "image" else "forward_bundle"
                     expected = {"item": row["id"], "kind": row["kind"], "digests": [sha for _, sha in parts]}
+                    if parts and isinstance(originals, dict) and "native" in originals:
+                        expected["native"] = _proof(parts)
                     if not parts or originals != expected or (s, device, fmt) not in verified:
                         trace(db, s, row["run"], "delivery", "original_proof_mismatch", now)
                         _transition(db, row, "failed", now)
                         return False
+                    if "native" in expected:
+                        actual = dict(parse(row["actual"]), proof=expected["native"]["method"])
+                        db.execute("UPDATE outbox SET actual=? WHERE s=? AND id=?", (encode(actual), s, row["id"]))
             db.execute("UPDATE attempts SET begun=? WHERE s=? AND id=?", (now, s, attempt))
             _transition(db, row, "submitting", now)
             return True
+
+    def staging(self, scope, device, attempt, lease, verified):
+        """Fence a live transfer without issuing another submission permit."""
+        s = scope.key
+        with self.store.write() as db:
+            now = self.clock()
+            row = _get(db, s, device, attempt)
+            if (row["kind"] != "forward_bundle" or row["state"] != "submitting"
+                    or row["current"] != attempt or row["until_ms"] <= now or row["begun"] is None
+                    or parse(row["actual"]).get("proof") != "native_card"
+                    or (s, device, "forward_bundle") not in verified or not _can_send(db, row, now)
+                    or not devices.require(db, s, device, lease, now)
+                    or not db.execute("SELECT 1 FROM attempt_leases WHERE s=? AND attempt=? AND lease=?",
+                                      (s, attempt, lease)).fetchone()):
+                return False
+            until = min(row["expires"], row["begun"] + 180_000, now + LEASE)
+            return devices.keep_sender(db, scope, device, lease, row["id"], now, until)
 
     def withdraw(self, scope, device, item, *, lease=None):
         """Hide this part without rewriting the original delivery receipt."""
@@ -345,7 +388,8 @@ class Delivery:
                 (s, item, device),
             ).rowcount)
 
-    def receipt(self, scope, device, attempt, result, *, digests=(), reply_item=None, address=None):
+    def receipt(self, scope, device, attempt, result, *, digests=(), reply_item=None, address=None,
+                native=None, verified=()):
         if result not in ("confirmed", "uncertain", "before_submit", "failed"):
             raise Rejected("invalid_receipt")
         s = scope.key
@@ -358,9 +402,21 @@ class Delivery:
             if row["begun"] is None and result in ("confirmed", "uncertain"):
                 raise Rejected("missing_begin")
             expected = _parts(db,row)
-            if expected and result=="confirmed" and (not isinstance(digests,(list,tuple))
-                    or tuple(digests)!=tuple(sha for _,sha in expected)):
-                result="uncertain"
+            if native is not None and result != "confirmed":
+                raise Rejected("invalid_receipt")
+            if expected and result == "confirmed" and parse(row["actual"]).get("proof"):
+                fmt = "original_image" if row["kind"] == "image" else "forward_bundle"
+                if (digests or reply_item != row["id"]
+                        or (s, device, fmt) not in verified or native != _proof(expected)
+                        or native["method"] != parse(row["actual"])["proof"]):
+                    result, native = "uncertain", None
+            elif native is not None:
+                raise Rejected("invalid_receipt")
+            elif expected and result == "confirmed" and (
+                not isinstance(digests, (list, tuple)) or tuple(digests) != tuple(sha for _, sha in expected)
+                or any(kind != "image" for kind in _proof(expected)["parts"])
+            ):
+                result = "uncertain"
             written = db.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,?)",
                                  (s, attempt, result, now)).rowcount
             if not written or row["current"] != attempt or row["state"] not in ("leased", "submitting", "uncertain"):
@@ -382,6 +438,8 @@ class Delivery:
             elif result == "before_submit":
                 state = "pending" if row["attempts"] < MAX_ATTEMPTS and now < row["expires"] else "failed"
             receipt = {"attempt": attempt, "result": result, "state": state, "at": now}
+            if native is not None:
+                receipt["native"] = native
             if address is not None:
                 receipt["address"] = address
             db.execute("UPDATE outbox SET receipt=? WHERE s=? AND id=?", (encode(receipt), s, row["id"]))

@@ -38,44 +38,73 @@ def _picker(role, mention):
 def _option(panel, pid, labels, mention):
     matches = []
     roles = ("item", "contactcell", "membercell") if mention else ("menuitem", "button", "menuaction")
-    for node in _walk(panel, 5, 256):
+    for node in _walk(panel, 5, 512):
         if node is panel or not _live(node, pid):
             continue
         role = _role(node)
-        if not any(key in role for key in roles):
+        if panel.ClassName == "mmui::XTableView":
+            if node.ClassName != "mmui::XTableCell" or node.ControlTypeName != "ListItemControl":
+                continue
+        elif panel.ClassName == "mmui::XMenu":
+            if (node.ClassName != "mmui::XMenuView" or node.ControlTypeName != "MenuItemControl"
+                    or not (getattr(node, "AutomationId", "") or "").startswith("XMenuItem")):
+                continue
+        elif not any(key in role for key in roles):
             continue
         if (node.Name or "").strip() in labels:
             matches.append(node)
     return matches
 
 
+def _panel(node, pid, mention, closing):
+    """The 4.x HWND belongs to the popover, not the inner list or the main UIA root."""
+    if node.ClassName == "mmui::XPopover":
+        if mention and (getattr(node, "AutomationId", "") or "").startswith("MentionPopov"):
+            # An empty or still-loading picker can own the keyboard without exposing any rows.
+            if closing:
+                yield node
+                return
+            for group in node.GetChildren():
+                if group.ClassName != "mmui::ChatMentionList" or not _live(group, pid):
+                    continue
+                for table in group.GetChildren():
+                    if (_live(table, pid) and table.ClassName == "mmui::XTableView"
+                            and (getattr(table, "AutomationId", "") or "").startswith("chat_mention")):
+                        yield table
+    elif _picker(_role(node), mention):
+        yield node
+
+
 class NativeControls:
     """Never press Enter to select a menu item. Unknown client layouts fall back to text."""
 
-    def _panels(self, desktop, mention):
+    def _panels(self, desktop, mention, *, closing=False):
         import uiautomation as auto
         import win32gui
         gui = desktop.gui
         owner = gui.main_hwnd
-        roots = []
+        panels = []
         for root in auto.GetRootControl().GetChildren():
             if root.ProcessId != gui.pid:
                 continue
-            hwnd = root.NativeWindowHandle
-            if hwnd == owner or (hwnd and (win32gui.GetWindow(hwnd, 4) == owner or _picker(_role(root), mention))):
-                roots.append(root)
-        panels = []
-        for root in roots:
-            for node in _walk(root, 3):
-                if _live(node, gui.pid) and _picker(_role(node), mention):
-                    panels.append((root.NativeWindowHandle, node))
-                    break
+            parent = root.NativeWindowHandle
+            # The main tree may contain thousands of messages. Inspect its immediate windows only.
+            for node in root.GetChildren() if parent == owner else (root,):
+                if not (node.ControlTypeName == "WindowControl" or node.ClassName in
+                        ("mmui::XPopover", "mmui::XMenu") or _picker(_role(node), mention)):
+                    continue
+                hwnd = node.NativeWindowHandle or parent
+                if (not hwnd or hwnd != owner and win32gui.GetWindow(hwnd, 4) != owner
+                        or not _live(node, gui.pid)):
+                    continue
+                for panel in _panel(node, gui.pid, mention, closing):
+                    panels.append((hwnd, panel))
         return panels
 
     def _select(self, desktop, *, mention, labels, trigger, guard, narrow=None, actor=None):
         import win32gui
         pid, owner = desktop.gui.pid, desktop.gui.main_hwnd
-        if self._panels(desktop, mention) or not guard():
+        if self._panels(desktop, mention, closing=True) or not guard():
             return "unavailable"
         trigger()
         until = time.monotonic() + .7
@@ -109,7 +138,7 @@ class NativeControls:
                             or not _live(item, pid) or (item.Name or "").strip() not in labels
                             or win32gui.GetForegroundWindow() not in (owner, hwnd)):
                         return "unavailable"
-                    item.Click(simulateMove=False, waitTime=.08)
+                    item.Click(waitTime=.08)
                     return "selected"
             if time.monotonic() >= until:
                 return "unavailable"
@@ -118,24 +147,12 @@ class NativeControls:
     def dismiss(self, desktop, *, mention):
         import win32con
         import win32gui
-        for hwnd, _ in self._panels(desktop, mention):
+        for hwnd in dict.fromkeys(handle for handle, _ in self._panels(desktop, mention, closing=True)):
             if win32gui.GetForegroundWindow() in (hwnd, desktop.gui.main_hwnd):
                 win32gui.PostMessage(hwnd, win32con.WM_KEYDOWN, win32con.VK_ESCAPE, 0)
                 win32gui.PostMessage(hwnd, win32con.WM_KEYUP, win32con.VK_ESCAPE, 0)
                 time.sleep(.06)
-        if mention:
-            fg = win32gui.GetForegroundWindow()
-            if fg and fg != desktop.gui.main_hwnd and win32gui.GetWindow(fg, 4) == desktop.gui.main_hwnd:
-                try:
-                    import win32process
-                    _, fg_pid = win32process.GetWindowThreadProcessId(fg)
-                    if fg_pid == desktop.gui.pid:
-                        win32gui.PostMessage(fg, win32con.WM_KEYDOWN, win32con.VK_ESCAPE, 0)
-                        win32gui.PostMessage(fg, win32con.WM_KEYUP, win32con.VK_ESCAPE, 0)
-                        time.sleep(.06)
-                except Exception:  # noqa: BLE001 - Failure to identify the popup must stop keyboard input.
-                    raise Rejected("input_unavailable") from None
-        if self._panels(desktop, mention):
+        if self._panels(desktop, mention, closing=True):
             raise Rejected("input_unavailable")
 
     def menu(self, desktop, bubble, labels):
@@ -156,7 +173,7 @@ class NativeControls:
             if (not desktop.ready() or not guard()
                     or win32gui.GetAncestor(win32gui.WindowFromPoint(point), 2) != desktop.gui.main_hwnd):
                 raise Rejected("target_changed")
-            auto.RightClick(*point, simulateMove=False, waitTime=.06)
+            auto.RightClick(*point, waitTime=.06)
 
         result = self._select(desktop, mention=False, labels=labels, trigger=trigger, guard=guard)
         if result != "selected":
@@ -200,5 +217,5 @@ class NativeControls:
         if (not (left < x < right and top < y < bottom) or button.Name not in labels
                 or win32gui.GetAncestor(win32gui.WindowFromPoint((x, y)), 2) != desktop.gui.main_hwnd):
             return False
-        button.Click(simulateMove=False, waitTime=.08)
+        button.Click(waitTime=.08)
         return True

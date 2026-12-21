@@ -101,7 +101,7 @@ class Runner:
                     reply = Reply("本批更改均未执行。" + MESSAGES[action])
                 if preserve:
                     db.execute("RELEASE local_changes")
-                submit(db, run, now, plan, reply, rows)
+                submit(db, run, now, plan, reply, rows, bundle=s in turn.bundle_rooms)
                 if plan and plan.record_results:
                     plan.record_results(db, run, action)
                 outcome = "interject" if candidate else action

@@ -49,7 +49,7 @@ class Collector:
                 check_lease(db, self.run, self.turn.clock())
             data = BytesIO()
             share_media.download(self.turn.web, page, url, data, "image", limit, end, self.egress)
-            return self._validated(data.getvalue())
+            return share_media.original_image(data.getvalue())
         except Rejected as exc:
             if str(exc) not in share_media.NOTES:
                 raise
@@ -67,33 +67,13 @@ class Collector:
             return "service_unavailable"
         return "access_wall" if code == "restricted" else "media_unreadable"
 
-    @staticmethod
-    def _validated(raw):
-        try:
-            from PIL import Image
-
-            if len(raw) > assets.MAX_IMAGE:
-                return "media_too_large"
-            mime, _ = media.inspect_bytes(raw)
-            if mime not in ("image/png", "image/jpeg", "image/webp"):
-                return "media_unavailable"
-            with Image.open(BytesIO(raw)) as image:
-                if getattr(image, "n_frames", 1) != 1 or image.getexif().get(34853) or "xmp" in image.info:
-                    return "policy_denied"
-            preview = vision.normalized_png(raw, limit=1080)
-            if len(preview) > assets.MAX_IMAGE:
-                return "media_too_large"
-            return raw, mime, preview
-        except (TimeoutError, OSError, ValueError, ImportError):
-            return "media_unavailable"
-
     def _reserve(self, candidates, *, search, size=assets.MAX_IMAGE):
         with self.turn.store.write() as db:
             check_lease(db, self.run, self.turn.clock())
             if code := denial(db, self.run):
                 raise Rejected(code)
             used, count = db.execute(
-                "SELECT coalesce(sum(reserved),0),count(*) FROM media_reads WHERE s=? AND run=?", self.key[:2]
+                "SELECT coalesce(sum(reserved),0),count(*) FROM media_reads WHERE s=? AND run=? AND target!='video'", self.key[:2]
             ).fetchone()
             jobs = []
             for ref, index, url in candidates:
@@ -126,12 +106,9 @@ class Collector:
             timeout = min(timeout, (read_deadline(self.run) - now) / 1000 - 3)
             if timeout < 1 or not quota.can_review(db, live, now, self.turn.budget, select=True, visual=True):
                 return "budget_exhausted"
-            if db.execute("SELECT 1 FROM media_reads WHERE s=? AND run=?", self.key[:2]).fetchone():
+            if not db.execute("INSERT OR IGNORE INTO media_reads VALUES(?,?,'video',?)",
+                              (*self.key[:2], cfg.source_limit(False))).rowcount:
                 return "repeated_request"
-            db.execute(
-                "INSERT INTO media_reads VALUES(?,?,?,?)",
-                (*self.key[:2], digest(page.video), cfg.source_limit(False)),
-            )
         try:
             with TemporaryDirectory(dir=self.turn.store.root) as folder:
                 visual = share_media.prepare_clip(
@@ -207,7 +184,7 @@ class Collector:
         return jobs
 
     def capture(self, jobs, png, reply):
-        self._publish(jobs, jobs, [self._validated(png)], reply)
+        self._publish(jobs, jobs, [share_media.original_image(png)], reply)
 
     def _review(self, batch):
         with self.turn.store.read() as db:

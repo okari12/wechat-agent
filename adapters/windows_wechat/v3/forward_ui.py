@@ -1,0 +1,164 @@
+"""Bounded filehelper selection. Neither a click nor the forwarding dialog is a receipt."""
+from __future__ import annotations
+
+from contextlib import suppress
+
+from wechat_agent.v3.contracts import Rejected
+
+from . import composer, locate
+from .controls import _live
+
+
+def _require(value):
+    if not value:
+        raise Rejected("staging_selection")
+
+
+def _hit(transfer, x, y):
+    import win32gui
+
+    _require(transfer.desktop._focused() and transfer._target(transfer.ui.current_chat()) == "ready")
+    hit = win32gui.WindowFromPoint((x, y))
+    _require(hit and win32gui.GetAncestor(hit, 2) == transfer.gui.main_hwnd)
+
+
+def _click(transfer, node, point=None):
+    _require(_live(node, transfer.gui.pid))
+    left, top, right, bottom = locate.bounds(node)
+    x, y = point or ((left + right) // 2, (top + bottom) // 2)
+    _require(left < x < right and top < y < bottom)
+    _hit(transfer, x, y)
+    transfer.ui._click_at(x, y)
+    transfer.desktop.settle()
+
+
+def _visible(transfer):
+    ui = transfer.ui
+    panel = ui._message_list(ui._win)
+    _require(panel and _live(panel, transfer.gui.pid))
+    left, top, right, bottom = locate.bounds(panel)
+    rows = []
+    for node in panel.GetChildren():
+        role = node.ClassName
+        if not role.startswith("mmui::Chat") or role in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
+            continue
+        _, y, _, end = locate.bounds(node)
+        if end <= top or y >= bottom:
+            continue
+        _require(_live(node, transfer.gui.pid) and end - y >= 32)
+        if y >= top - 5 and y + 32 <= bottom:
+            rows.append(node)
+    _require(rows)
+    return (left, top, right, bottom), sorted(rows, key=lambda r: locate.bounds(r)[1], reverse=True)
+
+
+def _matches(node, kind, caption):
+    role, label = node.ClassName, (node.Name or "").strip()
+    if kind == "text":
+        return role in (locate.TEXT, "mmui::ChatBubbleItemView") and composer._normalize(label) == composer._normalize(caption.strip())
+    if kind == "image":
+        return role == "mmui::ChatImageItemView" or role == "mmui::ChatBubbleItemView" and label in ("图片", "[图片]")
+    return role == "mmui::ChatVideoItemView" or role == "mmui::ChatBubbleItemView" and label in ("视频", "[视频]")
+
+
+def _checked(transfer, node, viewport):
+    from PIL import ImageGrab
+
+    left, top, _, end = locate.bounds(node)
+    x, y = left + 22, top + 26
+    _hit(transfer, x, y)
+    # Only inspect the checkbox strip, never the picture or the avatar.
+    box = (left + 4, max(viewport[1], top) + 2, left + 48, min(viewport[3] - 2, end, top + 68))
+    with ImageGrab.grab(bbox=box, all_screens=True) as shot:
+        pixels = shot.convert("RGB")
+        data = pixels.get_flattened_data() if hasattr(pixels, "get_flattened_data") else pixels.getdata()
+        return sum(g > 140 and g - r > 35 and g - b > 35 for r, g, b in data) >= 12
+
+
+def _select(transfer):
+    """Start at the checked latest message. Every scroll must overlap the checked suffix."""
+    order, caption = transfer.payload.order[::-1], transfer.payload.text
+    count = 1
+    ui = transfer.ui
+    for _ in range(48):
+        _require(transfer.tail())
+        viewport, rows = _visible(transfer)
+        flags = [_checked(transfer, node, viewport) for node in rows]
+        overlap = sum(flags)
+        _require(0 < overlap <= count and all(flags[:overlap]))
+        start = count - overlap
+        for index, row in enumerate(rows):
+            position = start + index
+            if position >= len(order):
+                break
+            _require(_matches(row, order[position], caption))
+            if index < overlap:
+                continue
+            _require(transfer.tail())
+            left, top, _, _ = locate.bounds(row)
+            _click(transfer, row, (left + 22, top + 26))
+            _require(_checked(transfer, row, viewport))
+            count += 1
+            if count == len(order):
+                return
+        x, y, right, bottom = viewport
+        point = ((x + right) // 2, (y + bottom) // 2)
+        _hit(transfer, *point)
+        ui._set_cursor(*point)
+        ui._mouse_wheel(120)
+        transfer.desktop.settle()
+    raise Rejected("staging_scroll")
+
+
+def _picker(transfer, handle, window):
+    import win32gui
+
+    _require(handle and window and _live(window, transfer.gui.pid))
+    _require(win32gui.GetForegroundWindow() == handle and window.NativeWindowHandle == handle)
+    _require(transfer._target(transfer.ui.current_chat()) == "ready")
+
+
+def merge(transfer):
+    from wechatauto import uia_driver
+    from wechatauto.forward import FWD_TITLE, ForwardOps
+
+    ui, desktop = transfer.ui, transfer.desktop
+    ops = ForwardOps(uia=ui, db=transfer.chat)
+    _require(transfer.ready() and transfer.tail() and len(transfer.ids) == len(transfer.payload.order))
+    ui.scroll_message_list_to_bottom()
+    desktop.settle()
+    _, rows = _visible(transfer)
+    latest = rows[0]
+    _require(_matches(latest, transfer.payload.order[-1], transfer.payload.text))
+    bubble = locate.Bubble(latest, transfer.ids[-1], locate.bounds(latest), latest.ClassName, latest.Name)
+    _require(transfer.tail())
+    opened = None
+    try:
+        _require(desktop.controls.menu(transfer, bubble, {"多选"}) == "selected")
+        desktop.settle()
+        toolbar = uia_driver._find_by(ui._win, lambda n: n.ClassName == "mmui::MultiSelectToolBar", max_depth=22)
+        _require(toolbar and _live(toolbar, transfer.gui.pid))
+        _select(transfer)
+        button = uia_driver._find_by(toolbar, lambda n: n.Name == "合并转发", max_depth=8)
+        _require(button and transfer.tail())
+        _click(transfer, button)
+        hwnd, window = ops._wait_window(FWD_TITLE)
+        _picker(transfer, hwnd, window)
+        opened = hwnd, window
+        choice = ops.select_one(desktop.title)
+        _require(choice.get("ok") and all(choice.get(k) in (None, "", desktop.scope.peer)
+                                          for k in ("username", "room_id", "chat_id")))
+        _require(choice.get("name") in (None, "", desktop.title))
+        before = transfer.before_forward()
+        _picker(transfer, hwnd, window)
+        _require(ops.send(expect=1).get("ok"))
+        return before
+    finally:
+        if opened:
+            with suppress(Exception):
+                _picker(transfer, *opened)
+                ops.close_dialog()
+        with suppress(Exception):
+            cancel = uia_driver._find_by(ui._win, lambda n: n.ClassName == "mmui::XButton" and n.Name == "取消多选", max_depth=22)
+            if cancel:
+                _click(transfer, cancel)

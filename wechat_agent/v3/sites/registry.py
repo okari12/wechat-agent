@@ -123,7 +123,13 @@ class Registry:
 
     def enrich(self, page, html, http, end, media):
         rule = self.find(urlsplit(page.url).hostname)
-        if not rule or not rule.extract or page.status in ("restricted", "login_required") or page.channel == "video":
+        if not rule or page.status in ("restricted", "login_required") or page.channel == "video":
+            return page
+        if not rule.extract:
+            if rule.media_hosts and page.images:
+                # The share pipeline drops tracking parameters before fetching its attachments.
+                public = self.citation_url(page.url)
+                return replace(page, url=public, media_scope=MediaScope(public, rule.media_hosts, page.images))
             return page
         remaining = 2 if media else 1
 

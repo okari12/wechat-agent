@@ -22,6 +22,10 @@ def notify(state):
 
 
 def _prepare(desktop, args):
+    desktop.original_enabled = (args.original_image or bool(args.staging_chat)) and callable(getattr(desktop.gui, "send_image", None))
+    desktop.staging_chat = "文件传输助手" if args.staging_chat and desktop.original_enabled else ""
+    if args.native_addressing:
+        desktop.address_enabled = getattr(desktop, "controls", None) is not None
     desktop.video_enabled = args.video and callable(getattr(desktop.gui, "send_file", None))
     desktop.file_enabled = args.file_output and callable(getattr(desktop.gui, "send_file", None))
     enable_voice(desktop, args.data, enabled=args.voice_output)
@@ -33,9 +37,12 @@ def _prepare(desktop, args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V3 desktop adapter for explicitly enabled groups")
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="V3 desktop adapter for explicitly enabled groups")
     parser.add_argument("--mode", choices=["check", "receive", "duplex"], default="check")
     parser.add_argument("--file-output", action="store_true", help="allow verified document delivery")
+    parser.add_argument("--original-image", action="store_true", help="submit checked original image files")
+    parser.add_argument("--staging-chat", choices=("文件传输助手", "filehelper"), help="enable merged cards through File Transfer")
+    parser.add_argument("--native-addressing", action="store_true", help="enable native quote and mention controls")
     parser.add_argument("--video", action="store_true", help="allow verified MP4 delivery in duplex mode")
     parser.add_argument("--voice-input", action="store_true", help="export requested local voice clips")
     parser.add_argument("--voice-output", action="store_true", help="allow native recording via VB-CABLE")
@@ -53,6 +60,8 @@ def main(argv=None):
     parser.add_argument("--data", type=Path)
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if (args.staging_chat or args.original_image or args.native_addressing) and args.mode != "duplex":
+        parser.error("native delivery requires duplex")
     if args.auto_switch and not ("--auto-switch" in argv and args.group_directory and args.mode == "duplex"):
         parser.error("--auto-switch requires --group-directory --mode duplex")
     if args.group_directory:

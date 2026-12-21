@@ -68,3 +68,15 @@ def status(app, scope, device):
         listening = fresh and row["read"] == "ok"
         return {"fresh": fresh, "receiving": listening, "ready": listening and row["desktop"] == "ready",
                 **{key: row[key] for key in ("seen", "read", "desktop", *COUNTERS)}}
+
+
+def keep_sender(db, scope, device, lease, item, now, until):
+    """Renew only a live owner. Never revive a stale process or expand an item's expiry."""
+    if until <= now or not db.execute(
+        "UPDATE senders SET until_ms=? WHERE account=? AND device=? AND until_ms>?",
+        (until, scope.account, device, now),
+    ).rowcount:
+        return False
+    db.execute("UPDATE outbox SET until_ms=? WHERE s=? AND id=?", (until, scope.key, item))
+    db.execute("UPDATE adapter_sessions SET seen=? WHERE s=? AND device=? AND lease=?", (now, scope.key, device, lease))
+    return True

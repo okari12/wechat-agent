@@ -112,7 +112,7 @@ class Session:
             elif not obs:
                 reply_claims.require_receipt(task, data["request"], content)
         text = public_reply.compose(self.public, obs, checked, missing=notice, media=media)
-        only = media and (space.access.audience.only or space.access.clip or not text)
+        only = media and (space.access.audience.only or not text or space.access.clip and self.basket.route.layout != "bundle")
         return self.stop(task, "" if only else text, selected, only=only, missing="incomplete_material" if notice else "")
 
     def stop(self, task, text, selected=(), *, gap="", missing="", only=False):

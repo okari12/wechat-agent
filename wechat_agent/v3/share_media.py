@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
@@ -37,6 +38,7 @@ class Visual:
     preview: bytes
     path: Path | None = None
     asset: str = ""
+    original: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -44,6 +46,9 @@ class Attachment:
     kind: str
     text: str
     asset: str
+    size: int
+    sha: str
+    mime: str
 
 
 @dataclass(frozen=True)
@@ -64,12 +69,24 @@ class Material:
     def images(self):
         return tuple(vision.image_part(v.preview) for v in self.visuals)
 
-    def attachments(self, forward):
+    def attachments(self, forward, root):
         if not forward:
             return ()
-        return tuple(Attachment(v.kind, "设备暂时无法发送这段视频。" if v.kind == "video" else
-                                f"第 {i} 张分享图片暂时无法发送。", v.asset)
-                     for i, v in enumerate(self.visuals, 1) if v.asset)
+        parts = []
+        for i, visual in enumerate(self.visuals, 1):
+            if not visual.asset:
+                continue
+            if visual.kind == "video":
+                size, checksum = assets.video_info(root, visual.asset, verify=False)
+                mime = "video/mp4"
+                fallback = "设备暂时无法发送这段视频。"
+            else:
+                raw = visual.original or visual.preview
+                size, checksum = len(raw), sha256(raw).hexdigest()
+                mime, _ = media.inspect_bytes(raw)
+                fallback = f"第 {i} 张分享图片暂时无法发送。"
+            parts.append(Attachment(visual.kind, fallback, visual.asset, size, checksum, mime))
+        return tuple(parts)
 
 
 def enabled(db, s):
@@ -100,7 +117,9 @@ def lookup(turn, run, key, mode):
                            (run["s"], key)).fetchall()
     if not mode and not parts:
         return hit, Material(reused=True)
-    if not mode or not 1 <= len(parts) <= MAX_SHARE_IMAGES:
+    if (not mode or not 1 <= len(parts) <= MAX_SHARE_IMAGES + 1 or
+            sum(row["kind"] == "video" for row in parts) > 1 or
+            sum(row["kind"] == "image" for row in parts) > MAX_SHARE_IMAGES):
         return None, None
     found = []
     try:
@@ -108,9 +127,13 @@ def lookup(turn, run, key, mode):
             preview = assets.load_image(turn.store.root, row["preview"])
             if row["kind"] == "video" and mode == "forward":
                 assets.video_info(turn.store.root, row["asset"])
+            raw = b""
             if row["kind"] == "image" and row["asset"] != row["preview"]:
-                return None, None
-            found.append(Visual(row["kind"], preview, asset=row["asset"]))
+                raw = assets.load_image(turn.store.root, row["asset"])
+                checked = original_image(raw)
+                if isinstance(checked, str) or checked[2] != preview:
+                    return None, None
+            found.append(Visual(row["kind"], preview, asset=row["asset"], original=raw))
     except (OSError, ValueError):
         return None, None
     mark(turn, run, "share", "media_cache_hit")
@@ -176,7 +199,27 @@ def prepare_clip(turn, run, page, folder, cfg, end, inspect, *, boundary=None):
     return Visual("video", sheet, path=path)
 
 
-def _pictures(turn, run, page, cfg, end):
+def original_image(raw):
+    """Originals and previews must represent the same single frame without location metadata."""
+    try:
+        from PIL import Image
+
+        if len(raw) > assets.MAX_IMAGE:
+            return "media_too_large"
+        mime, _ = media.inspect_bytes(raw)
+        if mime not in ("image/png", "image/jpeg", "image/webp"):
+            return "media_unavailable"
+        with Image.open(BytesIO(raw)) as image:
+            if getattr(image, "n_frames", 1) != 1 or image.getexif().get(34853) or "xmp" in image.info:
+                return "policy_denied"
+        preview = vision.normalized_png(raw, limit=1080)
+        if len(preview) > assets.MAX_IMAGE:
+            return "media_too_large"
+        return raw, mime, preview
+    except (TimeoutError, OSError, ValueError, ImportError):
+        return "media_unavailable"
+
+def _pictures(turn, run, page, cfg, end, *, keep=False):
     if not cfg.max_images:
         raise Rejected("media_disabled")
     result, left = [], media.MAX_BATCH
@@ -186,13 +229,19 @@ def _pictures(turn, run, page, cfg, end):
         data = BytesIO()
         if not left:
             raise Rejected("media_limit")
-        download(turn.web, page, url, data, "image", min(media.MAX_BYTES, left), end)
+        download(turn.web, page, url, data, "image", min(assets.MAX_IMAGE if keep else media.MAX_BYTES, left), end)
         raw = data.getvalue()
         left -= len(raw)
         if left < 0:
             raise Rejected("media_limit")
-        media.inspect_bytes(raw)
-        result.append(Visual("image", vision.normalized_png(raw, limit=1080)))
+        if keep:
+            checked = original_image(raw)
+            if isinstance(checked, str):
+                raise Rejected(checked)
+            result.append(Visual("image", checked[2], original=raw))
+        else:
+            media.inspect_bytes(raw)
+            result.append(Visual("image", vision.normalized_png(raw, limit=1080)))
     return tuple(result)
 
 
@@ -202,11 +251,20 @@ def gather(turn, run, page, folder, cfg, mode):
     inspect = mode == "inspect"
     cap = (cfg.analysis_timeout_s or 30) if inspect else 65
     end = time.monotonic()+min(cap, (run["until_ms"]-turn.clock())/1000-24)
+    keep = not inspect and run["s"] in turn.bundle_rooms
+    if keep and page.video and page.images and cfg.max_images:
+        clip = _gather(turn, run, replace(page, images=()), folder, cfg, end, inspect, keep)
+        album = _gather(turn, run, replace(page, video=""), folder, cfg, end, inspect, keep)
+        return Material(album.visuals + clip.visuals, clip.note or album.note)
+    return _gather(turn, run, page, folder, cfg, end, inspect, keep)
+
+
+def _gather(turn, run, page, folder, cfg, end, inspect, keep):
     try:
         if page.video:
             return Material((prepare_clip(turn, run, page, folder, cfg, end, inspect),))
         if page.images:
-            return Material(_pictures(turn, run, page, cfg, end))
+            return Material(_pictures(turn, run, page, cfg, end, keep=keep))
         if share_sources.automatic(run):
             return Material()
         raise Rejected("media_missing")
@@ -224,7 +282,7 @@ def gather(turn, run, page, folder, cfg, mode):
 
 def save(turn, run, key, source, page, material):
     """The TTL and scope of an artifact are those of its text. Never persist signed CDN links."""
-    if material.reused or not key or material.note:
+    if material.reused or not key or material.note and not material.visuals:
         return material
     s, root = run["s"], turn.store.root
     created, rows, stored = [], [], []
@@ -232,7 +290,10 @@ def save(turn, run, key, source, page, material):
         for i, item in enumerate(material.visuals):
             preview = assets.render_share(root, item.preview)
             created.append(preview)
-            if item.kind == "image":
+            if item.original:
+                name = assets.original(root, item.original, media.inspect_bytes(item.original)[0])
+                created.append(name)
+            elif item.kind == "image":
                 name = preview
             elif item.path:
                 name = assets.publish_video(root, item.path)
@@ -240,7 +301,9 @@ def save(turn, run, key, source, page, material):
             else:
                 name = ""
             rows.append((s, key, i, item.kind, name, preview, page.status))
-            stored.append(Visual(item.kind, item.preview, asset=name))
+            stored.append(replace(item, asset=name, path=None))
+        if material.note:
+            return Material(tuple(stored), material.note)
         with turn.store.write() as db:
             now = turn.clock()
             check_lease(db, run, now)

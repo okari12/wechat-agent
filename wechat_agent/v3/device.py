@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 import sqlite3
 from base64 import b64decode
+from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,6 +24,7 @@ from .contracts import (
     encode,
     identifier,
     identity,
+    native_media,
     parse,
 )
 from .documents import formats as file_formats
@@ -41,6 +43,19 @@ class Payload:
     document: Path | None = None
     document_sha256: str = ""
     address: dict | None = None
+    order: tuple[str, ...] = ()
+    native_output: bool = False
+    staging_guard: Callable[[], bool] | None = None
+
+    def ordered(self):
+        images = iter(self.originals)
+        # Older image-only journals and callbacks have no explicit part order.
+        for kind in self.order or ("image",) * len(self.originals):
+            yield kind, self.text if kind == "text" else self.video if kind == "video" else next(images)
+
+    def checksums(self):
+        return tuple(self.video_sha256 if kind == "video" else
+                     sha256(data.encode() if kind == "text" else data).hexdigest() for kind, data in self.ordered())
 
 
 @dataclass(frozen=True)
@@ -48,6 +63,7 @@ class Confirmation:
     source: str
     digests: tuple[str, ...] = ()
     address: dict | None = None
+    native: dict | None = None
 
     def __post_init__(self):
         identifier(self.source)
@@ -75,18 +91,27 @@ def _payload(scope, packet):
         raise Rejected("invalid_packet")
     if "originals" in packet:
         parts=packet["originals"]
-        if (not isinstance(parts,list) or not 1 <= len(parts) <= MAX_SHARE_IMAGES or
+        if (not isinstance(parts,list) or not 1 <= len(parts) <= MAX_SHARE_IMAGES + 2 or
+                not all(isinstance(p, dict) for p in parts) or
                 packet["kind"]!=("image" if len(parts)==1 else "forward_bundle")):
+            raise Rejected("invalid_packet")
+        order = tuple(part["kind"] for part in parts)
+        native_media(order)
+        text = packet["text"] if "text" in order else ""
+        if "text" in order and (not isinstance(text, str) or not 0 < len(text) <= 2000 or "\0" in text
+                                or not text.strip() or sha256(text.encode()).hexdigest() != parts[0]["sha256"]):
             raise Rejected("invalid_packet")
         images = []
         remaining = media.MAX_BATCH
         for part in parts:
+            if part["kind"] != "image":
+                continue
             image = _image_bytes(part, original=True)
             remaining -= len(image)
             if remaining < 0:
                 raise Rejected("invalid_packet")
             images.append(image)
-        return Payload(scope, item, "", b"", originals=tuple(images))
+        return Payload(scope, item, text, b"", originals=tuple(images), order=order)
     if packet["kind"] == "text" and isinstance(packet["text"], str) and packet["text"]:
         route = addressing.checked(scope, packet["address"]) if "address" in packet else None
         return Payload(scope, item, packet["text"], b"", address=route)
@@ -122,6 +147,10 @@ def receipt_body(db, binding, attempt, result):
                 row = db.execute("SELECT proof FROM address_receipts WHERE b=? AND attempt=?", (binding, attempt)).fetchone()
                 if row:
                     body["address"] = parse(row[0])
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_receipts'").fetchone():
+                row = db.execute("SELECT proof FROM native_receipts WHERE b=? AND attempt=?", (binding, attempt)).fetchone()
+                if row:
+                    body["native"] = parse(row[0])
     return body
 
 
@@ -170,6 +199,9 @@ class Device(AbstractContextManager):
             );
             CREATE TABLE IF NOT EXISTS original_receipts(
                 b TEXT, attempt TEXT, digests TEXT NOT NULL, PRIMARY KEY(b,attempt)
+            );
+            CREATE TABLE IF NOT EXISTS native_receipts(
+                b TEXT, attempt TEXT, proof TEXT NOT NULL, PRIMARY KEY(b,attempt)
             );
             CREATE TABLE IF NOT EXISTS voice_exports(
                 b TEXT, fingerprint TEXT, attempts INTEGER NOT NULL, PRIMARY KEY(b,fingerprint)
@@ -311,16 +343,24 @@ class Device(AbstractContextManager):
                     addressing.validate(payload.address, getattr(result, "address", None))
                 except Rejected:
                     result = None
-            confirmed = result is True and not payload.originals
-            expected=tuple(sha256(raw).hexdigest() for raw in payload.originals)
-            if isinstance(result, Confirmation) and result.digests==expected:
+            confirmed = result is True and not payload.order and not payload.originals
+            expected = payload.checksums()
+            native = getattr(result, "native", None)
+            valid = isinstance(result, Confirmation)
+            if valid and payload.native_output:
+                valid = not result.digests and native == native_media(payload.order)
+            elif valid:
+                valid = native is None and result.digests == expected and all(k == "image" for k in payload.order)
+            if valid:
                 confirmed = self.db.execute(
                     "INSERT OR IGNORE INTO reply_links(b,source,item) VALUES(?,?,?)",
                     (self.binding, result.source, payload.item),
                 ).rowcount == 1
             if confirmed and payload.address:
                 self.db.execute("INSERT INTO address_receipts VALUES(?,?,?)", (self.binding, attempt, encode(result.address)))
-            if confirmed and expected:
+            if confirmed and native:
+                self.db.execute("INSERT INTO native_receipts VALUES(?,?,?)", (self.binding, attempt, encode(native)))
+            elif confirmed and expected:
                 self.db.execute("INSERT INTO original_receipts VALUES(?,?,?)",(self.binding,attempt,encode(expected)))
             outcome = "confirmed" if confirmed else "uncertain"
             self.db.execute("UPDATE submissions SET result=?,acknowledged=0 WHERE b=? AND attempt=?",
@@ -377,8 +417,22 @@ class Device(AbstractContextManager):
                                       video_sha256=packet["sha256"])
                 else:
                     payload = _payload(self.scope, packet)
-                    if payload.originals and ("original_image" if len(payload.originals)==1 else "forward_bundle") not in formats:
+                    if payload.order and ("original_image" if len(payload.order)==1 else "forward_bundle") not in formats:
                         raise Rejected("unsupported_originals")
+                    if any(k != "image" for k in payload.order) and "native_media" not in formats:
+                        raise Rejected("unsupported_originals")
+                    if "video" in payload.order:
+                        if "video" not in formats:
+                            raise Rejected("unsupported_video")
+                        part = packet["originals"][payload.order.index("video")]
+                        folder = pending.enter_context(TemporaryDirectory(prefix="v3-submit-", dir=self.path.parent))
+                        path = transfer.receive_video(self, {**part, "attempt": attempt}, Path(folder))
+                        payload = replace(payload, video=path, video_sha256=part["sha256"])
+                    if payload.order and "native_media" in formats:
+                        def active():
+                            return self.post("outbox/staging", {"attempt": attempt})["active"] is True
+
+                        payload = replace(payload, native_output=True, staging_guard=active)
                     if payload.wav and "voice" not in formats:
                         raise Rejected("unsupported_voice")
             except (ValueError, TypeError, KeyError):
@@ -391,12 +445,14 @@ class Device(AbstractContextManager):
         if ready() is not True:
             return self.post("outbox/receipt", {"attempt": attempt, "result": "before_submit"})["state"]
         request = {"attempt": attempt}
-        if payload.originals:
+        if payload.order:
             request["originals"] = {
                 "item": payload.item,
-                "kind": "image" if len(payload.originals) == 1 else "forward_bundle",
-                "digests": [sha256(data).hexdigest() for data in payload.originals],
+                "kind": "image" if len(payload.order) == 1 else "forward_bundle",
+                "digests": list(payload.checksums()),
             }
+            if payload.native_output:
+                request["originals"]["native"] = native_media(payload.order)
         if self.post("outbox/begin", request)["permit"] is not True:
             return None
         # Record possible submission durably before invoking the non-transactional desktop.

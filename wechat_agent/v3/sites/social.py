@@ -226,6 +226,9 @@ def _douyin(page, raw, *, metadata, media):
 
 
 RULES = {
+    "wechat": (
+        Adapter(("mp.weixin.qq.com",), request_profile=RequestProfile(MOBILE), media_hosts=("*.qpic.cn",)),
+    ),
     "bilibili": (
         Adapter(("bilibili.com", "*.bilibili.com", "b23.tv"), revision=2, extract=_video, citation=redact,
                 request_profile=RequestProfile(redirect=_landing),

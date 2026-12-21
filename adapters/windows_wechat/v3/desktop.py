@@ -4,13 +4,15 @@ from __future__ import annotations
 import logging
 import re
 import time
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wechat_agent.v3 import audio, video
-from wechat_agent.v3.contracts import Rejected, identifier
+from wechat_agent.v3.contracts import Rejected, identifier, native_media
 from wechat_agent.v3.device import Confirmation, Payload
+from wechat_agent.v3.media import inspect_bytes
 
 from ..delivery import submit_group_text
 from ..voice import RecordingUnresolved
@@ -84,6 +86,8 @@ class Desktop:
         self.controls = controls
         self.address_enabled = controls is not None
         self.video_enabled = self.file_enabled = False
+        self.original_enabled = False
+        self.staging_chat = ""
         self.recording_unresolved = False
         self.receipt_code = ""
 
@@ -166,7 +170,7 @@ class Desktop:
         self.receipt_code = code
         logging.getLogger(__name__).warning("wechat_receipt %s", code)
 
-    def _confirm(self, payload, before, *, expected=None):
+    def _confirm(self, payload, before, *, expected=None, card=None):
         high, seen, unresolved = before
         until = time.monotonic() + self.timeout
         candidate, observed, reason = None, "", "no_native_row"
@@ -184,7 +188,7 @@ class Desktop:
                 if slot in unresolved or candidate is not None and candidate != slot:
                     return self._uncertain("ambiguous_candidates")
                 candidate = slot
-                if (expected or payload.document or not numeric(row.get("server_id"))
+                if (expected or card or payload.document or not numeric(row.get("server_id"))
                         or not _matches_payload(row, payload)) and (
                     full := records.native_row(self.chat, self.scope, row)
                 ):
@@ -197,10 +201,11 @@ class Desktop:
                     return self._uncertain("native_id_conflict")
                 observed = server or observed
                 proof = expected.verify(row, self.scope.account) if expected and server else None
-                if server and (proof if expected else _matches_payload(row, payload)):
+                matches = card(row) if card else proof if expected else _matches_payload(row, payload)
+                if server and matches:
                     check_account(self.chat, self.scope)
                     self.receipt_code = "confirmed"
-                    return Confirmation(source_key(server), address=proof)
+                    return Confirmation(source_key(server), address=proof, native=native_media(payload.order) if card else None)
                 reason = "native_id_pending" if not server else "payload_mismatch"
                 if server and row.get("type") == "文本":
                     reason = "text_mismatch" if records.content(row.get("content")) else "body_decode_failed"
@@ -240,9 +245,9 @@ class Desktop:
         expected = payload.video_sha256 or _checksum(path, video.MAX_SIZE)
         return self._file(payload, path, self.gui.send_file, expected, video.MAX_SIZE)
 
-    def _image(self, payload):
+    def _image(self, payload, *, suffix="png"):
         with TemporaryDirectory(prefix="wechat-v3-") as folder:
-            path = Path(folder) / "report.png"
+            path = Path(folder) / ("report." + suffix)
             path.write_bytes(payload.png)
             return self._file(payload, path, self.gui.send_image, sha256(payload.png).hexdigest(), len(payload.png))
 
@@ -265,9 +270,22 @@ class Desktop:
 
     def submit(self, payload: Payload):
         self.receipt_code = ""
-        if payload.scope != self.scope or payload.originals or not self.ready():
+        if payload.scope != self.scope or not self.ready():
             return None
         try:
+            if payload.order or payload.originals:
+                if (not self.original_enabled or not payload.order or payload.address or payload.document
+                        or payload.wav or payload.png or len(payload.originals) != payload.order.count("image")
+                        or bool(payload.text) != ("text" in payload.order) or bool(payload.video) != ("video" in payload.order)):
+                    return None
+                proof = native_media(payload.order)
+                if len(payload.order) > 1:
+                    from .staging import forward
+                    return forward(self, payload)
+                raw, = payload.originals
+                suffix = image_extension(raw)
+                receipt = self._image(replace(payload, originals=(), order=(), png=raw), suffix=suffix)
+                return Confirmation(receipt.source, native=proof) if receipt else None
             if payload.address is not None:
                 return composer.submit(self, payload) if self.address_enabled else None
             if payload.document:
@@ -297,3 +315,11 @@ class Desktop:
         except Exception:  # noqa: BLE001 - Submission may already have reached the client.
             return None
         return None
+
+
+def image_extension(raw):
+    mime, _ = inspect_bytes(raw)
+    suffix = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(mime)
+    if not suffix:
+        raise Rejected("invalid_image")
+    return suffix

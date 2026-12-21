@@ -277,8 +277,8 @@ def test_multipart_uses_only_confirmed_parts_and_no_fallback_text(trial, monkeyp
     r.app.grant(ROOM, BOB, {"history.read"})
     submit = runner.submit
 
-    def multipart(db, run, now, plan, reply, rows):
-        submit(db, run, now, plan, reply, rows)
+    def multipart(db, run, now, plan, reply, rows, **options):
+        submit(db, run, now, plan, reply, rows, **options)
         enqueue(db, run["s"], run["id"], now, "不可见的备用文案", "pictures/test.png", part=1)
 
     monkeypatch.setattr(runner, "submit", multipart)

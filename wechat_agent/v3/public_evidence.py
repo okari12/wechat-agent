@@ -13,6 +13,13 @@ from .public_http import Unsafe, redact
 from .sites.services import excludes_x, is_x
 
 
+def explain(reply):
+    code = reply["safe_code"]
+    if not reply.get("items") and code in diagnostics.WHY and code not in ("ok", "policy_denied"):
+        reply.setdefault("hint", diagnostics.WHY[code] + "。可换词或核对其他获准来源。仍无材料时按当前口吻简述缺口，不猜正文或宣称已送达。")
+    return reply
+
+
 def _citation(url, sites=None):
     """Never copy a query string, a private-looking path or a model-supplied URL."""
     parsed = urlsplit(redact(url))
@@ -102,8 +109,9 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False):
     # Search returns candidates. Budget and download a clip only after a specific fetch.
     if search and public.access.clip:
         return reply
-    if items and public.include_media and public.access.denial:
-        gap = {"safe_code": public.access.denial}
+    denial = public.access.clip_denial if public.access.clip else public.access.denial
+    if items and public.include_media and denial:
+        gap = {"safe_code": denial}
         if public.access.clip:
             gap["kind"] = "video"
         reply["gaps"] = [gap]

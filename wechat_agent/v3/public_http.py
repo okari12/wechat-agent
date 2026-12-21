@@ -15,7 +15,7 @@ from urllib.parse import unquote_plus, urljoin, urlsplit, urlunsplit
 
 import httpx
 
-LIMIT = 2 << 20
+LIMIT = 8 << 20
 _DNS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="v3-public-dns")
 _SLOTS = BoundedSemaphore(4)
 
@@ -163,8 +163,11 @@ class PublicHTTP:
             with transport as http, closing(http.handle_request(request)) as response:
                 response.request = request
                 if redirects and response.is_redirect and "location" in response.headers:
+                    from .sites.content import content_rule
+
                     nxt = public_url(urljoin(url, response.headers["location"]))
-                    if login_url(nxt):
+                    # Stop here. Never submit a challenge token, including to the same host.
+                    if content_rule(nxt).blocked or login_url(nxt):
                         yield redact(nxt), response
                         return
                     if route:

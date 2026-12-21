@@ -18,6 +18,15 @@ class Rejected(ValueError):
         self.field = field
 
 
+def native_media(kinds):
+    """Proof of the observed WeChat shape, separate from input byte hashes."""
+    kinds = list(kinds)
+    if (not kinds or kinds == ["video"] or kinds == ["text"] or kinds.count("image") > MAX_SHARE_IMAGES
+            or kinds.count("video") > 1 or "text" in kinds[1:] or any(k not in ("text", "image", "video") for k in kinds)):
+        raise Rejected("invalid_packet")
+    return {"method": "native_card" if len(kinds) > 1 else "native_image", "parts": kinds}
+
+
 class MissingCapability(Rejected):
     """Keep registry metadata separate from the fixed failure code."""
     def __init__(self, code, feature):

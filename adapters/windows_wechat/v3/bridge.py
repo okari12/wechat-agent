@@ -117,6 +117,8 @@ class Bridge(Loop):
 
     def _deliver(self):
         formats = tuple(name for name, flag in (("voice", "play_voice"), ("video", "video_enabled"),
+                                                ("original_image", "original_enabled"), ("forward_bundle", "staging_chat"),
+                                                ("native_media", "original_enabled"),
                                                 ("file", "file_enabled"), ("addressing", "address_enabled"))
                         if getattr(self.desktop, flag, False))
         return self.device.poll(self.desktop.ready, self.desktop.submit, formats=formats)

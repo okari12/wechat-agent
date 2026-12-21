@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from . import conversation, share_media, share_sources
+from . import conversation, public_reply, share_media, share_sources
 from .contracts import Rejected, digest, encode, parse
 from .excerpts import ARTICLE_CHARS, article
 from .public_reader import Page, Unsafe, redact, target
@@ -28,8 +28,21 @@ WHY = {
 }
 
 
-def _error(app, run, code):
-    mark(app, run, "share", code)
+def _error(app, run, code, *, style="", recorded=False):
+    if not recorded:
+        mark(app, run, "share", code)
+    if style and share_sources.automatic(run) and code in ("login_required", "restricted", "unreadable", "title_only", "read_timeout"):
+        # Automatic reads have no native tool loop. Use only the summary slot and a closed diagnostic.
+        prompt = ("按 style 用一两句微信口语说明没能读到的原因，可请对方贴正文或截图。"
+                  "没有原文证据，不猜内容，不说已执行操作，不给网址，只返回纯文本。")
+        detail = {"style": parse(style), "safe_code": code, "reason": WHY[code]}
+        try:
+            draft = app.infer(run, "summary", prompt, detail, timeout_s=8)
+            if text := public_reply.gap_text(app, run, draft, code):
+                return text
+        except Rejected as exc:
+            if str(exc) in ("lease_lost", "access_changed"):
+                raise
     return WHY[code]
 
 
@@ -46,7 +59,7 @@ def _source(app, run, row, cfg, mode):
         cache_url = (app.web.redact(url), route.binding) if isolated else app.web.redact(url)
     key = share_sources.cache_key(cache_url, cfg, getattr(app.web, "cache_identity", ()))
     if mode:
-        key = digest(key, mode)
+        key = digest(key, mode, run["s"] in app.bundle_rooms)
     hit, cached = share_media.lookup(app, run, key, mode)
     if hit:
         mark(app, run, "share", "cache_hit")
@@ -161,7 +174,7 @@ def read(app, run, args):
                 mark(app, run, "share", missing)
             if missing:
                 if not _has_body(source["title"], source["description"]):
-                    return WHY[missing]
+                    return _error(app, run, missing, style=style, recorded=True)
                 label = "仅根据分享卡片。" + WHY[missing]
                 page = Page("partial", source["url"], source["title"], source["description"], "card")
             elif page.status == "partial" and page.channel != "video":
@@ -172,9 +185,9 @@ def read(app, run, args):
     except Unsafe as exc:
         return _error(app, run, "egress_denied" if str(exc) in ("egress_denied", "nonpublic") else "invalid_target")
     except TimeoutError:
-        return _error(app, run, "read_timeout")
+        return _error(app, run, "read_timeout", style=style)
     except OSError:
-        return _error(app, run, "no_results" if search else "unreadable")
+        return _error(app, run, "no_results" if search else "unreadable", style=style)
     for page in pages:
         if blocked := screen(app, run, title=page.title, text=page.text, url=page.url):
             return blocked
@@ -196,16 +209,18 @@ def read(app, run, args):
             elif not _has_body(pages[0].title, pages[0].text):
                 label = "仅根据公开配图整理，未读取网页正文。"
         elif not search and not _has_body(pages[0].title, pages[0].text):
-            return material.note or _error(app, run, "unreadable")
+            return material.note or _error(app, run, "unreadable", style=style)
         reply, allowed = _summarize(app, run, clean(request, 2000), style, pages, label, items, visuals)
         if not allowed:
             return reply
         run["_summary"] = True
         if material.note:
-            return reply + "\n" + material.note
+            reply += "\n" + material.note
+            if not visuals:
+                return reply
         if not search and (pages[0].status == "ok" or visuals or not mode and pages[0].media_scope):
             try:
                 material = share_media.save(app, run, cache, source, pages[0], material)
             except OSError:
                 return reply + "\n附件暂时无法保存。"
-        return share_media.Result(reply, material.attachments(mode == "forward"))
+        return share_media.Result(reply, material.attachments(mode == "forward", app.store.root))

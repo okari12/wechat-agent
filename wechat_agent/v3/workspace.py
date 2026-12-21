@@ -1,6 +1,6 @@
 """One revision's opaque handles. The task checkpoint owns the selection, never a second transaction."""
 from . import artifacts, assets, derived, vision
-from .contracts import Rejected, digest
+from .contracts import MAX_SHARE_IMAGES, Rejected, digest
 from .execution.tools import State
 from .runtime import check_lease
 from .storage import trace
@@ -52,7 +52,7 @@ class Workspace:
     def reissue(self, db, now, asset):
         check_lease(db, self.run, now)
         row = artifacts.lookup(db, self.run, now, asset=asset)
-        if row["source"] == "derived":
+        if row["source"] in ("derived", "automatic") or row["mime"] == "video/mp4":
             raise Rejected("media_unavailable")
         self.access.authorize(db)
         trace(db, *self.key[:2], "share_media", "media_cache_hit", now)
@@ -71,7 +71,7 @@ class Workspace:
         check_lease(db, self.run, now)
         row = artifacts.lookup(db, self.run, now, handle=handle)
         if row["source"] != "derived":
-            self.access.authorize(db)
+            self.access.authorize(db, row["mime"] == "video/mp4")
         elif row["run"] != self.run["id"] or handle not in self.products.latest:
             raise Rejected("invalid_asset")
         else:
@@ -94,9 +94,10 @@ class Workspace:
         latest = self.products.latest
         count = self.access.limit if self.access.can_deliver and not self.access.denial else 0
         seen = {o["result"].get("preview") or o["result"].get("checked_file") for o in observations}
-        handles = [h for h in self.handles() if (h in seen if h in latest else count)]
-        capacity = max(count, int(self.access.can_deliver and not self.access.clip_denial))
-        return handles, len(latest) + count if handles else self.products.capacity + capacity
+        video = self.access.can_deliver and not self.access.clip_denial
+        handles = [h for h in self.handles() if (h in seen if h in latest else count or video)]
+        clip = video and any(a.get("kind") == "video" for o in observations for a in o["result"].get("assets", ()))
+        return handles, len(latest) + count + int(clip) if handles else self.products.capacity + max(count, int(video))
 
     def invalidate(self):
         self.chosen = None
@@ -104,7 +105,7 @@ class Workspace:
     def selection(self, db, now):
         rows = [self.checked(db, now, h) for h in self.chosen or ()]
         originals = [r for r in rows if r["source"] != "derived"]
-        if not self.access.matches(originals) or len(rows) > 1 and any(r["mime"] == "video/mp4" for r in rows):
+        if not self.access.matches(originals) or sum(r["mime"].startswith("image/") for r in rows) > MAX_SHARE_IMAGES:
             raise Rejected("invalid_asset")
         return rows
 

@@ -259,6 +259,7 @@ class PublicTools:
         return self._index(query, timeout, original=original)
 
     def run_one(self, actions, name, args, timeout):
+        self.access.clip = False
         search, focus = name == "web_search", args.get("focus", "")
         deliver = args.get("purpose") == "deliver"
         self.include_media = deliver or focus == "video" or args.get("include_media", focus == "images")
@@ -283,18 +284,18 @@ class PublicTools:
             return self.deny()
         try:
             if search:
-                return self._search(args, timeout)
+                return public_evidence.explain(self._search(args, timeout))
             reply = self._same_article(actions, args, timeout) if "via" in args else self._read(args, browser, timeout)
             reply["ref"] = ref
             self.next_source(args, reply)
             if self.access.denial and reply.get("gaps"):
                 reply["purpose"] = "deliver" if deliver else "inspect"
-            return public_passages.slice_reply(reply, limits, focus)
+            return public_evidence.explain(public_passages.slice_reply(reply, limits, focus))
         except Unsafe as exc:
             return {"safe_code": "egress_denied" if str(exc) in ("egress_denied", "nonpublic") else "invalid_arguments"}
         except (TimeoutError, OSError) as exc:
             detail = "read_timeout" if isinstance(exc, TimeoutError) else "connection_error"
-            return {"safe_code": detail, "attempts": [diagnostics.attempt("search" if search else "http", detail)]}
+            return public_evidence.explain({"safe_code": detail, "attempts": [diagnostics.attempt("search" if search else "http", detail)]})
 
     def offer(self, actions, observations):
         if self.blocked or any(o["result"].get("source") == "memory" for o in observations):
