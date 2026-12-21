@@ -70,14 +70,12 @@ class PublicTools:
         self.must_fetch = bool(direct or self.profile or sources and origin != "recent")
         if self.must_fetch:
             actions.require(db, run, "read_share")
-            if not self.can_fetch:
+            if self.profile:
+                actions.require(db, run, "inspect")
+                actions.require(db, run, "search")
+            if not self.can_fetch or self.profile and not (self.can_search and self.routes.ports.x):
                 raise Rejected("service_unavailable")
-        if self.profile:
-            actions.require(db, run, "inspect")
-            actions.require(db, run, "search")
-            if not self.can_search or not self.routes.ports.x:
-                raise Rejected("service_unavailable")
-        elif direct and not sources:
+        if direct and not sources:
             raise Rejected("share_ambiguous")
         self.quote_missing = bool(event["reply_to"] and origin == "direct" and sources)
         recover = self.can_search and text.strip() and origin == "direct" and getattr(turn.web, "allow_recovery", False)
@@ -94,10 +92,10 @@ class PublicTools:
     def hints(self):
         if self.hosted:
             return self.hosted.hints()
+        if self.profile:
+            return {"profile_request": "首次独立读图，把唯一公开账号名填入 target，不能用引用代号。续页用原 ref 和返回的 cursor。不可上传截图。"}
         links = [{"ref": k, "title": excerpt(v["title"], 100), "origin": v.get("origin", "direct")} for k, v in self.sources.items()]
-        profile = "按截图中唯一的公开账号拼出 https://x.com/账号 作为 target。续页用原 ref 和返回的 cursor。不可上传截图。"
-        fields = {"links": links, "profile_request": profile if self.profile else "", "same_site_only": self.site.host}
-        return {k: v for k, v in fields.items() if v}
+        return {k: v for k, v in (("links", links), ("same_site_only", self.site.host)) if v}
 
     def bind_profile(self, images, info):
         if not self.profile:
@@ -110,8 +108,7 @@ class PublicTools:
 
     def _check(self, actions, search, *, review=False):
         with self.turn.store.read() as db:
-            now = self.turn.clock()
-            live = check_lease(db, self.run, now)
+            live = check_lease(db, self.run, now := self.turn.clock())
             actions.require(db, self.run, "search" if search else "read_share")
             cfg, _ = share_sources.access(db, self.run, search=search)
             if self.profile:
@@ -136,7 +133,6 @@ class PublicTools:
         if shot:
             ordinal = self.offsets.get(ref, 0) + 1
             jobs = self.media.reserve_screen(ref, ordinal, url, scroll)
-            self.access.asked = True
         view = self.turn.web.browse(url, screenshot=shot, scroll=scroll, timeout_s=timeout,
                                     guard=guard, continuation=bool(token))
         if view.status != "ok":
@@ -226,6 +222,8 @@ class PublicTools:
     def next_source(self, args, reply):
         """Issue a constrained capability after an actual wall, never for a search hit or a card."""
         ref = args.get("ref")
+        if not reply.get("items") and reply["safe_code"] == "access_wall" and self.can_search:
+            reply["hint"] = "原页受限。请用公开标题或关键词换获准来源核对，注明原页未读到，勿尝试绕过限制。"
         if not isinstance(ref, str) or ref not in self.permalinks or reply.get("items"):
             return
         if reply["safe_code"] == "access_wall" and "via" not in args:
@@ -257,7 +255,8 @@ class PublicTools:
 
     def run_one(self, actions, name, args, timeout):
         search, focus = name == "web_search", args.get("focus", "")
-        self.include_media = focus == "video" or args.get("include_media", focus == "images")
+        deliver = args.get("purpose") == "deliver"
+        self.include_media = deliver or focus == "video" or args.get("include_media", focus == "images")
         if self.include_media and (not self.access.may_read or self.hosted):
             raise Rejected("invalid_arguments", field="include_media")
         if not search:
@@ -271,19 +270,20 @@ class PublicTools:
             if focus == "video":
                 self.access.choose_clip()
         self.auto_clip = not search and self.include_media and focus != "images" and self.access.can_deliver
-        self.access.asked |= self.include_media
         self.fetch_media = self.include_media and not self.access.denial or self.auto_clip and not self.access.clip_denial
         self.timeout = timeout
         if (browser := self._check(actions, search, review=True)) is None:
             return {"safe_code": "budget_exhausted"}
         if self.blocked:
-            return {"safe_code": "policy_denied"}
+            return self.deny()
         try:
             if search:
                 return self._search(args, timeout)
             reply = self._same_article(actions, args, timeout) if "via" in args else self._read(args, browser, timeout)
             reply["ref"] = ref
             self.next_source(args, reply)
+            if self.access.denial and reply.get("gaps"):
+                reply["purpose"] = "deliver" if deliver else "inspect"
             return public_passages.slice_reply(reply, limits, focus)
         except Unsafe:
             return {"safe_code": "invalid_arguments"}
@@ -303,9 +303,9 @@ class PublicTools:
     def identify(self, args):
         value = args.get("target")
         if self.profile and isinstance(value, str):
-            if not self.account or self.sources.get("link1", {}).get("url") != account_url(self.account):
-                raise Rejected("ambiguous_account")
-            if not (value == "link1" and args.get("cursor")) and value.lower().removeprefix("https://x.com/") != self.account:
+            supplied = value.lower().removeprefix("https://x.com/").removeprefix("@")
+            matched = supplied == self.account or value == "link1" and args.get("cursor")
+            if not matched or not self.account or self.sources.get("link1", {}).get("url") != account_url(self.account):
                 raise Rejected("ambiguous_account")
             return dict(args, target="link1")
         return dict(args, target=next((k for k, v in self.sources.items() if v["url"] == value), value))
@@ -317,7 +317,7 @@ class PublicTools:
         def dump():
             hits = {k: r for k, r in self.sources.items() if k.startswith("hit")}
             return {"key": key, "hits": hits, "accounts": self.routes.accounts, "alternate": self.routes.offered,
-                    "seen": sorted(self.seen_items), "clip": self.access.clip, "media": self.access.asked,
+                    "seen": sorted(self.seen_items), "clip": self.access.clip,
                     **{k: getattr(self, k) for k in fields}}
 
         def restore(data):
@@ -325,7 +325,7 @@ class PublicTools:
                 raise Rejected("service_unavailable")
             self.sources.update(data["hits"])
             self.routes.accounts.update(data["accounts"])
-            self.routes.offered, self.access.asked = data["alternate"], data["media"]
+            self.routes.offered = data["alternate"]
             self.seen_items = set(data["seen"])
             for k in fields:
                 setattr(self, k, data[k])

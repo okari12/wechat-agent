@@ -150,7 +150,7 @@ def _turns(db, run, *, limit=TURNS):
     return db.execute(
         "SELECT coalesce(v.transcript,e.body) AS body,e.key,e.seq,r.id,r.revision,o.text AS answer,o.id AS reply_item,p.acknowledged,"
         "CASE b.kind WHEN 'text' THEN src.body WHEN 'image' THEN '[图片]' ELSE '' END AS original FROM runs r "
-        "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 AND o.kind='text' "
+        "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 AND o.kind IN ('text','voice') "
         "LEFT JOIN assistant_parts p ON p.s=o.s AND p.item=o.id "
         "JOIN events e ON e.s=r.s AND e.key=coalesce((SELECT a.event FROM amendments a "
         "WHERE a.s=r.s AND a.run=r.id AND a.revision=r.revision),r.event) "

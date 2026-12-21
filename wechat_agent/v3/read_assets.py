@@ -13,12 +13,11 @@ from .workspace import Workspace
 
 class MediaAccess:
     def __init__(self, db, turn, run, event):
-        self.run = run
-        request = event["body"]
+        self.run, request = run, event["body"]
         self.audience = derived.Audience.from_request(request)
         self.may_read = not run["job"] and not re.search(r"纯文字|只要文字|(?:禁止|别|不要|不用|不许|无需|不必|勿|不可).{0,9}(?:图|照片|下载|读取|上传)", unquoted(request))
         self.can_deliver = self.may_read and self.audience.here and not indirect_order(request)
-        self.clip = self.asked = False
+        self.clip = False
         unavailable = not turn.native_read.image_in or not getattr(turn.web, "allow_media", False)
         self.denial = public_media.denial(db, run) or ("image_input_unavailable" if not turn.native_read.image_in else "service_unavailable" if unavailable else "")
         self.clip_denial = public_media.denial(db, run, True) or ("service_unavailable" if unavailable else "")
@@ -29,8 +28,7 @@ class MediaAccess:
     def choose_clip(self):
         if not self.can_deliver:
             raise Rejected("invalid_arguments")
-        self.clip = self.asked = True
-        self.denial, self.limit = self.clip_denial, 1
+        self.clip, self.denial, self.limit = True, self.clip_denial, 1
 
     def authorize(self, db):
         if not self.may_read or self.denial or public_media.denial(db, self.run, self.clip):

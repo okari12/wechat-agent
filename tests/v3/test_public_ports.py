@@ -574,3 +574,23 @@ def test_retry_recovers_search_request_per_cursor_but_never_exposes_remote_token
     assert "乙的下一页" in str(r.model.calls[-1]) and "找到了" in deliver(r).text
     with r.app.store.read() as db:
         assert "行星" not in str([tuple(row) for row in db.execute("SELECT * FROM diagnostic_steps")])
+
+
+@pytest.mark.parametrize("actual", ["Alice", "Bob"])
+def test_first_profile_reference_only_gets_local_guidance_before_corroboration(trial, actual):
+    r = trial
+    calls, ocr = screenshot(r, [actual])
+
+    def correct():
+        error = result(r.model.calls[-1], "mistake")
+        assert error["safe_code"] == "invalid_arguments" and "账号" in error["hint"]
+        assert not calls and not r.web.calls and actual.lower() not in str(error).lower()
+        return tools(("verified", "web_fetch", {"target": "Alice"}))
+
+    r.model.replies = [tools(("mistake", "web_fetch", {"target": "link1", "cursor": ""})), correct, "查到第一条。"]
+    rid = run(r, PROFILE, reply_to="photo")
+    assert len(ocr) == 1 and not r.web.calls
+    if actual == "Alice":
+        assert len(calls) == 2 and result(r.model.calls[-1], "verified")["cursor"]
+    else:
+        assert not calls and r.app.status(ROOM, ALICE, rid)["reason"] == "ambiguous_account"

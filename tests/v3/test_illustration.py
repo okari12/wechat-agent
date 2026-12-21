@@ -331,7 +331,7 @@ def test_explicit_copy_positions_and_exclusions(request_text, top, bottom):
 
 
 @pytest.mark.parametrize("mode", ["image", "text", "truncated", "interrupted"])
-def test_blank_caption_requires_both_verified_stop_and_explicit_attachment_only(art, mode):
+def test_verified_stop_allows_blank_caption_without_attachment_only_keywords(art, mode):
     from wechat_agent.types import LLMResponse
 
     r = art
@@ -340,9 +340,10 @@ def test_blank_caption_requires_both_verified_stop_and_explicit_attachment_only(
     )
     r.model.replies = [draw(), preview(r), pick(r), done]
     rid = run(r, ("" if mode == "text" else "只发图，") + BODY)
-    assert deliver(r).kind == ("image" if mode == "image" else "text")
+    completed = mode in ("image", "text")
+    assert deliver(r).kind == ("image" if completed else "text")
     assert not r.app.delivery.claim(ROOM, "desk")
-    assert (r.app.status(ROOM, ALICE, rid)["reason"] == "answer") == (mode == "image")
+    assert (r.app.status(ROOM, ALICE, rid)["reason"] == "answer") == completed
 
 
 def test_illustration_bootstrap_does_not_enable_reading_other_messages_images(tmp_path, monkeypatch):

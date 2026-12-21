@@ -349,3 +349,24 @@ def test_ambient_error_is_silent_and_no_raw_audio_after_cancel(audio):
     assert r.app.cancel(ROOM, ALICE, run)
     with r.app.store.read() as db:
         assert not db.execute("SELECT 1 FROM voice_sources WHERE wav IS NOT NULL").fetchone()
+
+
+@pytest.mark.parametrize("boundary", ["other", "excluded", "unconfirmed", "reset"])
+def test_private_voice_turn_does_not_cross_visibility_boundary(audio, boundary):
+    r = audio
+    record(r, direct=True)
+    upload(r)
+    r.model.replies = ["语音台词仅在本人有效历史内。"]
+    r.app.work_one()
+    if boundary != "unconfirmed":
+        assert deliver(r).kind == "voice"
+    if boundary == "excluded":
+        r.app.exclude(ROOM, "v")
+    if boundary == "reset":
+        ask(r, "reset", "重新开始", {"action": "reset"})
+        deliver(r)
+    actor = "bob" if boundary == "other" else ALICE
+    r.model.replies = ["请补充一下。"]
+    rid = r.app.receive(ROOM, Message("more", actor, "接着说", r.now[0], True))
+    assert r.app.work_one() == rid
+    assert "语音台词" not in str(r.model.calls[-1]["messages"])

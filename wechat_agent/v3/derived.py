@@ -30,14 +30,13 @@ class Audience:
     @classmethod
     def from_request(cls, text):
         literal = unquoted(text)
-        here = not _HOLD.search(re.sub(r"别发文字|不要发文字", "", literal))
+        here = not _HOLD.search(literal.replace("别发文字", "").replace("不要发文字", ""))
         alone = re.search(
             r"只(?:发送|发|要|给)(?:一张|这张)?(?:原图|图|视频)|不用配文|无需文字回复|不需要文字回复|别发文字|不要发文字",
             literal,
         )
-        return cls(
-            here, bool(here and alone and not re.search("另附|附上文字|解释一下|介绍一下|顺便", literal))
-        )
+        accompanying = any(word in literal for word in ("另附", "附上文字", "解释一下", "介绍一下", "顺便"))
+        return cls(here, bool(here and alone and not accompanying))
 
 
 def deliverable(text):

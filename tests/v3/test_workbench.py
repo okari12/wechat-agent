@@ -788,3 +788,29 @@ def test_retired_chart_cannot_be_reopened_as_public_or_local_input(drawing):
     run(r, DRAW)
     assert not r.model.replies and not r.web.calls
     assert "新图" in deliver(r).text and deliver(r).kind == "image"
+
+
+@pytest.mark.parametrize("limit", [5, 6])
+def test_x03_selection_at_budget_edge_keeps_checked_totals_sources_and_one_receipt(drawing, limit):
+    from wechat_agent.v3 import quota
+
+    r = drawing
+    with r.app.store.write() as db:
+        limits = quota.limits(db, ROOM.key, r.app.budget)
+        quota.configure(db, ROOM.key, r.app.budget, **dict(limits, max_calls=limit))
+    r.web.pages = [Page("ok", "https://pine.example/ticket", "青松馆", "成人价60元，五人起九折。"),
+                   Page("ok", "https://egret.example/price", "白鹭馆", "成人价55元，不打折。")]
+    r.model.replies = [
+        tools(("monthly", "schedule", dict(MONTH, evidence="每月4号提醒发月报"))),
+        tools(("a", "web_fetch", {"target": "link1"}), ("b", "web_fetch", {"target": "link2"})),
+        lambda: calc("[['青松馆',60*6*9//10],['白鹭馆',55*6]]",
+                     inputs=[result(r.model.calls[-1], k)["evidence_id"] for k in ("a", "b")], outputs=PLOT),
+        preview(r), pick(r), "青松馆 324 元，白鹭馆 330 元，青松馆便宜 6 元。",
+    ]
+    run(r, "查 https://pine.example/ticket 和 https://egret.example/price 的周六票价，六个人去哪便宜？画张总价对比图，另外每月4号提醒发月报")
+    assert len(r.model.calls) == limit and names(r.model.calls[4]) == {"attach"}
+    text = deliver(r).text
+    assert all(s in text for s in ("青松馆", "白鹭馆", "324", "330", "pine.example", "egret.example", "发月报"))
+    assert "6元" in text.replace(" ", "") and "不要发送的草稿" not in text
+    assert len(r.app.jobs(ROOM, ALICE)) == 1
+    assert deliver(r).kind == "image" and not r.app.delivery.claim(ROOM, "desk")

@@ -197,11 +197,11 @@ class Workbench:
                 reply["assets"].extend(products)
                 reply["asset_ids"].extend(a["asset_id"] for a in products)
             elif "outputs" in args:
-                handle = self.figures.publish(args["outputs"], value, len(refs))
+                handle, summary = self.figures.publish(args["outputs"], value, len(refs))
                 self.figures.plotted = key
                 reply["asset_ids"].append(handle)
                 reply["assets"].append({"kind": "image", "asset_id": handle})
-                reply["assets"][-1]["preview_required"] = True
+                reply["assets"][-1].update(preview_required=True, summary=summary)
             elif self.figures and self.figures.latest:
                 previous = self.figures.latest
                 self.figures.reconcile(self.workspace.read(self.figures.plotted)[1], value)

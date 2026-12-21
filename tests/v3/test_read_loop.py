@@ -142,6 +142,7 @@ def test_wall_then_empty_then_new_query_returns_grounded_partial_once(trial):
         r.model.calls
     )
     assert result(two, "read")["safe_code"] == "access_wall"
+    assert "获准来源" in result(two, "read")["hint"] and "web_search" not in result(two, "read")["hint"]
     assert result(three, "find")["safe_code"] == "empty_result"
     assert result(four, "refine")["items"][0]["coverage"] == "snippet"
     assert all(c["reasoning_effort"] == "medium" for c in r.model.calls)
@@ -759,3 +760,21 @@ def test_x01_login_wall_rephrase_in_english_and_verify_article(trial):
     text = deliver(r).text
     assert "未读到指定原文" in text and "周五" in text and notice.url in text
     assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["confirmed"]
+
+
+@pytest.mark.parametrize("network", [True, False])
+def test_first_empty_local_lookup_only_suggests_authorized_alternatives(trial, network):
+    r = trial
+    if not network:
+        r.app.grant(ROOM, ALICE, {"history.read"})
+    r.model.replies = [
+        tools(("first", "recall", {"query": "青松馆"})),
+        tools(("second", "recall", {"query": "青松"})),
+        "群里没有有关原话。",
+    ]
+    run(r, "找一下青松馆开放时间")
+    first = result(r.model.calls[1], "first")
+    assert first["safe_code"] == "empty_result"
+    assert ("公开关键词" in first.get("hint", "")) == network
+    assert "web_search" not in first.get("hint", "")
+    assert "hint" not in result(r.model.calls[2], "second") and not r.web.calls

@@ -1090,3 +1090,34 @@ def test_caption_keeps_verified_answer_without_premature_delivery_claim(gallery)
     assert "发出来" not in text and "回执" not in text
     packet, state = confirm(r)
     assert packet.kind == "image" and state == "confirmed"
+
+
+@pytest.mark.parametrize("args", [{"include_media": True}, {"focus": "images"}, {"purpose": "inspect", "focus": "images"}])
+def test_optional_image_gap_does_not_clobber_persona_or_taint_later_text_fetch(gallery, args):
+    r = gallery
+    r.app.set_skill(ROOM, "share_media", enabled=False)
+    r.web.pages = [ARTICLE, ARTICLE]
+    body = "留意周五，错过可就要等下一回了。"
+    r.model.replies = [
+        tools(("lookup", "web_fetch", {"target": "link1", **args})),
+        tools(("text", "web_fetch", {"target": "link1", "focus": "text"})),
+        body,
+    ]
+    run(r, "哪天可以观星？" + LINK)
+    assert result(r.model.calls[1], "lookup")["gaps"] == [{"safe_code": "feature_disabled"}]
+    assert "gaps" not in result(r.model.calls[2], "text") and not r.web.downloads
+    packet = deliver(r)
+    assert packet.text.startswith(body) and "news.example.org" in packet.text
+    assert "原图" not in packet.text and "分享附件" not in packet.text
+
+
+def test_requested_original_appends_reason_after_the_answer(gallery):
+    r = gallery
+    r.app.set_skill(ROOM, "share_media", enabled=False)
+    r.web.pages = [ARTICLE]
+    body = "周五，抬头看看吧。"
+    r.model.replies = [tools(("read", "web_fetch", {"target": "link1", "purpose": "deliver"})), body]
+    run(r, "观星时间？再发下原图 " + LINK)
+    text = deliver(r).text
+    assert text.startswith(body) and "news.example.org" in text and "原图未发送" in text
+    assert not r.web.downloads and not r.app.delivery.claim(ROOM, "desk")

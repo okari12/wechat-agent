@@ -133,4 +133,9 @@ class Figures:
         )
         self.handles.append(handle)
         self.latest = handle
-        return handle
+        summary = item.table()
+        if len(item.points) == 2:
+            low, high = sorted(item.points, key=lambda p: Decimal(p[1]))
+            delta = Decimal(high[1]) - Decimal(low[1])
+            summary += f"\n{low[0]}比{high[0]}少 {delta:f}{item.unit}。" if delta else "\n两项相同。"
+        return handle, summary

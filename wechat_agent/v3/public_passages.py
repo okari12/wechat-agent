@@ -101,6 +101,9 @@ def slice_reply(reply, limits, focus):
 
 def local(public, actions, spec, revisits, handles, args):
     handle, workspace = args.get("target"), public.workspace
+    if public.profile and handle == "link1" and not args.get("cursor"):
+        hint = "首次须独立读图，target 填图中唯一公开账号名或主页 URL。看不清请澄清，引用代号仅用于续页。"
+        return Tool(spec, lambda *_: {"safe_code": "invalid_arguments", "hint": hint}, canonical=lambda _: "unverified_ref")
     if not isinstance(handle, str):
         return None
     opaque = len(handle) == 32 and set(handle) <= set("0123456789abcdef")
@@ -144,6 +147,8 @@ def offer(public, actions, observations):
               "range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2, "description": "从零起，左闭右开。文件按字符、数据行或页，图片省略。"},
               "focus": {"type": "string", "maxLength": 120, "description": "阅读重点，metadata 查元信息，sheet:2 选第 2 张表，images 取图，video 取视频。"},
               "include_media": {"type": "boolean", "description": "同时提取图片或视频。"}}
+    if remote and not public.profile and public.access.may_read:
+        fields["purpose"] = {"type": "string", "enum": ["inspect", "deliver"], "description": "默认 inspect，仅查看。用户明确要求发原图才填 deliver，不授予发送权限。"}
     if public.can_render:
         fields["render"] = {"type": "boolean", "description": "按需渲染公开动态网页，静态页面省略。"}
         fields["scroll"] = {"type": "integer", "enum": list(range(public_browser.MAX_SCROLL + 1)), "description": "渲染后从页首向下滚动的屏数，最多 3 屏。"}
@@ -158,7 +163,7 @@ def offer(public, actions, observations):
 
 def _read_group(public, args):
     ref = args.get("target")
-    if (public.profile or public.review_text or public.permalinks or public.blocked or public.access.asked
+    if (public.profile or public.review_text or public.permalinks or public.blocked or public.access.clip
             or set(args) != {"target"} or ref not in ("link1", "link2") or ref not in public.sources):
         return ""
     return public.routes.parallel_key(public.sources[ref]["url"])

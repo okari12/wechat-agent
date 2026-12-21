@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import re
 
-from . import diagnostics, share_review
+from . import diagnostics, reply_claims, share_review
 from .contracts import Rejected
 from .excerpts import excerpt
+from .submission import Partial
 
 _LOCAL_GAPS = diagnostics.TRANSIENT | {"empty_result", "access_wall", "invalid_query", "invalid_arguments"}
 
 
-def assess(public, observations, *, local=False):
+def assess(public, observations, *, local=False, draft=""):
     """Return an actionable gap and a bounded fallback. Never hand model prose out as a receipt."""
     calls = [o for o in observations if o["tool"] in ("web_fetch", "web_search")
              and not o["result"].keys() & {"preview", "local", "data"}]
@@ -42,16 +43,14 @@ def assess(public, observations, *, local=False):
         if public.site.unresolved:
             lines.append("网站范围不明确。")
         for ref, entry in {i["ref"]: i for i in items}.items():
-            label = "补搜" if ref not in targets else f"第{ref[4:]}篇"
-            label += "原文" if entry["coverage"] == "article" else "片段"
+            label = ("补搜" if ref not in targets else f"第{ref[4:]}篇") + ("原文" if entry["coverage"] == "article" else "片段")
             lines.append(f"{label}（{entry['source']}）{excerpt(entry['text'],240)}")
         return "", "\n".join(lines)[:1800]
-    access = public.access
-    if items and access.asked and access.denial and not access.clip:
-        why = diagnostics.requirement("share_media", access.denial) or diagnostics.WHY[access.denial]
-        item = items[0]
-        return "", f"资料摘录「{excerpt(item['text'],320)}」\n参考来源 {item.get('citation') or item['source']}\n原图未发送。{why}"
-    if items and access.clip and not any(r.get("asset_ids") for r in results):
+    for r in results:
+        if not public.access.clip and r.get("purpose") and (r["purpose"] == "deliver" or reply_claims.visual_claim(draft)):
+            reason = r["gaps"][0]["safe_code"]
+            return "", Partial("原图未发送。" + (diagnostics.requirement("share_media", reason) or diagnostics.WHY[reason]))
+    if items and public.access.clip and not any(r.get("asset_ids") for r in results):
         for r in reversed(results):
             if reason := next((g["safe_code"] for g in r.get("gaps", ()) if g.get("kind") == "video"), ""):
                 why = diagnostics.WHY.get(reason, diagnostics.WHY["media_unavailable"])
@@ -94,6 +93,10 @@ def compose(public, observations, text, *, missing="", media=False):
         if o["tool"] in ("web_fetch", "web_search")
         for i in o["result"].get("items", ())
     ]
+    if missing and any(o["result"].get("purpose") for o in observations):
+        text = reply_claims.analysis(text, "", unseen=True)
+        if not text:
+            return missing
     if public.workspace.attribution:
         ref, text = public.workspace.attribution
         items = [i for i in items if i["ref"] == ref and i["coverage"] == "article"]
@@ -142,6 +145,8 @@ def compose(public, observations, text, *, missing="", media=False):
         # The first three posts on a timeline may be unrelated to the post actually opened.
         focused = {i["ref"] for i in expanded}
         items = expanded + [i for i in items if i["ref"] not in focused]
+    if not expanded:
+        items.sort(key=lambda i: i["coverage"] != "article")
     hosts = list(dict.fromkeys(i.get("citation", i["source"]) for i in items))
     sources = "\n参考来源 " + "\n".join(hosts[:3])
     if missing:

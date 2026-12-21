@@ -100,4 +100,11 @@ def test_sticker_is_selected_by_meaning_from_the_active_persona_only(photos):
     r.model.replies = ["恭喜你！"]
     rid = r.app.receive(ROOM, Message("again", ALICE, "再来个表情", r.now[0], True))
     assert r.app.work_one() == rid and "sticker" not in names(r.model.calls[-1])
+    assert "当前人设无可用表情素材" in r.model.calls[-1]["instructions"]
+    assert "无可用表情" not in r.model.calls[0]["instructions"]
     assert deliver(r).text == "恭喜你！"
+    r.app.set_skill(ROOM, "stickers", enabled=False)
+    r.model.replies = ["好。"]
+    rid = r.app.receive(ROOM, Message("plain", ALICE, "你好", r.now[0], True))
+    assert r.app.work_one() == rid and "sticker" not in names(r.model.calls[-1])
+    assert "无可用表情" not in r.model.calls[-1]["instructions"]

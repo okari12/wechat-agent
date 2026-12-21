@@ -161,6 +161,8 @@ def assemble(turn, run, actions):
                         connected=bool(extra or public.can_search or public.can_fetch or public.hosted), profile=public.profile, addresses=addresses)
         if (trigger := addresses.get(run["event"])) and all(r.get("msg") != trigger["msg"] for r in context.data.get("nearby", ())):
             context.data["trigger"] = trigger
+        if writable and "stickers" in visible and "sticker" not in batch.plugins:
+            context.instructions += "当前人设无可用表情素材。索要现成表情包时如实说明，未经明确要求不要另行生图。"
         basket = Basket(space, targets, wire, context.data)
         if files:
             files.context(context)
@@ -189,7 +191,7 @@ def assemble(turn, run, actions):
     public.bind_profile(context.images, context.info)
     context.data.update(public.hints())
     chat = context.allow_group_evidence and "archive" in visible
-    recall = recall_tool.Recall(turn, context.scene_run, actions, history, notes, chat=chat) if (chat or notes) and not (public.hosted or context.data.get("quote_unavailable")) else None
+    recall = recall_tool.Recall(turn, context.scene_run, actions, history, notes, chat=chat, search=public.can_search) if (chat or notes) and not (public.hosted or context.data.get("quote_unavailable")) else None
     plugins = [p for p in (basket, batch, recall, bench, art, card, files, extra) if p]
     states = [p.tracking() for p in (source, space, public, *plugins) if p]
     authority = digest(space.owner, bound["task"] if timer else None)

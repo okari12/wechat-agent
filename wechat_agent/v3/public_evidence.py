@@ -101,7 +101,7 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False):
     # Search returns candidates. Budget and download a clip only after a specific fetch.
     if search and public.access.clip:
         return reply
-    if items and public.access.asked and public.access.denial:
+    if items and public.include_media and public.access.denial:
         gap = {"safe_code": public.access.denial}
         if public.access.clip:
             gap["kind"] = "video"

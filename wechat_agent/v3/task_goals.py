@@ -58,7 +58,7 @@ class Session:
         if gap and not explored:
             raise Rejected(gap)
         has_tail = len(active) == 1 and active[0]["args"].get("evidence", data["request"]) != data["request"]
-        if self.batch.closing or active and not (explored or has_tail):
+        if self.batch.closing or active and not (explored or has_tail or space.chosen):
             conversation.wechat_text(content)
             return self.stop(task, "")
         selected = tuple(space.chosen or ())
@@ -67,7 +67,7 @@ class Session:
                 return Repair(issue)
             raise Rejected("incomplete_material")
         notice = ""
-        for check in (partial(public_reply.assess, self.public, local=bool(data.get("nearby"))), *self.checks):
+        for check in (partial(public_reply.assess, self.public, local=bool(data.get("nearby")), draft=content), *self.checks):
             repair, fallback = check(obs)
             if repair and can_retry:
                 return Repair(repair)
@@ -81,15 +81,17 @@ class Session:
             return self.stop(task, self.history.render(obs))
         if not selected and space.products.latest and can_retry:
             return Repair("尚未选择附件，请用 attach 指明要交付的产物。")
-        media = bool(selected and not notice and (not active or task.state.get("final_selection")))
-        silent = space.access.audience.only or space.access.clip or not space.products.latest or task.state.get("final_selection")
-        text = "" if media and silent and not content.strip() else conversation.wechat_text(content, can_retry=can_retry, limit=1800 if task.state.get("text_only") else 2000)
+        media = bool(selected and not (notice or gap or active))
+        if active and selected and not content.strip():
+            content = next((a["summary"] for o in obs for a in o["result"].get("assets", ())
+                            if a.get("summary") and a["asset_id"] in selected), "已选附件，未能完成文字说明。")
+        text = "" if media and not content.strip() else conversation.wechat_text(content, can_retry=can_retry, limit=1800 if task.state.get("text_only") else 2000)
         text = self.disclose(text, can_retry, obs) if self.disclose and isinstance(text, str) else text
         if isinstance(text, Repair):
             return text
         if selected and self.caption:
             text = self.caption() or text
-        elif notice or (not selected and space.products.latest):
+        elif not selected and space.products.latest:
             text = reply_claims.analysis(text, data["request"])
         public_reply.check_reply(self.public, obs, text)
         if unsupported(self.public, obs, text):

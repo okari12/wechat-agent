@@ -57,11 +57,19 @@ def _claim(answer, request):
     return bool(_OBJECT.search(lead) or (_ACK.search(body) and _OBJECT.search(body)))
 
 
-def analysis(text, request):
+# A missing image cannot support a positive account of its contents.
+_VISUAL_ASSERTION = re.compile(r"(?:图[片像]?|照片|截图)(?:里|上|中|内)(?:面)?(?:有|画|写|显示|可见|是|出现)|(?:张图[片像]?|照片|截图)(?:是|显示|拍到)")
+
+
+def visual_claim(text):
+    return _VISUAL_ASSERTION.search(unquoted(text)) or _DELIVERED.search(unquoted(text))
+
+
+def analysis(text, request, *, unseen=False):
     """Remove suspect sentences. Mask quoted punctuation but slice the unmodified original."""
     masked = unquoted(text)
     kept = (text[m.start():m.end()] for m in re.finditer(r"[^。！？!?；;\n]*[。！？!?；;\n]+|[^。！？!?；;\n]+$", masked)
-            if not _claim(m[0], request))
+            if not _claim(m[0], request) and not (unseen and _VISUAL_ASSERTION.search(m[0])))
     return "".join(kept).strip()
 
 

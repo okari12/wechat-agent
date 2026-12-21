@@ -41,7 +41,7 @@ def _catalog(sources, allowed=("chat",)):
             fields["cursor"] = {"type": "string", "enum": handles, "description": "续页游标或回查原话的 ref，首次省略。"}
     return schema(
         "recall",
-        "查本会话历史或本人记录，返回原话、引用或游标。",
+        "查本会话历史或本人记录，返回原话、引用或游标。仅含本地记录，不查公开资料。",
         fields,
         optional=tuple(fields)
         if "chat" not in allowed or "cursor" in fields or "memory" in allowed
@@ -51,24 +51,19 @@ def _catalog(sources, allowed=("chat",)):
 
 def _selection(args, default):
     collections = args.get("collections", [default])
-    if (
-        type(collections) is not list
-        or not collections
-        or not all(isinstance(x, str) for x in collections)
-        or len(set(collections)) != len(collections)
-    ):
-        raise Rejected("invalid_arguments")
     query = args.get("query", "")
-    if not isinstance(query, str) or len(query) > 64:
+    if (type(collections) is not list or len(collections) != 1 or not isinstance(collections[0], str)
+            or not isinstance(query, str) or len(query) > 64):
         raise Rejected("invalid_arguments")
     return collections
 
 
 class Recall:
-    def __init__(self, turn, run, actions, history, notes=None, *, chat=True):
-        self.notes, self.chat = notes, chat
+    def __init__(self, turn, run, actions, history, notes=None, *, chat=True, search=False):
+        self.notes, self.chat, self.search = notes, chat, search
         self.turn, self.run, self.actions, self.history = turn, run, actions, history
         self.sources = Sources(run, turn.history_encoder)
+        self.guided_at = None
 
     def tracking(self):
         return State("recall", self.sources.dump, self.sources.restore)
@@ -76,12 +71,13 @@ class Recall:
     def invoke(self, args, timeout):
         selected = _selection(args, "chat")
         if self.notes and selected in (["memory"], ["decisions"]):
+            self.search = False
             return self.notes.invoke(args, timeout)
         if not self.chat:
             raise Rejected("permission_denied")
         with self.turn.store.read() as db:
             now = self.turn.clock()
-            check_lease(db, self.run, now)
+            exchange = check_lease(db, self.run, now)["model_calls"]
             self.actions.require(db, self.run, "recall")
             if self.history:
                 kind = "activity" if isinstance(self.history, ActivityHistory) else "self"
@@ -110,7 +106,12 @@ class Recall:
                     raise Rejected("invalid_arguments")
                 data.update(window)
                 data.update({k: args[k] for k in ("query", "speaker") if k in args})
-            return scene.recall(db, self.run, data, self.sources)
+            reply = scene.recall(db, self.run, data, self.sources)
+            # All lookups from the same model reply must expose identical empty results.
+            if self.search and reply["safe_code"] == "empty_result" and self.guided_at in (None, exchange):
+                self.guided_at = exchange
+                reply["hint"] = "这里只查了本群。查公开信息请换用公开关键词核对其他获准来源，不外传群聊内容。"
+            return reply
 
     def offer(self, observations):
         kind = "activity" if isinstance(self.history, ActivityHistory) else "self" if self.history else "chat"
