@@ -46,13 +46,15 @@ class PublicTools:
         text = unquoted(public_text(request := event["body"]))
         self.routes = external.Routes(turn, run, text)
         self.site = Site()
-        if not self.auto and not run["job"] and event.get("binding") != "files" and hosted_requested(request):
+        if not self.auto and hosted_requested(request):
+            if run["job"] or event.get("binding") == "files":
+                return
             if not egress.network:
                 mandate(request)
             self.hosted = HostedSearch(self, event)
             self.hosted.require(db, actions)
             return
-        if not egress.network or not self.auto and any(t in text for t in ("内置搜索", "自带搜索", "自带的搜索", "原生搜索")):
+        if not egress.network:
             return
         origin, sources = share_sources.candidates(db, run, [event], grants, combine=True)
         if self.auto and ("shares" not in visible or not turn.web or origin != "direct" or len(sources) != 1 or sources[0]["event"] != run["event"]):

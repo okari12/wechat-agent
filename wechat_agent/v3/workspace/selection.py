@@ -1,6 +1,5 @@
 """Task-scoped preview, selection and ordered verification of expiring attachments."""
 
-import re
 from functools import partial
 
 from ..context import scene
@@ -8,7 +7,7 @@ from ..contracts import Rejected
 from ..execution.submission import Route, Selection
 from ..execution.tools import SELECT, State, Tool, argument_hint, schema
 from ..media import video
-from ..policy.egress import indirect_order, unquoted
+from ..policy.egress import indirect_order
 from ..web import media as public_media
 from . import artifacts, derived
 from .session import Workspace
@@ -18,7 +17,7 @@ class MediaAccess:
     def __init__(self, db, turn, run, event):
         self.run, request = run, event["body"]
         self.audience = derived.Audience.from_request(request)
-        self.may_read = not re.search(r"纯文字|只要文字|(?:禁止|别|不要|不用|不许|无需|不必|勿|不可).{0,9}(?:图|照片|下载|读取|上传)", unquoted(request))
+        self.may_read = self.audience.may_read
         self.can_deliver = self.may_read and self.audience.here and not indirect_order(request)
         self.clip = False
         ready = getattr(turn.web, "allow_media", False)

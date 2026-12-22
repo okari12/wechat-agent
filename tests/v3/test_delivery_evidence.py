@@ -64,10 +64,7 @@ def test_originals_match_manifest_before_permit(gallery, tmp_path, change):
     r = gallery
     rid = queue_gallery(r)
     sent = []
-    with (
-        running_gateway(r.app, register=False) as http,
-        Device(tmp_path / "desk", http, ROOM, "desk") as adapter,
-    ):
+    with (running_gateway(r.app, register=False) as http, Device(tmp_path / "desk", http, ROOM, "desk") as adapter):
         adapter.heartbeat(read="ok", desktop="ready", rejected=0)
         post = adapter.post
 
@@ -135,9 +132,7 @@ def test_late_ordered_confirmation_settles_once_without_resubmitting(gallery):
 def test_legacy_original_device_gets_explained_text_in_same_attempt(gallery):
     rid = queue_gallery(gallery)
     with running_gateway(gallery.app) as http:
-        packet = http.post("outbox/claim", json={"ready": True, "formats": ["forward_bundle"]}).json()[
-            "packet"
-        ]
+        packet = http.post("outbox/claim", json={"ready": True, "formats": ["forward_bundle"]}).json()["packet"]
         assert packet["kind"] == "text" and "核验" in packet["text"] and "originals" not in packet
         body = {"attempt": packet["attempt"]}
         assert http.post("outbox/begin", json=body).json()["permit"]
@@ -148,11 +143,6 @@ def test_legacy_original_device_gets_explained_text_in_same_attempt(gallery):
 
 def test_png_signature_and_checksum_alone_do_not_prove_a_valid_image():
     raw = b"\x89PNG\r\n\x1a\nnot a PNG"
-    packet = {
-        "kind": "image",
-        "item": "photo",
-        "image": b64encode(raw).decode(),
-        "sha256": sha256(raw).hexdigest(),
-    }
+    packet = {"kind": "image", "item": "photo", "image": b64encode(raw).decode(), "sha256": sha256(raw).hexdigest()}
     with pytest.raises(Rejected):
         _payload(ROOM, packet)

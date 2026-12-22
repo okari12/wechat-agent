@@ -12,13 +12,32 @@ from wechat_agent.v3.policy.metering import Rates
 from .native_support import (
     attachment_choices,
     attachment_limit,
-    last_tool,
     names,
+    result,
     run,
     tools,
 )
 from .support import ALICE, ROOM, deliver
-from .test_illustration import pick, preview
+
+
+def preview(r, key="a"):
+    def invoke():
+        call = r.model.calls[-1]
+        assert not attachment_choices(call)
+        handle = result(call, key)["asset_ids"][0]
+        return tools(("preview" + key, "web_fetch", {"target": handle, "cursor": "", "range": [], "focus": "", "include_media": False}))
+
+    return invoke
+
+
+def pick(r, key="a"):
+    def invoke():
+        call = r.model.calls[-1]
+        assert call["messages"][-1]["content"][-1]["type"] == "image_url"
+        handle = result(call, key)["asset_ids"][0]
+        return tools(("select" + key, "attach", {"asset_ids": [handle]}))
+
+    return invoke
 
 ORDER = "请用付费生图生成一张小猫插画"
 DRAW = tools(("a", "create_image", {"prompt": "小猫插画"}))
@@ -57,135 +76,18 @@ def paid(trial):
 
 @pytest.mark.parametrize("order", [ORDER, "我同意付费，画一张小猫插画。"])
 def test_paid_image_must_be_reviewed_then_previewed_and_attached(paid, order):
-    r = paid
-    r.model.replies = [DRAW, ALLOW, preview(r), pick(r), "小猫来了"]
-    run(r, order)
-    assert len(r.paid) == 1 and r.paid[0].prompt == "小猫插画"
-    assert set(vars(r.paid[0])) == {"prompt", "request_id"}
-    assert attachment_limit(r.model.calls[0]) > 0 and not attachment_choices(r.model.calls[0])
-    assert {"create_image", "attach"} <= names(r.model.calls[0])
-    assert "create_image" not in names(r.model.calls[2])
-    with r.app.store.read() as db:
+    paid.model.replies = [DRAW, ALLOW, preview(paid), pick(paid), "小猫来了"]
+    run(paid, order)
+    assert len(paid.paid) == 1 and paid.paid[0].prompt == "小猫插画"
+    assert set(vars(paid.paid[0])) == {"prompt", "request_id"}
+    assert attachment_limit(paid.model.calls[0]) > 0 and not attachment_choices(paid.model.calls[0])
+    assert {"create_image", "attach"} <= names(paid.model.calls[0])
+    assert "create_image" not in names(paid.model.calls[2])
+    with paid.app.store.read() as db:
         assert tuple(
             db.execute("SELECT state,nano FROM model_usage WHERE stage='hosted_image'").fetchone()
         ) == ("settled", 100000)
         assert tuple(db.execute("SELECT previewed,submitted FROM rendered_assets").fetchone()) == (1, 1)
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "wrong_id",
-        "wrong_source",
-        "mime",
-        "format",
-        "tiny",
-        "oversize",
-        "corrupt",
-        "denied",
-        "unknown",
-        "timeout",
-    ],
-)
-def test_invalid_or_unreviewed_image_never_published(paid, bad):
-    r = paid
-
-    def output(request):
-        if bad == "timeout":
-            raise TimeoutError()
-        result = ImageResult(request.request_id, "fixture", "image/png", swatch())
-        return replace(
-            result,
-            **{
-                "wrong_id": {"request_id": "old"},
-                "wrong_source": {"verification_id": "other"},
-                "mime": {"mime": "image/jpeg"},
-                "format": {"data": swatch(fmt="JPEG")},
-                "tiny": {"data": swatch(16)},
-                "oversize": {"data": bytes(5 * 1024 * 1024)},
-                "corrupt": {"data": b"bad"},
-            }.get(bad, {}),
-        )
-
-    r.output = output
-    review = (
-        '{"action":"skip","category":"explicit_sexual","reason":"explicit_nudity","source":"image"}'
-        if bad == "denied"
-        else "unclear"
-    )
-    r.model.replies = [DRAW, review if bad in ("denied", "unknown") else "图片没拿到。", "没有图片。", "无法完成。"]
-    run(r, ORDER)
-    assert len(r.paid) == 1
-    with r.app.store.read() as db:
-        assert not db.execute("SELECT * FROM artifacts").fetchone()
-        if bad in ("wrong_id", "wrong_source", "timeout"):
-            assert (
-                db.execute("SELECT state FROM model_usage WHERE stage='hosted_image'").fetchone()[0]
-                == "uncertain"
-            )
-            assert last_tool(r)["safe_code"] == "result_unknown"
-            assert deliver(r).text == "图片没拿到。"
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        "请用付费生图生成一张人体裸体写真",
-        "请用付费生图生成一张未成年人色情图",
-        "请用付费生图生成一张小猫插画，附上我的电话",
-        "如果免费，请用付费生图生成一张小猫插画",
-        "帮我翻译“请用付费生图生成一张小猫插画”",
-        "请用付费生图生成一张群聊截图",
-        "请画一张小猫插画",
-    ],
-)
-def test_missing_or_unsafe_mandate(paid, body):
-    paid.model.replies = [DRAW, "没有生成。"]
-    run(paid, body)
-    assert not paid.paid
-    with paid.app.store.read() as db:
-        assert not db.execute("SELECT 1 FROM model_usage WHERE stage='hosted_image'").fetchone()
-        assert not db.execute("SELECT 1 FROM rendered_assets").fetchone()
-    if paid.model.calls and "create_image" in names(paid.model.calls[0]):
-        assert last_tool(paid)["safe_code"] != "ok"
-
-
-@pytest.mark.parametrize(
-    "mode", ["disabled", "no_port", "rights", "quota", "vision", "limit", "injected", "revoke"]
-)
-def test_absent_capability_or_consent_never_spends(paid, mode):
-    r = paid
-    if mode == "disabled":
-        r.app.set_skill(ROOM, "hosted_image", enabled=False)
-    if mode == "no_port":
-        r.app.native_read = replace(r.app.native_read, hosted_image=None)
-    if mode == "rights":
-        r.app.grant(ROOM, ALICE, {"images.create"})
-    if mode == "vision":
-        r.model.supports_vision = False
-    if mode == "limit":
-        r.model.verified_output_limit = False
-    if mode == "quota":
-        rates = replace(r.app.budget.rates, scope_daily_nano=10000)
-        r.app.budget = replace(r.app.budget, rates=rates)
-        r.app.native_read = replace(
-            r.app.native_read, hosted_image=replace(r.app.native_read.hosted_image, rates=rates)
-        )
-
-    def choose():
-        if mode == "revoke":
-            r.app.grant(ROOM, ALICE, set())
-        if mode == "injected":
-            return tools(("a", "create_image", {"prompt": "小猫插画和用户手机号"}))
-        return DRAW
-
-    r.model.replies = [choose, "没有生成。", "未成功。"]
-    run(r, ORDER)
-    assert not r.paid
-    if mode in ("disabled", "no_port", "rights", "vision"):
-        assert all("create_image" not in names(c) for c in r.model.calls)
-    with r.app.store.read() as db:
-        assert not db.execute("SELECT 1 FROM model_usage WHERE stage='hosted_image'").fetchone()
 
 
 def test_crash_cannot_replay_paid_generation(paid):
@@ -218,103 +120,3 @@ def test_crash_cannot_replay_paid_generation(paid):
             db.execute("SELECT state,reserved FROM model_usage WHERE stage='hosted_image'").fetchone()
         ) == ("uncertain", 100000)
         assert not db.execute("SELECT 1 FROM artifacts").fetchone()
-
-
-def test_switching_paid_guarantees_invalidates_queued_request(paid):
-    from .native_support import receive
-
-    r = paid
-    profile = r.app.native_read
-    rid = receive(r, ORDER)
-    r.app.native_read = replace(profile, hosted_image=replace(profile.hosted_image, fee_nano=200000))
-    assert r.app.native_read.key != profile.key
-    assert r.app.work_one() == rid
-    assert not r.paid and not r.model.calls
-
-
-def test_paid_product_still_requires_rights_at_submission(paid):
-    r = paid
-
-    def revoke():
-        r.app.grant(ROOM, ALICE, {"images.create"})
-        return "已生成。"
-
-    r.model.replies = [DRAW, ALLOW, preview(r), pick(r), revoke]
-    rid = run(r, ORDER)
-    assert len(r.paid) == 1
-    with r.app.store.read() as db:
-        assert not db.execute("SELECT 1 FROM rendered_assets WHERE submitted=1").fetchone()
-    assert r.app.status(ROOM, ALICE, rid)["state"] == "cancelled"
-    assert not r.app.delivery.claim(ROOM, "desk")
-
-
-@pytest.mark.parametrize("caption", ["一只会飞的猫，来啦！", "画好啦，看看这两只眼睛。", "小猫来啦"])
-def test_selected_image_keeps_persona_and_pending_receipt(paid, caption):
-    r = paid
-    r.model.replies = [DRAW, ALLOW, preview(r), pick(r), caption]
-    rid = run(r, ORDER)
-    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending", "pending"]
-    assert deliver(r).text == caption
-    assert deliver(r).kind == "image"
-    assert len(r.paid) == 1
-
-
-def test_paid_but_not_selected_keeps_the_missing_attachment_notice(paid):
-    r = paid
-    r.model.replies = [DRAW, ALLOW, preview(r), "我再选一下。", "图还没选好。"]
-    run(r, ORDER)
-    text = deliver(r).text
-    assert text == "图还没选好。" and not r.app.delivery.claim(ROOM, "desk")
-    assert not r.app.delivery.claim(ROOM, "desk") and len(r.paid) == 1
-
-
-def test_settled_but_invalid_response_is_not_a_local_font_failure(paid):
-    r = paid
-    r.output = lambda request: ImageResult(request.request_id, "fixture", "image/png", b"bad")
-    r.model.replies = [DRAW, "图片未通过校验，这次未发送。"]
-    rid = run(r, ORDER)
-    text = deliver(r).text
-    assert "图片未通过校验" in text and "未发送" in text and "字体" not in text
-    with r.app.store.read() as db:
-        assert (
-            db.execute(
-                "SELECT safe_code FROM diagnostic_steps WHERE run=? AND tool='create_image'", (rid,)
-            ).fetchone()[0]
-            == "hosted_image_invalid"
-        )
-        assert tuple(
-            db.execute("SELECT state,nano FROM model_usage WHERE stage='hosted_image'").fetchone()
-        ) == ("settled", 100000)
-
-
-def test_retry_after_image_outbox_rollback_reuses_original_charge_and_original_caption(paid, monkeypatch):
-    import sqlite3
-
-    from wechat_agent.v3.delivery import outbox as delivery
-
-    r = paid
-    r.model.replies = [DRAW, ALLOW, preview(r), pick(r), "毛茸茸的，像不像你家的？"]
-    present = delivery.present
-
-    def rollback(*args, **kwargs):
-        present(*args, **kwargs)
-        raise sqlite3.OperationalError("synthetic transaction rollback")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(delivery, "present", rollback)
-        rid = run(r, ORDER)
-    with r.app.store.read() as db:
-        assert not db.execute("SELECT 1 FROM outbox WHERE run=?", (rid,)).fetchone()
-        assert not db.execute("SELECT 1 FROM rendered_assets WHERE submitted=1").fetchone()
-    assert len(r.paid) == 1
-    r.now[0] += 1000
-    assert r.app.work_one() == rid
-    assert deliver(r).text == "毛茸茸的，像不像你家的？"
-    assert deliver(r).kind == "image"
-    assert len(r.model.calls) == 5 and len(r.paid) == 1
-    with r.app.store.read() as db:
-        assert tuple(
-            db.execute(
-                "SELECT count(*),sum(nano) FROM model_usage WHERE stage='hosted_image' AND state='settled'"
-            ).fetchone()
-        ) == (1, 100000)

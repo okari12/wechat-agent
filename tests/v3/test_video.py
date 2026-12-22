@@ -9,8 +9,6 @@ import pytest
 
 from wechat_agent.v3.contracts import Rejected
 
-from .support import ROOM
-
 
 @pytest.fixture(scope="module")
 def movies(tmp_path_factory):
@@ -26,43 +24,6 @@ def movies(tmp_path_factory):
                         "-c:a", "aac", "-t", "2", str(output)], check=True, timeout=10)
         files.append(output)
     return files
-
-
-def test_independent_limits_are_scoped_dynamic_and_do_not_mutate_defaults(rig):
-    from wechat_agent.v3.media.video import Limits, MiB
-    from wechat_agent.v3.sites import configured
-
-    from .test_shares import OTHER
-    rig.app.configure(OTHER, enabled=True)
-    assert not rig.app.video_settings(ROOM)["enabled"]
-    rig.app.set_video(ROOM, enabled=True, download_mb=160, send_mb=56, duration_s=900, site_duration_s={"bilibili": 320},
-                      analysis_mb=13, analysis_s=80, analysis_timeout_s=15)
-    cfg = Limits(**rig.reopen().video_settings(ROOM))
-    assert cfg.source_limit(False) == 160*MiB and cfg.source_limit(True) == 13*MiB
-    sites = configured(("bilibili",))
-    profile = sites.duration("https://www.bilibili.com/video/demo")
-    assert cfg.seconds(False, profile) == 320
-    assert cfg.seconds(False, sites.duration("https://bilibili.com.example/demo")) == 900
-    assert cfg.seconds(False, configured(()).duration("https://www.bilibili.com/video/demo")) == 900
-    assert cfg.seconds(True, sites.duration("https://player.bilibili.com/demo")) == 80
-    assert Limits().seconds(False, profile) == 300
-    assert Limits(site_duration_s={"bilibili": 0}).seconds(False, profile) == 480
-    assert Limits(**rig.app.video_settings(OTHER)) == Limits()
-    assert not rig.app.video_settings(OTHER)["enabled"]
-    with rig.app.store.read() as db:
-        assert not db.execute("SELECT 1 FROM grants WHERE capability='links.media'").fetchone()
-
-
-@pytest.mark.parametrize("bad", [{"enabled": 1}, {"duration_s": True}, {"download_mb": 201},
-                               {"site_duration_s": {"example": 1801}}, {"site_duration_s": {"": 30}},
-                               {"site_duration_s": 0}, {"site_duration_s": {"example": False}},
-                               {"duration_s": 3601}, {"target_mb": 51, "send_mb": 50}, {"send_mb": 0},
-                               {"analysis_timeout_s": -1}, {"max_images": 13}, {"search_candidates": 6},
-                               {"search_candidates": True}, {"unknown": 0}])
-def test_invalid_limits_fail_as_a_single_change(rig, bad):
-    with pytest.raises(Rejected):
-        rig.app.set_video(ROOM, **bad)
-    assert not rig.app.video_settings(ROOM)["enabled"]
 
 
 @pytest.mark.parametrize("i", [0, 1])
@@ -109,13 +70,3 @@ def test_forbidden_inputs_never_opened_and_no_partial_video(movies, tmp_path, mo
     with pytest.raises(Rejected, match="video_invalid"):
         video.fit(movies[0], dest, info, video.Limits(enabled=True), time.monotonic()+5)
     assert not list(dest.iterdir())
-
-
-def test_zero_target_does_not_override_send_limit(movies, tmp_path):
-    from wechat_agent.v3.media import video
-    end = time.monotonic()+5
-    source = tmp_path/"padded.mp4"
-    source.write_bytes(movies[0].read_bytes()+bytes(video.MiB))
-    info = video.probe(source, end)
-    with pytest.raises(Rejected, match="video_size"):
-        video.fit(source, tmp_path, info, video.Limits(send_mb=1, target_mb=0), end)

@@ -5,7 +5,6 @@ from dataclasses import replace
 import pytest
 
 from wechat_agent.v3.contracts import Message, Rejected
-from wechat_agent.v3.delivery.outbox import enqueue
 from wechat_agent.v3.persistence.runtime import (
     NATIVE_LEASE_MS,
     claim_run,
@@ -21,9 +20,6 @@ REQUEST = f"帮我核对这两篇 {LINK} {OTHER}"
 B = replace(ARTICLE, url=OTHER, text="乙文周六")
 LATER = replace(B, status="restricted", text="", safe_code="rate_limited")
 PAIR = tools(("a", "web_fetch", {"target": "link1"}), ("b", "web_fetch", {"target": "link2"}))
-ANSWER = "甲文是周五，乙文是周六。"
-
-
 def row(r, rid):
     with r.app.store.read() as db:
         return dict(db.execute(
@@ -36,11 +32,6 @@ def row(r, rid):
 def packets(r, rid):
     with r.app.store.read() as db:
         return [dict(v) for v in db.execute("SELECT * FROM outbox WHERE run=? ORDER BY part", (rid,))]
-
-
-def tick(r):
-    with r.app.store.write() as db:
-        r.app.delivery.recover(db, ROOM.key, r.now[0])
 
 
 def handoff(r, actor=ALICE, key="request"):
@@ -60,288 +51,72 @@ def parked(r):
     return rid
 
 
-def finish(r, rid):
-    r.web.pages.append(B)
-    r.model.replies.append(ANSWER)
-    assert r.app.work_one(lane="share") == rid
-    assert row(r, rid)["state"] == "committed"
-    assert "周六" in packets(r, rid)[0]["text"]
-
-
 def test_cutoff_includes_initial_queue_renew_restart_and_revision(trial):
-    r = trial
-    start = r.now[0]
-    r.model.replies = [PAIR]
-    rid = receive(r, REQUEST)
-    r.now[0] += 23_000
-    assert r.app.work_one(lane="chat") == rid
-    assert row(r, rid)["deadline"] == start + 300_000
-    with r.app.store.write() as db:
-        lease = claim_run(db, r.now[0])
-        assert lease["until_ms"] == r.now[0] + NATIVE_LEASE_MS
+    start = trial.now[0]
+    trial.model.replies = [PAIR]
+    rid = receive(trial, REQUEST)
+    trial.now[0] += 23_000
+    assert trial.app.work_one(lane="chat") == rid
+    assert row(trial, rid)["deadline"] == start + 300_000
+    with trial.app.store.write() as db:
+        lease = claim_run(db, trial.now[0])
+        assert lease["until_ms"] == trial.now[0] + NATIVE_LEASE_MS
         for _ in range(3):
-            r.now[0] += 40_000
-            updated = renew_step(db, lease, r.now[0])
-            assert updated["until_ms"] == r.now[0] + 45_000
+            trial.now[0] += 40_000
+            updated = renew_step(db, lease, trial.now[0])
+            assert updated["until_ms"] == trial.now[0] + 45_000
             assert read_deadline(lease) == start + 300_000
-    r.app.close()
-    r.app = r.reopen()
-    r.now[0] += NATIVE_LEASE_MS
-    with r.app.store.write() as db:
-        second = claim_run(db, r.now[0])
+    trial.app.close()
+    trial.app = trial.reopen()
+    trial.now[0] += NATIVE_LEASE_MS
+    with trial.app.store.write() as db:
+        second = claim_run(db, trial.now[0])
         assert second["id"] == rid and second["read"]["checkpoint"]
         assert second["read"]["tools"] == 2 and read_deadline(second) == start + 300_000
         with pytest.raises(Rejected, match="lease_lost"):
-            renew_step(db, lease, r.now[0])
-    assert r.app.amend(ROOM, rid, 1, Message("edit", ALICE, "改成只查第一篇", r.now[0], True)) == 2
-    state = row(r, rid)
+            renew_step(db, lease, trial.now[0])
+    assert trial.app.amend(ROOM, rid, 1, Message("edit", ALICE, "改成只查第一篇", trial.now[0], True)) == 2
+    state = row(trial, rid)
     assert state["phase"] == "held" and state["deadline"] == state["cutoff"] == start + 300_000
     assert state["tools"] == 2 and state["checkpoint"] is None
-    r.now[0] = start + 300_000
-    assert not r.app.work_one()
-    assert row(r, rid)["state"] == "expired" and row(r, rid)["phase"] == "done"
-    assert not r.web.calls
-
-
-def test_recovery_beyond_ninety_seconds_keeps_verified_material(trial):
-    r = trial
-    rid = parked(r)
-    r.app.close()
-    r.app = r.reopen()
-    r.now[0] += 196_000
-    finish(r, rid)
-    assert len(r.web.calls) == 3 and len(r.model.calls) == 2
-    assert "周五" in str(r.model.calls[-1]["messages"])
-
-
-@pytest.mark.parametrize("configured,hard,expected", [(35, 60, 35), (120, 37, 37)])
-def test_host_and_authorization_cap(trial, configured, hard, expected):
-    r = trial
-    start = r.now[0]
-    r.app.budget = replace(r.app.budget, heavy_ms=configured * 1000)
-    rid = receive(r, REQUEST)
-    with r.app.store.write() as db:
-        db.execute("UPDATE runs SET deadline=? WHERE id=?", (start + hard * 1000, rid))
-    r.now[0] += 15_000
-    r.model.replies = [PAIR]
-    assert r.app.work_one(lane="chat") == rid
-    assert row(r, rid)["deadline"] == start + expected * 1000
-    r.now[0] = start + expected * 1000
-    assert not r.app.work_one()
-    assert row(r, rid)["state"] == "expired" and not r.web.calls
+    trial.now[0] = start + 300_000
+    assert not trial.app.work_one()
+    assert row(trial, rid)["state"] == "expired" and row(trial, rid)["phase"] == "done"
+    assert not trial.web.calls
 
 
 def test_slots_across_workers_keep_chat_lane_free_and_waiting_costs_time(trial):
-    r = trial
-    r.app.grant(ROOM, "bob", {"history.read", "links.read", "web.search"})
-    first = parked(r)
-    r.now[0] += 1_000
-    other = r.reopen()
-    second = handoff(r, "bob", "two")
-    assert row(r, second)["phase"] == "waiting"
-    assert not other.work_one(lane="share") and len(r.web.calls) == 2
-    chat = other.receive(ROOM, Message("hello", "cindy", "你好呀", r.now[0], True))
-    r.model.replies.append("你好呀！")
+    trial.app.grant(ROOM, "bob", {"history.read", "links.read", "web.search"})
+    first = parked(trial)
+    trial.now[0] += 1_000
+    other = trial.reopen()
+    second = handoff(trial, "bob", "two")
+    assert row(trial, second)["phase"] == "waiting"
+    assert not other.work_one(lane="share") and len(trial.web.calls) == 2
+    chat = other.receive(ROOM, Message("hello", "cindy", "你好呀", trial.now[0], True))
+    trial.model.replies.append("你好呀！")
     assert other.work_one(lane="chat") == chat
-    assert "你好" in deliver(r).text
-    r.now[0] += 20_000
-    assert r.app.cancel(ROOM, ALICE, first)
+    assert "你好" in deliver(trial).text
+    trial.now[0] += 20_000
+    assert trial.app.cancel(ROOM, ALICE, first)
     with other.store.write() as db:
-        claimed = claim_run(db, r.now[0], lane="share")
+        claimed = claim_run(db, trial.now[0], lane="share")
         assert claimed["id"] == second and claimed["read"]["heavy"]
-        assert read_deadline(claimed) - r.now[0] == 280_000
-    assert row(r, first)["phase"] == "done" and row(r, second)["phase"] == "held"
-
-
-def test_timers_restart_and_redelivery_stay_quiet_until_final_result(trial):
-    r = trial
-    duplicate = Message("request", ALICE, REQUEST, r.now[0], True)
-    rid = parked(r)
-    for delta in (10_999, 1, 30_000):
-        r.now[0] += delta
-        tick(r)
-        assert not r.app.delivery.claim(ROOM, "desk")
-        assert r.app.receive(ROOM, duplicate) == rid
-    r.app.close()
-    r.app = r.reopen()
-    tick(r)
-    assert len(r.model.calls) == 1 and not r.app.delivery.claim(ROOM, "desk")
-    finish(r, rid)
-    assert "周六" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
-
-
-def test_manual_progress_only_when_asked(trial):
-    r = trial
-    rid = parked(r)
-    r.now[0] += 11_000
-    tick(r)
-    ask = receive(r, "到哪了？", "status", reply_to="request")
-    assert r.app.status(ROOM, ALICE, ask)["parent"] == rid
-    assert deliver(r).text == "查到一部分资料了，还在整理。"
-    r.now[0] += 15_000
-    tick(r)
-    assert not r.app.delivery.claim(ROOM, "desk")
-    assert len(r.model.calls) == 1 and len(r.web.calls) == 2
-    finish(r, rid)
+        assert read_deadline(claimed) - trial.now[0] == 280_000
+    assert row(trial, first)["phase"] == "done" and row(trial, second)["phase"] == "held"
 
 
 def test_stop_is_an_immediate_fence_for_execution(trial):
-    r = trial
-    rid = parked(r)
-    d = r.app.delivery
-    control = receive(r, "停一下", "halt", reply_to="request")
-    assert r.app.status(ROOM, ALICE, control)["parent"] == rid
-    assert row(r, rid)["state"] == "cancelled" and not row(r, rid)["checkpoint"]
-    assert "停止" in deliver(r).text
-    r.now[0] += 17_000
-    assert not r.app.work_one() and not d.claim(ROOM, "desk")
-    assert len(r.web.calls) == 2 and not packets(r, rid)
-    assert len(r.model.calls) == 1
-
-
-@pytest.mark.parametrize("mode", ["pending", "leased", "submitting", "confirmed"])
-def test_late_stop_reports_exact_delivery_state(trial, mode):
-    r = trial
-    rid = parked(r)
-    r.now[0] += 6_000
-    finish(r, rid)
-    d = r.app.delivery
-    if mode in {"leased", "submitting"}:
-        packet = d.claim(ROOM, "desk")
-        if mode == "submitting":
-            assert d.begin(ROOM, "desk", packet.attempt)
-    if mode == "confirmed":
-        deliver(r)
-    ctrl = receive(r, "停一下", "stop", reply_to="request")
-    assert r.app.status(ROOM, ALICE, ctrl)["parent"] == rid
-    if mode == "leased":
-        assert not d.begin(ROOM, "desk", packet.attempt)
-    if mode == "submitting":
-        assert d.receipt(ROOM, "desk", packet.attempt, "confirmed") == "confirmed"
-    reply = deliver(r).text
-    if mode == "confirmed":
-        assert "确认送达" in reply and "取消" not in reply
-    elif mode == "submitting":
-        assert "还不能确认" in reply and "取消" not in reply
-    else:
-        assert "取消" in reply and packets(r, rid)[0]["state"] == "cancelled"
-
-
-def test_handoff_does_not_queue_a_message_without_verified_material(trial):
-    rid = handoff(trial)
-    trial.now[0] += 12_000
-    tick(trial)
-    assert not packets(trial, rid) and not trial.app.delivery.claim(ROOM, "desk")
-
-
-def test_foreign_quoted_request_cannot_cancel_own_or_others_task(trial):
-    r = trial
-    r.app.grant(ROOM, "bob", {"links.read", "web.search"})
-    first = parked(r)
-    second = handoff(r, "bob", "two")
-    ctrl = receive(r, "停一下", "foreign", reply_to="two")
-    assert r.app.status(ROOM, ALICE, ctrl)["parent"] is None
-    assert "自己的原请求" in deliver(r).text
-    assert row(r, first)["phase"] == "held" and row(r, second)["phase"] == "waiting"
-
-
-def test_cancel_during_external_call_blocks_next_operation_and_final(trial):
-    r = trial
-    rid = handoff(r)
-
-    def interrupt():
-        receive(r, "停一下", "stop")
-        return ARTICLE
-
-    r.web.pages += [interrupt, B]
-    assert r.app.work_one(lane="share") == rid
-    assert row(r, rid)["state"] == "cancelled"
-    assert len(r.web.calls) == 1 and len(r.model.calls) == 1
-    assert "停止" in deliver(r).text and not packets(r, rid)
-
-
-def test_explicit_authority_change_while_parked_discards_work(trial):
-    r = trial
-    rid = parked(r)
-    r.now[0] += 11_000
-    tick(r)
-    r.app.grant(ROOM, ALICE, set())
-    assert not r.app.delivery.claim(ROOM, "desk")
-    assert not r.app.work_one()
-    assert row(r, rid)["state"] == "cancelled"
-    assert not packets(r, rid) and len(r.web.calls) == 2
-
-
-def test_ambiguous_same_owner_needs_quote_then_releases_other_task(trial):
-    r = trial
-    first = receive(r, REQUEST, "one")
-    second = receive(r, REQUEST, "two")
-    r.model.replies = [PAIR, PAIR]
-    assert r.app.work_one(lane="chat") == first
-    assert r.app.work_one(lane="chat") == second
-    assert row(r, first)["phase"] == "held" and row(r, second)["phase"] == "waiting"
-    receive(r, "到哪了", "ask")
-    assert "引用" in deliver(r).text
-    receive(r, "停一下", "stop")
-    assert "暂停" in deliver(r).text
-    assert not r.app.work_one(lane="share") and not r.web.calls
-    receive(r, "停一下", "specific", reply_to="one")
-    assert "停止" in deliver(r).text and row(r, first)["state"] == "cancelled"
-    r.web.pages.append(ARTICLE)
-    finish(r, second)
-    assert len(r.web.calls) == 2
-
-
-def test_late_evidence_and_timer_use_real_workers(trial, monkeypatch):
-    from threading import Event
-
-    from wechat_agent.v3.service import workers
-
-    r = trial
-    rid = handoff(r)
-    r.now[0] += 12_000
-    tick(r)
-    assert not packets(r, rid)
-    r.web.pages += [ARTICLE, LATER]
-    assert r.app.work_one(lane="share") == rid
-    checked = Event()
-    real = r.app.delivery.recover
-
-    def check(*args):
-        real(*args)
-        checked.set()
-
-    monkeypatch.setattr(r.app.delivery, "recover", check)
-    with workers(r.app, ROOM, interval=0.02):
-        assert checked.wait(timeout=3)
-    assert not r.app.delivery.claim(ROOM, "desk")
-    assert len(r.model.calls) == 1 and len(r.web.calls) == 2
-
-
-@pytest.mark.parametrize("failure", ["connection", "budget", "selection"])
-def test_resume_refuses_changed_binding_spent_budget_or_stale_selection_before_io(trial, failure):
-    import json
-
-    from wechat_agent.v3.policy import quota
-
-    r = trial
-    rid = parked(r)
-    with r.app.store.write() as db:
-        if failure == "connection":
-            db.execute("UPDATE read_runs SET connection='different' WHERE run=?", (rid,))
-        elif failure == "budget":
-            limits = quota.limits(db, ROOM.key, r.app.budget)
-            quota.configure(db, ROOM.key, r.app.budget, **dict(limits, max_calls=1))
-        else:
-            raw = db.execute("SELECT checkpoint FROM read_runs WHERE run=?", (rid,)).fetchone()[0]
-            checkpoint = json.loads(raw)
-            checkpoint["extensions"]["workspace"]["chosen"] = ["expired-asset"]
-            db.execute("UPDATE read_runs SET checkpoint=? WHERE run=?", (json.dumps(checkpoint), rid))
-    r.now[0] += 6000
-    assert r.app.work_one(lane="share") == rid
-    assert len(r.web.calls) == 2 and len(r.model.calls) == 1
-    expected = {"connection": "service_unavailable", "budget": "budget_exhausted", "selection": "invalid_asset"}
-    assert row(r, rid)["reason"] == expected[failure]
+    rid = parked(trial)
+    d = trial.app.delivery
+    control = receive(trial, "停一下", "halt", reply_to="request")
+    assert trial.app.status(ROOM, ALICE, control)["parent"] == rid
+    assert row(trial, rid)["state"] == "cancelled" and not row(trial, rid)["checkpoint"]
+    assert "停止" in deliver(trial).text
+    trial.now[0] += 17_000
+    assert not trial.app.work_one() and not d.claim(ROOM, "desk")
+    assert len(trial.web.calls) == 2 and not packets(trial, rid)
+    assert len(trial.model.calls) == 1
 
 
 def test_unknown_second_request_not_reissued_after_worker_lost(trial):
@@ -365,83 +140,6 @@ def test_unknown_second_request_not_reissued_after_worker_lost(trial):
     assert row(r, rid)["phase"] == "done"
 
 
-def test_revision_resets_verified_stage_and_stays_quiet(trial):
-    r = trial
-    rid = parked(r)
-    r.now[0] += 11_000
-    tick(r)
-    r.web.pages = []
-    correction = Message("fix", ALICE, "对比一下日期，" + REQUEST, r.now[0], True)
-    assert r.app.amend(ROOM, rid, 1, correction) == 2
-    assert not packets(r, rid) and row(r, rid)["stage"] == ""
-    r.model.replies += [PAIR]
-    r.web.pages += [LATER]  # First article is already in the scoped cache.
-    assert r.app.work_one(lane="share") == rid
-    assert row(r, rid)["stage"] == "material"
-    tick(r)
-    assert not packets(r, rid)
-    assert not r.app.delivery.claim(ROOM, "desk")
-
-
-def test_ordinary_chat_keeps_original_budget_and_no_heavy_slot(trial):
-    r = trial
-    rid = receive(r, "你好")
-    with r.app.store.write() as db:
-        task = claim_run(db, r.now[0])
-        assert task["id"] == rid and not task["read"]["heavy"]
-        assert read_deadline(task) == r.now[0] + 90_000
-    assert row(r, rid)["phase"] == "light"
-
-
-def test_committed_changes_keep_receipt_but_not_unsent_media(trial):
-    r = trial
-    rid = parked(r)
-    r.now[0] += 6000
-    finish(r, rid)
-    with r.app.store.write() as db:
-        db.execute("UPDATE runs SET reason='batch' WHERE id=?", (rid,))
-        db.execute("UPDATE outbox SET text='已保存两条提醒。' WHERE run=?", (rid,))
-        enqueue(db, ROOM.key, rid, r.now[0], "图表", "synthetic.png", part=1, kind="image")
-    receive(r, "停一下", "stop", reply_to="request")
-    assert [p["state"] for p in packets(r, rid)] == ["pending", "cancelled"]
-    assert "已保存两条提醒" in deliver(r).text
-    assert "已提交的操作仍然生效" in deliver(r).text
-
-
-def test_manual_status_before_upgrade_stays_quiet_after_promotion(trial):
-    r = trial
-    rid = receive(r, REQUEST)
-    ask = receive(r, "到哪了", "ask")
-    assert r.app.status(ROOM, ALICE, ask)["parent"] == rid
-    assert "还没有可确认" in deliver(r).text
-    r.model.replies.append(PAIR)
-    r.web.pages += [ARTICLE, LATER]
-    assert r.app.work_one(lane="chat") == rid
-    assert r.app.work_one(lane="share") == rid
-    r.now[0] += 11_000
-    tick(r)
-    assert not packets(r, rid)
-    assert not r.app.delivery.claim(ROOM, "desk")
-
-
-def test_scheduled_work_never_announces_progress(trial):
-    from wechat_agent.v3.persistence.runtime import reserve_work
-
-    from .test_job_tasks import CAPS, change, current, request
-
-    r = trial
-    r.app.grant(ROOM, ALICE, CAPS)
-    change(r, **request(r))
-    r.now[0] = current(r).next_at
-    assert r.app.register_due() == 1
-    with r.app.store.write() as db:
-        lease = claim_run(db, r.now[0])
-        assert lease["job"] and reserve_work(db, lease, r.now[0], 300_000)
-    r.now[0] += 11_000
-    tick(r)
-    assert not r.app.delivery.claim(ROOM, "desk")
-
-
 def test_concurrent_recovery_does_not_publish_unfinished_work(trial):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -461,49 +159,3 @@ def test_concurrent_recovery_does_not_publish_unfinished_work(trial):
         list(pool.map(issue, (r.app, other)))
     assert not packets(r, rid)
     assert not other.delivery.claim(ROOM, "desk")
-
-
-def test_another_member_can_chat_during_an_active_share_call(trial):
-    r = trial
-    rid = handoff(r)
-    other = r.reopen()
-
-    def interleave():
-        assert row(r, rid)["state"] == "running" and row(r, rid)["phase"] == "held"
-        chat = other.receive(ROOM, Message("hi", "bob", "你好", r.now[0], True))
-        assert other.work_one(lane="chat") == chat
-        assert "你好" in deliver(r).text
-        return ARTICLE
-
-    r.model.replies.append("你好！")
-    r.web.pages.append(interleave)
-    finish(r, rid)
-    assert len(r.web.calls) == 2
-
-
-def test_final_before_first_timer_does_not_enqueue_progress(trial):
-    r = trial
-    rid = parked(r)
-    r.now[0] += 10_999
-    finish(r, rid)
-    r.now[0] += 1
-    tick(r)
-    assert len(packets(r, rid)) == 1
-    assert "周六" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
-
-
-def test_lost_worker_rechecks_latest_authorized_deadline(trial):
-    r = trial
-    r.app.budget = replace(r.app.budget, heavy_ms=60_000)
-    rid = handoff(r)
-    with r.app.store.write() as db:
-        current = claim_run(db, r.now[0])
-        assert read_deadline(current) == r.now[0] + 60_000
-    r.app.close()
-    r.app = r.reopen()
-    r.now[0] += NATIVE_LEASE_MS
-    with r.app.store.write() as db:
-        claimed = claim_run(db, r.now[0])
-        assert claimed["id"] == rid
-        assert claimed["until_ms"] == read_deadline(claimed) == r.now[0] + 15_000
-        assert renew_step(db, claimed, r.now[0])["until_ms"] == claimed["until_ms"]

@@ -37,9 +37,7 @@ BACKUP = "https://alt.xhscdn.net/path/backup.mp4"
 
 def shared(url):
     row = {"s": "group", "event": "message", "ordinal": 1, "url": url}
-    return share_sources.shared_request(
-        type("Reader", (), {"sites": SITES}), {"s": "group"}, row
-    )
+    return share_sources.shared_request(type("Reader", (), {"sites": SITES}), {"s": "group"}, row)
 
 
 def note(**fields):
@@ -48,11 +46,7 @@ def note(**fields):
         "title": "展示",
         "desc": BODY,
         "type": "video",
-        "video": {
-            "media": {
-                "stream": {"h264": [{"masterUrl": CLIP, "backupUrls": [CLIP, BACKUP]}]}
-            }
-        },
+        "video": {"media": {"stream": {"h264": [{"masterUrl": CLIP, "backupUrls": [CLIP, BACKUP]}]}}},
     }
     item.update(fields)
     return note_html({"noteData": {"data": {"noteData": item}}})
@@ -75,9 +69,7 @@ def test_share_parameter_is_bound_to_event_and_cannot_be_self_declared(caplog):
     assert MARKER not in SITES.browser_target(SHARED)
     assert SITES.citation_url(SHARED) == NOTE
     assert not share_sources.shared_request(web, {"s": "group"}, {"url": SHARED})
-    assert not share_sources.shared_request(
-        web, {"s": "group"}, {"s": "other", "event": "x", "url": SHARED}
-    )
+    assert not share_sources.shared_request(web, {"s": "group"}, {"s": "other", "event": "x", "url": SHARED})
     with pytest.raises(Unsafe, match="egress_denied"):
         web.read(SHARED)
     assert Egress.bind("读取公开文件").open(CLIP) == CLIP
@@ -120,11 +112,7 @@ def test_cached_article_and_summary_never_contain_share_parameter(web):
     assert MARKER not in str(web.model.calls) + deliver(web).text
     with web.app.store.read() as db:
         rows = db.execute("SELECT * FROM share_cache").fetchall()
-        assert (
-            rows
-            and MARKER not in str([tuple(r) for r in rows])
-            and rows[0]["url"] == NOTE
-        )
+        assert (rows and MARKER not in str([tuple(r) for r in rows]) and rows[0]["url"] == NOTE)
 
 
 @pytest.mark.parametrize(
@@ -141,9 +129,7 @@ def test_cached_article_and_summary_never_contain_share_parameter(web):
 )
 def test_signed_link_is_not_a_global_dlp_exception(link):
     with pytest.raises(Unsafe, match="egress_denied"):
-        reader(lambda _: pytest.fail("unexpected HTTP"), sites=SITES).read(
-            link, route=shared(link)
-        )
+        reader(lambda _: pytest.fail("unexpected HTTP"), sites=SITES).read(link, route=shared(link))
 
 
 def test_note_short_link_landing_and_login_redirect():
@@ -156,10 +142,7 @@ def test_note_short_link_landing_and_login_redirect():
             return httpx.Response(302, headers={"location": SHARED})
         return httpx.Response(
             302,
-            headers={
-                "location": "/login?redirectPath=/explore/fixture%3Fxsec_token%3D"
-                + MARKER
-            },
+            headers={"location": "/login?redirectPath=/explore/fixture%3Fxsec_token%3D" + MARKER},
         )
 
     page = reader(reply, sites=SITES).read(short, route=shared(short))
@@ -176,25 +159,16 @@ def test_note_twelve_images_and_verified_cdn_path_only():
         if req.headers["host"].endswith("xiaohongshu.com"):
             return httpx.Response(
                 200,
-                html=note(
-                    imageList=[
-                        {"urlDefault": f"https://img.xhscdn.net/{i}.png"}
-                        for i in range(16)
-                    ]
-                ),
+                html=note(imageList=[{"urlDefault": f"https://img.xhscdn.net/{i}.png"} for i in range(16)]),
             )
-        return httpx.Response(
-            200, content=b"movie", headers={"content-type": "video/mp4"}
-        )
+        return httpx.Response(200, content=b"movie", headers={"content-type": "video/mp4"})
 
     web = reader(send, sites=SITES, allow_media=True)
     page = web.read(NOTE)
     assert len(page.images) == 12 and page.video_candidates == (CLIP, BACKUP)
     assert len(STEM) == 34
     sink = BytesIO()
-    public_media.download(
-        web, page, CLIP, sink, "video", 12, time.monotonic() + 2, Egress.bind("看看")
-    )
+    public_media.download(web, page, CLIP, sink, "video", 12, time.monotonic() + 2, Egress.bind("看看"))
     assert sink.getvalue() == b"movie"
     # A numeric path is public, but it cannot mint or extend a host-issued media grant.
     assert web.download(CLIP, BytesIO(), kind="video", max_bytes=12, timeout_s=2) == 5
@@ -202,9 +176,7 @@ def test_note_twelve_images_and_verified_cdn_path_only():
         Egress.bind("看看").open(CLIP + "q", route=page.media_request(CLIP))
     for fake, url in [(page, CLIP + "q"), (replace(page, url=HOST), CLIP)]:
         with pytest.raises(Rejected, match="egress_denied"):
-            public_media.download(
-                web, fake, url, sink, "video", 12, time.monotonic() + 2
-            )
+            public_media.download(web, fake, url, sink, "video", 12, time.monotonic() + 2)
     assert len(visited) == 3
 
 
@@ -222,22 +194,16 @@ def test_site_media_rejects_lookalikes_and_nonobject_secrets(url):
 
     def respond(req):
         seen.append(req.url.path)
-        return httpx.Response(
-            200, html=note(video={"media": {"stream": {"h264": [{"masterUrl": url}]}}})
-        )
+        return httpx.Response(200, html=note(video={"media": {"stream": {"h264": [{"masterUrl": url}]}}}))
 
     web = reader(respond, sites=SITES, allow_media=True)
     page = web.read(NOTE)
     with pytest.raises(Rejected, match="egress_denied"):
-        public_media.download(
-            web, page, page.video, BytesIO(), "video", 12, time.monotonic() + 2
-        )
+        public_media.download(web, page, page.video, BytesIO(), "video", 12, time.monotonic() + 2)
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize(
-    "location", [BACKUP, "https://evil.example/link", BACKUP + "?access_token=other"]
-)
+@pytest.mark.parametrize("location", [BACKUP, "https://evil.example/link", BACKUP + "?access_token=other"])
 def test_recheck_dns_and_policy_on_every_cdn_hop(location):
     names = []
 
@@ -251,30 +217,17 @@ def test_recheck_dns_and_policy_on_every_cdn_hop(location):
             return httpx.Response(200, html=note())
         return httpx.Response(302, headers={"Location": location})
 
-    web = PublicReader(
-        sites=SITES,
-        resolve=dns,
-        allow_media=True,
-        transport=httpx.MockTransport(handler),
-    )
+    web = PublicReader(sites=SITES, resolve=dns, allow_media=True, transport=httpx.MockTransport(handler))
     page = web.read(NOTE)
     with pytest.raises(Rejected, match="egress_denied"):
-        public_media.download(
-            web, page, CLIP, BytesIO(), "video", 12, time.monotonic() + 2
-        )
+        public_media.download(web, page, CLIP, BytesIO(), "video", 12, time.monotonic() + 2)
     assert len(names) == (3 if location == BACKUP else 2)
 
 
-@pytest.mark.parametrize(
-    "format_,compress", [("gzip", gzip.compress), ("deflate", zlib.compress)]
-)
-@pytest.mark.parametrize(
-    "variant", ["ok", "truncated", "trailing", "bad_checksum", "oversize"]
-)
+@pytest.mark.parametrize("format_,compress", [("gzip", gzip.compress), ("deflate", zlib.compress)])
+@pytest.mark.parametrize("variant", ["ok", "truncated", "trailing", "bad_checksum", "oversize"])
 def test_compression_is_bounded_and_complete(format_, compress, variant):
-    data = compress(
-        BODY.encode() if variant != "oversize" else b"a" * (public_http.LIMIT + 1)
-    )
+    data = compress(BODY.encode() if variant != "oversize" else b"a" * (public_http.LIMIT + 1))
     data = {
         "truncated": data[:-2],
         "trailing": data + b"extra",
@@ -313,9 +266,7 @@ def test_b23_short_link_preserves_part_and_passive_sdk():
     assert page.video and page.url == VIDEO + "?p=2" and "示例" in page.title
     assert seen == ["2"] and len(calls) == 2
     assert SITES.citation_url(page.url) == page.url
-    assert not public_browser.barrier(
-        "https://a.example/risk-captcha-sdk/CaptchaLoader.js"
-    )
+    assert not public_browser.barrier("https://a.example/risk-captcha-sdk/CaptchaLoader.js")
     with pytest.raises(Unsafe):
         reader(
             lambda _: httpx.Response(302, headers={"location": VIDEO + "?p=3"}),
@@ -323,23 +274,10 @@ def test_b23_short_link_preserves_part_and_passive_sdk():
         ).read("https://b23.tv/abc?p=2")
 
 
-@pytest.mark.parametrize(
-    "gate",
-    [
-        "CAPTCHA",
-        "请完成人机验证",
-        "cf-turnstile",
-        "hCaptcha",
-        "recaptcha",
-        "data-sitekey",
-    ],
-)
+@pytest.mark.parametrize("gate", ["CAPTCHA", "请完成人机验证", "cf-turnstile", "hCaptcha", "recaptcha", "data-sitekey"])
 def test_sdk_does_not_excuse_a_real_gate(gate):
     raw = '<script src="/risk-captcha-sdk/CaptchaLoader.js"></script>' + gate
-    assert (
-        reader(lambda _: httpx.Response(200, html=raw), sites=SITES).read(VIDEO).status
-        == "restricted"
-    )
+    assert (reader(lambda _: httpx.Response(200, html=raw), sites=SITES).read(VIDEO).status == "restricted")
 
 
 @pytest.mark.parametrize(
@@ -356,9 +294,7 @@ def test_signed_share_cannot_be_redirected_to_another_host_or_item(landing):
 
     def reply(req):
         calls.append(req.url.path)
-        return httpx.Response(
-            302, headers={"location": landing + "?xsec_token=" + MARKER}
-        )
+        return httpx.Response(302, headers={"location": landing + "?xsec_token=" + MARKER})
 
     with pytest.raises(Unsafe, match="egress_denied"):
         reader(reply, sites=SITES).read(SHARED, route=shared(SHARED))
@@ -374,15 +310,9 @@ def test_preloaded_gzip_requires_the_original_trailer(status):
         body += b"garbage"
 
     def response(req):
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/plain", "content-encoding": "gzip"},
-            content=body,
-        )
+        return httpx.Response(200, headers={"content-type": "text/plain", "content-encoding": "gzip"}, content=body)
 
-    assert reader(response).read(HOST).status == (
-        "ok" if status == "ok" else "unreadable"
-    )
+    assert reader(response).read(HOST).status == ("ok" if status == "ok" else "unreadable")
 
 
 def test_challenge_header_wins_over_embedded_public_note():
@@ -390,12 +320,7 @@ def test_challenge_header_wins_over_embedded_public_note():
         return httpx.Response(200, headers={"cf-mitigated": "challenge"}, html=note())
 
     page = reader(response, sites=SITES).read(NOTE)
-    assert (
-        page.status == "restricted"
-        and not page.text
-        and not page.images
-        and not page.video
-    )
+    assert (page.status == "restricted" and not page.text and not page.images and not page.video)
 
 
 def test_media_provenance_not_parameter_names_controls_disclosure():

@@ -16,7 +16,7 @@ from ..web.sources import automatic
 from . import conversation, material, projection, scene
 from .excerpts import structured
 
-INSTRUCTIONS = ("微信纯文本按style自然回，不说教。遇生词、梗、作品、博主、明星或公开人物先直接去搜，别动不动问用户要链接，缺关键前提再问。"
+INSTRUCTIONS = ("微信纯文本按style自然回，不说教。遇生词、梗、作品、博主或公众人物先查，缺关键前提再问。"
                 "分清原话、摘要、转述，未确认勿称执行或送达。"
                 "外查只禁传真实密钥、Token与群友私人隐私（如手机号、住址、微信号、内价）；受阻换词或换源，拿不到时如实说明。")
 

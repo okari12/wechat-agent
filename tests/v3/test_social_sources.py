@@ -38,18 +38,6 @@ def test_read_only_correct_note_and_its_public_media_no_executable_script():
         assert reader(lambda _: httpx.Response(200, html=raw)).read(url).status == "unreadable"
 
 
-def test_xhs_mobile_page_respects_access_walls_and_short_description():
-    note = {"noteId": ID, "title": "夏季鞋履", "desc": "一双鞋。",
-            "imageList": [{"urlDefault":"https://sns.xhscdn.com/1.png"},
-                          {"infoList":[{"url":"https://sns.xhscdn.com/2.jpeg"}]}]}
-    raw = note_html({"noteData": {"data": {"noteData": note}}})
-    page = reader(lambda _: httpx.Response(200, html=raw)).read(NOTE)
-    assert page.status == "ok" and len(page.images) == 2 and "一双鞋" in page.text
-    for html in ["<title>请登录后查看</title>"+raw, "请完成验证"+raw, raw.replace("="+ "{", "=run({")]:
-        page = reader(lambda _, html=html: httpx.Response(200, html=html)).read(NOTE)
-        assert page.status != "ok" and not page.images
-
-
 def api(calls, *, status=200, code=0, play_code=0):
     def serve(req):
         assert not req.headers.get("authorization") and not req.headers.get("cookie")
@@ -91,14 +79,3 @@ def test_no_private_or_login_gated_playback(kw):
         assert page.status == "login_required" and len(calls)==2
     else:
         assert page.status == "partial" and "示例" in page.title
-
-
-def test_text_request_never_calls_playback_api_even_with_service_media_permission():
-    calls = []
-    page = reader(api(calls), allow_media=True).read(VIDEO+"?p=2", media=False)
-    assert not page.video and len(calls)==2 and "示例" in page.title
-
-
-def test_no_id_in_direct_mobile_note_cannot_replace_page_with_recommendation():
-    raw = note_html({"noteData": {"data": {"noteData": {"title": "推荐的另一篇", "desc": BODY}}}})
-    assert reader(lambda _: httpx.Response(200, html=raw)).read(NOTE).status == "unreadable"

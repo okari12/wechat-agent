@@ -34,9 +34,7 @@ class ForwardWindow(Client):
         self._win = element("MainWindow", "WindowControl")
         self._win.GetChildren = lambda: [self.popup] if self.popup else []
         self.toolbar = element("MultiSelectToolBar", "ToolBarControl")
-        self.button = element(
-            "XButton", "ButtonControl", name="合并转发", top=400, bottom=430
-        )
+        self.button = element("XButton", "ButtonControl", name="合并转发", top=400, bottom=430)
         self.picker = element("Picker", "WindowControl", hwnd=55)
         self.fg = 17
         self.missed = []
@@ -53,11 +51,7 @@ class ForwardWindow(Client):
             send=self.send,
             close_dialog=self.close,
         )
-        patches.setitem(
-            sys.modules,
-            "wechatauto",
-            SimpleNamespace(uia_driver=SimpleNamespace(_find_by=find)),
-        )
+        patches.setitem(sys.modules, "wechatauto", SimpleNamespace(uia_driver=SimpleNamespace(_find_by=find)))
         patches.setitem(
             sys.modules,
             "wechatauto.forward",
@@ -122,9 +116,7 @@ class ForwardWindow(Client):
 
     def _message_list(self, win):
         rows = []
-        for i, kind in enumerate(
-            self.payload.order[::-1][self.offset : self.offset + 3]
-        ):
+        for i, kind in enumerate(self.payload.order[::-1][self.offset : self.offset + 3]):
             cls, label = {
                 "image": ("ChatImageItemView", "图片"),
                 "video": ("ChatVideoItemView", "视频"),
@@ -133,12 +125,8 @@ class ForwardWindow(Client):
             if self.fault == "text" and kind == "text":
                 label = "别人的消息"
             y = 220 - 100 * i
-            rows.append(
-                element(cls, "ListItemControl", name=label, top=y, bottom=y + 85)
-            )
-        return element(
-            "RecyclerListView", "ListControl", children=rows, top=0, bottom=360
-        )
+            rows.append(element(cls, "ListItemControl", name=label, top=y, bottom=y + 85))
+        return element("RecyclerListView", "ListControl", children=rows, top=0, bottom=360)
 
     def _row_content_point(self, box):
         return 180, box.top + 42
@@ -154,9 +142,7 @@ class ForwardWindow(Client):
             self.selected = {0} if self.fault != "wrong_check" else {1}
             self.popup = None
 
-        item = element(
-            "XMenuView", "MenuItemControl", "XMenuItem.04", name="多选", click=pick
-        )
+        item = element("XMenuView", "MenuItemControl", "XMenuItem.04", name="多选", click=pick)
         self.popup = element("XMenu", "WindowControl", hwnd=29, children=[item])
 
     def _click_at(self, x, y):
@@ -173,22 +159,12 @@ class ForwardWindow(Client):
 @pytest.mark.parametrize(
     "fault",
     [
-        "",
-        "late",
-        "text",
-        "wrong_check",
-        "unchecked",
-        "jump",
-        "picker",
-        "wrong_picker",
-        "wrong_group",
-        "wrong_title",
-        "unknown",
+        "", "late", "text", "wrong_check",
+        "unchecked", "jump", "picker", "wrong_picker",
+        "wrong_group", "wrong_title", "unknown",
     ],
 )
-def test_exact_selection_across_screens_and_one_forward_click(
-    tmp_path, monkeypatch, fault
-):
+def test_exact_selection_across_screens_and_one_forward_click(tmp_path, monkeypatch, fault):
     path = tmp_path / "clip.mp4"
     data = b"\x00\x00\x00\x18ftypisom" + b"x" * 28
     path.write_bytes(data)

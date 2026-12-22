@@ -21,8 +21,7 @@ from wechat_agent.v3.service import workers
 
 from .http_support import event, running_gateway
 from .support import ALICE, Model
-from .test_operator_access import login, owner
-from .test_operator_commands import Client
+from .test_operator_access import Client, login, owner
 
 SECOND = Scope(ROOM.account, "group", "other@chatroom")
 GROUPS = [{"peer": g.peer, "name": "同一群名"} for g in (ROOM, SECOND)]

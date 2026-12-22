@@ -12,10 +12,9 @@ from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.delivery.device import Device
 
 from .http_support import running_gateway
-from .test_handoff import OLD, ROOM, SEC, T, rows
+from .test_handoff import OLD, ROOM, SEC, T, add_job, rows
 from .test_handoff import legacy as legacy  # noqa: PLC0414 - shared pytest fixture
 from .test_handoff_device import Reader, native
-from .test_handoff_jobs import add_job
 from .test_handoff_return import freeze, returned, switched
 from .test_video import movies as movies  # noqa: PLC0414 - shared pytest fixture
 
@@ -118,14 +117,8 @@ def test_drained_journal_matches_frozen_attempt_and_original_message(legacy, con
 @pytest.mark.parametrize(
     "fault",
     [
-        "other_sender",
-        "wrong_payload",
-        "not_text",
-        "duplicate",
-        "missing_mapping",
-        "bad_attempt",
-        "stale",
-        "wrong_device",
+        "other_sender", "wrong_payload", "not_text", "duplicate",
+        "missing_mapping", "bad_attempt", "stale", "wrong_device",
         "wrong_account",
     ],
 )

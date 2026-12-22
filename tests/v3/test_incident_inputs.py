@@ -38,10 +38,7 @@ def test_tail_mention_requires_a_single_addressee():
 
 def test_access_wall_then_empty_requires_a_second_semantic_change():
     events = Observation(
-        attempts=[
-            Attempt("read", "https://example.org", "restricted", True),
-            Attempt("search", "展览 时间", "empty", True),
-        ]
+        attempts=[Attempt("read", "https://example.org", "restricted", True), Attempt("search", "展览 时间", "empty", True)]
     )
     faults = []
 
@@ -63,11 +60,7 @@ def test_wechat_captcha_redirect_without_magic_words_is_never_an_article(monkeyp
     monkeypatch.setattr(reader.http, "get", lambda *a, **k: (redirected, 200, "text/html", shell))
     page = reader.read("https://mp.weixin.qq.com/s/abc")
     assert page.status == "restricted" and not page.text and "secret" not in page.url
-    genuine = (
-        '<title>安全验证的设计与实现</title><div id="js_content">'
-        + "这里是有具体论证的示例文章。" * 12
-        + "</div>"
-    )
+    genuine = ('<title>安全验证的设计与实现</title><div id="js_content">' + "这里是有具体论证的示例文章。" * 12 + "</div>")
     monkeypatch.setattr(reader.http, "get", lambda url, **k: (url, 200, "text/html", genuine))
     page = reader.read("https://mp.weixin.qq.com/s/xyz")
     assert page.status == "ok" and "具体论证" in page.text
@@ -115,16 +108,7 @@ def test_bare_mention_binds_own_picture_168_seconds_ago_despite_another_sender(r
 
 @pytest.mark.parametrize(
     "boundary",
-    [
-        "someone_else",
-        "multiple",
-        "excluded",
-        "expired",
-        "changed_grant",
-        "new_topic",
-        "backfill",
-        "new_request",
-    ],
+    ["someone_else", "multiple", "excluded", "expired", "changed_grant", "new_topic", "backfill", "new_request"],
 )
 def test_bare_mention_does_not_guess_or_resurrect_a_reference(rig, boundary):
     setup_images(rig)

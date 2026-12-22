@@ -99,18 +99,11 @@ def test_write_dialog_rejects_stale_preview_before_saving(monkeypatch, tmp_path)
             set_values.append(v)
             self.Value = v
 
-    for default_name in (
-        "微信图片_20260101100000_1111_6.jpg",
-        r"C:\Users\alice\Pictures\微信图片_20260101100000_1111_6",
-    ):
+    for default_name in ("微信图片_20260101100000_1111_6.jpg", r"C:\Users\alice\Pictures\微信图片_20260101100000_1111_6"):
         posted.clear()
         set_values.clear()
         pat = _ValuePat(default_name)
-        edit = SimpleNamespace(
-            Exists=lambda t=0: True,
-            NativeWindowHandle=77,
-            GetValuePattern=lambda p=pat: p,
-        )
+        edit = SimpleNamespace(Exists=lambda t=0: True, NativeWindowHandle=77, GetValuePattern=lambda p=pat: p)
         dlg = SimpleNamespace(EditControl=lambda e=edit, **kw: e)
         view = RecordViewer(SimpleNamespace(pid=1), None, "Demo", True, threading.Event())
         view.photo_source = PhotoSource(0, ((100, "a" * 32),), export_id="20260101100500_2222")
@@ -237,8 +230,7 @@ def test_photo_burst_uses_two_scoped_neighbours_when_only_one_picture_fits():
     db = SimpleNamespace(get_messages=lambda *a, **kw: list(reversed(history)),
                          get_message_row=lambda *a, **kw: {"content": raw, "server_id": 123, "create_time": 1700000000})
     anchors = {}
-    source = PhotoSource.resolve(db, {"conversationId": "demo", "serverMsgId": "123"},
-                                 target, str, anchors=anchors)
+    source = PhotoSource.resolve(db, {"conversationId": "demo", "serverMsgId": "123"}, target, str, anchors=anchors)
     assert source.index == 1 and anchors["demo-23"] == -1
     image = ("mmui::ChatImageItemView", "图片")
     def lines(*ids): return [("mmui::ChatTextItemView", "demo-" + str(i)) for i in ids]

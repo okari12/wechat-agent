@@ -63,15 +63,7 @@ class DB:
 
     def write(self, peer, kind, body="", who=ROOM.account):
         i = len(self.native) + 1
-        summary = row(
-            "",
-            type=kind,
-            local_id=i,
-            sort_seq=i,
-            shard=1,
-            sender_username=who,
-            server_id=None,
-        )
+        summary = row("", type=kind, local_id=i, sort_seq=i, shard=1, sender_username=who, server_id=None)
         self.history[peer].append(summary)
         self.native[peer, i] = dict(
             summary,
@@ -115,10 +107,7 @@ class Client(Window):
 
     def merge(self, transfer):
         before = transfer.before_forward()
-        assert transfer.ids == [
-            str(100 + r["local_id"])
-            for r in self.chat.history["filehelper"][-len(transfer.ids) :]
-        ]
+        assert transfer.ids == [str(100 + r["local_id"]) for r in self.chat.history["filehelper"][-len(transfer.ids) :]]
         self.merged += 1
         self.chat.write(ROOM.peer, "文件/链接/卡片", card(transfer.payload))
         return before
@@ -155,9 +144,7 @@ def desk(monkeypatch):
     return d
 
 
-def test_automatic_card_max_album_and_clip_one_target_and_cache_recheck(
-    clips, tmp_path, desk
-):
+def test_automatic_card_max_album_and_clip_one_target_and_cache_recheck(clips, tmp_path, desk):
     r = clips
     grant(r)
     r.app.set_web(ROOM, enabled=True, auto=True)
@@ -165,10 +152,7 @@ def test_automatic_card_max_album_and_clip_one_target_and_cache_recheck(
     links = tuple(f"https://cdn.example/{i}.png" for i in range(12))
     r.reader.response = replace(r.reader.response, images=links)
     r.files.update({link: picture((i, 40, 61)) for i, link in enumerate(links)})
-    with (
-        running_gateway(r.app) as http,
-        Device(tmp_path / "d", http, ROOM, "desk") as device,
-    ):
+    with (running_gateway(r.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as device):
         for n in (1, 2):
             r.model.replies.extend([pick(r), OK["text"]])
             rid = incoming_card(r, f"new-{n}")
@@ -180,9 +164,7 @@ def test_automatic_card_max_album_and_clip_one_target_and_cache_recheck(
             assert device.poll(desk.ready, desk.submit, formats=FORMATS) is None
 
 
-def test_requested_share_reviewed_originals_and_video_one_target_receipt(
-    clips, tmp_path, desk
-):
+def test_requested_share_reviewed_originals_and_video_one_target_receipt(clips, tmp_path, desk):
     r = clips
     grant(r)
     rid = forward(r)
@@ -193,10 +175,7 @@ def test_requested_share_reviewed_originals_and_video_one_target_receipt(
     ui = desk.gui
     ui.chat.write("filehelper", "文本", "不属于本轮")
     ui.chat.write(ROOM.peer, "文件/链接/卡片", "<appmsg><type>19</type></appmsg>")
-    with (
-        running_gateway(r.app) as http,
-        Device(tmp_path / "d", http, ROOM, "desk") as d,
-    ):
+    with (running_gateway(r.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
         assert d.poll(desk.ready, desk.submit, formats=FORMATS) == "confirmed"
         assert ui.merged == 1 and ui.count == 3 and ui.peer == ROOM.peer
         assert ui.png == r.files[PICTURES_AUTO[1]]
@@ -229,19 +208,10 @@ def test_model_can_select_mixed_handles_in_either_order(gallery, movies, clip_fi
         ids.extend(result(r.model.calls[-1], m)["asset_ids"][0] for m in modes)
         return tools(("select", "attach", {"asset_ids": ids, "layout": "bundle"}))
 
-    r.model.replies = [
-        fetch(modes[0]),
-        fetch(modes[1]),
-        select,
-        "周五可见。",
-    ]
+    r.model.replies = [fetch(modes[0]), fetch(modes[1]), select, "周五可见。"]
     run(r, "把正文、图片和视频合并转发到群里 " + LINK)
     p = r.app.delivery.claim(ROOM, "desk")
-    assert (
-        p.kind == "forward_bundle"
-        and len(p.parts) == 3
-        and p.text.startswith("周五可见。")
-    ), (p, r.web.downloads)
+    assert (p.kind == "forward_bundle" and len(p.parts) == 3 and p.text.startswith("周五可见。")), (p, r.web.downloads)
     assert p.parts[0] == ("", sha256(p.text.encode()).hexdigest())
     assert p.parts[1][0].endswith(".mp4") == clip_first
 
@@ -260,19 +230,7 @@ def test_video_over_limit_keeps_caption_and_reviewed_photos(visual):
 
 @pytest.mark.parametrize(
     "failure",
-    [
-        "count",
-        "missing",
-        "order",
-        "crash",
-        "extra",
-        "draft",
-        "title",
-        "revoke",
-        "stale",
-        "replaced",
-        "timeout",
-    ],
+    ["count", "missing", "order", "crash", "extra", "draft", "title", "revoke", "stale", "replaced", "timeout"],
 )
 def test_no_success_from_staging_no_retry(desk, visual, tmp_path, monkeypatch, failure):
     r = visual
@@ -300,24 +258,15 @@ def test_no_success_from_staging_no_retry(desk, visual, tmp_path, monkeypatch, f
         if failure == "count":
             ui.chat.write(ROOM.peer, "聊天记录", card(t.payload, number=2))
         elif failure == "order":
-            ui.chat.write(
-                ROOM.peer, "聊天记录", card(t.payload, order=("image", "image", "text"))
-            )
+            ui.chat.write(ROOM.peer, "聊天记录", card(t.payload, order=("image", "image", "text")))
         elif failure != "missing":
             raise AssertionError("no permit to send")
         return before
 
     monkeypatch.setattr(forward_ui, "merge", bad_transfer)
     if failure == "timeout":
-        monkeypatch.setattr(
-            staging.Transfer,
-            "tail",
-            lambda *a, **kw: (_ for _ in ()).throw(TimeoutError()),
-        )
-    with (
-        running_gateway(r.app) as http,
-        Device(tmp_path / "d", http, ROOM, "desk") as d,
-    ):
+        monkeypatch.setattr(staging.Transfer, "tail", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError()))
+    with (running_gateway(r.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
         assert d.poll(desk.ready, desk.submit, formats=FORMATS) == "uncertain"
         if failure == "stale":
             handshake(http)
@@ -337,10 +286,7 @@ def test_single_original_is_never_staged(gallery, desk, tmp_path):
     r.web.pages = [replace(ARTICLE, images=PICTURES[:1])]
     r.model.replies = [FETCH, approved(r, (0,)), ""]
     run(r, MEDIA)
-    with (
-        running_gateway(r.app) as http,
-        Device(tmp_path / "d", http, ROOM, "desk") as d,
-    ):
+    with (running_gateway(r.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
         assert d.poll(desk.ready, desk.submit, formats=FORMATS) == "confirmed"
         assert not desk.gui.opened and desk.gui.png == r.web.files[PICTURES[0]]
         assert d.db.execute("SELECT count(*) FROM native_receipts").fetchone()[0] == 1
@@ -349,18 +295,8 @@ def test_single_original_is_never_staged(gallery, desk, tmp_path):
 def test_native_card_proof_does_not_accept_fake_digests_from_adapter(visual, tmp_path):
     grant(visual)
     forward(visual, layout="bundle")
-    with (
-        running_gateway(visual.app) as http,
-        Device(tmp_path / "d", http, ROOM, "desk") as d,
-    ):
-        assert (
-            d.poll(
-                lambda: True,
-                lambda p: Confirmation("fake", p.checksums()),
-                formats=FORMATS,
-            )
-            == "uncertain"
-        )
+    with (running_gateway(visual.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
+        assert (d.poll(lambda: True, lambda p: Confirmation("fake", p.checksums()), formats=FORMATS) == "uncertain")
 
 
 def test_explicit_authorization_and_no_business_group_as_staging():
@@ -371,18 +307,12 @@ def test_explicit_authorization_and_no_business_group_as_staging():
         kind="group",
         peer=None,
     )
-    assert {c[2] for c in verified_devices(args)} == {
-        "forward_bundle",
-        "original_image",
-    }
+    assert {c[2] for c in verified_devices(args)} == {"forward_bundle", "original_image"}
     for entry in ("desk", "desk:*", "other:123@chatroom"):
         args.verified_device = [entry]
         with pytest.raises(ValueError):
             verified_devices(args)
-    for flag in (
-        ["--mode", "duplex", "--staging-chat", "业务群"],
-        ["--mode", "receive", "--staging-chat", "filehelper"],
-    ):
+    for flag in (["--mode", "duplex", "--staging-chat", "业务群"], ["--mode", "receive", "--staging-chat", "filehelper"]):
         with pytest.raises(SystemExit):
             main(["--account", "test", "--group-directory", *flag])
 
@@ -408,9 +338,7 @@ def test_reject_invalid_combinations(kinds):
 def test_require_completed_video_and_verified_inner_record():
     p = Payload(ROOM, "i", "正文\n第二行", b"", order=("text", "video"))
     for tag in ("19", "40</type><realinnertype>19</realinnertype><type>40"):
-        assert staging.card_matches(
-            row(card(p, tag=tag), type="聊天记录"), p, ["1", "2"]
-        )
+        assert staging.card_matches(row(card(p, tag=tag), type="聊天记录"), p, ["1", "2"])
     for raw in (
         card(p, tag="57"),
         card(p, text="有出入"),
@@ -422,9 +350,7 @@ def test_require_completed_video_and_verified_inner_record():
     assert staging.uploaded(READY_VIDEO)
     assert not staging.uploaded(READY_VIDEO.replace('90"/>', '89"/>'))
     assert not staging.uploaded(READY_VIDEO.replace("opaque", ""))
-    assert not staging.uploaded(
-        READY_VIDEO.replace('length="90" offset="90"', 'length="0"')
-    )
+    assert not staging.uploaded(READY_VIDEO.replace('length="90" offset="90"', 'length="0"'))
 
 
 def test_guard_revoked_before_second_staging_operation(desk):
@@ -451,10 +377,7 @@ def test_hidden_frames_never_travel_as_original_images():
     from wechat_agent.v3.web.media import original_image
 
     data = BytesIO()
-    with (
-        Image.new("RGB", (48, 48), "red") as a,
-        Image.new("RGB", (48, 48), "blue") as b,
-    ):
+    with (Image.new("RGB", (48, 48), "red") as a, Image.new("RGB", (48, 48), "blue") as b):
         a.save(data, "PNG", save_all=True, append_images=[b])
     cleaned, mime, preview = original_image(data.getvalue())
     assert mime == "image/png" and cleaned != data.getvalue()
@@ -464,9 +387,7 @@ def test_hidden_frames_never_travel_as_original_images():
 
 
 @pytest.mark.parametrize("interrupt", ["ticket", "ack"])
-def test_restart_reconciles_only_durable_evidence(
-    visual, tmp_path, desk, interrupt, monkeypatch
-):
+def test_restart_reconciles_only_durable_evidence(visual, tmp_path, desk, interrupt, monkeypatch):
     r = visual
     grant(r)
     forward(r, layout="bundle")
@@ -490,9 +411,7 @@ def test_restart_reconciles_only_durable_evidence(
                 d.post = interrupted
             with pytest.raises(KeyboardInterrupt):
                 d.poll(desk.ready, desk.submit, formats=FORMATS)
-            assert (
-                d.db.execute("SELECT acknowledged FROM submissions").fetchone()[0] == 0
-            )
+            assert (d.db.execute("SELECT acknowledged FROM submissions").fetchone()[0] == 0)
             assert desk.gui.count == 3
         with Device(folder, http, ROOM, "desk") as d:
             assert d.poll(desk.ready, desk.submit, formats=FORMATS) is None
@@ -508,10 +427,7 @@ def test_device_cannot_claim_confirmed_if_target_shape_changes(visual, tmp_path,
     grant(r)
     forward(r, layout="bundle")
     sent = []
-    with (
-        running_gateway(r.app) as http,
-        Device(tmp_path / "d", http, ROOM, "desk") as d,
-    ):
+    with (running_gateway(r.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
 
         def submit(p):
             sent.append(p)
@@ -521,17 +437,12 @@ def test_device_cannot_claim_confirmed_if_target_shape_changes(visual, tmp_path,
         assert len(sent) == 1 and not d.resolve("wxfixture")
 
 
-@pytest.mark.parametrize(
-    "tamper", ["caption", "video", "wrong_order", "foreign", "text_digest", "no_device"]
-)
+@pytest.mark.parametrize("tamper", ["caption", "video", "wrong_order", "foreign", "text_digest", "no_device"])
 def test_mixed_manifest_tampering_rejected_before_desktop(clips, tmp_path, tamper):
     grant(clips)
     forward(clips)
     calls = []
-    with (
-        running_gateway(clips.app) as http,
-        Device(tmp_path / "d", http, ROOM, "desk") as d,
-    ):
+    with (running_gateway(clips.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
         post = d.post
 
         def change(endpoint, data):
@@ -558,32 +469,20 @@ def test_mixed_manifest_tampering_rejected_before_desktop(clips, tmp_path, tampe
         d.poll(lambda: True, calls.append, formats=FORMATS)
         assert not calls
     with clips.app.store.read() as db:
-        assert not db.execute(
-            "SELECT * FROM attempts WHERE begun IS NOT NULL"
-        ).fetchall()
+        assert not db.execute("SELECT * FROM attempts WHERE begun IS NOT NULL").fetchall()
 
 
 def test_no_approved_staging_or_video_degrades_before_begin(clips, tmp_path):
     grant(clips)
     forward(clips)
     seen = []
-    with (
-        running_gateway(clips.app) as http,
-        Device(tmp_path / "d", http, ROOM, "desk") as d,
-    ):
-        assert (
-            d.poll(lambda: True, lambda p: seen.append(p) or True, formats=FORMATS[:-1])
-            == "confirmed"
-        )
-        assert (
-            len(seen) == 1 and "新版" in seen[0].text and "未能合并转发" in seen[0].text
-        )
+    with (running_gateway(clips.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
+        assert (d.poll(lambda: True, lambda p: seen.append(p) or True, formats=FORMATS[:-1]) == "confirmed")
+        assert (len(seen) == 1 and "新版" in seen[0].text and "未能合并转发" in seen[0].text)
         assert not seen[0].order and not seen[0].originals
         with clips.app.store.read() as db:
             out = db.execute("SELECT * FROM outbox").fetchone()
-            assert (
-                out["kind"] == "text" and "format_unsupported" in out["fallback_reason"]
-            )
+            assert (out["kind"] == "text" and "format_unsupported" in out["fallback_reason"])
 
 
 def test_periodic_fence_extends_only_active_live_transfer(visual, tmp_path):
@@ -599,10 +498,7 @@ def test_periodic_fence_extends_only_active_live_transfer(visual, tmp_path):
         visual.now[0] += 12_001
         active.append(p.staging_guard())
 
-    with (
-        running_gateway(visual.app) as http,
-        Device(tmp_path / "d", http, ROOM, "desk") as d,
-    ):
+    with (running_gateway(visual.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
         assert d.poll(lambda: True, submit, formats=FORMATS) == "uncertain"
         assert len(active) == 2 and active[1] is False
         assert not active[0]()
@@ -649,10 +545,7 @@ def test_periodic_fence_keeps_group_directory_fresh(visual, tmp_path):
         directory.resolve(db, ROOM.account, "desk", "bind-room", "gen-1", visual.now[0])
 
 
-@pytest.mark.parametrize(
-    "fail",
-    ["helper_group", "other_approved_group", "unverified", "gate", "previous_send"],
-)
+@pytest.mark.parametrize("fail", ["helper_group", "other_approved_group", "unverified", "gate", "previous_send"])
 def test_unapproved_helper_or_device_must_not_switch(desk, fail):
     events = []
     if fail == "helper_group":
@@ -681,16 +574,8 @@ def test_forward_ui_matches_wechat_4x_refer_bubble_with_duration():
 
     from adapters.windows_wechat.v3 import forward_ui
 
-    assert forward_ui._matches(
-        SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="视频 0:28"),
-        "video",
-        "",
-    )
-    assert forward_ui._matches(
-        SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="图片"),
-        "image",
-        "",
-    )
+    assert forward_ui._matches(SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="视频 0:28"), "video", "")
+    assert forward_ui._matches(SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="图片"), "image", "")
     assert not forward_ui._matches(
         SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="文件 1.pdf"),
         "video",

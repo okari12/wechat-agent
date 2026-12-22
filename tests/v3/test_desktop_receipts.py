@@ -15,38 +15,19 @@ from wechat_agent.v3.delivery.device import Confirmation, Payload
 from .test_wechat_addressing import Editor, packet
 
 
-@pytest.mark.parametrize(
-    "fault",
-    ["", "zstd", "late_body", "late_id", "old_id", "mismatch", "bytes", "wrong_slot"],
-)
+@pytest.mark.parametrize("fault", ["", "zstd", "late_body", "late_id", "old_id", "mismatch", "bytes", "wrong_slot"])
 def test_confirm_long_text_from_native_detail_once(monkeypatch, caplog, fault):
     chat = Chat()
     win = Window(chat)
-    desk = Desktop(
-        chat,
-        win,
-        ROOM,
-        chat.name,
-        active=lambda _: True,
-        gate=lambda: None,
-        settle=lambda: None,
-        timeout=1,
-    )
+    desk = Desktop(chat, win, ROOM, chat.name, active=lambda _: True, gate=lambda: None, settle=lambda: None, timeout=1)
     text = ("核实正文第一行。\n第二行有多段文字。\n" * 66) + "最后的结论。"
     clock = [10.0]
     monkeypatch.setattr(
         "adapters.windows_wechat.v3.desktop.time",
-        SimpleNamespace(
-            monotonic=lambda: clock[0],
-            sleep=lambda t: clock.__setitem__(0, clock[0] + t),
-        ),
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda t: clock.__setitem__(0, clock[0] + t)),
     )
-    chat.rows.append(
-        row("旧内容", sender_username=ROOM.account, server_id=None, sort_seq=20)
-    )
-    win.on_sent = lambda r: chat.rows.append(
-        dict(r, server_id=None, local_id=101, content=r["content"][:6])
-    )
+    chat.rows.append(row("旧内容", sender_username=ROOM.account, server_id=None, sort_seq=20))
+    win.on_sent = lambda r: chat.rows.append(dict(r, server_id=None, local_id=101, content=r["content"][:6]))
     reads = []
 
     def get_detail(peer, local_id, *, shard):
@@ -57,9 +38,7 @@ def test_confirm_long_text_from_native_detail_once(monkeypatch, caplog, fault):
         data = (ROOM.account + ":\r\n" + text.replace("\n", "\r\n") + "\r\n").encode()
         full = dict(chat.rows[1], server_id="701", content=data)
         if fault == "zstd":
-            full["content"] = (
-                pytest.importorskip("zstandard").ZstdCompressor().compress(data)
-            )
+            full["content"] = (pytest.importorskip("zstandard").ZstdCompressor().compress(data))
         elif fault == "old_id":
             full["server_id"] = "700"
         elif fault == "wrong_slot":
@@ -93,10 +72,7 @@ def test_confirm_long_text_from_native_detail_once(monkeypatch, caplog, fault):
         assert "核实正文" not in caplog.text and ROOM.account not in caplog.text
 
 
-@pytest.mark.parametrize(
-    "fault",
-    ["", "draft", "title", "account", "focus", "swapped", "concurrent", "enter"],
-)
+@pytest.mark.parametrize("fault", ["", "draft", "title", "account", "focus", "swapped", "concurrent", "enter"])
 def test_rollback_owns_the_field_and_exact_contents(monkeypatch, fault):
     ui = Editor(monkeypatch)
     keys = []
@@ -132,9 +108,7 @@ def test_rollback_owns_the_field_and_exact_contents(monkeypatch, fault):
     if not fault:
         assert not ui.edit and keys == ["{Ctrl}a", "{Back}"]
     else:
-        assert ui.edit == (
-            "收到人工输入" if fault in ("draft", "concurrent") else "收到"
-        )
+        assert ui.edit == ("收到人工输入" if fault in ("draft", "concurrent") else "收到")
         assert keys == {"concurrent": ["{Ctrl}a"], "enter": ["{Enter}"]}.get(fault, [])
 
 
@@ -164,7 +138,5 @@ def test_native_addressing_is_opt_in(monkeypatch, flag):
     chat = Chat()
     monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "wechatauto", SimpleNamespace(rhythm=None))
-    monkeypatch.setitem(
-        sys.modules, "wechatauto.guia", SimpleNamespace(WeChatGUI=lambda: Window(chat))
-    )
+    monkeypatch.setitem(sys.modules, "wechatauto.guia", SimpleNamespace(WeChatGUI=lambda: Window(chat)))
     assert native.create_desktop(chat, ROOM, chat.name).address_enabled is (flag == "1")

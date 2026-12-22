@@ -1,4 +1,5 @@
 import json
+from copy import copy
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,23 @@ from evals.v3.desktop import evaluate
 from evals.v3.replay import TOPICS, Script
 from wechat_agent.v3.reporting.render import FONTS
 
-from .support import service_inputs
+from .support import Application, bind
+
+
+def service_inputs(monkeypatch, module, select):
+    """Pin synthetic evaluator orders without promoting arbitrary model text to a command."""
+    class Fixture(Application):
+        def receive(self, scope, message, *, guard=None):
+            if message.addressed or message.reply_to:
+                args = select(self, scope, message)
+                if args:
+                    bind(self, scope, message.actor, message.key, args)
+                    intake = copy(self)
+                    intake.native_read = None
+                    return Application.receive(intake, scope, message, guard=guard)
+            return super().receive(scope, message, guard=guard)
+
+    monkeypatch.setattr(module, "Application", Fixture)
 
 
 @pytest.mark.skipif(not any(Path(p).is_file() for p in FONTS), reason="CJK font")

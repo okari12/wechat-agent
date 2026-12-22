@@ -38,7 +38,7 @@ class Workbench:
         self.workspace = workspace
         self.references = {}
         self.figures = None
-        if plot.permitted(body) and "charts" in visible and turn.native_read.image_in:
+        if workspace.access.audience.may_plot and "charts" in visible and turn.native_read.image_in:
             self.figures = plot.Figures(turn, run, actions, workspace)
         self.full = getattr(turn.sandbox, "description", "")
         self.files = workspace.files if self.full else None

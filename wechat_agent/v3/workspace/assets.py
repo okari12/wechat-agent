@@ -47,7 +47,7 @@ def render_share(root: Path, payload: bytes):
 
 
 def original(root, payload, mime):
-    suffix = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(mime)
+    suffix = {"image/png": "png", "image/jpeg": "jpg"}.get(mime)
     if not suffix or len(payload)>MAX_IMAGE:
         raise ValueError("invalid_image")
     return _publish(root, "original", suffix, payload)

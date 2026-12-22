@@ -69,12 +69,7 @@ def test_nested_material_boundaries_and_original_order(trial, quote):
     assert view["images_in_order"] == [{"ordinal": 2, "path": "2.2"}, {"ordinal": 3, "path": "2.3"}]
     assert view["image_slots"][0] == {"ordinal": 1, "path": "2.1", "state": "unavailable"}
     assert view["missing_images"] == 1 and images(r.model.calls[0]) == [(255, 0, 0), (0, 128, 0)]
-    assert "58元" not in str(view) and not names(r.model.calls[0]) & {
-        "schedule",
-        "voice",
-        "memory",
-        "sticker",
-    }
+    assert "58元" not in str(view) and not names(r.model.calls[0]) & {"schedule", "voice", "memory", "sticker"}
     assert not r.web.calls
     assert "80元" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
     with r.app.store.read() as db:
@@ -144,10 +139,7 @@ def test_newer_card_from_another_sender_does_not_select_our_old_record(trial):
     assert not r.model.calls
 
 
-@pytest.mark.parametrize(
-    "note,viewable",
-    [("图里的票也算上，只回我小计", True), ("只看文字，不要读图片", False), ("仅看文字", False)],
-)
+@pytest.mark.parametrize("note,viewable", [("图里的票也算上，只回我小计", True), ("只看文字，不要读图片", False), ("仅看文字", False)])
 def test_display_format_and_material_permission_are_independent(trial, note, viewable):
     r = trial
     key = receipts(r, picture("green"), picture("blue"))

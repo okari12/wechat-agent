@@ -10,6 +10,8 @@ def _static(image):
     """Rebuild frame zero from pixels. Never copy image.info, EXIF, GPS or XMP to the new file."""
     from PIL import Image, ImageOps
 
+    # WeChat 4.x treats WebP files as documents, even for a single clean frame.
+    keep_png = image.format == "PNG"
     image.seek(0)
     upright = ImageOps.exif_transpose(image)
     upright.thumbnail((2560, 2560))
@@ -20,7 +22,7 @@ def _static(image):
     for edge in (2560, 1600, 1080, 896):
         clean.thumbnail((edge, edge))
         output = BytesIO()
-        if alpha or max(clean.size) <= 1080:
+        if alpha or keep_png:
             clean.save(output, "PNG")
             mime = "image/png"
         else:
@@ -41,7 +43,7 @@ def original_image(raw):
 
         with Image.open(BytesIO(raw), formats=tuple(library.FORMAT)) as image:
             image.load()
-            if (image.format == "GIF" or getattr(image, "is_animated", False)
+            if (image.format not in ("JPEG", "PNG") or getattr(image, "is_animated", False)
                     or max(image.size) > 4096 or image.getexif()
                     or image.info.keys() - {"jfif", "jfif_version", "jfif_unit", "jfif_density",
                                             "dpi", "transparency", "loop", "background", "timestamp", "duration"}):

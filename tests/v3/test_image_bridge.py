@@ -21,8 +21,7 @@ from wechat_agent.v3.media import vision
 from .http_support import running_gateway
 from .native_support import tools
 from .support import ALICE
-from .test_hosted_image import ALLOW, swatch
-from .test_illustration import pick, preview
+from .test_hosted_image import ALLOW, pick, preview, swatch
 from .test_image_service import PLAN, TOPIC, native
 
 
@@ -78,22 +77,10 @@ def through_bridge(r, folder, png, prompt):
         try:
             assert bridge.tick()["uploaded"] == 0
             chat.rows.append(
-                row(
-                    "@助手 请用付费生图生成一张" + prompt,
-                    sort_seq=2,
-                    server_id=60,
-                    local_id=101,
-                    create_time=r.now[0] // 1000,
-                )
+                row("@助手 请用付费生图生成一张" + prompt, sort_seq=2, server_id=60, local_id=101, create_time=r.now[0] // 1000)
             )
             assert bridge.tick()["uploaded"] == 1
-            r.model.replies = [
-                tools(("a", "create_image", {"prompt": prompt})),
-                ALLOW,
-                preview(r),
-                pick(r),
-                "已选中",
-            ]
+            r.model.replies = [tools(("a", "create_image", {"prompt": prompt})), ALLOW, preview(r), pick(r), "已选中"]
             rid = app.work_one()
             assert calls == ["/v1/responses"]
             assert app.status(ROOM, ALICE, rid)["delivery"] == ["pending", "pending"]

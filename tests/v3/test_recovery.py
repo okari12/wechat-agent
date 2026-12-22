@@ -201,3 +201,25 @@ def test_generation_recovery_budget_includes_abandoned_claims(rig):
     record = rig.app.status(ROOM, ALICE, key)
     assert record["attempts"] == 3 and record["reason"] == "attempt_limit" and record["state"] == "failed"
     assert not rig.model.calls and not rig.app.jobs(ROOM, ALICE)
+
+
+@pytest.mark.parametrize("status", ["uncertain", "before_submit"])
+def test_negative_receipt_after_begin_cannot_authorize_a_second_submission(rig, status):
+    ask(rig, "m", MONTHLY, MONTH)
+    packet = deliver(rig, status=status)
+    delivery = rig.app.delivery
+    assert delivery.receipt(ROOM, "desk", packet.attempt, "before_submit") == "uncertain"
+    rig.now[0] += 10000
+    assert not delivery.claim(ROOM, "desk")
+    assert delivery.receipt(ROOM, "desk", packet.attempt, "confirmed") == "confirmed"
+
+
+def test_proven_preflight_failure_can_retry_without_begin(rig):
+    ask(rig, "m", MONTHLY, MONTH)
+    dl = rig.app.delivery
+    packet = dl.claim(ROOM, "desk")
+    assert dl.receipt(ROOM, "desk", packet.attempt, "before_submit") == "pending"
+    assert not dl.begin(ROOM, "desk", packet.attempt)
+    rig.now[0] += 2000
+    fresh = deliver(rig)
+    assert fresh.number == 2 and fresh.item == packet.item

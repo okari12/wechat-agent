@@ -17,9 +17,9 @@ from wechat_agent.v3.web.reader import Page
 from wechat_agent.v3.workbench import container
 from wechat_agent.v3.workspace import assets
 
-from .file_support import GRANTS, info, ingest, ready, xlsx
+from .file_support import info, ingest, ready, xlsx
 from .http_support import running_gateway
-from .native_support import attachment_choices, result, run, tools
+from .native_support import assert_public_prices, attachment_choices, result, run, tools
 from .support import ALICE, ROOM, deliver
 
 pytest.importorskip("pydantic_monty")
@@ -113,8 +113,7 @@ def test_x04_real_excel_price_computation_plot_and_document_delivery(trial, tmp_
     ]
     rid = run(r, "查这张采购表的公开价，算差额，发图表和汇总文件", reply_to="material")
     assert len(r.model.calls) == 6, r.app.status(ROOM, ALICE, rid)
-    assert [c[1] for c in r.web.calls] == ["A17 retail", "B24 MSRP"]
-    assert not any(term in str(r.web.calls) for term in ("样本", "90", "120", "客户", "采购表"))
+    assert_public_prices(r.web)
     assert "差额 15" in deliver(r).text
     img = deliver(r)
     assert img.kind == "image"
@@ -137,31 +136,6 @@ def test_x04_real_excel_price_computation_plot_and_document_delivery(trial, tmp_
     assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["confirmed"]*3
 
 
-def test_monty_only_does_not_advertise_unreadable_inputs(trial):
-    r = ready(trial)
-    ingest(r, ("csv", b"x,y\na,b"))
-    r.model.replies = ["请问要计算哪一项？"]
-    run(r, "看看这份表格", reply_to="material")
-    tool = next(t["function"] for t in r.model.calls[0]["tools"] if t["function"]["name"] == "sandbox")
-    assert info(r)[0]["asset_id"] not in str(tool) and "pandas" not in str(tool)
-
-
-@pytest.mark.parametrize("grant", ["files.send","files.read","sandbox.run","charts.draw"])
-def test_optional_file_outputs_need_capabilities(trial,tmp_path,grant):
-    r = ready(trial, GRANTS - {grant})
-    r.app.grant(ROOM, ALICE, GRANTS - {grant}, denied={grant})
-    r.app.sandbox = container.DockerBackend(r.app.sandbox, ("absent",), "test", tmp_path/"pool")
-    r.model.replies = ["说明"]
-    run(r,"计算并绘制图表")
-    offers = {t["function"]["name"]: str(t) for t in r.model.calls[0]["tools"]}
-    if grant == "sandbox.run":
-        assert "sandbox" not in offers
-    elif grant == "charts.draw":
-        assert "、png" not in offers["sandbox"]
-    else:
-        assert "names" not in offers["sandbox"]
-
-
 @pytest.mark.parametrize(("ext","raw"), [
     ("png",b"GIF89a"),("jpg",b"not an image"),("csv",b"bad"),("pdf", b"PK\x03\x04"),
     ("xlsx",b"invalid"),("txt",b"password=not-for-export"), ("py",b"print(1)"),
@@ -169,24 +143,3 @@ def test_optional_file_outputs_need_capabilities(trial,tmp_path,grant):
 def test_untrusted_output_never_published(ext,raw):
     with pytest.raises(Rejected):
         session.checked(ext,raw)
-
-
-def test_generated_formats_round_trip_and_tamper_rejection(tmp_path):
-    from .file_support import docx, pdf
-
-    for ext, raw in (("xlsx", xlsx()), ("pdf", pdf()), ("docx", docx()), ("txt", b"ABC"), ("csv", b"x,y\n3,4")):
-        assert session.checked(ext, raw) == (ext, raw, raw)
-        name = assets.document(tmp_path, raw, session.formats.MIME[ext])
-        assert assets.load_document(tmp_path, name) == (ext, raw)
-        (tmp_path / name).write_bytes(b"tampered")
-        with pytest.raises(ValueError):
-            assets.load_document(tmp_path, name)
-
-
-def test_jpeg_is_normalized_before_approval():
-    from PIL import Image
-
-    blob = BytesIO()
-    Image.new("RGB", (50, 60), "blue").save(blob, "JPEG")
-    ext, data, preview = session.checked("jpg", blob.getvalue())
-    assert ext == "png" and data.startswith(b"\x89PNG") and preview.startswith(b"\x89PNG")

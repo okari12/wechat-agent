@@ -25,10 +25,7 @@ def test_structured_and_compressed_responses_keep_hard_limits(kind):
     def serve(req):
         return httpx.Response(
             200,
-            headers={
-                "content-type": kind,
-                "content-encoding": "gzip" if compressed else "identity",
-            },
+            headers={"content-type": kind, "content-encoding": "gzip" if compressed else "identity"},
             stream=httpx.ByteStream(gzip.compress(raw) if compressed else raw),
         )
 
@@ -95,10 +92,7 @@ def test_mobile_fat_article_with_lazy_picture(compressed):
 
     def serve(req):
         assert "iPhone" in req.headers["user-agent"]
-        headers = {
-            "content-type": "text/html",
-            "content-encoding": "gzip" if compressed else "identity",
-        }
+        headers = {"content-type": "text/html", "content-encoding": "gzip" if compressed else "identity"}
         return httpx.Response(
             200,
             headers=headers,
@@ -118,17 +112,11 @@ def test_verification_redirect_blocked_before_token_egress(path, caplog):
 
     def serve(req):
         seen.append(req.url.path)
-        return httpx.Response(
-            302, headers={"location": "/mp/" + path + "?poc_token=private-marker"}
-        )
+        return httpx.Response(302, headers={"location": "/mp/" + path + "?poc_token=private-marker"})
 
     web = reader(serve)
     page = web.read(URL, browser=True)
-    assert (
-        page.status == "restricted"
-        and page.safe_code == "access_wall"
-        and not page.text
-    )
+    assert (page.status == "restricted" and page.safe_code == "access_wall" and not page.text)
     assert "private-marker" not in repr(page) + caplog.text and seen == ["/s/fixture"]
     port = Broker(web.http, time.monotonic() + 2, lambda *_: None, lambda: None)
     with pytest.raises(Stop, match="blocked"):
@@ -138,12 +126,8 @@ def test_verification_redirect_blocked_before_token_egress(path, caplog):
 
 def test_article_collects_at_most_twelve_pictures_from_body():
     pictures = tuple(f"https://mmbiz.qpic.cn/mmbiz_png/post/{i}" for i in range(15))
-    block = "".join(
-        f'<img src="data:image/gif;base64,AA==" data-src="{u}">' for u in pictures
-    )
-    html = (
-        f'<img src="https://wrong.example/ad"><div id="js_content">{BODY}{block}</div>'
-    )
+    block = "".join(f'<img src="data:image/gif;base64,AA==" data-src="{u}">' for u in pictures)
+    html = (f'<img src="https://wrong.example/ad"><div id="js_content">{BODY}{block}</div>')
     web = reader(lambda _: httpx.Response(200, html=html), sites=configured(["wechat"]))
     page = web.read(URL + "?from=groupmessage")
     assert page.url == URL and page.images == pictures[:12]

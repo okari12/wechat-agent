@@ -1,5 +1,4 @@
 import json
-from copy import copy
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -16,13 +15,6 @@ ALICE = "alice"
 SYNTHETIC_MEMBER = f"wxid_synthetic{1:03d}"
 SYNTHETIC_KEY = "sk-" + "n" * 32
 MONTH = {"action": "create", "trigger": {"kind": "monthly", "day": 4}, "text": "发月报"}
-NATIVE_MONTH = {"op": "create", "trigger": MONTH["trigger"], "text": MONTH["text"]}
-WEEK = {
-    "action": "create",
-    "trigger": {"kind": "weekly", "weekday": 5, "hour": 21},
-    "period": "this_week",
-    "format": "image",
-}
 ANALYSIS = {"topics": [{"title": "校对", "body": "本周已确认", "refs": [1]}], "quotes": [1]}
 
 
@@ -78,13 +70,6 @@ def ask(rig, key, text, decision, actor=ALICE):
     return request
 
 
-def visible(app, scope=ROOM, actor=ALICE):
-    registry = app.runner.actions
-    with app.store.read() as db:
-        names, _ = registry.visible(db, {"s": scope.key, "actor": actor})
-    return {name for name, handler in registry.actions.items() if handler.skill.name in names}
-
-
 def deliver(rig, status="confirmed", device="desk", *, scope=ROOM):
     delivery = rig.app.delivery
     row = delivery.claim(scope, device)
@@ -106,24 +91,3 @@ def failed_delivery(rig, *codes, scope=ROOM):
     assert packet.kind == "text" and 0 < len(packet.text) <= 60
     assert reason not in packet.text and not packet.asset
     return packet
-
-
-def service_inputs(monkeypatch, module, select):
-    """Exercise an evaluator's state and receipt checks with explicit host operations.
-
-    Only used in unit tests of the scorer. An unanswered sample still goes to the
-    real loop. No model output is ever parsed or elevated to a command.
-    """
-
-    class Fixture(Application):
-        def receive(self, scope, message, *, guard=None):
-            if message.addressed or message.reply_to:
-                args = select(self, scope, message)
-                if args:
-                    bind(self, scope, message.actor, message.key, args)
-                    intake = copy(self)
-                    intake.native_read = None
-                    return Application.receive(intake, scope, message, guard=guard)
-            return super().receive(scope, message, guard=guard)
-
-    monkeypatch.setattr(module, "Application", Fixture)

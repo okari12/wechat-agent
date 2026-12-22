@@ -13,9 +13,8 @@ from wechat_agent.v3.handoff import _load
 from wechat_agent.v3.persistence.storage import Store
 
 from .support import Model
-from .test_handoff import ALICE, OLD, ROOM, SEC, T, rows
+from .test_handoff import ALICE, OLD, ROOM, SEC, T, add_job, rows, seed_deliveries
 from .test_handoff import legacy as legacy  # noqa: PLC0414 - shared pytest fixture
-from .test_handoff_jobs import add_job, seed_deliveries
 
 
 @contextmanager

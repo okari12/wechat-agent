@@ -35,15 +35,7 @@ def scenario(rig, tmp_path, *, send=True):
     ):
         bridge = Bridge(device, chat, desktop if send else None)
         assert bridge.tick()["uploaded"] == 0
-        chat.rows.append(
-            row(
-                "@助手 每个月4号提醒发月报",
-                sort_seq=2,
-                server_id=60,
-                local_id=101,
-                create_time=rig.now[0] // 1000,
-            )
-        )
+        chat.rows.append(row("@助手 每个月4号提醒发月报", sort_seq=2, server_id=60, local_id=101, create_time=rig.now[0] // 1000))
         yield bridge, window, chat
 
 

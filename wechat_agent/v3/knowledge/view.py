@@ -141,19 +141,24 @@ class Notes:
                     claim = ledger.Fact(**change["claim"])
                     if drawer == claim.drawer and allowed(claim.slot):
                         items.append({"slot": claim.slot, "text": claim.value, "pending": True})
-        return {
+        reply = {
             "source": "memory",
             "category": "decision" if shared else drawer,
             "safe_code": "ok" if items else "empty_result",
             "items": items,
         }
 
+        if drawer == "meme" and items:
+            reply["hint"] = "仅供闲聊接梗，不能用来陈述事实或评价成员。"
+        return reply
+
     def disclose(self, text, can_retry, observations):
-        used = {o["result"].get("category") for o in observations if o["result"].get("source") == "memory" and o["result"].get("items")}
-        if "tentative" in used and not re.search(
+        pending = any(
+            r.get("source") == "memory" and r.get("category") == "tentative" and r.get("items")
+            for r in (o["result"] for o in observations)
+        )
+        if pending and not re.search(
             "暂定|待定|还没定|还没(?:最终)?确定|未定|待确认|未确认|没确认", text
         ):
             return "这是当时的暂定想法，仍待确认。\n" + text[:1960]
-        if "meme" in used and not re.search("开玩笑|梗|玩笑|逗乐", text):
-            return "接个梗，" + text[:1995]
         return text

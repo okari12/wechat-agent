@@ -2,21 +2,15 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 
 from ..context.excerpts import clean
 from ..contracts import Rejected, digest, encode
 from ..media import vision
-from ..policy.egress import public_text, unquoted
 from ..reporting import charts
 from ..web import screening as share_review
-from ..workspace import derived
 
-_NO_PLOT = re.compile(
-    r"(?:别|不用|无需|不要|禁止|不许|不能|不必|不想|仅看|不发).{0,12}(?:图|绘制|画|可视化)|纯文字|只要文字"
-)
 PLOT = {
     "type": "object",
     "description": "需要出图时填写。代码须返回 2–12 个 [标签,数值] 对，图片需预览核对。",
@@ -28,10 +22,6 @@ PLOT = {
         "unit": {"type": "string", "minLength": 1, "maxLength": 8, "description": "数值单位。"},
     },
 }
-
-
-def permitted(text):
-    return not _NO_PLOT.search(unquoted(public_text(text))) and derived.deliverable(text)
 
 
 def _label(text, length):

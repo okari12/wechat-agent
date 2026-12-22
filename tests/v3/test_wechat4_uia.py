@@ -23,22 +23,16 @@ class WeChat4(Editor):
         super().__init__(monkeypatch)
         self.dismissals = []
         self.main = element("MainWindow", "WindowControl")
-        self.main.GetChildren = lambda: (
-            [node("ChatTextItemView")] * 150 + ([self.popup] if self.popup else [])
-        )
+        self.main.GetChildren = lambda: ([node("ChatTextItemView")] * 150 + ([self.popup] if self.popup else []))
         sys.modules["uiautomation"].GetRootControl().GetChildren = lambda: [self.main]
         win = sys.modules["win32gui"]
-        win.WindowFromPoint = lambda _: (
-            self.popup.NativeWindowHandle if self.popup else self.main_hwnd
-        )
+        win.WindowFromPoint = lambda _: (self.popup.NativeWindowHandle if self.popup else self.main_hwnd)
         win.PostMessage = self.post
         self.chat.rows = [row("[摘要]", server_id=None)]
         self.chat.get_message_row = self.detail
 
     def _message_list(self):
-        return element(
-            "RecyclerListView", "ListControl", children=self.visible, top=0, bottom=400
-        )
+        return element("RecyclerListView", "ListControl", children=self.visible, top=0, bottom=400)
 
     def detail(self, peer, local_id, *, shard):
         assert peer == ROOM.peer
@@ -59,13 +53,7 @@ class WeChat4(Editor):
             self.dismiss()
 
         items = [
-            element(
-                "XMenuView",
-                "MenuItemControl",
-                "XMenuItem." + name,
-                name=name,
-                click=choose,
-            )
+            element("XMenuView", "MenuItemControl", "XMenuItem." + name, name=name, click=choose)
             for name in ("复制", "引用" if self.fault != "no_menu" else "转发", "多选")
         ]
         self.popup = element("XMenu", "WindowControl", hwnd=29, children=items)
@@ -82,11 +70,7 @@ class WeChat4(Editor):
                     "<displayname>甲</displayname></refermsg></appmsg></msg>"
                 )
             kind = "文件/链接/卡片" if self.quoted else "文本"
-            meta = (
-                "<msgsource><atuserlist><![CDATA["
-                + ",".join(self.at)
-                + "]]></atuserlist></msgsource>"
-            )
+            meta = ("<msgsource><atuserlist><![CDATA[" + ",".join(self.at) + "]]></atuserlist></msgsource>")
             codec = pytest.importorskip("zstandard").ZstdCompressor()
             self.sent = row(
                 codec.compress(body.encode()),
@@ -98,9 +82,7 @@ class WeChat4(Editor):
                 sender_username=ROOM.account,
                 sort_seq=1235,
             )
-            self.chat.rows.append(
-                dict(self.sent, content="[摘要]", server_id=None, source=None)
-            )
+            self.chat.rows.append(dict(self.sent, content="[摘要]", server_id=None, source=None))
             self.edit = ""
             return
         if keys != "{Shift}(2)":
@@ -119,11 +101,7 @@ class WeChat4(Editor):
             "chat_mention_view",
             children=[cell] * (2 if self.fault == "duplicate" else 1),
         )
-        group = element(
-            "ChatMentionList",
-            "GroupControl",
-            children=[table] * (2 if self.fault == "tables" else 1),
-        )
+        group = element("ChatMentionList", "GroupControl", children=[table] * (2 if self.fault == "tables" else 1))
         self.popup = element(
             "XPopover",
             "WindowControl",
@@ -133,9 +111,7 @@ class WeChat4(Editor):
         )
 
 
-@pytest.mark.parametrize(
-    "fault", ["", "duplicate", "no_menu", "wrong_hit", "tables", "empty"]
-)
+@pytest.mark.parametrize("fault", ["", "duplicate", "no_menu", "wrong_hit", "tables", "empty"])
 def test_independent_child_window_and_raw_record(monkeypatch, fault):
     ui = WeChat4(monkeypatch)
     ui.fault = fault
@@ -143,16 +119,12 @@ def test_independent_child_window_and_raw_record(monkeypatch, fault):
         sys.modules["win32gui"].WindowFromPoint = lambda _: 17
     proof = ui.desktop.submit(packet())
     assert ui.count == 1 and proof and not ui.edit and not ui.popup
-    assert (proof.address["quote"] == "quoted") == (
-        fault not in ("no_menu", "wrong_hit")
-    )
+    assert (proof.address["quote"] == "quoted") == (fault not in ("no_menu", "wrong_hit"))
     if fault in ("duplicate", "wrong_hit", "tables", "empty"):
         assert ui.at == [] and ui.actions.count("{Back}") == 1
         assert (27, 1, 27) in ui.dismissals and (27, 2, 27) in ui.dismissals
     else:
-        assert ui.at == ["alice"] and set(proof.address["members"].values()) == {
-            "entity"
-        }
+        assert ui.at == ["alice"] and set(proof.address["members"].values()) == {"entity"}
     if fault in ("no_menu", "wrong_hit"):
         assert (29, 1, 27) in ui.dismissals
     assert all(handle != 17 for handle, _, _ in ui.dismissals)
@@ -170,9 +142,7 @@ def test_wrong_source_never_opens_menu(monkeypatch, bad):
     }[bad]
     ui.chat.get_message_row = lambda *a, **kw: dict(old(*a, **kw), **change)
     expected = packet().address["reply"]
-    assert not locate.visible(
-        ui.desktop, expected["source"], sender=expected["sender"]
-    )[0]
+    assert not locate.visible(ui.desktop, expected["source"], sender=expected["sender"])[0]
     assert ui.quoted == "" and ui.count == 0
 
 
@@ -194,9 +164,4 @@ def test_inbound_compressed_card_uses_original_author_and_source(monkeypatch):
         messages.Directory({}),
         resolve=lambda k: "item" if k == messages.source_key("890") else "",
     )
-    assert (msg.text, msg.reply_to, msg.actor, msg.addressed) == (
-        "展开下",
-        "item",
-        "alice",
-        True,
-    )
+    assert (msg.text, msg.reply_to, msg.actor, msg.addressed) == ("展开下", "item", "alice", True)

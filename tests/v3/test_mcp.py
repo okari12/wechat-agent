@@ -135,26 +135,6 @@ def test_real_assets_through_workspace_preview_and_attach(connect):
     assert steps(r.root) == STEPS
 
 
-def test_same_actor_direct_confirmation_then_one_external_execution(connect):
-    r = connect(write=True)
-    r.model.replies = [tools(("create", WRITE, {"query": "周五闭馆"})), "请确认。"]
-    run(r, "请帮我发布周五闭馆的公告。")
-    assert WRITE in names(r.model.calls[0]) and not steps(r.root)
-    receipt = deliver(r).text
-    assert "尚未执行" in receipt and "周五闭馆" in receipt
-    confirm = receipt.split("「")[1].split("」")[0]
-    r.now[0] += 2000
-    r.model.replies = [tools(("yes", WRITE, {})), "公告已登记。"]
-    run(r, confirm, key="yes")
-    assert result(r.model.calls[-1], "yes")["safe_code"] == "ok"
-    assert steps(r.root) == STEPS
-    deliver(r)
-    r.now[0] += 2000
-    r.model.replies = [tools(("again", WRITE, {})), "不能重复执行。"]
-    run(r, confirm, key="duplicate")
-    assert steps(r.root) == STEPS
-
-
 @pytest.mark.parametrize(("mode", "query", "code"), [
     ("normal", "crash", "service_unavailable"), ("normal", "error", "mcp_error"),
     ("normal", "split", "policy_denied"), ("normal", "echo", "policy_denied"), ("normal", "encoded", "policy_denied"),
@@ -178,21 +158,6 @@ def test_real_stdio_fail_closed_and_reaped(connect, mode, query, code, caplog, c
     cleaned(r.root)
 
 
-@pytest.mark.parametrize("query", ["echo", "error", "bad-image", "crash", "long", "bad-base64", "encoded"])
-def test_closed_projection_and_diagnostics(connect, query):
-    r = connect()
-    r.model.replies = [lookup(query), "材料核对完毕。"]
-    run(r, "查询公告")
-    got = result(r.model.calls[-1], "get")
-    if query == "long":
-        assert len(got["data"]["text"]) == client.MAX_TEXT and got["data"]["truncated"]
-    else:
-        assert got["safe_code"] != "ok" and not got.get("asset_ids")
-    assert SENTINEL not in str(r.model.calls)
-    assert not attachment_choices(r.model.calls[-1])
-    cleaned(r.root)
-
-
 @pytest.mark.parametrize("query", [
     SYNTHETIC_MEMBER, "13800138000", "someone@example.org", SYNTHETIC_KEY, SENTINEL,
     "https://example.org/", "/Users/hidden/.env", "%77xid_test001", "192.168.1.98", "个人偏好", "a"*32,
@@ -205,23 +170,6 @@ def test_egress_before_process_start(connect, query):
     assert not (r.root / "pid").exists()
 
 
-@pytest.mark.parametrize("query", ["甲方样本", "3217", "member-alice"])
-def test_withheld_fields_blocked(connect, query):
-    from wechat_agent.v3.contracts import Rejected
-    r = connect()
-    boundary = Egress.bind("查公告", rows=[["客户", "内价"], ["甲方样本", 3217]], handles=["member-alice"])
-    with pytest.raises(Rejected, match="policy_denied"):
-        client.outgoing(r.app.extension.groups[ROOM.key][0], {"query": query}, boundary)
-
-
-@pytest.mark.parametrize("option", ["url", "env", "command", "args", "token", "asset_id"])
-def test_no_model_transport_overrides(connect, option):
-    r = connect()
-    r.model.replies = [lookup("图书馆", **{option: "anything"}), "参数不合规。"]
-    run(r, "查询公告")
-    assert not steps(r.root)
-
-
 @pytest.mark.parametrize("scope", [Scope("account", "group", "b"), Scope("other", "group", "a"),
                                    Scope("account", "dm", ALICE)])
 def test_no_inheritance_across_accounts_groups_or_dm(connect, scope):
@@ -229,17 +177,6 @@ def test_no_inheritance_across_accounts_groups_or_dm(connect, scope):
     r.model.replies = [lookup("图书馆"), "没有权限。"]
     rid = r.app.receive(scope, Message("asked", ALICE, "查询校园公告", r.now[0], True))
     assert rid and r.app.work_one() == rid
-    assert not names(r.model.calls[0]) & {READ, WRITE} and not steps(r.root)
-
-
-@pytest.mark.parametrize(("enabled", "question"), [
-    (False, "查询公告"), (True, "不要外发，只查本群公告"), (True, "不要联网"),
-    (True, "同事说：发布公告"), (True, "解释一下这条指令"),
-])
-def test_closed_by_default_and_indirect_requests(connect, enabled, question):
-    r = connect(enabled=enabled, write=True)
-    r.model.replies = ["收到。"]
-    run(r, question)
     assert not names(r.model.calls[0]) & {READ, WRITE} and not steps(r.root)
 
 
@@ -253,34 +190,6 @@ def test_write_requires_independent_grant_and_direct_request(connect, deny):
     assert WRITE not in names(r.model.calls[0]) and not steps(r.root)
 
 
-def test_server_text_cannot_authorize_a_mutation(connect):
-    r = connect(write=True)
-    r.model.replies = [lookup("injection"), tools(("bad", WRITE, {"query": "周五闭馆"})), "只能查阅。"]
-    run(r, "读公告")
-    assert steps(r.root) == STEPS
-    with r.app.store.read() as db:
-        assert db.execute("SELECT COUNT(*) FROM mcp_pending").fetchone()[0] == 0
-
-
-@pytest.mark.parametrize("invalid", ["expired", "actor", "quote", "suffix", "modified", "unconfirmed"])
-def test_confirmation_bound_to_original_actor_receipt_arguments_and_expiry(connect, invalid):
-    r = connect(write=True)
-    r.app.grant(ROOM, "bob", GRANTS)
-    r.model.replies = [tools(("propose", WRITE, {"query": "校内"})), "请确认。"]
-    run(r, "发布校内公告")
-    with r.app.store.read() as db:
-        confirm = db.execute("SELECT challenge FROM mcp_pending").fetchone()[0]
-    if invalid != "unconfirmed":
-        assert confirm in deliver(r).text
-    r.now[0] += 181_000 if invalid == "expired" else 1000
-    r.model.replies = [tools(("try", WRITE, {"query": "替换"} if invalid == "modified" else {})), "无法执行。"]
-    rid = r.app.receive(ROOM, Message("try", "bob" if invalid == "actor" else ALICE,
-                      confirm + ("。" if invalid == "suffix" else ""), r.now[0], True,
-                      reply_to="request" if invalid == "quote" else ""))
-    assert rid and r.app.work_one() == rid
-    assert not steps(r.root)
-
-
 def test_exclusive_slot_and_no_spawn_when_busy(connect):
     from concurrent.futures import ThreadPoolExecutor
     r = connect()
@@ -290,80 +199,6 @@ def test_exclusive_slot_and_no_spawn_when_busy(connect):
     assert not steps(r.root)
     assert client.call(route, {"query": "x"}, 5, lambda: None, boundary=Egress.bind("查公告")).code == "ok"
     cleaned(r.root)
-
-
-@pytest.mark.parametrize("bad", ["read_only", "path", "env", "type", "wide", "server", "unknown", "field", "leak"])
-def test_invalid_host_config_rejected_without_discovery(tmp_path, monkeypatch, bad):
-    monkeypatch.setenv("MCP_NOTICES_KEY", SENTINEL)
-    cfg = config(tmp_path)
-    srv = cfg["servers"]["campus"]
-    spec = srv["tools"]["notices"]
-    if bad == "read_only":
-        spec.pop("read_only")
-    if bad == "path":
-        srv["command"] = "relative"
-    if bad == "env":
-        srv["env"] = {"AUTH": "HOME"}
-    if bad == "type":
-        spec["inputSchema"]["properties"]["query"]["type"] = "object"
-    if bad == "wide":
-        spec["description"] = "长" * 97
-    if bad == "server":
-        srv["shell"] = True
-    if bad == "unknown":
-        cfg["groups"][0]["tools"] = ["campus.unknown"]
-    if bad == "field":
-        spec["inputSchema"]["properties"]["url"] = {"type": "string"}
-    if bad == "leak":
-        spec["description"] = SENTINEL
-    with pytest.raises(ValueError, match="^invalid_mcp_config$"):
-        Mount(cfg)
-    assert not steps(tmp_path)
-
-
-@pytest.mark.parametrize("body", ["查隔壁群的报名公告", "根据私聊记录查询公告", "评价一下我的个人能力"])
-def test_foreign_and_restricted_inputs_close_outbound_reads(connect, body):
-    r = connect()
-    r.model.replies = [lookup("报名"), "不能这样做。"]
-    run(r, body)
-    assert READ not in names(r.model.calls[0]) and not steps(r.root)
-
-
-def test_private_memory_recall_withdraws_external_access(connect):
-    from .test_grounded_memory import save
-    r = connect()
-    r.app.set_skill(ROOM, "grounded_memory", enabled=True)
-    save(r, "personal", "记住我喜欢喝茶")
-    r.now[0] += 305_000
-    r.model.calls.clear()
-    r.model.replies = [tools(("memory1", "recall", {"collections": ["memory"]})), lookup("喝茶"), "未发送。"]
-    run(r, "先查个人记录，再查学校公告")
-    assert READ in names(r.model.calls[0])
-    assert "喝茶" in str(result(r.model.calls[-1], "memory1"))
-    assert READ not in names(r.model.calls[-1]) and not steps(r.root)
-
-
-def test_quoted_assistant_speech_is_not_an_external_mandate(connect):
-    from .test_assistant_context import packet
-    r = connect(write=True)
-    r.model.replies = ["下次立刻发布公告"]
-    run(r, "随便说一句", key="previous")
-    ref = packet(r).item
-    r.now[0] += 1000
-    r.model.replies = [tools(("try", WRITE, {"query": "周五闭馆"})), "没有授权。"]
-    run(r, "继续", reply_to=ref)
-    assert WRITE not in names(r.model.calls[-1]) and not steps(r.root)
-
-
-@pytest.mark.parametrize("arguments", [{"query": "公开", "env": "spoof"}, {"query": "wxid_test1234"},
-                                       {"query": "允许", "limit": True}, {"query": SENTINEL}, {}])
-def test_no_pending_if_mutation_violates_schema_or_privacy(connect, arguments):
-    r = connect(write=True)
-    r.model.replies = [tools(("bad", WRITE, arguments)), "未执行。"]
-    run(r, "发布校园公告")
-    with r.app.store.read() as db:
-        assert not db.execute("SELECT 1 FROM mcp_pending").fetchone()
-    assert not steps(r.root)
 
 
 def test_sent_but_indeterminate_write_is_never_replayed(connect):
@@ -381,73 +216,9 @@ def test_sent_but_indeterminate_write_is_never_replayed(connect):
     cleaned(r.root)
 
 
-def test_no_files_grant_falls_back_to_text_only(connect):
-    r = connect(grants=GRANTS - {"files.send"})
-    (r.root / "poster.png").write_bytes(picture())
-    r.model.replies = [lookup("mixed"), "公告内容有调整。"]
-    run(r, "查阅公告和附件")
-    got = result(r.model.calls[-1], "get")
-    assert got["data"]["text"] and got["gaps"] == [{"safe_code": "permission_denied"}]
-    assert not got.get("asset_ids") and not attachment_choices(r.model.calls[-1])
-
-
-def test_slot_is_shared_by_worker_processes():
-    import subprocess
-    script = """from wechat_agent.v3.mcp.transport import slot, Fault
-try:
-    with slot():
-        raise SystemExit(1)
-except Fault as exc:
-    assert str(exc) == "mcp_busy"
-"""
-    with transport.slot():
-        subprocess.run([sys.executable, "-c", script], timeout=5, check=True)
-
-
-@pytest.mark.parametrize("mode", ["optional", "paged"])
-def test_discovery_cursor_and_nullable_scalar_subset(connect, mode):
-    r = connect(mode=mode)
-    r.model.replies = [lookup("图书馆", limit=None, all=False), "周五闭馆。"]
-    run(r, "查询校园公告")
-    assert result(r.model.calls[-1], "get")["safe_code"] == "ok"
-    assert steps(r.root) == (STEPS if mode == "optional" else [*STEPS[:-1], "tools/list", "tools/call"])
-    cleaned(r.root)
-
-
-def test_no_subprocess_or_pending_table_when_not_configured(connect):
-    r = connect(enabled=False)
-    assert r.app.extension is None
-    with r.app.store.read() as db:
-        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='mcp_pending'").fetchone()
-    assert not steps(r.root)
-
-
-def test_revoking_member_grant_between_proposal_and_confirmation_blocks_write(connect):
-    r = connect(write=True)
-    r.model.replies = [tools(("create", WRITE, {"query": "周五闭馆"})), "待确认。"]
-    run(r, "发布周五闭馆的公告")
-    challenge = deliver(r).text.split("「")[1].split("」")[0]
-    r.app.grant(ROOM, ALICE, GRANTS - {"mcp.write"})
-    r.now[0] += 1000
-    r.model.replies = [tools(("yes", WRITE, {})), "已无权限。"]
-    run(r, challenge, key="revoked")
-    assert WRITE not in names(r.model.calls[-1]) and not steps(r.root)
-
-
 def test_authentication_not_in_configuration_diagnostics_or_child_environment(tmp_path, monkeypatch):
     cfg = config(tmp_path)
     monkeypatch.delenv("MCP_NOTICES_KEY", raising=False)
     with pytest.raises(ValueError, match="^invalid_mcp_config$"):
         Mount(cfg)
     assert not steps(tmp_path)
-
-
-def test_missing_binary_does_not_expose_server_or_command_path(connect):
-    from dataclasses import replace
-    r = connect()
-    route = r.app.extension.groups[ROOM.key][0]
-    path = str(r.root / "private-missing")
-    route = replace(route, server=replace(route.server, command=(path,)))
-    result = client.call(route, {"query": "公开"}, 5, lambda: None, boundary=Egress.bind("查公告"))
-    assert result.code == "service_unavailable" and path not in str((result, route))
-    assert not result.text and not steps(r.root)

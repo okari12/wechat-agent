@@ -8,7 +8,7 @@ from wechat_agent.v3.app import Application, Message
 from wechat_agent.v3.hosted.providers import NativeRead
 from wechat_agent.v3.web.reader import Page
 
-from .support import ALICE, ROOM, deliver
+from .support import ALICE, ROOM
 
 
 def tools(*calls, content="不要发送的草稿", continuation=()):
@@ -30,14 +30,6 @@ def names(call):
     return {t["function"]["name"] for t in call["tools"]}
 
 
-def readonly_followup(r, rid):
-    """An implicit continuation is an ordinary read, never another write permit."""
-    r.model.replies = ["知道了。"]
-    assert rid and r.app.work_one() == rid
-    assert not names(r.model.calls[-1]) & {"schedule", "memory"}
-    assert deliver(r).text == "知道了。"
-
-
 def attachment_choices(call):
     """Only an issued handle listed here can actually be selected."""
     return next((t["function"]["parameters"]["properties"]["asset_ids"]["items"].get("enum", [])
@@ -48,12 +40,6 @@ def attachment_limit(call):
     """An empty asset list still allows addressing, never selecting an unoffered file."""
     return next((t["function"]["parameters"]["properties"]["asset_ids"]["maxItems"]
                  for t in call["tools"] if t["function"]["name"] == "attach"), 0)
-
-
-def last_tool(r):
-    """Inspect what the model actually learned, independent of its final wording."""
-    messages = r.model.calls[-1]["messages"]
-    return json.loads(next(m["content"] for m in reversed(messages) if m.get("role") == "tool"))
 
 
 def result(call, key):
@@ -73,6 +59,13 @@ class Model:
         value = self.replies.pop(0)
         value = value() if callable(value) else value
         return LLMResponse(value, input_tokens=25, output_tokens=7) if isinstance(value, str) else value
+
+
+def assert_public_prices(reader):
+    # Assert the actual transport payload. Random decimal digits in timeout_s aren't a price.
+    assert [(method, term) for method, term, kw in reader.calls] == [("search", "A17 retail"), ("search", "B24 MSRP")]
+    for _, _, kw in reader.calls:
+        assert set(kw) == {"timeout_s"} and isinstance(kw["timeout_s"], (float, int))
 
 
 class Reader:
@@ -104,9 +97,7 @@ def build_trial(tmp_path):
     profile = NativeRead("responses", model.model, True, True)
 
     def open_app(connection=profile):
-        a = Application(
-            tmp_path, provider=model, clock=lambda: time[0], merge_ms=0, native_read=connection, web=reader
-        )
+        a = Application(tmp_path, provider=model, clock=lambda: time[0], merge_ms=0, native_read=connection, web=reader)
         apps.append(a)
         return a
 

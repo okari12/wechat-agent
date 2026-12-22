@@ -24,9 +24,8 @@ def upload(http, ticket, data, **headers):
 
 
 def test_validate_voice_upload_and_recheck_lease_after_decode(audio, monkeypatch):
-    rig = audio
-    with running_gateway(rig.app) as http:
-        record(rig, direct=True)
+    with running_gateway(audio.app) as http:
+        record(audio, direct=True)
         row, = http.post("voice/pending", json={}).json()["voice"]
         assert set(row) == {"event", "actor", "ticket"} and row["actor"] == ALICE
         ticket = row["ticket"]
@@ -40,12 +39,12 @@ def test_validate_voice_upload_and_recheck_lease_after_decode(audio, monkeypatch
 
         def delay(*args):
             result = original(*args)
-            rig.now[0] += FRESH_MS
+            audio.now[0] += FRESH_MS
             return result
 
         monkeypatch.setattr(pcm, "normalize", delay)
         assert upload(http, ticket, clip).status_code == 409
-        with rig.app.store.read() as db:
+        with audio.app.store.read() as db:
             assert db.execute("SELECT state FROM voice_sources").fetchone()[0] == "pending"
 
 

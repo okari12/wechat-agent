@@ -26,11 +26,23 @@ def node(role, name="", *, children=(), top=20, bottom=55, hwnd=17, click=None):
                            GetChildren=lambda: list(children), BoundingRectangle=box, Click=click)
 
 
+class PopupClock:
+    """Only advance synthetic picker/menu polling. Worker and receipt timeouts use real clocks."""
+    now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
 class Editor(Window):
     pid = 300
 
     def __init__(self, monkeypatch):
         super().__init__(Chat())
+        monkeypatch.setattr("adapters.windows_wechat.v3.controls.time", PopupClock())
         self.chat.rows = [row("只在本群可见的原文")]
         self.visible = [node("ChatTextItemView", self.chat.rows[0]["content"])]
         self.actions = []
@@ -44,8 +56,7 @@ class Editor(Window):
         monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
             GetWindow=lambda *_: 17, GetForegroundWindow=lambda: 17, GetAncestor=lambda h, _: h,
             WindowFromPoint=lambda _: 18 if self.popup else 17, PostMessage=self.dismiss))
-        monkeypatch.setitem(sys.modules, "win32con",
-                            SimpleNamespace(WM_KEYDOWN=1, WM_KEYUP=2, VK_ESCAPE=27))
+        monkeypatch.setitem(sys.modules, "win32con", SimpleNamespace(WM_KEYDOWN=1, WM_KEYUP=2, VK_ESCAPE=27))
         self.desktop = Desktop(self.chat, self, ROOM, self.chat.name, active=lambda h: self.active,
                                gate=lambda: self.actions.append("gate"), settle=lambda: None,
                                controls=NativeControls(), timeout=0)
@@ -148,8 +159,7 @@ def stage(trial):
         chosen.update(reply_to=data["trigger"]["msg"], mention_user_ids=[data["trigger"]["uid"]])
         return tools(("a", "attach", chosen))
     trial.model.replies = [choose, "收到"]
-    trial.app.receive(ROOM, Message(messages.source_key("890"), "alice", "只在本群可见的原文",
-                                    trial.now[0], True, author="甲"))
+    trial.app.receive(ROOM, Message(messages.source_key("890"), "alice", "只在本群可见的原文", trial.now[0], True, author="甲"))
     assert trial.app.work_one()
     assert chosen
     return chosen
@@ -392,8 +402,7 @@ def test_private_alias_and_conflicting_automation_id_only_veto_selection(monkeyp
 def test_readable_other_speaker_cannot_be_pinged_by_automatic_fallback(trial, monkeypatch):
     trial.app.configure(ROOM, enabled=True)
     trial.app.grant(ROOM, "alice", {"history.read"})
-    trial.app.receive(ROOM, Message(messages.source_key("882"), "bob", "前一条",
-                                    trial.now[0] - 1, author="乙"))
+    trial.app.receive(ROOM, Message(messages.source_key("882"), "bob", "前一条", trial.now[0] - 1, author="乙"))
 
     def choose():
         row, = json.loads(trial.model.calls[-1]["messages"][0]["content"])["nearby"]
@@ -401,8 +410,7 @@ def test_readable_other_speaker_cannot_be_pinged_by_automatic_fallback(trial, mo
         return tools(("route", "attach", {"reply_to": row["msg"]}))
 
     trial.model.replies = [choose, "收到"]
-    trial.app.receive(ROOM, Message(messages.source_key("890"), "alice", "请引用上一条回复",
-                                    trial.now[0], True, author="甲"))
+    trial.app.receive(ROOM, Message(messages.source_key("890"), "alice", "请引用上一条回复", trial.now[0], True, author="甲"))
     assert trial.app.work_one()
     packet = trial.app.delivery.claim(ROOM, "desk", native_address=True)
     assert set(packet.address) == {"scope", "reply", "mentions"} and not packet.address["mentions"]

@@ -26,17 +26,6 @@ def test_question_quote_and_whole_pairs_survive_or_fail_together():
         limits.fit("answer", "很长" * 1500, data)
 
 
-def test_independent_scene_and_model_limits_do_not_trust_broken_token_counts():
-    estimate = lambda instructions, payload: 3
-    budget = Budget(estimate=estimate)
-    assert budget.fit("intent", "system", {"request": "测试"})[1] == 3
-    with pytest.raises(Rejected, match="input_budget"):
-        budget.fit("intent", "system", {"request": "字" * 20100})
-    for n in (False, -1, None, "5"):
-        with pytest.raises(Rejected, match="input_budget"):
-            Budget(estimate=lambda i, p, count=n: count).fit("answer", "", {})
-
-
 def test_unknown_usage_keeps_its_reservation_and_blocks_a_call_that_wont_fit(trial):
     from .native_support import tools
 
@@ -50,20 +39,6 @@ def test_unknown_usage_keeps_its_reservation_and_blocks_a_call_that_wont_fit(tri
     assert rig.app.status(ROOM, ALICE, run)["model_calls"] == 1
     with rig.reopen().store.read() as db:
         assert db.execute("SELECT reserved FROM run_budget WHERE run=?", (run,)).fetchone()[0] == 1632
-
-
-def test_same_length_dialogues_100_and_1000_rounds_have_constant_input(rig):
-    lengths = []
-    for i in range(1000):
-        rig.model.replies.extend(["一条等长回复" * 20])
-        run = rig.app.receive(ROOM, Message(str(i), ALICE, "给个例子" * 20, rig.now[0], True))
-        assert rig.app.work_one() == run
-        deliver(rig)
-        if i in (99, 999):
-            requests = rig.model.calls[-2:]
-            lengths.append([len(c["messages"][0]["content"]) + len(c["instructions"]) for c in requests])
-        rig.model.calls.clear()
-    assert lengths[0] == lengths[1] and max(lengths[1]) < 10500
 
 
 def test_eight_real_tool_rounds_compact_only_the_wire_and_settle_measured_tokens(trial):

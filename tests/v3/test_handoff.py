@@ -8,6 +8,7 @@ import pytest
 
 from adapters.windows_wechat.v3.messages import source_key
 from evals.v3.scenarios import FRIDAY
+from wechat_agent.core.scheduler import fire_due_reminders
 from wechat_agent.storage.db import Database
 from wechat_agent.v3 import backup
 from wechat_agent.v3.contracts import Rejected, Scope
@@ -254,3 +255,36 @@ def test_paused_evolution_and_removed_games_stay_only_in_the_old_archive(legacy)
     with source.transaction() as db:
         assert rows(db, "SELECT truth FROM soup_games") == [("旧题底",)]
         assert rows(db, "SELECT title,github_issue_number FROM evolution_drafts") == [("历史草稿", 0)]
+
+
+def add_job(db, text="发月报", spec="daily", at=SEC + 60, owner=ALICE, state="active"):
+    rid = db.execute(
+        "INSERT INTO reminders(scope_id,conversation_id,creator_id,content,trigger_at,repeat_spec,status,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        (OLD, PEER, owner, text, at, spec, state, SEC - 86400, SEC - 86400),
+    ).lastrowid
+    db.execute("INSERT INTO reminder_requests VALUES(?,?)", ("req-" + str(rid), rid))
+    return rid
+
+
+def seed_deliveries(source):
+    phases = ["sent", "inflight", "inflight", "uncertain", "pending", "pending"]
+    with source.transaction() as db:
+        for i in range(len(phases)):
+            add_job(db, text=f"提醒{i}", at=SEC - 60)
+    ids = fire_due_reminders(source, now=SEC - 30)
+    assert len(ids) == len(phases)
+    with source.transaction() as db:
+        for i, (key, status) in enumerate(zip(ids, phases)):
+            db.execute(
+                "UPDATE outbound_commands SET status=?,attempts=?,delivery_started=?,attempt_id=? WHERE command_id=?",
+                (status, 0 if i == 4 else 1, int(i != 2), "attempt-" + str(i), key),
+            )
+        db.execute("INSERT INTO outbound_senders VALUES(?,?,?,?)", (ids[0], "account", "机器人", "demo"))
+        db.execute("INSERT INTO voice_deliveries VALUES(?,?,?,?)", (ids[1], OLD, "b", 1))
+        db.execute(
+            "INSERT INTO inbox_tasks(task_id,event_id,scope_id,payload_json,status,created_at,updated_at)"
+            " VALUES('task','b',?,'{}','running',?,?)",
+            (OLD, SEC - 60, SEC - 30),
+        )
+    return ids

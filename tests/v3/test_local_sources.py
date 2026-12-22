@@ -70,8 +70,7 @@ def test_searxng_general_no_redirect_or_forwarded_headers():
 
 @pytest.mark.parametrize("fake", [False, True])
 def test_search_supplements_only_after_actual_decode(gallery, fake):
-    r = gallery
-    r.app.set_video(ROOM, enabled=True, max_images=1)
+    gallery.app.set_video(ROOM, enabled=True, max_images=1)
     calls = []
     def local(req):
         calls.append(req)
@@ -86,15 +85,15 @@ def test_search_supplements_only_after_actual_decode(gallery, fake):
         if fake and req.url.path == "/one":
             return httpx.Response(200, headers={"content-type": "text/html"}, stream=NotAnImage())
         return httpx.Response(200, content=decorated("PNG"), headers={"content-type": "image/png"})
-    paid = image_port(r, media, {"images": ["https://photos.example/two"], "results": []})
-    r.web.ports = replace(r.web.ports, searxng=SearXNG(SERVER, transport=httpx.MockTransport(local)))
-    r.model.replies = [SEARCH, approved(r, (0,), call="find"), ""]
-    rid = run(r, "搜张猫照片发来")
-    reply = result(r.model.calls[1], "find")
+    paid = image_port(gallery, media, {"images": ["https://photos.example/two"], "results": []})
+    gallery.web.ports = replace(gallery.web.ports, searxng=SearXNG(SERVER, transport=httpx.MockTransport(local)))
+    gallery.model.replies = [SEARCH, approved(gallery, (0,), call="find"), ""]
+    rid = run(gallery, "搜张猫照片发来")
+    reply = result(gallery.model.calls[1], "find")
     assert [a["provider"] for a in reply["attempts"]] == ["searxng"] + (["tavily"] if fake else [])
     assert len(calls) == 1 and len(paid) == int(fake)
-    assert len(ledger(r, rid)) == 1 and reply["assets"][0]["converted"]
-    assert deliver(r).kind == "image"
+    assert len(ledger(gallery, rid)) == 1 and reply["assets"][0]["converted"]
+    assert deliver(gallery).kind == "image"
 
 
 @pytest.mark.parametrize("text", ["看过了么 " + BV, "我聊了很多" * 50 + CMD, "请转发 " + CMD,
@@ -104,14 +103,13 @@ def test_only_standalone_shares(text):
 
 
 def test_bv_is_a_normal_public_bilibili_link_without_sidecar(web):
-    r = web
-    r.app.set_web(ROOM, enabled=True, auto=True)
+    web.app.set_web(ROOM, enabled=True, auto=True)
     url = "https://www.bilibili.com/video/" + BV
-    r.reader.response = replace(r.reader.response, url=url)
-    r.model.replies = ["新版减少了等待时间。"]
-    rid = r.app.receive(ROOM, Message("unique", ALICE, BV, r.now[0]))
-    assert rid and r.app.work_one(lane="share") == rid
-    assert r.reader.calls[0][0] == url and "等待" in deliver(r).text
+    web.reader.response = replace(web.reader.response, url=url)
+    web.model.replies = ["新版减少了等待时间。"]
+    rid = web.app.receive(ROOM, Message("unique", ALICE, BV, web.now[0]))
+    assert rid and web.app.work_one(lane="share") == rid
+    assert web.reader.calls[0][0] == url and "等待" in deliver(web).text
 
 
 @pytest.mark.parametrize(("text", "site", "code", "ident"), [
@@ -120,26 +118,25 @@ def test_bv_is_a_normal_public_bilibili_link_without_sidecar(web):
     ("复制打开快手 ##3x9abcd56789##", "kuaishou", "##3x9abcd56789##", "3x9abcd56789"),
 ])
 def test_carrier_is_bound_to_event_and_assets_still_use_public_reader(visual, text, site, code, ident):
-    r = visual
-    r.app.set_web(ROOM, enabled=True, auto=True)
+    visual.app.set_web(ROOM, enabled=True, auto=True)
     address = "https://media.example/photo.png"
-    r.files[address] = picture()
+    visual.files[address] = picture()
     calls = []
     def local(req):
         calls.append(req)
         assert req.url.path == f"/{site}/resolve" and json.loads(req.content) == {"code": code}
         return httpx.Response(200, json={"status": "ok", "id": ident, "text": "小猫玩球",
                                          "images": ["http://localhost/private", address]})
-    assert not r.app.receive(ROOM, Message("disabled", ALICE, text, r.now[0]))
-    r.reader.ports = Sources(amagi=Amagi(SERVER, transport=httpx.MockTransport(local)))
-    assert not r.app.receive(ROOM, Message("other", ALICE, text, r.now[0], reply_to="disabled"))
-    r.model.replies = [pick(r), ""]
-    rid = r.app.receive(ROOM, Message("direct", ALICE, text, r.now[0]))
-    assert rid and r.app.work_one(lane="share") == rid
-    assert len(calls) == 1 and not r.reader.calls
-    assert seed(r)["items"][0]["text"] == "小猫玩球"
-    assert [entry[0] for entry in r.transfers] == [address]
-    assert deliver(r).kind == "image"
+    assert not visual.app.receive(ROOM, Message("disabled", ALICE, text, visual.now[0]))
+    visual.reader.ports = Sources(amagi=Amagi(SERVER, transport=httpx.MockTransport(local)))
+    assert not visual.app.receive(ROOM, Message("other", ALICE, text, visual.now[0], reply_to="disabled"))
+    visual.model.replies = [pick(visual), ""]
+    rid = visual.app.receive(ROOM, Message("direct", ALICE, text, visual.now[0]))
+    assert rid and visual.app.work_one(lane="share") == rid
+    assert len(calls) == 1 and not visual.reader.calls
+    assert seed(visual)["items"][0]["text"] == "小猫玩球"
+    assert [entry[0] for entry in visual.transfers] == [address]
+    assert deliver(visual).kind == "image"
 
 
 def test_signed_note_only_reaches_same_work_on_loopback():
@@ -189,14 +186,13 @@ def test_kuaishou_redirect_only_sends_resolved_id(web):
 
 
 def test_douyin_resolved_id_can_use_existing_public_reader(web):
-    r = web
-    r.app.set_web(ROOM, enabled=True, auto=True)
-    r.reader.ports = Sources(amagi=Amagi(SERVER, transport=httpx.MockTransport(
+    web.app.set_web(ROOM, enabled=True, auto=True)
+    web.reader.ports = Sources(amagi=Amagi(SERVER, transport=httpx.MockTransport(
         lambda req: httpx.Response(200, json={"status": "id_only", "id": IDENT}))))
     link = "https://www.douyin.com/video/" + IDENT
-    r.reader.response = replace(r.reader.response, url=link)
-    r.model.replies = ["新版减少了等待时间。"]
-    rid = r.app.receive(ROOM, Message("id", ALICE, CMD, r.now[0]))
-    assert rid and r.app.work_one(lane="share") == rid
-    assert r.reader.calls[0][0] == link
-    assert "等待" in deliver(r).text
+    web.reader.response = replace(web.reader.response, url=link)
+    web.model.replies = ["新版减少了等待时间。"]
+    rid = web.app.receive(ROOM, Message("id", ALICE, CMD, web.now[0]))
+    assert rid and web.app.work_one(lane="share") == rid
+    assert web.reader.calls[0][0] == link
+    assert "等待" in deliver(web).text

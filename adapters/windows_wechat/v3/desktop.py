@@ -319,7 +319,7 @@ class Desktop:
 
 def image_extension(raw):
     mime, _ = inspect_bytes(raw)
-    suffix = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(mime)
+    suffix = {"image/jpeg": "jpg", "image/png": "png"}.get(mime)
     if not suffix:
         raise Rejected("invalid_image")
     return suffix

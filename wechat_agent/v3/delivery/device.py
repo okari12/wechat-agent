@@ -80,7 +80,7 @@ def _image_bytes(part, *, original=False):
         mime, _ = inspect_bytes(raw)
     except ImportError:
         raise Rejected("invalid_packet") from None
-    if mime != "image/png" and not (original and mime in ("image/jpeg", "image/webp")):
+    if mime != "image/png" and not (original and mime == "image/jpeg"):
         raise Rejected("invalid_packet")
     return raw
 
