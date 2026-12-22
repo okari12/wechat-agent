@@ -138,3 +138,10 @@ def test_public_site_search_operator_allows_public_domains_only():
     for bad in ("site:internal 奶蛙", "site:machine.internal 奶蛙", "site:192.168.1.22 test", "site:localhost/secret"):
         with pytest.raises(Rejected, match="invalid_query"):
             boundary.release(bad)
+
+
+def test_hex_asset_version_hash_is_not_mistaken_for_bank_card():
+    beacon = "https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092"
+    assert destination(beacon) == beacon
+    with pytest.raises(Unsafe):
+        destination("https://example.com/?card=6222000000000000")

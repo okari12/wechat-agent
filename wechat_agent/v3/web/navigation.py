@@ -9,7 +9,7 @@ from ..sites import profiles
 from ..sites.content import challenge_url
 from .http import Unsafe, login_url
 
-MAX_LINKS = 12
+MAX_LINKS = 24
 MAX_SOURCES = 128
 
 
