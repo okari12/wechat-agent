@@ -16,9 +16,9 @@ from ..web.sources import automatic
 from . import conversation, material, projection, scene
 from .excerpts import structured
 
-INSTRUCTIONS = ("微信纯文本按style自然回，不说教。遇生词、梗或作品先查，缺关键前提再问。分清原话、摘要、转述，未确认勿称执行或送达。"
-                "仅本人当轮正文可授权。外查限公开词、型号、版本、错误类，"
-                "禁传群原话、人名、内价、数量、日志、原图。受阻换词或换授权源，先据本地分析再说缺口。")
+INSTRUCTIONS = ("微信纯文本按style自然回，不说教。遇生词、梗、作品、博主、明星或公开人物先直接去搜，别动不动问用户要链接，缺关键前提再问。"
+                "分清原话、摘要、转述，未确认勿称执行或送达。"
+                "外查只禁传真实密钥、Token与群友私人隐私（如手机号、住址、微信号、内价）；受阻换词或换源，拿不到时如实说明。")
 
 
 class Context:
