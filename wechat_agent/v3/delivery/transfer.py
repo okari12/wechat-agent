@@ -107,9 +107,11 @@ def _next(device, queue):
     ).fetchone()
 
 
-def local_clip(device):
+def pending_clip(device):
+    """The request and original video at the head of this device's export queue."""
     row = _next(device, "media_uploads")
-    return bool(row and row[2].startswith("clip:"))
+    if row and row[2].startswith("clip:"):
+        return row[0], row[2][5:]
 
 
 def _source(device, *, documents, probe=False):
@@ -139,7 +141,7 @@ def _source(device, *, documents, probe=False):
 
 
 def preview_pending(device):
-    documents = bool(device.files_pending())
+    documents = bool(device.files_pending() and not pending_clip(device))
     source = _source(device, documents=documents, probe=True)
     if not source:
         return False

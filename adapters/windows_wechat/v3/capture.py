@@ -80,7 +80,7 @@ class Capture:
         self.root, self.viewer, self.alias = root, viewer, alias
         self.verify, self.download = verify, download
 
-    def __call__(self, source, paths):
+    def __call__(self, source, paths, *, missing_video=None, expected_clip=None):
         try:
             check_account(self.chat, self.scope)
             recent = self.chat.get_messages(self.scope.peer, limit=256)
@@ -105,9 +105,9 @@ class Capture:
                 return None
             check_account(self.chat, self.scope)
             if paths == ("video",):
-                if not self.verify:
+                if not self.verify or (expected_clip and clips.identity(full) != expected_clip):
                     return {}
-                result = clips.local(self.chat, self.scope, row, full)
+                result = clips.local(self.chat, self.scope, row, full, missing=missing_video)
                 check_account(self.chat, self.scope)
                 return result if self.verify(source, dict(row, server_id=sid)) else {}
             if paths == ("1",) and self.scope.kind == "group" and documents.card(full.get("content")):

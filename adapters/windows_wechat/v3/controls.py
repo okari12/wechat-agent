@@ -101,7 +101,7 @@ class NativeControls:
                     panels.append((hwnd, panel))
         return panels
 
-    def _select(self, desktop, *, mention, labels, trigger, guard, narrow=None, actor=None):
+    def _select(self, desktop, *, mention, labels, trigger, guard, narrow=None, actor=None, missing="unavailable"):
         import win32gui
         pid, owner = desktop.gui.pid, desktop.gui.main_hwnd
         if self._panels(desktop, mention, closing=True) or not guard():
@@ -141,7 +141,7 @@ class NativeControls:
                     item.Click(waitTime=.08)
                     return "selected"
             if time.monotonic() >= until:
-                return "unavailable"
+                return missing
             time.sleep(.05)
 
     def dismiss(self, desktop, *, mention):
@@ -155,7 +155,7 @@ class NativeControls:
         if self._panels(desktop, mention, closing=True):
             raise Rejected("input_unavailable")
 
-    def menu(self, desktop, bubble, labels):
+    def menu(self, desktop, bubble, labels, *, video_guard=None):
         import uiautomation as auto
         import win32gui
         ui = desktop.gui._get_uia()
@@ -167,17 +167,35 @@ class NativeControls:
             return "unavailable"
 
         def guard():
-            return bubble.current() and ui.current_chat() == title and desktop._target(title) == "ready"
+            return (bubble.current() and _live(bubble.node, desktop.gui.pid)
+                    and ui.current_chat() == title and desktop._target(title) == "ready"
+                    and (video_guard is None or video_guard()))
 
-        def trigger():
+        def click(action):
             if (not desktop.ready() or not guard()
+                    or win32gui.GetForegroundWindow() != desktop.gui.main_hwnd
                     or win32gui.GetAncestor(win32gui.WindowFromPoint(point), 2) != desktop.gui.main_hwnd):
                 raise Rejected("target_changed")
-            auto.RightClick(*point, waitTime=.06)
+            action(*point, waitTime=.06)
 
-        result = self._select(desktop, mention=False, labels=labels, trigger=trigger, guard=guard)
-        if result != "selected":
-            self.dismiss(desktop, mention=False)
+        opened = False
+
+        def trigger():
+            nonlocal opened
+            click(auto.RightClick)
+            opened = True
+
+        result = None
+        try:
+            result = self._select(desktop, mention=False, labels=labels, trigger=trigger, guard=guard,
+                                  missing="missing" if video_guard else "unavailable")
+        finally:
+            if opened and result != "selected":
+                self.dismiss(desktop, mention=False)
+        if result == "missing":
+            # No download item. After Escape, recheck the exact bubble and hit window.
+            click(auto.Click)
+            return "opened"
         return result
 
     def mention(self, desktop, field, name, valid, actor):

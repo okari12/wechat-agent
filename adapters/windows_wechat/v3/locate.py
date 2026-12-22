@@ -1,6 +1,7 @@
 """Map a scoped native message to one visible bubble, without scrolling or opening it."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from wechat_agent.v3.contracts import Rejected
@@ -31,6 +32,15 @@ class Bubble:
 def bounds(node):
     r = node.BoundingRectangle
     return r.left, r.top, r.right, r.bottom
+
+
+def is_video(node):
+    """WeChat 4.x also renders short videos in generic and reference bubbles."""
+    if node.ClassName == "mmui::ChatVideoItemView":
+        return True
+    return node.ClassName in ("mmui::ChatBubbleItemView", "mmui::ChatBubbleReferItemView") and bool(
+        re.fullmatch(r"(?:视频|video|\[(?:视频|video)\])(?:\s*\d{1,3}:[0-5]\d(?::[0-5]\d)?)?",
+                     (node.Name or "").strip(), re.IGNORECASE))
 
 
 def _sources(scope, row):
@@ -77,7 +87,7 @@ def _match(nodes, recent, position, document):
         if node.ClassName in FILES and document.name in (node.Name or "").splitlines():
             return node, ""
     elif ((target["type"] == "图片" and RecordViewer._is_image(node))
-          or (target["type"] == "视频" and node.ClassName == "mmui::ChatVideoItemView")):
+          or (target["type"] == "视频" and is_video(node))):
         return node, ""
     elif target["type"] in ("文件", "卡片", "文件/链接/卡片") and node.ClassName in FILES:
         from .messages import _card

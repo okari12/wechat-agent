@@ -121,7 +121,16 @@ def export_factory(mode, title):
 
     factory.needs_ui = mode == "preview"
     if factory.needs_ui:
+        def fetch_clip(chat, scope, stop, row, full):
+            import uiautomation as auto
+
+            from . import clips
+
+            with auto.UIAutomationInitializerInThread():
+                return clips.download(create_desktop(chat, scope, title), stop, row, full)
+
         factory.local = export_factory("files", title)
+        factory.fetch_clip = fetch_clip
     return factory
 
 

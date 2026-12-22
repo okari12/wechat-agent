@@ -168,7 +168,7 @@ class Bridge(Loop):
                 if cache_allowed and not uploaded and delivery is None:
                     cache = self._idle_cache()
             self.voice.advance()
-            if (not desktop_busy and desktop != "reading_media"
+            if (not desktop_busy and desktop != "reading_media" and not self.media.busy
                     and not (defer_ui and self.media.needs_ui)
                     and not getattr(self.desktop, "recording_unresolved", False)):
                 self.media.advance()

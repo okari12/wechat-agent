@@ -63,9 +63,7 @@ def _matches(node, kind, caption):
         return role == "mmui::ChatImageItemView" or role in _BUBBLE_ROLES and (
             label in ("图片", "[图片]") or label.startswith(("图片 ", "[图片]"))
         )
-    return role == "mmui::ChatVideoItemView" or role in _BUBBLE_ROLES and (
-        label in ("视频", "[视频]") or label.startswith(("视频 ", "[视频]"))
-    )
+    return kind == "video" and locate.is_video(node)
 
 
 def _checked(transfer, node, viewport):

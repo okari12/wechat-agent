@@ -1,73 +1,145 @@
-"""Read one local type-43 MP4 from an authenticated SDK row. No GUI or network access."""
-
+"""Read only the bound type-43 MP4. A disk miss can request one foreground download."""
 from __future__ import annotations
 
 import os
 import re
 import stat
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.delivery.addressing import member_id, source_id
 from wechat_agent.v3.media.video import INBOUND_BYTES
 
 from ..managed import _directory, _redirect
-from . import records
-from .inbound import check_account
+from . import locate, records
+from .inbound import check_account, directory
+from .messages import decode, numeric, source_key
+from .preview import video_preview
 
 
-def _video_id(full):
-    # WeChat 4.x MediaDownloader.download_video uses the first 32-hex packed_info ID.
-    # Never treat a filename, a message XML field or a remote URL as a local locator.
+def identity(full):
+    # Match the SDK's first packed_info ID. Never interpret a message field as a path.
     packed = full.get("packed_info")
-    if full.get("local_type") not in (43, "43") or not isinstance(packed, bytes) or len(packed) > 65536:
+    sid = numeric(full.get("server_id"))
+    if (sid and full.get("local_type") in (43, "43") and isinstance(packed, bytes) and len(packed) <= 65536
+            and (match := re.search(rb"[0-9a-fA-F]{32}", packed))):
+        return sid, match[0].decode().lower()
+
+
+def _same(chat, scope, row, account, expected):
+    check_account(chat, scope)
+    return Path(chat.account_dir) == account and identity(records.native_row(chat, scope, row) or {}) == expected
+
+
+def _find(account, created, key):
+    base = account / "msg" / "video"
+    if not account.is_absolute() or not _directory(account):
+        raise Rejected("invalid_file")
+    try:
+        if not _directory(base.parent) or not _directory(base):
+            raise Rejected("invalid_file")
+    except FileNotFoundError:
         return None
-    match = re.search(rb"[0-9a-fA-F]{32}", packed)
-    return match[0].decode().lower() if match else None
+    when = datetime.fromtimestamp(int(created), timezone(timedelta(hours=8)))
+    months = dict.fromkeys((when + timedelta(days=n)).strftime("%Y-%m") for n in (0, 1, -1))
+    for folder in [*(base / month for month in months), base]:
+        path = folder / (key + ".mp4")
+        try:
+            if not _directory(folder):
+                raise Rejected("invalid_file")
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or _redirect(info) or info.st_nlink != 1 or info.st_size > INBOUND_BYTES:
+            raise Rejected("invalid_file")
+        return path, info
 
 
-def _read(folder, name):
-    path = folder / name
-    before = path.lstat()
-    if (not stat.S_ISREG(before.st_mode) or _redirect(before) or before.st_nlink != 1
-            or not 16 <= before.st_size <= INBOUND_BYTES):
-        return {}
-    with path.open("rb") as stream:
-        if not os.path.samestat(before, os.fstat(stream.fileno())):
-            return {}
-        data = stream.read(before.st_size + 1)
-    after = path.lstat()
-    if (len(data) != before.st_size or not os.path.samestat(before, after)
-            or after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns):
-        return None
-    return {"video": data} if data[4:8] == b"ftyp" else {}
+def _stamp(found):
+    path, info = found
+    return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def local(chat, scope, row, full):
-    if row.get("type") != "视频" or not (key := _video_id(full)):
+def local(chat, scope, row, full, *, missing=None):
+    if row.get("type") != "视频" or not (expected := identity(full)):
         return {}
     try:
         account = Path(chat.account_dir)
-        if not account.is_absolute() or not _directory(account):
-            return {}
-        base = account / "msg" / "video"
-        if not _directory(base.parent) or not _directory(base):
-            return {}
-        when = datetime.fromtimestamp(int(full["create_time"]), timezone(timedelta(hours=8)))
-        # Accept only the SDK root and a bounded set of month directories, never a user path.
-        months = dict.fromkeys((when + timedelta(days=n)).strftime("%Y-%m") for n in (0, 1, -1))
-        for folder in [*(base / month for month in months), base]:
-            try:
-                if not _directory(folder):
+        args = account, full["create_time"], expected[1]
+        found = _find(*args)
+        if found:
+            path, before = found
+            if before.st_size < 16:
+                return None
+            with path.open("rb") as stream:
+                if not os.path.samestat(before, os.fstat(stream.fileno())):
                     return {}
-                result = _read(folder, key + ".mp4")
-            except FileNotFoundError:
-                continue
-            check_account(chat, scope)
-            current = records.native_row(chat, scope, row)
-            if (not current or _video_id(current) != key or str(current["server_id"]) != str(full["server_id"])
-                    or Path(chat.account_dir) != account or not all(map(_directory, (account, base.parent, base, folder)))):
-                return {}
-            return result
+                header = stream.read(16)
+                if header[4:8] != b"ftyp" or not 16 <= int.from_bytes(header[:4], "big") <= before.st_size:
+                    return None  # Preallocated or incomplete header. No UI retry for an existing file.
+                data = header + stream.read(before.st_size - len(header) + 1)
+            after = _find(*args)
+            if not after or _stamp(after) != _stamp(found) or len(data) != before.st_size:
+                return None
+        if not _same(chat, scope, row, account, expected):
+            return {}
+        if found:
+            return {"video": data}
+    except PermissionError:
+        return None  # WeChat may still be writing under an exclusive handle.
     except (KeyError, AttributeError, OSError, TypeError, ValueError, OverflowError):
-        pass
-    return None  # Bounded retry for a not-yet-local clip.
+        return {}
+    return missing(chat, scope, row, full) if missing else None
+
+
+def download(desktop, stop, row, full, *, timeout=13):
+    """The exclusive preview lane owns this call. Do not scroll, switch or retry clicks."""
+    try:
+        return _download(desktop, stop, row, full, time.monotonic() + timeout)
+    except (Rejected, OSError):
+        return {}
+
+
+def _download(desktop, stop, row, full, deadline):
+    chat, scope, expected = desktop.chat, desktop.scope, identity(full)
+    if not expected or stop.is_set() or not desktop.ready():
+        return {}
+    account = Path(chat.account_dir)
+    source = source_key(expected[0])
+    message = decode(scope, row, directory(chat, scope, check_account(chat, scope)))
+    if not message or message.kind != "video":
+        return {}
+    bubble, _ = locate.visible(desktop, source_id(scope.key, source), sender=member_id(scope.key, message.actor))
+    if not bubble or bubble.source != source or not locate.is_video(bubble.node):
+        return {}
+
+    def valid():
+        return (not stop.is_set() and time.monotonic() < deadline
+                and _same(chat, scope, row, account, expected))
+
+    args = account, full["create_time"], expected[1]
+    with video_preview(desktop.gui):
+        if not valid():
+            return {}
+        action = desktop.controls.menu(desktop, bubble, {"下载", "Download"}, video_guard=valid)
+        if action not in ("selected", "opened"):
+            return {}
+        previous = None
+        while not stop.is_set() and time.monotonic() < deadline:
+            check_account(chat, scope)
+            if Path(chat.account_dir) != account:
+                return {}
+            try:
+                found = _find(*args)
+                stamp = _stamp(found) if found and found[1].st_size >= 16 else None
+                if stamp and stamp == previous:
+                    result = local(chat, scope, row, full)
+                    if result is not None:
+                        return result if valid() else {}
+                previous = stamp
+            except PermissionError:  # WeChat may still hold its exclusive output handle.
+                previous = None
+            stop.wait(max(0, min(.25, deadline - time.monotonic())))
+    return {}

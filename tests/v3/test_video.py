@@ -2,27 +2,32 @@
 import json
 import shutil
 import subprocess
+import sys
 import time
 from base64 import b64decode
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 
-from adapters.windows_wechat.v3 import clips, native
+from adapters.windows_wechat.v3 import clips, locate, native
 from adapters.windows_wechat.v3.inbound import Inbox
 from adapters.windows_wechat.v3.media_worker import MediaPump
 from evals.v3.desktop_fixture import DM, ROOM, Chat, row
 from wechat_agent.v3.contracts import Message, Rejected
+from wechat_agent.v3.delivery import transfer
 from wechat_agent.v3.delivery.device import Device
 from wechat_agent.v3.media import audio, video
 from wechat_agent.v3.media.clip_analysis import Observation
 
 from .http_support import running_gateway
+from .test_wechat_addressing import Editor, node
 
 
 @pytest.fixture(scope="module")
@@ -81,7 +86,44 @@ def test_forbidden_inputs_never_opened_and_no_partial_video(movies, tmp_path, mo
     assert not list(dest.iterdir())
 
 
-def test_native_quote_to_frames_and_audio(trial, tmp_path, movies, monkeypatch):
+def video_ui(monkeypatch, chat, mode, on_start):
+    ui = Editor(monkeypatch)
+    ui.chat = ui.desktop.chat = chat
+    anchor = ["第一条消息", "第二条消息"]
+    chat.rows[:] = [row(s, local_id=i+98, server_id=str(i+888), sort_seq=1232+i) for i, s in enumerate(anchor)]
+    ui.visible = [node("ChatTextItemView", s, top=i*40, bottom=i*40+35) for i, s in enumerate(anchor)]
+    ui.visible.append(node("ChatBubbleReferItemView", "视频 0:28", top=90, bottom=210))
+    auto, gui = sys.modules["uiautomation"], sys.modules["win32gui"]
+    windows = {17: (300, "MainWindow"), 19: (300, "PreviewWindow")}
+    ui.closed = []
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(GetWindowThreadProcessId=lambda h: (0, windows[h][0])))
+    gui.IsWindow = gui.IsWindowVisible = windows.__contains__
+    gui.EnumWindows = lambda visit, arg: [visit(h, arg) for h in windows]
+    sys.modules["win32con"].WM_CLOSE = 16
+    gui.PostMessage = lambda h, msg, *_: ui.closed.append(h) if msg == 16 else ui.dismiss()
+    auto.ControlFromHandle = lambda h: node(windows[h][1], hwnd=h)
+    auto.UIAutomationInitializerInThread = nullcontext
+    monkeypatch.setattr(native, "create_desktop", lambda *_: ui.desktop)
+
+    def start(*point, waitTime):
+        if point:
+            assert not ui.popup and point == (80, 100)
+            windows.update({20: (300, "PreviewWindow"), 21: (999, "PreviewWindow"), 22: (300, "SettingsWindow")})
+        ui.dismiss()
+        ui.actions.append("play" if point else "download")
+        on_start()
+
+    def right(*point, waitTime):
+        ui.right()
+        if mode == "menu":
+            ui.popup = node("Menu", hwnd=18, children=[node("MenuItem", "下载", click=start)])
+
+    auto.RightClick, auto.Click = right, start
+    return ui
+
+
+@pytest.mark.parametrize("mode", ["local", "menu", "play"])
+def test_native_quote_to_frames_and_audio(trial, tmp_path, movies, monkeypatch, mode):
     app, chat, spoken = trial.app, Chat(), []
     app.configure(ROOM, enabled=True)
     app.set_media(ROOM, enabled=True)
@@ -92,7 +134,13 @@ def test_native_quote_to_frames_and_audio(trial, tmp_path, movies, monkeypatch):
     month = time.strftime("%Y-%m", time.gmtime(at + 8*3600))
     target = tmp_path / "msg" / "video" / month / ("a"*32 + ".mp4")
     target.parent.mkdir(parents=True)
-    shutil.copyfile(movies[1], target)
+    if mode == "local":
+        shutil.copyfile(movies[1], target)
+        desktop = Mock(side_effect=AssertionError("local video must not open WeChat"))
+        monkeypatch.setattr(native, "create_desktop", desktop)
+    else:
+        target.with_name(target.stem + "_thumb.jpg").write_bytes(b"only the cover")
+        ui = video_ui(monkeypatch, chat, mode, lambda: shutil.copyfile(movies[1], target))
     original = row("[视频]", type="视频", create_time=at, server_id=None)
     quote = row("[引用]", type="文件/链接/卡片", local_id=101, sort_seq=1235, create_time=at, server_id=None)
     xml = "<appmsg><type>57</type><title>评价一下</title><refermsg><svrid>890</svrid></refermsg></appmsg>"
@@ -113,6 +161,15 @@ def test_native_quote_to_frames_and_audio(trial, tmp_path, movies, monkeypatch):
             assert not pump.needs_ui
             pump.advance()
             pump.finish(timeout=5)
+            if mode == "local":
+                desktop.assert_not_called()
+            else:
+                assert pump.needs_ui and not ui.actions
+                assert transfer.preview_pending(device)
+                pump.advance()
+                pump.finish(timeout=5)
+                assert ui.actions == ["right", "download" if mode == "menu" else "play"]
+                assert ui.closed == ([] if mode == "menu" else [20])
         assert not device.media_pending()
     trial.model.replies = ["开幕这几个镜头很有动感。"]
     assert app.work_one() == rid
@@ -125,6 +182,72 @@ def test_native_quote_to_frames_and_audio(trial, tmp_path, movies, monkeypatch):
     with app.store.read() as db:
         assert not db.execute("SELECT 1 FROM clip_inputs").fetchone()
         assert db.execute("SELECT text FROM outbox WHERE run=?", (rid,)).fetchone()[0] == "开幕这几个镜头很有动感。"
+
+
+def test_video_bubble_labels():
+    for role in ("ChatVideoItemView", "ChatBubbleItemView", "ChatBubbleReferItemView"):
+        for label in ("视频", "[视频]", "视频 0:28", "Video", "Video 1:05"):
+            assert locate.is_video(node(role, label))
+    for label in ("视频链接", "视频 0:99", "一段视频", "[图片]", "Video meeting"):
+        assert not locate.is_video(node("ChatBubbleReferItemView", label))
+    assert not locate.is_video(node("ChatTextItemView", "视频"))
+
+
+def test_wait_for_complete_stable_clip_and_reject_unsafe_files(monkeypatch, tmp_path):
+    chat, stop = Chat(), Event()
+    chat.account_dir = tmp_path
+    folder = tmp_path / "msg/video"
+    folder.mkdir(parents=True)
+    target = folder / ("a"*32 + ".mp4")
+    original = row("[视频]", type="视频")
+    full = dict(original, local_type=43, packed_info=b"a"*32)
+    chat.get_message_row = lambda *a, **kw: full
+    ui = video_ui(monkeypatch, chat, "play", lambda: target.write_bytes(bytes(20)))
+    chat.rows.append(original)
+    raw = (20).to_bytes(4, "big") + b"ftypisom" + bytes(24)
+    waits = []
+
+    def grow(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            target.write_bytes(raw[:17])
+        elif len(waits) == 3:
+            target.write_bytes(raw)
+        assert len(waits) <= 4
+
+    stop.wait = grow
+    assert clips.download(ui.desktop, stop, original, full) == {"video": raw}
+    assert len(waits) == 4 and ui.closed == [20]
+    missing = Mock()
+    with target.open("wb") as out:
+        out.truncate(video.INBOUND_BYTES + 1)
+    assert clips.local(chat, ROOM, original, full, missing=missing) == {}
+    target.unlink()
+    outside = tmp_path / "other.mp4"
+    outside.write_bytes(raw)
+    target.hardlink_to(outside)
+    assert clips.local(chat, ROOM, original, full, missing=missing) == {}
+    missing.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["cancel", "timeout", "offscreen", "changed", "overlay"])
+def test_video_stop_or_unverified_never_uploads(monkeypatch, tmp_path, fault):
+    chat, stop = Chat(), Event()
+    chat.account_dir = tmp_path
+    (tmp_path / "msg/video").mkdir(parents=True)
+    original = row("[视频]", type="视频")
+    full = dict(original, local_type=43, packed_info=b"a"*32)
+    chat.get_message_row = lambda *a, **kw: dict(full, packed_info=b"b"*32) if fault == "changed" else full
+    ui = video_ui(monkeypatch, chat, "play", stop.set if fault == "cancel" else lambda: None)
+    chat.rows.append(original)
+    if fault == "offscreen":
+        ui.visible[-1].IsOffscreen = True
+    if fault == "overlay":
+        sys.modules["win32gui"].WindowFromPoint = lambda *_: 99
+    assert not clips.download(ui.desktop, stop, original, full, timeout=.1)
+    opened = fault in ("cancel", "timeout")
+    assert ui.actions == (["right", "play"] if opened else [])
+    assert ui.closed == ([20] if opened else [])
 
 
 @pytest.mark.parametrize("mode", ["disabled", "asr_error", "timeout", "native", "revoke"])

@@ -7,10 +7,50 @@ import os
 import re
 import stat
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from .. import managed
 from ..managed import _redirect
+
+
+@contextmanager
+def video_preview(gui):
+    """Close only a newly-created WeChat player. Cancellation must not skip cleanup."""
+    import uiautomation as auto
+    import win32con
+    import win32gui
+    import win32process
+
+    main, pid = gui.main_hwnd, gui.pid
+
+    def owned(hwnd):
+        return bool(hwnd and win32gui.IsWindow(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == pid)
+
+    def windows():
+        handles = set()
+        win32gui.EnumWindows(lambda hwnd, _: handles.add(hwnd), None)
+        return handles
+
+    def player(hwnd):
+        if hwnd in (main, gui.main_hwnd) or not owned(hwnd) or not win32gui.IsWindowVisible(hwnd):
+            return False
+        control = auto.ControlFromHandle(hwnd)
+        role = control.ClassName or ""
+        return (role in {"mmui::PreviewWindow", "mmui::VideoPlayerWindow", "mmui::VideoPreviewWindow"}
+                or role.startswith("Qt") and (control.Name or "").strip() == "图片和视频")
+
+    if not owned(main):
+        raise OSError("unbound_window")
+    before = windows()
+    try:
+        yield
+    finally:
+        # A disappearing player must never redirect a close to the foreground.
+        with suppress(Exception):
+            players = [h for h in windows() - before if player(h)]
+            if len(players) == 1 and owned(main) and player(players[0]):
+                win32gui.PostMessage(players[0], win32con.WM_CLOSE, 0, 0)
 
 
 class PhotoSource(managed.PhotoSource):
