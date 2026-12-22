@@ -30,7 +30,7 @@ FLAGS = [
     "--js-flags=--max-old-space-size=96", "--host-resolver-rules=MAP * ~NOTFOUND",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-features=WebTransport,MediaRouter",
 ]
-# Read only public, visible content. Never click, type, solve, or wait for a challenge to disappear.
+# Read-only controls. Never interact with a gate, type into forms or wait for a gate to go away.
 SNAPSHOT = """() => {
     const visible = document.body?.innerText || "";
     const title = document.title || "";
@@ -54,8 +54,62 @@ SNAPSHOT = """() => {
     const links = document.querySelectorAll('a[rel~="next" i][href],link[rel~="next" i][href]');
     const urls = links.length <= 8 ? [...new Set(Array.from(links, el => el.href))] : [];
     const next = urls.length === 1 && urls[0]?.length <= 1024 ? urls[0] : "";
-    return {status:"ok", next, title:title.slice(0,180), text:body};
+    const media = [...document.querySelectorAll("video, video source")].slice(0,12)
+        .flatMap(el => [el.currentSrc, el.src]).filter(u => u && u.length <= 2048 && /^https?:/.test(u));
+    return {status:"ok", next, title:title.slice(0,180), text:body, videos: [...new Set(media)]};
 }"""
+
+
+# One bounded projection for both the snapshot and a subsequent checked click. The page
+# cannot supply a selector, script, accessibility ID or object handle to the host.
+_CONTROLS = r"""(index) => {
+    const nodes = document.querySelectorAll("a[href],button,[role=button],[role=tab],[role=link],h1,h2,h3,[role=heading]");
+    const rows = [];
+    for (let i=0; i<Math.min(512,nodes.length) && rows.length<36; i++) {
+        const e=nodes[i];
+        if (e.closest('[hidden],[inert],[aria-hidden=true],[aria-disabled=true],form,[contenteditable]') ||
+            !e.getClientRects().length || getComputedStyle(e).visibility !== "visible" ||
+            e.disabled || e.form || e.hasAttribute("download")) continue;
+        const link = e.matches("a[href]");
+        const role = link ? "link" : e.matches("h1,h2,h3,[role=heading]") ? "heading" :
+            e.matches("[role=tab]") ? "tab" : "button";
+        const name = (e.getAttribute("aria-label") || e.innerText || e.title ||
+            e.querySelector("img[alt]")?.alt || "").trim().replace(/\s+/g," ").slice(0,100);
+        if (!name || (link && (!/^https?:/.test(e.href) || e.href.length>2048))) continue;
+        if (rows.length === index) return e;
+        rows.push({role, name, href:link?e.href:"", level:role==="heading"?Number(e.tagName[1])||1:0});
+    }
+    return index===-1 ? rows : null;
+}"""
+
+
+def _view(page):
+    data = page.evaluate(SNAPSHOT)
+    if data["status"] == "ok":
+        data["nodes"] = page.evaluate(_CONTROLS, -1)
+    return data
+
+
+def _click(page, step, job, snapshot):
+    index = step["index"]
+    nodes = snapshot["nodes"]
+    if not 0 <= index < len(nodes) or nodes[index] != step["node"]:
+        return False
+    node = nodes[index]
+    if node["role"] not in ("button", "tab") or node["href"]:
+        return False
+    element = page.evaluate_handle(_CONTROLS, index).as_element()
+    if not element:
+        return False
+    try:
+        # Bind the element itself. Never reselect by text or click by cached coordinates.
+        check = _view(page)
+        if check != snapshot or not element.is_visible() or not element.is_enabled():
+            return False
+        element.click(timeout=min(1500, _timeout(job)))
+        return True
+    finally:
+        element.dispose()
 
 
 def _read():
@@ -91,7 +145,7 @@ def _timeout(job):
 def _run(pw, job, stack):
     binary = os.environ.get("WECHAT_V3_CHROMIUM") or pw.chromium.executable_path
     if not Path(binary).is_file() or not os.access(binary, os.X_OK):
-        return {"status": "service_unavailable"}
+        return {"status": "service_unavailable", "detail": "chromium_missing"}
     document = _get("document", job["url"])
     if not document or document.get("stop"):
         return {"status": "blocked"}
@@ -150,30 +204,45 @@ def _run(pw, job, stack):
     page.goto(url, wait_until="domcontentloaded", timeout=_timeout(job))
     if initial or failure:
         return {"status": "blocked"}
-    snapshot = page.evaluate(SNAPSHOT)
-    if snapshot["status"] != "ok":
-        return snapshot
-    # One bounded paint interval per screen, including the first screen. Never poll a gate.
-    for step in range(job["scroll"] + 1):
-        if step:
-            page.evaluate("() => window.scrollBy(0, window.innerHeight)")
+    snapshot = _view(page)
+    # Recreate this revision's read-only view without persisting browser state between calls.
+    for step in [None, *job.get("steps", ())]:
+        if failure or snapshot["status"] != "ok":
+            return {"status": failure or snapshot["status"]}
+        if step and "scroll" in step:
+            page.evaluate("n => window.scrollBy(0, n * window.innerHeight)", step["scroll"])
+        elif step and not _click(page, step, job, snapshot):
+            return {"status": "stale_ref"}
         page.wait_for_timeout(min(160, _timeout(job)))
         if failure:
             return {"status": "blocked"}
-        snapshot = page.evaluate(SNAPSHOT)
-        if snapshot["status"] != "ok":
-            return snapshot
+        snapshot = _view(page)
+    if snapshot["status"] != "ok":
+        return snapshot
     png = b""
     if job["screenshot"]:
         png = page.screenshot(type="png", full_page=False, animations="disabled", timeout=_timeout(job))
         if len(png) > job["max_png"]:
             return {"status": "media_too_large"}
-        snapshot = page.evaluate(SNAPSHOT)
+        snapshot = _view(page)
     if failure or snapshot["status"] != "ok":
         return {"status": failure or snapshot["status"]}
-    if not png and not snapshot["text"]:
+    if not png and not any(snapshot[k] for k in ("text", "nodes", "videos")):
         return {"status": "empty_result"}
     return dict(snapshot, url=url, png=b64encode(png).decode("ascii"))
+
+
+def _failure(exc):
+    # Discard the original exception, which can contain full URLs, browser paths and environment.
+    message = str(exc).casefold()
+    if any(part in message for part in ("sandboxing failed", "no usable sandbox", "failed to move to new namespace", "user namespace", "sandbox_host_linux", "without --no-sandbox")):
+        return {"status": "browser_sandbox_denied"}
+    detail = "chromium_launch_failed"
+    if "shared libraries" in message or "missing dependencies" in message:
+        detail = "chromium_dependencies"
+    elif "eacces" in message or "permission denied" in message:
+        detail = "chromium_not_executable"
+    return {"status": "service_unavailable", "detail": detail}
 
 
 def main():
@@ -181,15 +250,15 @@ def main():
         from playwright.sync_api import Error, sync_playwright
         from playwright.sync_api import TimeoutError as BrowserTimeout
     except ImportError:
-        return {"status": "service_unavailable"}
+        return {"status": "service_unavailable", "detail": "playwright_missing"}
     try:
         job = _read()
         with sync_playwright() as pw, ExitStack() as stack:
             return _run(pw, job, stack)
     except (BrowserTimeout, TimeoutError):
         return {"status": "read_timeout"}
-    except (OSError, ValueError, Error):
-        return {"status": "service_unavailable"}
+    except (OSError, ValueError, Error) as exc:
+        return _failure(exc)
 
 
 if __name__ == "__main__":

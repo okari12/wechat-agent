@@ -183,6 +183,8 @@ class Collector:
         """Inspect-only reads publish sampled pixels, never the video."""
         if self.access.clip_denial:
             return self.access.clip_denial
+        if page and page.video_gap:
+            return page.video_gap
         if not inspect and not self.access.can_deliver or ref not in self.workspace.sources or not page or not page.video:
             return "media_unavailable"
         with self.turn.store.write() as db:
@@ -229,7 +231,7 @@ class Collector:
         if isinstance(result, str):
             reply.setdefault("gaps", []).append({"ref": ref, "safe_code": result, "kind": "video"})
             if result == "media_unavailable" and (not page or not page.video):
-                reply.setdefault("hint", "该网页未提供可提取的视频流；如需发视频本体，请用 web_search 搜 B站/抖音/小红书（如 site:bilibili.com 关键词）再 web_fetch。")
+                reply.setdefault("hint", "本页未找到可用视频流，可跟进详情页或核对其他公开来源。")
         elif inspect:
             reply.update(result, coverage="sampled_frames")
         else:

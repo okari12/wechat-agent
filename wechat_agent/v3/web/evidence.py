@@ -14,6 +14,7 @@ from ..sites.services import excludes_x, is_x
 from . import passages as public_passages
 from . import screening as share_review
 from .http import Unsafe, redact
+from .navigation import page_links, register
 
 
 def explain(reply):
@@ -63,13 +64,13 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
             return public.deny()
         title, body = excerpt(title, 160), clean(body, None)
         text = clip(body, 450 if search and not primary else ARTICLE_CHARS)
-        if not visual and (not text or text == title) and not (
+        if not visual and not page.links and (not text or text == title) and not (
             public.fetch_media and (video and page.video or images and page.images)
         ):
             continue
         host = urlsplit(url).hostname
         if search:
-            ref = _hit(public, url, title)
+            ref = register(public, url, title)
         incomplete = page.status == "partial" or len(text) < len(body)
         coverage = "snippet" if search and not primary else "excerpt" if incomplete else "article"
         items.append(
@@ -82,6 +83,8 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
                 "citation": _citation(url, getattr(public.turn.web, "sites", None)),
             }
         )
+        if page.links and not search and (links := page_links(public, page)):
+            items[-1]["links"] = links
         if page.truncated:
             items[-1]["truncated"] = True
         positions = page.image_ordinals or tuple(range(1, len(page.images) + 1))
@@ -120,15 +123,6 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
         if video:
             public.media.gather_clip(*pairs[0], reply, max(0, end - time.monotonic()), inspect=public.inspect_clip)
     return reply
-
-
-def _hit(public, url, title):
-    for ref, row in public.sources.items():
-        if ref.startswith("hit") and row["url"] == url:
-            return ref
-    ref = f"hit{1 + sum(k.startswith('hit') for k in public.sources)}"
-    public.sources[ref] = {"url": url, "title": title}
-    return ref
 
 
 def article(public, ref, url, row, page):

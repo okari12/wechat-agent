@@ -69,7 +69,7 @@ def indirect_order(text):
 _CREDENTIAL = re.compile(
     r"(?:(?<![a-z0-9])sk-|wxid_|gh[pousr]_|AKIA)[\w.=-]{3,}|\d+@chatroom|"
     r"(?:bearer\s+|(?:password|passwd|access[_-]?token|xsec_token|api[_-]?key|authorization|"
-    r"cookie|secret|密码|密钥|验证码)\s*[:=]\s*)[^\s,;，；&]+",
+    r"cookie|secret|session(?:id)?|auth|密码|密钥|验证码)\s*[:=]\s*)[^\s,;，；&]+",
     flags=re.IGNORECASE | re.ASCII,
 )
 _SECRET = re.compile(
@@ -81,10 +81,9 @@ _SECRET = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 SENSITIVE = re.compile(
-    _SECRET.pattern
-    + r"|[@＠\\=]|://|(?<!\w)/|(?<!:):(?!:)|\d{8,}|[a-z0-9_-]{32,}|(?:wxid_|(?<![a-z0-9])sk-|bearer\b|token\b|"
-    r"api.?key|密码|密钥|手机号|微信号|身份证|验证码|内网|群友|群聊|付款码|聊天记录|住址|私聊|群名片|家庭地址|"
-    r"已隐藏|采购价|内部价|内价|联系人|客户名|私密|个人偏好|内部(?:资料|计划|数据|价格|域名))",
+    _SECRET.pattern + r"|(?:file|ftp|https?)://|\\\\|(?:localhost|(?:[a-z0-9-]+\.)+(?:private|intranet))\b|"
+    r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_.=-]+|(?:我的|他的|她的|群内|本群)(?:密码|密钥|验证码|身份证|手机号|住址)|"
+    r"(?:\[(?:已隐藏|私密)\]|已隐藏|群聊原话|聊天记录|采购价|内部价|内价|客户名|私密|个人偏好|内部(?:资料|计划|数据|价格|域名))",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -156,10 +155,15 @@ def query(value, *, withheld=()):
     if not isinstance(value, str) or len(value) > 256:
         raise Rejected("invalid_query", field="query")
     value = normalized(value).strip()
-    screened = re.sub(r"(?i)(?<!\S)site:([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(?!\S)", r"\1", value)
-    if (not 1 <= len(value) <= 160 or not value.isprintable() or SENSITIVE.search(screened)
-            or "%" in value or _contains_private(value, withheld)):
+    if (not 1 <= len(value) <= 160 or not value.isprintable() or SENSITIVE.search(value)
+            or re.search(r"%[a-f0-9]{2}", value, re.IGNORECASE) or _contains_private(value, withheld)):
         raise Rejected("invalid_query", field="query")
+    for word in value.split():
+        if word.casefold().lstrip("+-").startswith("site:"):
+            try:
+                public_url("https://" + word.split(":", 1)[1])
+            except Unsafe:
+                raise Rejected("invalid_query", field="query") from None
     return " ".join(value.split())
 
 

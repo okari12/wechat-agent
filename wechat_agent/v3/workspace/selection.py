@@ -29,11 +29,6 @@ class MediaAccess:
         self.limit, self.search_limit = limits.max_images, limits.search_candidates or limits.max_images
         self.reuse = []
 
-    def choose_clip(self):
-        if not self.may_read:
-            raise Rejected("invalid_arguments")
-        self.clip = True
-
     def authorize(self, db, clip=False):
         if not self.may_read or (self.clip_denial if clip else self.denial) or public_media.denial(db, self.run, clip):
             raise Rejected("permission_denied")

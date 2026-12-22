@@ -11,7 +11,7 @@ import threading
 import time
 from base64 import b64decode, b64encode
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
@@ -23,7 +23,7 @@ from ..contracts import Rejected
 from ..media import library as media
 from ..sites.content import challenge_url
 from ..workspace import assets
-from .http import Unsafe, login_url, public_url, remaining
+from .http import Unsafe, _read_bounded, login_url, public_url, remaining
 
 LIMIT = 2 << 20  # Per Chromium resource. The static reader handles large articles.
 MAX_SECONDS = 20
@@ -52,6 +52,9 @@ class Rendered:
     text: str = ""
     png: bytes = b""
     next_url: str = ""
+    nodes: tuple[dict, ...] = field(default=(), repr=False)
+    videos: tuple[str, ...] = field(default=(), repr=False)
+    detail: str = ""
     name = "browser"  # Cursor namespace, distinct from search and site-specific readers.
 
 
@@ -75,6 +78,7 @@ class Broker:
         self.count = self.total = 0
         self.failure = self.document_url = ""
         self.origin = origin
+        self.videos = []
 
     def continuation(self, candidate):
         if not candidate or candidate == self.document_url:
@@ -116,22 +120,20 @@ class Broker:
                     raw = urljoin(address, headers["location"])
                     continue
                 mime = headers.get("content-type", "").partition(";")[0].strip().lower()
+                if kind in ("fetch", "xhr") and response.status_code == 200 and mime == "video/mp4":
+                    if len(self.videos) < 4:
+                        self.videos.append(address)
+                    return None  # Metadata only. Never stream video through the render process.
                 if (response.status_code != 200 or mime not in _TYPES[kind]
-                        or headers.get("content-encoding", "identity").lower() != "identity"
                         or "attachment" in headers.get("content-disposition", "").lower()):
                     if kind == "document":
                         raise Stop("empty_result")
                     return None
-                data = bytearray()
-                size = headers.get("content-length", "0")
-                if not size.isdecimal() or len(size) > 9 or int(size) > LIMIT:
+                payload = _read_bounded(response, self.end, min(LIMIT, MAX_TOTAL - self.total))
+                if payload is None:
                     raise Stop("media_too_large")
-                for chunk in response.iter_bytes():
-                    remaining(self.end)
-                    self.total += len(chunk)
-                    if len(data) + len(chunk) > LIMIT or self.total > MAX_TOTAL:
-                        raise Stop("media_too_large")
-                    data.extend(chunk)
+                data, _ = payload
+                self.total += len(data)
                 if mime in _TYPES["document"]:
                     charset = (response.charset_encoding or "utf-8").lower()
                     if charset not in ("utf-8", "gbk", "gb18030", "gb2312", "big5"):
@@ -171,7 +173,8 @@ def _slot():
 
 
 def _environment(root):
-    cache = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache") / "ms-playwright"
+    default = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or default) / "ms-playwright"
     env = {"HOME": root, "TMPDIR": root, "LANG": "C.UTF-8", "PATH": "/usr/bin:/bin",
            "PLAYWRIGHT_BROWSERS_PATH": os.environ.get("PLAYWRIGHT_BROWSERS_PATH", str(cache))}
     if binary := os.environ.get("WECHAT_V3_CHROMIUM"):
@@ -237,17 +240,23 @@ def _exchange(proc, broker, request, result):
         return
 
 
-def render(http, url, *, inspect, guard, screenshot=False, scroll=0, timeout_s=15, continuation=False):
+def render(http, url, *, inspect, guard, screenshot=False, scroll=0, timeout_s=15, continuation=False, steps=()):
     """Run a disposable interpreter with no host secrets. All time, including shutdown, is budgeted."""
     end = time.monotonic() + min(timeout_s, MAX_SECONDS) - .9
     if type(scroll) is not int or not 0 <= scroll <= MAX_SCROLL or type(screenshot) is not bool:
         return Rendered("invalid_arguments")
+    actions = [*steps, *({"scroll": 1} for _ in range(scroll))]
+    if len(actions) > 6 or any(not isinstance(a, dict) or
+                              ("scroll" in a and a["scroll"] not in (-1, 1)) for a in actions):
+        return Rendered("invalid_arguments")
     result = []
     try:
         if not find_spec("playwright"):
-            return Rendered("service_unavailable")
+            return Rendered("service_unavailable", detail="playwright_missing")
+        if not WORKER.is_file():
+            return Rendered("service_unavailable", detail="worker_missing")
         with _slot(), TemporaryDirectory(prefix="wx-render-") as root:
-            request = {"url": http.destination(public_url(url)), "scroll": scroll, "screenshot": screenshot,
+            request = {"url": http.destination(public_url(url)), "steps": actions, "screenshot": screenshot,
                        "end": end, "max_png": MAX_PNG}
             origin = urlsplit(request["url"])[:2] if continuation else None
             broker = Broker(http, end, inspect, guard, origin)
@@ -267,12 +276,17 @@ def render(http, url, *, inspect, guard, screenshot=False, scroll=0, timeout_s=1
         if broker.failure:
             return Rendered(broker.failure)
         if not result:
-            return Rendered("service_unavailable")
+            return Rendered("service_unavailable", detail="worker_failed")
         msg = result[0]
         if msg["status"] != "ok":
+            detail = msg.get("detail", "")
+            if detail not in ("playwright_missing", "chromium_missing", "chromium_launch_failed",
+                              "chromium_dependencies", "chromium_not_executable"):
+                detail = ""
             return Rendered(msg["status"] if msg["status"] in (
-                "blocked", "login_required", "read_timeout", "media_too_large", "empty_result"
-            ) else "service_unavailable")
+                "blocked", "login_required", "read_timeout", "media_too_large", "empty_result",
+                "browser_sandbox_denied", "stale_ref"
+            ) else "service_unavailable", detail=detail)
         if not broker.document_url or msg["url"] != broker.document_url:
             return Rendered("policy_denied")
         png = b64decode(msg["png"], validate=True)
@@ -281,7 +295,8 @@ def render(http, url, *, inspect, guard, screenshot=False, scroll=0, timeout_s=1
         guard()
         remaining(end)
         return Rendered("ok", broker.document_url, msg["title"][:180], msg["text"][:32000], png,
-                        broker.continuation(msg.get("next")))
+                        broker.continuation(msg.get("next")), tuple(msg.get("nodes", ())[:36]),
+                        (*msg.get("videos", ())[:8], *broker.videos))
     except (TimeoutError, subprocess.TimeoutExpired):
         return Rendered("read_timeout")
     except Stop as exc:

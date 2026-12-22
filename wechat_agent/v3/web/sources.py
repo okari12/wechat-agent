@@ -1,4 +1,4 @@
-"""Bind registered shares to visible events. Never accept URLs from the model or a forwarded caption."""
+"""Only an inbound event can grant a registered share its original, signed request parameters."""
 from __future__ import annotations
 
 from urllib.parse import urlsplit
@@ -142,7 +142,7 @@ def shared_request(reader, run, row):
 
 def cache_key(public, row, args, wire, route, browser):
     """Only registered public inputs. A signed or unresolved link never authorizes another event."""
-    if not row.get("event") or args.keys() != {"ref"} or public.hosted or public.profile:
+    if not row.get("event") or args.keys() != {"ref"} or public.hosted:
         return ""
     isolated = route and route.profile.share_parameters and (
         route.private_fields(wire) or not route.profile.resource(urlsplit(wire)))

@@ -21,6 +21,12 @@ from .support import deliver
         "LibDemo 2.1 ReadTimeout",
         "planet visibility Beijing Friday",
         "A17 official retail MSRP",
+        "site:bilibili.com/video/1",
+        'intitle:"上海博物馆" after:2026-12-01',
+        "CPU A/B 20261222 size=8 50%",
+        "v3.1.6.0 密码学",
+        "release 8aca26050ee99d4970a9e06adabc1e12",
+        "C++ std::mutex / pthread / 8*16=128",
     ],
 )
 def test_free_queries_after_observation(query):
@@ -52,6 +58,9 @@ def test_free_queries_after_observation(query):
         "a\nb",
         "群聊原话",
         "token=secret",
+        "sessionid=sample",
+        "我的密码",
+        "auth:demo",
         "https://example.org/",
         "已隐藏",
     ],
@@ -126,6 +135,6 @@ def test_public_site_search_operator_allows_public_domains_only():
     boundary = Egress.bind("帮我搜个视频")
     assert boundary.release("site:bilibili.com 奶蛙") == "site:bilibili.com 奶蛙"
     assert boundary.release("site:douyin.com 可爱小猫") == "site:douyin.com 可爱小猫"
-    for bad in ("site:internal 奶蛙", "site:machine.internal 奶蛙", "site:192.168.1.22 test", "site:bilibili.com/video/1"):
+    for bad in ("site:internal 奶蛙", "site:machine.internal 奶蛙", "site:192.168.1.22 test", "site:localhost/secret"):
         with pytest.raises(Rejected, match="invalid_query"):
             boundary.release(bad)

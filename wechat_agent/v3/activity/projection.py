@@ -65,6 +65,7 @@ _FORMATS = {"text": "文字", "image": "图片", "video": "视频", "voice": "�
 _ENTRY = {"join": "主动接话", "auto-share": "自动摘要", "voice": "语音", "follow": "追问"}
 _STEPS = {
     "web_search": "公开搜索",
+    "browser": "浏览公开网页",
     "web_fetch": "读取链接或媒体",
     "recall": "查记录",
     "attach": "选择附件",

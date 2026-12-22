@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from functools import partial
 
@@ -14,20 +15,19 @@ from ..contracts import Rejected, digest
 from ..execution.tools import State
 from ..hosted.contract import hosted_requested, mandate
 from ..hosted.search import Search as HostedSearch
-from ..persistence.runtime import check_lease, read_deadline
+from ..persistence.runtime import check_lease
 from ..policy.egress import Site, public_text, unquoted
 from ..sites import profiles
 from ..sites.content import index_query, public_permalink
-from ..sites.services import account_url, excludes_x, is_x
+from ..sites.services import excludes_x, is_x
 from . import evidence as public_evidence
-from . import external
+from . import external, interactive
 from . import passages as public_passages
 from . import screening as share_review
 from . import sources as share_sources
-from .browser import Rendered
 from .http import Unsafe
 from .media import Collector
-from .reader import Page
+from .navigation import resolve_target
 
 
 class PublicTools:
@@ -38,11 +38,10 @@ class PublicTools:
         self.workspace, self.sources, self.access = workspace, workspace.sources, workspace.access
         self.media = Collector(turn, run, self.access, workspace, egress)
         self.auto = share_sources.automatic(run)
-        self.hosted, self.account = None, ""
-        self.can_fetch = self.must_fetch = self.can_search = self.can_render = False
-        self.blocked = self.profile = False
+        self.hosted, self.photo = None, ()
+        self.can_fetch = self.must_fetch = self.can_search = self.can_render = self.blocked = False
         self.permalinks, self.retry, self.offsets, self.passages = {}, {}, {}, {}
-        self.seen_items, self.passage_seq = set(), 0
+        self.seen_items, self.passage_seq, self.viewport = set(), 0, {}
         text = unquoted(public_text(request := event["body"]))
         self.routes = external.Routes(turn, run, text)
         self.site = Site()
@@ -55,28 +54,22 @@ class PublicTools:
         if not egress.network or not self.auto and any(t in text for t in ("内置搜索", "自带搜索", "自带的搜索", "原生搜索")):
             return
         origin, sources = share_sources.candidates(db, run, [event], grants, combine=True)
-        if self.auto and (origin != "direct" or len(sources) != 1 or sources[0]["event"] != run["event"]):
+        if self.auto and ("shares" not in visible or not turn.web or origin != "direct" or len(sources) != 1 or sources[0]["event"] != run["event"]):
             raise Rejected("missing_authorization")
         direct = set(extract_urls(event.get("link_authority",request)))
         if any(event.get(k) for k in ("projected", "binding", "record")):
             sources = [row for row in sources if origin == "direct" and row["url"] in direct]
         if origin == "recent" and len(sources) != 1:
             sources = ()
-        if len(direct) > 2:
+        if len(direct) > 2 or direct and not sources:
             raise Rejected("share_ambiguous")
         self.can_fetch = "shares" in visible and bool(turn.web)
         self.can_search = egress.search and "search" in visible and getattr(turn.web, "allow_search", False)
-        self.profile = not (run["job"] or sources or direct) and profiles.requested(text)
-        self.must_fetch = bool(direct or self.profile or sources and origin != "recent")
+        self.must_fetch = bool(direct or sources and origin != "recent")
         if self.must_fetch:
             actions.require(db, run, "web_fetch")
-            if self.profile:
-                actions.require(db, run, "inspect")
-                actions.require(db, run, "search")
-            if not self.can_fetch or self.profile and not (self.can_search and self.routes.ports.x):
+            if not self.can_fetch:
                 raise Rejected("service_unavailable")
-        if direct and not sources:
-            raise Rejected("share_ambiguous")
         recover = self.can_search and text.strip() and origin == "direct" and getattr(turn.web, "allow_recovery", False)
         for i, row in enumerate(sources if self.can_fetch else (), 1):
             kind = origin if origin != "pair" else "direct" if row["event"] == event["key"] else "quote"
@@ -85,77 +78,67 @@ class PublicTools:
             if recover and (link := public_permalink(row["url"])) and not (is_x(link) and excludes_x(text)):
                 self.permalinks[ref] = link
         self.site = Site.bind(text, self.sources)
-        if self.can_fetch and not (self.site.host or self.site.unresolved or self.profile) and getattr(turn.web, "allow_browser", False):
+        if self.can_fetch and not (self.site.host or self.site.unresolved) and getattr(turn.web, "allow_browser", False):
             self.can_render = share_sources.can_render(db, run, grants, share_sources.settings(db, run["s"]))
 
     def initial(self):
         """The registered input may seed one ordinary, budgeted read on the share lane."""
         if share_review.screen(self.turn, self.run, text=self.routes.request):
             raise Rejected("policy_denied")
-        if not self.can_fetch or "link1" not in self.sources:
-            return ()
         media = self.access.may_read and not (self.access.denial and self.access.clip_denial)
         return (ToolCall("share", "web_fetch", {"target": "link1", "include_media": media}),)
 
     def hints(self):
         if self.hosted:
             return self.hosted.hints()
-        if self.profile:
-            return {"profile_request": "首次独立读图，把唯一公开账号名填入 target，不能用引用代号。续页用原 ref 和返回的 cursor。不可上传截图。"}
+        if self.photo and self.can_search and self.routes.ports.recognizer and self.routes.ports.x:
+            return {"profile_request": "如需查图中 X 账号，target 填独立读到的唯一账号名。续页用原 ref 与 cursor。不可上传截图。"}
         links = [{"ref": k, "title": excerpt(v["title"], 100) if v.get("origin") != "recent" else "", "origin": v.get("origin", "direct")} for k, v in self.sources.items()]
         return {k: v for k, v in (("links", links), ("same_site_only", self.site.host)) if v}
 
     def bind_profile(self, images, info):
-        if not self.profile:
-            return
-        if info.get("missing_images") or info.get("image_gap"):
-            raise Rejected("media_unavailable")
-        timeout = (read_deadline(self.run) - self.turn.clock()) / 1000 - 3
-        self.account, url = profiles.resolve(self.routes.ports.recognizer, images, timeout)
-        self.sources["link1"] = {"title": "", "url": url}
+        # No OCR or network work just because someone mentioned a screenshot.
+        if self.can_fetch and not (self.run["job"] or self.sources or self.hosted) and (images or info.get("image_gap")):
+            self.photo = (images, bool(info.get("missing_images") or info.get("image_gap")))
 
-    def _check(self, actions, search):
+    def _corroborate(self, target, timeout):
+        if not self.photo or target in self.sources or not (handle := profiles.candidate(target)):
+            return target, timeout
+        if "://" in target:
+            try:
+                self.egress.open(target)
+            except Unsafe:
+                raise Rejected("invalid_arguments", field="target") from None
+        if not self.can_search or excludes_x(self.routes.request):
+            raise Rejected("permission_denied")
+        if not self.routes.ports.x:
+            raise Rejected("service_unavailable")
+        images, missing = self.photo
+        if missing:
+            raise Rejected("media_unavailable")
+        row = self.sources.get("link1")
+        if not row:
+            end = time.monotonic() + timeout
+            account, url = profiles.resolve(self.routes.ports.recognizer, images, timeout)
+            if (timeout := end - time.monotonic()) <= 0:
+                raise Rejected("budget_exhausted")
+            if handle != account:
+                raise Rejected("ambiguous_account")
+            self.sources["link1"] = {"title": "", "url": url}
+        elif handle != profiles.candidate(row["url"]):
+            raise Rejected("ambiguous_account")
+        return "link1", timeout
+
+    def _check(self, actions, search, profile=False):
         with self.turn.store.read() as db:
             check_lease(db, self.run, self.turn.clock())
             actions.require(db, self.run, "search" if search else "web_fetch")
             cfg, _ = share_sources.access(db, self.run, search=search)
-            if self.profile:
+            if profile:
                 actions.require(db, self.run, "inspect")
                 actions.require(db, self.run, "search")
                 share_sources.access(db, self.run, search=True)
             return self.can_render and bool(cfg["browser"])
-
-    def _render(self, args, url, timeout, guard):
-        ref, scroll, shot = args["ref"], args.get("scroll", 0), args.get("screenshot", False)
-        if self.include_media:
-            raise Rejected("invalid_arguments", field="include_media")
-        key = digest(ref, url)
-        number, token, _ = external.resolve(self.turn, self.run, Rendered, key, args.get("cursor"))
-        if token:
-            url = self.egress.open(token)
-            if share_review.screen(self.turn, self.run, url=url):
-                return self.deny()
-
-        if shot:
-            ordinal = self.offsets.get(ref, 0) + 1
-            jobs = self.media.reserve_screen(ref, ordinal, url, scroll)
-        view = self.turn.web.browse(url, screenshot=shot, scroll=scroll, timeout_s=timeout,
-                                    guard=guard, continuation=bool(token))
-        if view.status != "ok":
-            code = "access_wall" if view.status in ("login_required", "blocked") else view.status
-            return {"safe_code": code, "status": view.status, "attempts": [diagnostics.attempt("browser", code)]}
-        page = Page("ok", view.url, view.title, view.text, "browser")
-        reply = public_evidence.collect(self, [(ref, page)], [], search=False, visual=shot)
-        if reply["safe_code"] != "ok":
-            return reply
-        if view.next_url:
-            next_page = external.Result("ok", cursor=view.next_url)
-            if cursor := external.issue(self.turn, self.run, Rendered, key, number, next_page):
-                reply["cursor"] = cursor
-        if shot:
-            self.offsets[ref] = ordinal
-            self.media.capture(jobs, view.png, reply)
-        return reply
 
     def _read(self, args, browser, timeout):
         ref = args["ref"]  # run_one validates targets and the complete argument set before I/O.
@@ -166,10 +149,6 @@ class PublicTools:
         if share_review.screen(self.turn, self.run, url=url, title=row["title"], text=row.get("description", "")):
             return self.deny()
         guard = partial(share_sources.require_render, self.turn, self.run)
-        if any(args.get(k) for k in ("render", "scroll", "screenshot")):
-            if not browser or not self.can_render:
-                raise Rejected("permission_denied")
-            return self._render(args, url, timeout, guard)
         if self.hosted:
             page = self.hosted.read(url, args, timeout)
             if not page.safe_code and page.status == "partial":
@@ -189,15 +168,19 @@ class PublicTools:
             if routed:
                 return public_evidence.routed(self, *routed, ref=ref)
             options = {"guard": guard} if browser else {}
+            if self.auto_clip and not self.access.clip_denial and hasattr(self.turn.web, "with_videos"):
+                options["video"] = True
             if route:
                 options["route"] = route
             key = share_sources.cache_key(self, row, args, wire, route, browser)
             if key and (hit := share_sources.lookup(self, key, ref)):
                 page, media = hit
                 return public_evidence.collect(self, [(ref, page)], [], search=False, cached=media, visual=bool(media))
+            end = time.monotonic() + timeout
             page = self.turn.web.read(wire, browser=browser, media=self.fetch_media, timeout_s=timeout, **options)
+            self.timeout = max(0, end - time.monotonic())
             reply = public_evidence.article(self, ref, url, row, page)
-            if key and not page.truncated and reply["safe_code"] == "ok" and not (reply.get("gaps") or reply.get("preview")):
+            if key and not page.links and not page.video_gap and not page.truncated and reply["safe_code"] == "ok" and not (reply.get("gaps") or reply.get("preview")):
                 share_sources.remember(self, key, row, page, reply)
             return reply
         return public_evidence.article(self, ref, url, row, page)
@@ -275,31 +258,25 @@ class PublicTools:
         return self._index(query, timeout, original=original)
 
     def run_one(self, actions, name, args, timeout):
-        self.access.clip = False
         search, focus = name == "web_search", args.get("focus", "")
-        deliver = args.get("purpose") == "deliver"
+        deliver = (purpose := args.get("purpose")) == "deliver"
         self.include_media = deliver or focus == "video" or args.get("include_media", focus == "images")
         if self.include_media and (not self.access.may_read or self.hosted):
             raise Rejected("invalid_arguments", field="include_media")
-        purpose = args.get("purpose")
         if not search:
-            ref = self.identify(args)["target"]
+            target, timeout = self._corroborate(self.identify(args)["target"], timeout)
+            ref = resolve_target(self, target)
             limits = public_passages.bounds(args.get("range"))
-            if not self.can_fetch or ref not in self.sources:
-                raise Rejected("invalid_arguments", field="target")
-            args = {"ref": ref, **{k: args[k] for k in ("cursor", "render", "scroll", "screenshot") if args.get(k)}}
+            args = {"ref": ref, **({"cursor": args["cursor"]} if args.get("cursor") else {})}
             if ref in self.retry and focus == self.retry[ref]:
                 args["via"] = focus
-            if focus == "video":
-                self.access.choose_clip()
+        self.access.clip = focus == "video"
         self.inspect_clip = not search and not self.auto and purpose == "inspect"
         self.album = self.auto or deliver and not focus
         self.auto_clip = not search and self.include_media and focus != "images"
         self.fetch_media = self.include_media and not self.access.denial or self.auto_clip and not self.access.clip_denial
         self.timeout = timeout
-        browser = self._check(actions, search)
-        if self.blocked:
-            return self.deny()
+        browser = self._check(actions, search, not search and self.photo and ref == "link1")
         try:
             if search:
                 return public_evidence.explain(self._search(args, timeout))
@@ -324,23 +301,19 @@ class PublicTools:
         elif self.can_search and not self.site.unresolved:
             yield self.routes.offer(partial(self.run_one, actions, "web_search"), self.egress)
         yield from public_passages.offer(self, actions, observations)
+        if self.can_render:
+            yield from interactive.offer(self, actions)
 
     def identify(self, args):
         value = args.get("target")
-        if self.profile and isinstance(value, str):
-            supplied = value.lower().removeprefix("https://x.com/").removeprefix("@")
-            matched = supplied == self.account or value == "link1" and args.get("cursor")
-            if not matched or not self.account or self.sources.get("link1", {}).get("url") != account_url(self.account):
-                raise Rejected("ambiguous_account")
-            return dict(args, target="link1")
         return dict(args, target=next((k for k, v in self.sources.items() if v["url"] == value), value))
 
     def tracking(self):
-        key = digest(self.routes.ports.identity, self.account, self.permalinks, self.sources, vars(self.site),
+        key = digest(self.routes.ports.identity, digest(self.photo), self.permalinks, self.sources, vars(self.site),
                      self.hosted.identity if self.hosted else "", self.auto, self.can_render)
-        fields = ("offsets", "passages", "passage_seq", "blocked", "retry")
+        fields = ("offsets", "passages", "passage_seq", "blocked", "retry", "viewport")
         def dump():
-            hits = {k: r for k, r in self.sources.items() if k.startswith("hit")}
+            hits = {k: r for k, r in self.sources.items() if k.startswith("hit") or self.photo and k == "link1"}
             return {"key": key, "hits": hits, "accounts": self.routes.accounts, "alternate": self.routes.offered,
                     "seen": sorted(self.seen_items), "clip": self.access.clip,
                     **{k: getattr(self, k) for k in fields}}
@@ -352,8 +325,6 @@ class PublicTools:
             self.routes.accounts.update(data["accounts"])
             self.routes.offered = data["alternate"]
             self.seen_items = set(data["seen"])
-            for k in fields:
-                setattr(self, k, data[k])
-            if data["clip"]:
-                self.access.choose_clip()
+            vars(self).update({k: data[k] for k in fields if k in data})
+            self.access.clip = data["clip"]
         return State("public", dump, restore)

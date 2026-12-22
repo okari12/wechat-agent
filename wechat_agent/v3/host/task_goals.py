@@ -17,7 +17,7 @@ def outcomes(observed, stop):
     def add(kind, gap=""):
         status = "needs_input" if gap in ("reminder_conditional", "reminder_missing_time", "reminder_missing_text") else "failed"
         entries.append(Outcome(kind, status if gap else "completed", code(gap or "ok")))
-    reads = [o["result"] for o in observed if o["tool"] in ("recall", "web_fetch", "web_search") and
+    reads = [o["result"] for o in observed if o["tool"] in ("recall", "web_fetch", "web_search", "browser") and
            not (o["result"].get("preview") or "data" in o["result"])]
     if reads:
         add("reading", stop["missing"] if any(r.get("items") for r in reads) else reads[-1]["safe_code"])
@@ -49,7 +49,7 @@ class Session:
     def resolve(self, task, content, *, can_retry):
         obs, data, space = task.observed, self.context.data, self.basket.workspace
         gap, active = self.batch.error, self.batch.items
-        explored = any(o["tool"] in ("web_fetch", "web_search", "sandbox", "recall")
+        explored = any(o["tool"] in ("web_fetch", "web_search", "browser", "sandbox", "recall")
                        and o["result"].get("source") != "memory" for o in obs)
         has_tail = len(active) == 1 and active[0]["args"].get("evidence", data["request"]) != data["request"]
         if self.batch.closing or active and not (explored or has_tail or space.chosen):

@@ -4,19 +4,19 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field, replace
-from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
 
 from ..activity.diagnostics import attempt, transport
 from ..context.excerpts import article
-from ..contracts import MAX_SHARE_IMAGES
+from ..contracts import MAX_SHARE_IMAGES, MAX_VIDEO_CANDIDATES, Rejected
 from ..sites import Registry
 from ..sites.content import challenge_url, content_rule
 from ..sites.requests import MediaScope, Request
 from ..sites.search import endpoints, search_rows
 from . import browser as public_browser
+from . import clips
 from .http import (
     Document,
     PublicHTTP,
@@ -27,6 +27,7 @@ from .http import (
     remaining,
     target,
 )
+from .markup import _Article, _assets, _links, compact
 
 __all__ = ["Page", "PublicReader", "Unsafe", "public_url", "redact", "target"]
 _DEFAULT_SITES = Registry()
@@ -54,6 +55,8 @@ class Page:
     media_scope: MediaScope | None = field(default=None, repr=False, compare=False)
     provenance: Request | None = field(default=None, repr=False, compare=False)
     truncated: bool = False
+    video_gap: str = ""
+    links: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     def media_request(self, url):
         return self.media_scope.request(self.url, url) if self.media_scope else None
@@ -64,128 +67,11 @@ class Page:
         for value in sorted(fields, key=len, reverse=True):
             title, text = title.replace(value, "[已隐藏]"), text.replace(value, "[已隐藏]")
         scope = replace(self.media_scope, private=frozenset(fields)) if self.media_scope else None
-        page = replace(self, title=title, text=text, media_scope=scope)
+        safe = tuple((label, url) for label, url in self.links if not any(v in label or v in url for v in fields))
+        page = replace(self, title=title, text=text, media_scope=scope, links=safe)
         if any(value in url for url in links for value in fields):
             return replace(page, video="", images=(), video_candidates=(), media_scope=None)
         return page
-
-
-def compact(value, size):
-    return " ".join(value.split())[:size]
-
-
-class _Article(HTMLParser):
-    def __init__(self, article_id=""):
-        super().__init__()
-        self.article_id = article_id
-        self.container = ""
-        self.ignored = []
-        self.title = []
-        self.article = []
-        self.body = []
-        self.description = ""
-        self.meta_title = ""
-        self.heading = self.login_form = self.widget = False
-        self.banner = ""
-        self.depth = 0
-        self.in_video = False
-        self.clips, self.pictures = [], []
-
-    def handle_starttag(self, tag, attrs):
-        fields = dict(attrs)
-        if self.ignored:
-            if tag == self.ignored[-1]:
-                self.ignored.append(tag)
-            return
-        is_target_article = bool(self.article_id and not self.depth and fields.get("id") == self.article_id)
-        style = "".join((fields.get("style") or "").casefold().split())
-        hidden = (not is_target_article
-                  and ("hidden" in fields or fields.get("aria-hidden") == "true"
-                       or "display:none" in style or "visibility:hidden" in style))
-        if hidden or tag in ("script", "style", "nav", "noscript", "svg", "template") or (tag == "footer" and not self.depth):
-            if tag not in ("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"):
-                self.ignored.append(tag)
-            return
-        if tag == "iframe":
-            src = (fields.get("src") or "").casefold()
-            self.widget |= "captcha" in src or "challenges.cloudflare.com" in src
-            self.ignored.append(tag)
-            return
-        if tag in ("form", "div", "section", "main", "button", "dialog"):
-            classes = (fields.get("class") or "").casefold().split()
-            self.widget |= bool({"cf-turnstile", "h-captcha", "g-recaptcha"}.intersection(classes)
-                                or fields.get("id") == "challenge-form" or "data-sitekey" in fields)
-        if tag == "title":
-            self.heading = True
-        if tag == "input" and (fields.get("type") or "").casefold() == "password":
-            self.login_form = True
-        if tag == "form" and "login" in (fields.get("action") or "").casefold():
-            self.login_form = True
-        if self.article_id:
-            if not self.depth and fields.get("id") == self.article_id:
-                self.container = tag
-            if tag == self.container:
-                self.depth += 1
-        elif tag in ("article", "main"):
-            self.depth += 1
-        if tag == "video":
-            self.in_video = True
-        if tag in ("source", "video") and self.in_video and len(self.clips) < 8:
-            self.clips.append(fields.get("src"))
-        if tag == "img" and self.depth and len(self.pictures) < 16:
-            lazy = fields.get("data-src") if self.article_id else None
-            self.pictures.append(lazy or fields.get("src"))
-        if tag == "meta":
-            name = (fields.get("property") or fields.get("name") or "").lower()
-            value = fields.get("content") or ""
-            if name in ("og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream") and len(self.clips) < 8:
-                self.clips.append(value)
-            if name in ("og:image", "og:image:url", "twitter:image") and len(self.pictures) < 16:
-                self.pictures.append(value)
-            if name == "og:title":
-                self.meta_title = value
-            if name in ("description", "og:description"):
-                self.description = value
-
-    def handle_endtag(self, tag):
-        if self.ignored:
-            if tag == self.ignored[-1]:
-                self.ignored.pop()
-            return
-        if tag == "video":
-            self.in_video = False
-        if tag == "title":
-            self.heading = False
-        if (tag == self.container if self.article_id else tag in ("article", "main")):
-            self.depth = max(0, self.depth - 1)
-            if not self.depth:
-                self.container = ""
-
-    def handle_data(self, value):
-        if self.ignored:
-            return
-        if self.heading:
-            self.title.append(value)
-        else:
-            self.body.append(value)
-            if self.depth:
-                self.article.append(value)
-            elif not self.article and len(self.banner) < 200:
-                self.banner += value.strip()[:200]
-
-
-def _assets(url, links):
-    candidates = []
-    for link in links:
-        if not link or len(link) > 2048:
-            continue
-        try:
-            resolved = public_url(urljoin(url, link))
-        except ValueError:
-            continue
-        if resolved != url and resolved not in candidates:
-            candidates.append(resolved)
-    return candidates
 
 
 def _resolve(url, status, kind, raw):
@@ -214,7 +100,8 @@ def _resolve(url, status, kind, raw):
         if data.widget:
             return Page("restricted", redact(url))
         login_form, banner = data.login_form, data.banner.casefold()
-        assets = {"video": "" if rule.article_id else next(iter(_assets(url, data.clips)), ""),
+        clips = () if rule.article_id else tuple(_assets(url, data.clips)[:MAX_VIDEO_CANDIDATES])
+        assets = {"video": clips[0] if clips else "", "video_candidates": clips, "links": _links(url, data.links + data.nav_links),
                   "images": tuple(_assets(url, data.pictures)[:MAX_SHARE_IMAGES if rule.article_id else 4])}
         title = compact(" ".join(data.title) or data.meta_title, 180)
         description = compact(data.description, 500)
@@ -238,7 +125,7 @@ def _resolve(url, status, kind, raw):
     if rule.article_id:
         return Page("ok" if len(text) >= 32 and not shortened else "partial", url, title, text, **assets)
     if len(text) < 32:
-        if not (description or title or text or assets.get("video") or assets.get("images")):
+        if not (description or title or text or assets.get("video") or assets.get("images") or assets.get("links")):
             return Page("unreadable", url)
         return Page("partial", url, title, description or text, **assets)
     return Page("partial" if shortened else "ok", url, title, text, **assets)
@@ -252,7 +139,7 @@ class PublicReader:
         self.sites = sites
         self.durations = sites.durations
         self.target, self.redact, self.duration = sites.fetch_url, sites.citation_url, sites.duration
-        self.cache_identity = ("article-7", sites.version, allow_browser, allow_media)
+        self.cache_identity = ("article-8", sites.version, allow_browser, allow_media)
         self.allow_media = allow_media
         self.http = PublicHTTP(transport=transport, resolve=resolve, referer=sites.referer)
         self.render = render
@@ -267,6 +154,25 @@ class PublicReader:
         bound.http.destination = boundary.open
         return bound
 
+    def with_videos(self, page, candidates):
+        """DOM and optional parser hints have no detector-granted network privileges."""
+        if not self.allow_media or self.sites.find(urlsplit(page.url).hostname) or page.truncated:
+            return page
+        urls = []
+        for link in _assets(page.url, candidates):
+            try:
+                address = self.http.destination(link)
+            except Unsafe:
+                continue
+            if not (challenge_url(address) or login_url(address)) and address not in urls:
+                urls.append(address)
+            if len(urls) >= MAX_VIDEO_CANDIDATES:
+                break
+        if not urls:
+            return page
+        return replace(page, status="partial" if page.status == "unreadable" else page.status,
+                       video=urls[0], video_candidates=tuple(urls))
+
     def _inspect_document(self, url, mime, raw):
         site = self.sites.find(urlsplit(url).hostname)
         if site and site.login:
@@ -275,7 +181,7 @@ class PublicReader:
         if page.status in ("restricted", "login_required"):
             raise public_browser.Stop("blocked" if page.status == "restricted" else page.status)
 
-    def browse(self, url, *, screenshot=False, scroll=0, timeout_s=15, guard=lambda: None, continuation=False):
+    def browse(self, url, *, screenshot=False, scroll=0, timeout_s=15, guard=lambda: None, continuation=False, steps=()):
         from copy import copy
 
         if not self.allow_browser or screenshot and not self.allow_media:
@@ -283,7 +189,7 @@ class PublicReader:
         http = copy(self.http)
         http.referer = None
         return public_browser.render(http, url, inspect=self._inspect_document, guard=guard,
-                                     screenshot=screenshot, scroll=scroll, timeout_s=timeout_s, continuation=continuation)
+                                     screenshot=screenshot, scroll=scroll, timeout_s=timeout_s, continuation=continuation, steps=steps)
 
     def read_scoped(self, url, *, host, timeout_s):
         """Exact-host supplementary text, including redirects. No browser, CDN or site API expansion."""
@@ -292,7 +198,7 @@ class PublicReader:
         except Unsafe:
             return Page("unreadable", url, safe_code="search_scope_unavailable")
 
-    def read(self, url, *, browser=False, media=None, timeout_s=15.0, host_only="", guard=lambda: None, route=None):
+    def read(self, url, *, browser=False, media=None, timeout_s=15.0, host_only="", guard=lambda: None, route=None, video=False):
         end = time.monotonic() + min(timeout_s, 20)
         initial = self.target(url)
         route = route or self.sites.request(initial)
@@ -321,11 +227,14 @@ class PublicReader:
                     page = Page("partial", self.redact(address), page.title, page.text, truncated=True)
             elif status == 200 and not host_only:
                 page = self.sites.enrich(page, raw, self.http, end, self.allow_media and media in (None, True))
+                if (video and self.allow_media and media and not site and not private
+                        and kind in ("text/html", "application/xhtml+xml")):
+                    page = clips.discover(self, page, raw, end, browser=browser, guard=guard)
                 if page.status == "login_required":
                     return Page("login_required", self.redact(address), safe_code="login_required")
             if private:
                 page = page.without_secrets(private)
-        except Unsafe:
+        except (Unsafe, Rejected):
             raise
         except (TimeoutError, httpx.TimeoutException):
             raise TimeoutError() from None

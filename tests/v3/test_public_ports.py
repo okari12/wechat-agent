@@ -331,6 +331,22 @@ def test_identifying_local_content_never_grants_public_profile_lookup(trial, mes
     assert "https://x.com/alice" not in str(r.model.calls[0])
 
 
+@pytest.mark.parametrize("message", ["这位近况如何？", "最近他又画了些啥？"])
+def test_screenshot_lookup_needs_proof_not_a_phrase(trial, message):
+    calls, ocr = screenshot(trial, ["Alice"])
+    trial.model.replies = [tools(("lookup", "web_fetch", {"target": "@Alice"})), "查到了。"]
+    run(trial, message, reply_to="photo")
+    assert len(ocr) == 1 and len(calls) == 2
+    assert result(trial.model.calls[-1], "lookup")["safe_code"] == "ok"
+
+
+def test_screenshot_mention_does_no_ocr_or_io_before_tool_call(trial):
+    calls, ocr = screenshot(trial, ["Alice"])
+    trial.model.replies = ["图片有点糊。"]
+    run(trial, PROFILE, reply_to="photo")
+    assert not calls and not ocr and not trial.web.calls
+
+
 def paired_sources(r, values):
     x_calls = provider(r, values)
     port = r.web.ports.x

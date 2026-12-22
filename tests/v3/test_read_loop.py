@@ -219,7 +219,7 @@ def test_no_substitution_of_model_url_for_verified_link(trial):
         "结果是周五",
     ]
     r.web.pages = [ARTICLE]
-    run(r, f"请读 {LINK}")
+    run(r, f"只读原文 {LINK}")
     assert result(r.model.calls[1], "bad")["safe_code"] == "invalid_arguments"
     assert [c[1] for c in r.web.calls] == [LINK]
 

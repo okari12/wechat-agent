@@ -16,6 +16,7 @@ _CORE = {
 }
 _SPECS = {
     "web_search",
+    "browser",
     "web_fetch",
     "recall",
     "memory",
@@ -219,6 +220,7 @@ _ORCHESTRATION = {
     "plugins/media": "voice_requested voice_spec voice_proposal sticker_spec sticker_proposal",
     "plugins/reports": "publication spec output",
     "plugins/schedules": "spec",
+    "web/interactive": "offer",
     "web/passages": "bounds slice_reply local offer _read_group",
     "web/reply": "assess",
     "web/tools": " ".join(
@@ -262,7 +264,7 @@ _ADMISSION = {
     "illustration/scene": "_OMIT",
     "notices/source": "Article.matches",
     "context/material": "_NO_IMAGE _PICTURE _RECORD",
-    "sites/profiles": "requested",
+    "sites/profiles": "candidate",
     "sites/services": "Sources.plan Sources.web_access Sources.identify excludes_x",
 }
 

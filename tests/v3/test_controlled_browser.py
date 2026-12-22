@@ -38,12 +38,14 @@ def browser_trial(r, web, *, browser=True, render=True, media=True):
     return r
 
 
-def fetch(**params):
-    return tools(("view", "web_fetch", {"target": "link1", **params}))
+def browse(action="open", **params):
+    return tools(("view", "browser", {"action": action, "target": "link1", **params}))
 
 
-def fields(r):
-    spec = next(t["function"] for t in r.model.calls[0]["tools"] if t["function"]["name"] == "web_fetch")
+def fields(r, name="browser"):
+    spec = next((t["function"] for t in r.model.calls[0]["tools"] if t["function"]["name"] == name), None)
+    if not spec:
+        return {}
     assert "attach" not in spec["description"] and "web_search" not in spec["description"]
     return spec["parameters"]["properties"]
 
@@ -79,11 +81,11 @@ def exercise_screenshot(r):
         return tools(("pick", "attach", {"asset_ids": handles}))
 
     r.model.replies = [
-        fetch(screenshot=True, scroll=1, render=None, cursor="", range=[]),
+        browse("screenshot", scroll=1, ref=None, cursor=""),
         observe, select, "脚本正文对应的截图。"
     ]
     run(r, "把这个网页第二屏截图发到群里 " + HOST)
-    assert all(fields(r)[k]["description"] for k in ("render", "scroll", "screenshot"))
+    assert all(field["description"] for field in fields(r).values())
     assert handles and "脚本正文" in deliver(r).text
     packet, state = confirm(r)
     assert state == "confirmed" and packet.kind == "image"
@@ -146,13 +148,13 @@ def test_host_gates_fields_and_refuses_forged_calls(trial, monkeypatch, config, 
     monkeypatch.setattr(port, "render", lambda *a, **kw: invoked.append("browser"))
     web = reader(lambda req: invoked.append("http"), allow_browser=web_enabled, allow_media=True)
     r = browser_trial(trial, web, **config)
-    r.model.replies = [fetch(**{field: True}), "没有读取。"]
+    r.model.replies = [browse("screenshot" if field == "screenshot" else "open"), "没有读取。"]
     run(r, "看看网页 " + HOST)
-    assert not invoked and field not in fields(r)
+    assert not invoked and {"screenshot", "render", "scroll"}.isdisjoint(fields(r, "web_fetch"))
     if "media" in config:
-        assert "render" in fields(r) and "scroll" in fields(r)
+        assert "screenshot" not in fields(r)["action"]["enum"] and "scroll" in fields(r)
     else:
-        assert {"screenshot", "render", "scroll"}.isdisjoint(fields(r))
+        assert not fields(r)
 
 
 def test_public_static_http_stays_lightweight_and_optional_values_are_omitted(trial, monkeypatch):
@@ -160,9 +162,9 @@ def test_public_static_http_stays_lightweight_and_optional_values_are_omitted(tr
     monkeypatch.setattr(port, "render", lambda *a, **kw: pytest.fail("browser started"))
     web = reader(lambda req: calls.append(req.url.path) or html(BODY), sites=BROWSER_SITES, allow_media=True)
     r = browser_trial(trial, web)
-    r.model.replies = [fetch(render=None, scroll="", screenshot=None), "便携屏幕"]
+    r.model.replies = [tools(("view", "web_fetch", {"target": "link1", "focus": "", "range": []})), "便携屏幕"]
     run(r, "读一下网页 " + POST)
-    assert "render" in fields(r) and calls == ["/1234/Abcdef"]
+    assert "render" not in fields(r, "web_fetch") and fields(r) and calls == ["/1234/Abcdef"]
     assert result(r.model.calls[-1], "view")["items"][0]["text"] == BODY
 
 
@@ -176,7 +178,7 @@ def test_explicit_render_honest_failure_no_fallback_no_screenshot(trial, monkeyp
 
     monkeypatch.setattr(port, "render", render)
     r = browser_trial(trial, reader(lambda req: pytest.fail("no second channel"), allow_media=True))
-    r.model.replies = [fetch(screenshot=True), "网页不可读。"]
+    r.model.replies = [browse("screenshot"), "网页不可读。"]
     run(r, "看看这个网页并截图 " + HOST)
     item = result(r.model.calls[-1], "view")
     assert calls == [True] and item["status"] == outcome
@@ -187,7 +189,7 @@ def test_explicit_render_honest_failure_no_fallback_no_screenshot(trial, monkeyp
 def test_disallowed_page_never_issues_screenshot(trial, monkeypatch):
     monkeypatch.setattr(port, "render", lambda *a, **kw: port.Rendered("ok", HOST, "", "未成年性暗示", picture()))
     r = browser_trial(trial, reader(lambda req: None, allow_media=True))
-    r.model.replies = [fetch(screenshot=True), "不能转述。"]
+    r.model.replies = [browse("screenshot"), "不能转述。"]
     run(r, "页面截图 " + HOST)
     data = result(r.model.calls[-1], "view")
     assert not data.get("asset_ids") and data["safe_code"] == "policy_denied"
@@ -423,15 +425,15 @@ def test_real_rendered_next_page_is_opaque_limited_to_three_and_scoped_to_run(tr
         cursor = data["cursor"]
         assert len(cursor) == 32 and "/" not in cursor and cursor not in cursors
         cursors.append(cursor)
-        return tools((f"page{len(cursors)+1}", "web_fetch", {"target": "link1", "render": True, "cursor": cursor}))
+        return tools((f"page{len(cursors)+1}", "browser", {"action": "navigate", "target": "link1", "cursor": cursor}))
 
-    r.model.replies = [fetch(render=True), advance, advance, "三页内容已读。"]
+    r.model.replies = [browse(), advance, advance, "三页内容已读。"]
     run(r, "请按顺序看看这篇文章前三页 " + HOST)
     assert calls == ["/post", "/p2", "/p3"]
     final = result(r.model.calls[-1], "page3")
     assert "cursor" not in final and "编号是 3" in final["items"][0]["text"]
     deliver(r)
-    r.model.replies = [fetch(render=True, cursor=cursors[0]), "无法使用该游标。"]
+    r.model.replies = [browse(cursor=cursors[0]), "无法使用该游标。"]
     run(r, "继续看看 " + HOST, key="other")
     assert result(r.model.calls[-1], "view")["safe_code"] == "invalid_arguments"
     assert len(calls) == 3
@@ -471,7 +473,7 @@ def test_browser_revocation_stops_next_request_and_cancels_reply(trial, monkeypa
 
     monkeypatch.setattr(port, "render", revoke)
     r = browser_trial(trial, reader(lambda req: None))
-    r.model.replies = [fetch(render=True)]
+    r.model.replies = [browse()]
     rid = run(r, "读取这个动态网页 " + HOST)
     assert calls == ["first", "stopped"]
     assert r.app.status(ROOM, ALICE, rid)["state"] == "cancelled"
@@ -490,9 +492,9 @@ def test_browser_flags_on_local_handle_never_leave_the_workspace(trial, monkeypa
 
     def attempt():
         key = result(r.model.calls[-1], "view")["asset_ids"][0]
-        return tools(("local", "web_fetch", {"target": key, "render": True}))
+        return tools(("local", "browser", {"target": key, "action": "open"}))
 
-    r.model.replies = [fetch(screenshot=True), attempt, "无法再次渲染本地图片。"]
+    r.model.replies = [browse("screenshot"), attempt, "无法再次渲染本地图片。"]
     run(r, "看看这个页面截图 " + HOST)
     assert calls == [HOST] and result(r.model.calls[-1], "local")["safe_code"] == "invalid_arguments"
 

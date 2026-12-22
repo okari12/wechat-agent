@@ -210,7 +210,8 @@ def outgoing(route, args, boundary):
         if values:
             joined = "".join(values)
             reject_secrets(joined.encode(), route.server.secrets)
-            if egress.SENSITIVE.search(joined) or egress._contains_private(joined, boundary.withheld):
+            opaque = len(joined) in (32, 64) and all(c in "0123456789abcdef" for c in joined.lower())
+            if opaque or egress.SENSITIVE.search(joined) or egress._contains_private(joined, boundary.withheld):
                 raise Fault("policy_denied")
     except (Fault, Rejected):
         raise Rejected("policy_denied") from None

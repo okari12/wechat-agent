@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..contracts import Rejected
-from .services import account_url, excludes_x, route
+from .services import account_url, route
 
 _HANDLE = re.compile(r"[a-zA-Z0-9_]{1,15}")
 
@@ -44,22 +44,17 @@ class LocalRecognizer:
         raise Rejected("service_unavailable")
 
 
-def requested(text):
-    text = text.casefold()
-    if excludes_x(text) or re.search(
-        r"禁止|别|不要|不用|不许|不必|无需|只看图|只识别|只读|仅看|举例|翻译|假如|如果|不查|不搜|不联网|do not|don't|never",
-        text,
-    ):
-        return False
-    if "截图" in text and "作者" in text and any(w in text for w in ("最近", "近作", "近期")):
-        return True
-    return (
-        bool(re.search(r"(?<![a-z0-9_])(?:x|twitter|推特)(?![a-z0-9_])", text))
-        and bool(re.search(r"图|截图|照片", text))
-        and bool(re.search(r"账号|用户|主页|推主|账户|博主", text))
-        and bool(re.search(r"最近|近期|最新|时间线|主页|帖子|推文|动态|近几条", text))
-        and bool(re.search(r"查|搜|看看|看下|看一|读取|浏览|访问|打开|拉取|找|发了什么", text))
-    )
+def candidate(target):
+    """Recognize a tool argument, never predict the user's intent from the message."""
+    if _HANDLE.fullmatch(target.removeprefix("@")):
+        return target.removeprefix("@").lower()
+    if not target.startswith(("http://", "https://")):
+        return ""
+    try:
+        action = route(target)
+    except ValueError:
+        return ""
+    return action.value if action and action.operation == "timeline" else ""
 
 
 def resolve(helper, images, timeout):

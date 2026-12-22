@@ -156,7 +156,7 @@ def assemble(turn, run, actions):
             art.mount(space)
         card = cards.bind(db, turn, run, actions, space) if "illustrations" in visible and direct else None
         context = Context(db, turn, run, events, visible, grants, space, local=bool(auto or question or timer or history or sheet or public.hosted or has_files),
-                        connected=bool(extra or public.can_search or public.can_fetch or public.hosted), profile=public.profile, addresses=addresses)
+                        connected=bool(extra or public.can_search or public.can_fetch or public.hosted), addresses=addresses)
         if (trigger := addresses.get(run["event"])) and all(r.get("msg") != trigger["msg"] for r in context.data.get("nearby", ())):
             context.data["trigger"] = trigger
         if writable and "stickers" in visible and "sticker" not in batch.plugins:

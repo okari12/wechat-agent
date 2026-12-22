@@ -17,7 +17,7 @@ _NO_IMAGE = re.compile(
 )
 _PICTURE = re.compile(
     r"(?:(?:看看?|读|识别|描述|解释|总结|分析)(?:一下)?(?:我|刚才|发的|这张|上面|那张|的|发|刚|最后|一张|个|张|之前|了)*"
-    r"(?:图|照片|截图)|(?:图片|图里|这图|这张图|截图|上图|照片).{0,12}(?:啥|什么|哪里|看|内容|写|意思|谁|吗|怎么|哪))"
+    r"(?:图|照片|截图)|截图|(?:图片|图里|这图|这张图|上图|照片).{0,12}(?:啥|什么|哪里|看|内容|写|意思|谁|吗|怎么|哪))"
 )
 
 
@@ -86,7 +86,7 @@ def _passage(body):
     return {"forwarded_material": clip(text, 6000), "text_incomplete": len(text) > 6000}
 
 
-def select(db, run, events, grants, enabled, now, *, profile=False):
+def select(db, run, events, grants, enabled, now):
     event = events[-1]
     record = event.get("record")
     request = event["body"]
@@ -96,7 +96,7 @@ def select(db, run, events, grants, enabled, now, *, profile=False):
     if (
         _NO_IMAGE.search(request)
         or (run["revision"] > 1 and not event["reply_to"])
-        or not (profile or event["reply_to"] or _PICTURE.search(request))
+        or not (event["reply_to"] or _PICTURE.search(request))
     ):
         if record and "[图片]" in record:
             info["image_gap"] = "not_requested"

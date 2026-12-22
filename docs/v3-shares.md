@@ -17,7 +17,7 @@
 - 群成员随群开关继承 `links.read` 和 `web.search`。读取别人发来的卡片还需 `history.read`。宿主通过 `app.set_web(scope, enabled=True, auto=False, browser=True, search=False)` 管理群开关，单独拒绝优先，见[群成员权限](v3-console.md#群成员权限)。
 - 浏览器是独立的可选依赖。按下文配置服务、群和成员三层授权。缺少依赖时，普通 HTTP 读取仍然可用。
 - 卡片、独立链接、含单个公开链接的分享口令和长问题共用 Agent 循环。自动回合只读本次来源、查看预览并选择附件，不开放搜索、浏览器、提醒、记忆写入和 MCP。引用别人或明确点名别人的消息不触发自动读取。
-- 本人明确提问时按授权开放读取和搜索。模型可组织公开检索词，不能用自填地址替代本轮来源。外发参数执行脱敏和目标检查。网页和视频在独立工作线程处理。
+- 本人明确提问时按授权开放读取和搜索。模型可用站点限定、日期、版本和路径等公开检索词。普通联网问答可直接读公开 URL，也可使用本轮来源编号。仅查原文、定时委托及绑定引用时不能用自填地址扩大范围。外发参数执行脱敏和目标检查。网页和视频在独立工作线程处理。
 - 群里不再有 11 秒自动进度消息。明确查进度和停止任务仍可使用。对已绑定上轮问题的“？？？”按本群人设回应，私有诊断和投递情况按作用域、身份、引用与有效期过滤。
 
 ## 站点扩展
@@ -50,7 +50,7 @@
 
 ### Ubuntu 部署
 
-在服务使用的 Python 虚拟环境内安装。系统依赖安装需要管理员权限，Chromium 由运行服务的普通用户安装。
+在服务使用的 Python 虚拟环境内安装。系统依赖由管理员安装，服务始终以普通用户运行。Ubuntu 24.04 上先确认管理员提供的 Chromium 路径和 AppArmor 策略。
 
 ```sh
 python -m pip install -e '.[v3,v3-browser]'
@@ -62,9 +62,44 @@ python -m playwright install chromium
 - 在原有服务启动参数上增加 `--native-read --web --public-browser`。新演练群的初始成员会获得 `links.render`。已有群需在原配置上启用 `app.set_web(..., enabled=True, browser=True)`，保留原有搜索、自动摘要等选项，并为目标成员单独授权 `links.render`。自动分享、私聊和定时任务不能借用浏览器权限。
 - 截图另需 `--vision --share-media`、支持图片输入的连接、群内 `share_media`、`max_images > 0` 与成员 `links.media`。截图计入本轮图片额度，经过类型、字节、Workspace 处理后返回 `asset_id`，发送前须完成预览和授权复核。权限不足时不展示截图字段。
 
+### Ubuntu 24.04 沙箱自检
+
+在服务相同的用户、虚拟环境、环境变量和安全策略下执行 `python scripts/v3_browser_check.py`。它用合成页面运行实际工作进程，检查 JS 与 PNG，成功时 `status=ok` 且 `js_and_png=true`。检查不会访问公网或业务数据库。缺包与缺内核分别返回 `playwright_missing` 和 `chromium_missing`。只有开启沙箱才启动失败时，检查 `browser_sandbox_denied` 和宿主 AppArmor 的 userns 拒绝记录。
+
+优先采用管理员已授权且 Playwright 兼容的内核。否则按 [Ubuntu 24.04 说明](https://documentation.ubuntu.com/release-notes/24.04/) 和 [Chromium 的 AppArmor 指南](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md) 对单个可信二进制授权。管理员将受信构建及依赖安装在 root 所有、服务用户无法写入的版本目录，设置服务 `WECHAT_V3_CHROMIUM` 指向真实可执行文件。不要为用户可写缓存、通配目录或 Python 解释器授予 userns 权限。
+
+对原本无专用约束的 Chromium，可用下列独立配置。用实际绝对路径替换示例路径。已有受限配置时请保留原限制并由管理员评估其中的 userns 规则。
+
+```text
+abi <abi/4.0>,
+include <tunables/global>
+
+profile wechat-v3-chromium /opt/wechat-v3/chromium-1260/chrome-linux64/chrome flags=(unconfined) {
+  userns,
+}
+```
+
+管理员可将配置保存至 `/etc/apparmor.d/wechat-v3-chromium`，使用 `sudo apparmor_parser -r /etc/apparmor.d/wechat-v3-chromium` 加载，再以服务身份复测。升级内核时重新核对路径。不要全局放开 userns 或关闭 Chromium 沙箱。失败时仍可用静态读取。
+
 ### 调用与限制
 
-静态网页优先用普通 `web_fetch`。动态页面使用本轮来源引用，例如 `{"target":"link1","render":true}`。`{"target":"hit1","scroll":1,"screenshot":true}` 会从页首向下滚动一屏并截取第二屏。`scroll` 取 0–3，每次独立加载。仅当网页声明唯一的同源 `rel="next"` 时才提供不透明 `cursor`。使用相同的 `target` 和 `render=true` 加上该游标续页，每条来源最多 3 页，任务结束或修订后游标失效。不能任意点击、提交表单或传入脚本，也不能把这些参数用于本地文件。`include_media` 获取原始媒体，与截屏分开请求。
+静态页面用 `web_fetch`，`target` 接受公开 URL 或本轮编号。目录正文附带至多 12 个可跟进的链接，每项含标签、域名与本轮 ref。继续读取时传该 ref。动态页面用独立的 `browser` 工具。
+
+| 操作 | 参数示例 |
+|---|---|
+| 打开或跳转 | `{"action":"open","target":"link1"}` 或 `{"action":"navigate","target":"hit1"}` |
+| 获取可读结构 | `{"action":"snapshot"}` |
+| 选择上次快照的链接、按钮或标签页 | `{"action":"click","ref":"@e2"}` |
+| 向下滚一屏 | `{"action":"scroll","scroll":1}` |
+| 截图并登记 PNG | `{"action":"screenshot"}` |
+
+每步在隔离上下文重建页面，最多重放六步，动态编号每次更新。控件变化时重新获取快照。不能填写表单、提交脚本、操作验证页或保留登录状态。页面声明唯一同源下一页时返回游标。翻页用原 target 和上次的 cursor，每条来源最多三页。
+
+### 公开 MP4
+
+读取视频用 `web_fetch` 的 `focus="video"`，也可在有视频的浏览器页面请求 `include_media=true`。静态媒体、浏览器里的视频元素和 MP4 请求均可提供候选。模型只看到脱敏线索和审核后的资产句柄。下载仍须通过宿主逐跳网络检查、群权限、时长与体积限制、媒体探测及转码。无法处理登录墙、DRM、仅有 blob 或分片播放列表的页面。
+
+可选增强在服务虚拟环境执行 `python -m pip install yt-dlp` 并显式设置 `WECHAT_V3_YTDLP=1`。独立进程只解析已取得且完整的最多 2 MiB HTML，禁用联网、插件、外部命令和 Cookie，最多返回五个公开 HTTPS MP4 候选。未安装、禁用或解析失败时保留普通读取和已授权浏览器回退。内置 DOM 提取不依赖该包。
 
 [浏览器端口](../wechat_agent/v3/web/browser.py)用线程信号量和进程文件锁限制并发为 1，多个进程使用同一服务用户与同一临时目录。每次调用总时间最多 20 秒，执行预算较短时提前停止。每次最多 32 个请求（含跳转），单资源 2 MiB，累计 6 MiB。固定视口 1024 × 768，单张 PNG 最多 4 MiB。忙时返回 `browser_busy`，缺少依赖时返回 `service_unavailable`。
 

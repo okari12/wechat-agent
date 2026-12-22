@@ -415,14 +415,6 @@ class Sources:
         action = route(url) if self.x else None
         if isinstance(self.x, TwitterApiIO) and (ident := twitterapi.article_id(url)):
             return Route("article", ident)
-        if (
-            action
-            and action.operation == "timeline"
-            and not re.search(
-                r"主页|最近|近期|时间线|近.{0,3}条|最新|账号|timeline|recent posts", request, re.IGNORECASE
-            )
-        ):
-            return None
         return action
 
     def read_port(self, action):

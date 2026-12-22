@@ -47,12 +47,12 @@ def price_issue(observations, reply):
     name = _QUALIFIERS.sub("", topic[: field.start()])
     if len(name) < 2:
         return ""
-    if not any(o["result"].get("items") for o in observations if o["tool"] in ("web_fetch", "web_search")):
+    if not any(o["result"].get("items") for o in observations if o["tool"] in ("web_fetch", "web_search", "browser")):
         return ""
     claims = _amounts(_normalize(reply))
     sources = set()
     for step in observations:
-        if step["tool"] not in ("web_fetch", "web_search") or step["result"].get("preview"):
+        if step["tool"] not in ("web_fetch", "web_search", "browser") or step["result"].get("preview"):
             continue
         for item in step["result"].get("items", ()):
             title, body = _normalize(item.get("title", "")), _normalize(item.get("text", ""))
@@ -64,7 +64,7 @@ def price_issue(observations, reply):
 
 
 def assess(public, observations):
-    calls = [o for o in observations if o["tool"] in ("web_fetch", "web_search")
+    calls = [o for o in observations if o["tool"] in ("web_fetch", "web_search", "browser")
              and not o["result"].keys() & {"preview", "local", "data"}]
     results = [o["result"] for o in calls]
     if public.blocked or any(r["safe_code"] == "policy_denied" for r in results):
@@ -75,7 +75,7 @@ def assess(public, observations):
         unread = {ref for ref in public.sources if ref.startswith("link")} - {r.get("ref") for r in results}
         if unread:
             return "指定来源还没读，请先核实。", ""
-    if results and public.must_fetch and len(public.sources) > 1:
+    if results and public.must_fetch and "link2" in public.sources:
         expanded = {r.get("expanded_from") for r in results}
         if any(i.get("expand_ref") not in expanded for r in results for i in r.get("items", ())
                if i.get("expand_ref") and i["ref"].startswith("link")):
@@ -84,7 +84,7 @@ def assess(public, observations):
 
 
 def compose(public, observations, text):
-    seen = any(o["tool"] in ("web_fetch", "web_search")
+    seen = any(o["tool"] in ("web_fetch", "web_search", "browser")
                or isinstance(data := o["result"].get("data"), dict) and data.get("untrusted")
                for o in observations)
     if (seen or public.access.reuse) and share_review.screen(public.turn, public.run, text=text):
@@ -92,7 +92,7 @@ def compose(public, observations, text):
     marker = "[参考来源]"
     if marker not in text:
         return text
-    items = [i for o in observations if o["tool"] in ("web_fetch", "web_search")
+    items = [i for o in observations if o["tool"] in ("web_fetch", "web_search", "browser")
              for i in o["result"].get("items", ())]
     chosen = set(public.workspace.chosen or ())
     refs = {r["source_ref"] for o in observations if "source_ref" in (r := o["result"])

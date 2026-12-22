@@ -24,7 +24,7 @@ INSTRUCTIONS = ("微信纯文本按style自然回，不说教。遇生词、梗�
 class Context:
     instructions = INSTRUCTIONS
 
-    def __init__(self, db, turn, run, events, visible, grants, workspace, *, local, connected, addresses, profile=False):
+    def __init__(self, db, turn, run, events, visible, grants, workspace, *, local, connected, addresses):
         self.turn, self.run, self.assets = turn, run, workspace
         self.rows, self.info, self.previews, self.albums = [], {}, {}, {}
         event, now = events[-1], turn.clock()
@@ -63,7 +63,7 @@ class Context:
             self.data.update(previous)
             self.instructions += activity.GUIDE
         vision = "vision" in visible and turn.native_read.image_in
-        self.rows, self.info = material.select(db, run, events, grants, vision, now, profile=profile)
+        self.rows, self.info = material.select(db, run, events, grants, vision, now)
         quote = self.data.get("quote")
         if target and self.rows == [] and not (quote or record or originals or workspace.sources or self.info.get("image_gap")):
             self.allow_group_evidence = False
