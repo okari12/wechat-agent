@@ -128,6 +128,7 @@ CODES = (
             "egress_denied",
             "login_required",
             "media_unreadable",
+            "unsupported_content_type",
             "title_only",
             "incomplete_material",
             "quote_unavailable",
@@ -232,6 +233,7 @@ def transport(status):
         401: "access_wall",
         403: "access_wall",
         404: "not_found",
+        415: "unsupported_content_type",
     }.get(status, "service_unavailable")
 
 
@@ -344,6 +346,7 @@ WHY = {
     "login_required": "原站需要登录",
     "egress_denied": "地址未通过外发安全检查",
     "media_unreadable": "无法读取或校验媒体内容",
+    "unsupported_content_type": "该链接指向非网页文件下载（如安装包、压缩包等），不是可读网页",
     "title_only": "只拿到了标题",
     "incomplete_material": "只拿到了部分材料",
     "quote_unavailable": "没读到指定的引用，可以重新贴出相关原话",

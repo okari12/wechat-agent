@@ -82,6 +82,12 @@ def _resolve(url, status, kind, raw):
         return Page("login_required", redact(url))
     if status in (403, 429):
         return Page("restricted", url)
+    if status == 415:
+        info = f"MIME: {kind}" if kind else "非网页文件"
+        if raw and raw.isascii() and raw.isdecimal():
+            mb = int(raw) / (1024 * 1024)
+            info += f"，大小约 {mb:.1f} MB" if mb >= 1 else f"，大小 {int(raw)} 字节"
+        return Page("unreadable", redact(url), text=info, safe_code="unsupported_content_type")
     if status != 200:
         return Page("unreadable", url)
     if kind == "video/mp4":

@@ -152,6 +152,15 @@ def article(public, ref, url, row, page):
             "status": page.status,
             "attempts": [diagnostics.attempt(page.channel, code)],
         }
+        if code == "unsupported_content_type":
+            result["url"] = redact(url)
+            if page.text:
+                result["detail"] = page.text
+            result["hint"] = (
+                f"该链接指向文件下载直链（{page.text or '非网页内容'}），不是网页。"
+                "如链接路径可对应到同站点的项目主页或发布页，可直接用 web_fetch 读取对应公开页面来介绍它；"
+                "否则如实说明这是下载直链，不要说打不开或让用户截图。"
+            )
         if code in ("access_wall", "login_required") and ref.startswith("link") and row.get("description"):
             card = {
                 "ref": ref,

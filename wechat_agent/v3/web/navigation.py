@@ -24,16 +24,29 @@ def register(public, url, title):
     return ref
 
 
+def _auto_hosts(public):
+    hosts = set()
+    for row in public.sources.values():
+        if row.get("origin") == "direct":
+            host = urlsplit(row["url"]).hostname
+            if host:
+                hosts.add(host.lower())
+    return hosts
+
+
 def followable(public):
     # Navigation needs reading authority and a request permitting new public sources.
-    return (public.can_fetch and public.egress.search and not public.site.unresolved
-            and not (public.auto or public.hosted))
+    return bool(public.can_fetch and public.egress.search and not public.site.unresolved and not public.hosted)
 
 
 def checked(public, value):
     if not followable(public):
         raise Unsafe("egress_denied")
     url = public.egress.open(value)
+    if public.auto:
+        host = (urlsplit(url).hostname or "").lower()
+        if not host or host not in _auto_hosts(public):
+            raise Unsafe("outside_requested_site")
     if public.photo and profiles.candidate(url):
         raise Unsafe("egress_denied")
     if public.site.host and not public.site.accepts(url):
@@ -68,6 +81,8 @@ def link_target(public, value):
 
 
 def page_links(public, page):
+    if public.auto:
+        return []
     items = []
     for name, raw in page.links:
         if not (url := link_target(public, raw)):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 import socket
 import time
@@ -132,6 +133,33 @@ def _read_bounded(response, end, limit, *, html=False, charge=None):
     return body, False
 
 
+_LAN_NETS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+
+
+def _egress_proxy(host):
+    """Optional operator-configured local/LAN HTTP proxy, respecting NO_PROXY for direct domestic hosts."""
+    raw = os.environ.get("WECHAT_V3_PUBLIC_PROXY", "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urlsplit(raw)
+        ip = ipaddress.ip_address(p.hostname or "")
+        if (p.scheme != "http" or not p.port or p.username is not None or p.password is not None
+                or p.path not in ("", "/") or p.query or p.fragment
+                or not (ip.is_loopback or any(ip in net for net in _LAN_NETS))):
+            return ""
+    except ValueError:
+        return ""
+    target_host = host.lower().rstrip(".")
+    for entry in (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").split(","):
+        rule = entry.strip().lower().rstrip(".")
+        if not rule:
+            continue
+        if rule == "*" or target_host == rule.lstrip(".") or target_host.endswith("." + rule.lstrip(".")):
+            return ""
+    return f"http://{ip}:{p.port}"
+
+
 class PublicHTTP:
     def __init__(self, *, transport=None, resolve=None, referer=None):
         from ..policy.egress import destination
@@ -169,17 +197,23 @@ class PublicHTTP:
             if host_only and host != host_only:
                 raise Unsafe("outside_requested_site")
             addr = self.pin(url, end)
-            pinned = httpx.URL(url).copy_with(host=addr)
+            proxy = "" if self.transport else _egress_proxy(host)
             agent = route.profile.user_agent if route else ""
             headers = {"Host": host, "Accept-Encoding": "identity", "Accept": accept,
                        "User-Agent": agent or "Mozilla/5.0 (compatible; WechatReader/3.0)"}
             if self.referer and (ref := self.referer(host)):
                 headers["Referer"] = ref
             # Use the transport directly. Client.info logs the complete URL, including signed queries.
-            options = {"sni_hostname": host, "trace": trace_event_only,
+            options = {"trace": trace_event_only,
                        "timeout": httpx.Timeout(min(6, remaining(end))).as_dict()}
-            request = httpx.Request("GET", pinned, headers=headers, extensions=options)
-            transport = nullcontext(self.transport) if self.transport else httpx.HTTPTransport(trust_env=False)
+            if proxy:
+                request = httpx.Request("GET", httpx.URL(url), headers=headers, extensions=options)
+                transport = httpx.HTTPTransport(proxy=proxy, trust_env=False)
+            else:
+                options["sni_hostname"] = host
+                pinned = httpx.URL(url).copy_with(host=addr)
+                request = httpx.Request("GET", pinned, headers=headers, extensions=options)
+                transport = nullcontext(self.transport) if self.transport else httpx.HTTPTransport(trust_env=False)
             with transport as http, closing(http.handle_request(request)) as response:
                 response.request = request
                 if redirects and response.is_redirect and "location" in response.headers:
@@ -219,7 +253,9 @@ class PublicHTTP:
                 return Document(url, 200, kind)
             if kind not in ("text/html", "text/plain", "application/xhtml+xml", "application/rss+xml",
                             "text/xml", "application/xml"):
-                return Document(url, 415)
+                length = response.headers.get("content-length", "")
+                size = length if length.isascii() and length.isdecimal() and len(length) <= 12 else ""
+                return Document(url, 415, kind, size)
             data = _read_bounded(response, end, LIMIT, html=kind == "text/html")
             if data is None:
                 return Document(url, 413)
