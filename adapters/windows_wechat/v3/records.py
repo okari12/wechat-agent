@@ -72,13 +72,14 @@ def expand(chat, scope, row):
     card = kind in ("文件", "文件/链接/卡片", "卡片", "引用", "聊天记录")
     raw = content(row.get("content")) if card or kind == "文本" else ""
     mention = (scope.kind == "group" and "@" in raw and not (row.get("source") or row.get("msgsource")))
-    if not (card or mention or kind == "图片" and not row.get("server_id")):
+    missing_id = not row.get("server_id")
+    if not (card or mention or missing_id):
         return row
     full = native_row(chat, scope, row)
     if not full:
         return row
-    if kind == "图片":
-        return dict(row, server_id=full["server_id"])
+    if missing_id:
+        row = dict(row, server_id=full["server_id"])
     if scope.kind == "group" and (source := full.get("msgsource") or full.get("source")):
         row = dict(row, msgsource=source)
     if not card:
