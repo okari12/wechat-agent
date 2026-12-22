@@ -208,6 +208,9 @@ class Collector:
                 raise Rejected(code)
             return self._capacity(db, limit)
 
+    def can_refill(self):
+        return self.asked and not self.denial and min(self._available(self.search_limit)) > 0
+
     def _video_keys(self, db):
         return {row[0] for row in db.execute(
             "SELECT target FROM media_reads WHERE s=? AND run=? AND target LIKE 'video:%'", self.key[:2])}

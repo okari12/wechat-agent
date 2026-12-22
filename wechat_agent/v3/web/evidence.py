@@ -65,7 +65,7 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
             return public.deny()
         title, body = excerpt(title, 160), clean(body, None)
         text = clip(body, 450 if search and not primary else ARTICLE_CHARS)
-        if not visual and not page.links and (not text or text == title) and not (
+        if not visual and not page.links and not (search and title and page.channel == "searxng") and (not text or text == title) and not (
             public.fetch_media and (video and page.video or images and page.images)
         ):
             continue
@@ -167,6 +167,30 @@ def article(public, ref, url, row, page):
     reply = collect(public, [(ref, page)], [], search=False)
     if page.truncated and reply.get("items"):
         reply.update(status="partial", truncated=True)
+    return reply
+
+
+def search_results(public, first, query, args, end):
+    """Only supplement an authorized image search that still has room after decoding."""
+    reply = routed(public, *first)
+    other = getattr(public.routes.ports, "tavily", None)
+    if (first[0] != "searxng" or not other or not public.fetch_media or public.blocked
+            or not public.media.can_refill() or (left := end - time.monotonic()) < 1):
+        return reply
+    extra = public.routes.search_port(other, query, args, left, media=True)
+    public.timeout = max(0, end - time.monotonic())
+    more = routed(public, *extra)
+    if public.blocked:
+        return more
+    for key in ("items", "assets", "asset_ids", "attempts", "gaps"):
+        if more.get(key):
+            reply.setdefault(key, []).extend(more[key])
+    if more["safe_code"] == "ok" or reply["safe_code"] != "ok":
+        reply["safe_code"] = more["safe_code"]
+    if len(reply.get("assets", ())) >= public.media.search_limit:
+        reply.pop("hint", None)
+    elif more.get("hint"):
+        reply["hint"] = more["hint"]
     return reply
 
 

@@ -140,6 +140,8 @@ class PublicReader:
         self.durations = sites.durations
         self.target, self.redact, self.duration = sites.fetch_url, sites.citation_url, sites.duration
         self.cache_identity = ("article-8", sites.version, allow_browser, allow_media)
+        if local := getattr(ports, "amagi", None):
+            self.cache_identity += (local.identity,)
         self.allow_media = allow_media
         self.http = PublicHTTP(transport=transport, resolve=resolve, referer=sites.referer)
         self.render = render
@@ -227,7 +229,9 @@ class PublicReader:
                     page = Page("partial", self.redact(address), page.title, page.text, truncated=True)
             elif status == 200 and not host_only:
                 page = self.sites.enrich(page, raw, self.http, end, self.allow_media and media in (None, True))
+                local = getattr(self.ports, "amagi", None)
                 if (video and self.allow_media and media and not site and not private
+                        and not (local and local.identify(address))
                         and kind in ("text/html", "application/xhtml+xml")):
                     page = clips.discover(self, page, raw, end, browser=browser, guard=guard)
                 if page.status == "login_required":

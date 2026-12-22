@@ -20,6 +20,7 @@ from ..web.external import Result
 from ..web.http import Unsafe, public_url, trace_event_only
 from ..web.reader import Page
 from . import twitterapi
+from .local import Amagi, SearXNG
 
 
 def _wait(raw):
@@ -374,12 +375,14 @@ class Sources:
     x: XPublic | TwitterApiIO | None = None
     tavily: Tavily | None = None
     recognizer: object | None = None
+    searxng: SearXNG | None = None
+    amagi: Amagi | None = None
 
     @classmethod
     def configured(cls, names, daily, per_scope, *, recognizer=None):
-        if not names:
-            return cls()
-        if (not set(names) <= {"x", "tavily", "twitterapi_io"} or len(set(names)) != len(names)
+        searxng = os.environ.get("WECHAT_V3_SEARXNG_URL")
+        amagi = os.environ.get("WECHAT_V3_AMAGI_URL")
+        if ("searxng" in names and not searxng or not set(names) <= {"x", "tavily", "twitterapi_io", "searxng"} or len(set(names)) != len(names)
                 or {"x", "twitterapi_io"} <= set(names)):
             raise ValueError("invalid_public_service")
         options = {"daily": daily, "per_scope": per_scope}
@@ -390,6 +393,8 @@ class Sources:
             x,
             Tavily(os.environ.get("TAVILY_API_KEY", ""), **options) if "tavily" in names else None,
             recognizer,
+            SearXNG(searxng, **options) if searxng else None,
+            Amagi(amagi, **options) if amagi else None,
         )
 
     def plan(self, text):
@@ -404,7 +409,7 @@ class Sources:
     def channels(self, scope):
         if scope == "x":
             return self.x
-        return self.tavily
+        return self.searxng or self.tavily
 
     def web_access(self, text):
         """Only explicit channel exclusions and user-ordered fallback constrain the second source."""
@@ -435,9 +440,8 @@ class Sources:
 
     @property
     def identity(self):
-        return tuple(
-            (service.name, service.daily, service.per_scope) for service in (self.x, self.tavily) if service
-        )
+        paid = tuple((p.name, p.daily, p.per_scope) for p in (self.x, self.tavily) if p)
+        return paid + tuple((p.name, p.daily, p.per_scope, p.identity) for p in (self.searxng, self.amagi) if p)
 
 
 def is_x(url):

@@ -108,6 +108,7 @@ def _accept(
     *,
     amendment=False,
     allow_auto=False,
+    public_ports=None,
     quiet=0,
     native_read=None,
     heavy_ms=TURN_MS,
@@ -220,7 +221,7 @@ def _accept(
     if continuing:
         request = accepted = True
         db.execute("UPDATE events SET request=1 WHERE s=? AND key=?", (s, message.key))
-    can_auto = share_sources.register(db, s, message)
+    can_auto = share_sources.register(db, s, message, ports=public_ports)
     auto = (bool(native_read) and allow_auto and can_auto and fresh and not (request or amendment or message.reply_to)
             and (message.kind == "card" or not burst.directed_elsewhere(message)))
     if fresh:
@@ -336,13 +337,15 @@ class Intake:
             now = self.clock()
             if guard:
                 guard(db, now)
+            web = getattr(self, "web", None)
             return _accept(
                 db,
                 scope.key,
                 message,
                 now,
                 False,
-                allow_auto=getattr(self, "web", None) is not None,
+                allow_auto=web is not None,
+                public_ports=getattr(web, "ports", None),
                 quiet=self.merge_ms,
                 native_read=getattr(self, "native_read", None),
                 heavy_ms=getattr(getattr(self, "budget", None), "heavy_ms", TURN_MS),

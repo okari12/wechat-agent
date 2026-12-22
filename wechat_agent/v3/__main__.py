@@ -84,8 +84,8 @@ def main():
                         help="add authorized schedule, preference, group report, chart, sticker and voice actions")
     parser.add_argument("--chat-continuation",action="store_true",
                         help="replay reasoning_content only within tool turns on the selected Chat connection")
-    parser.add_argument("--public-source", action="append", choices=("x", "twitterapi_io", "tavily"), default=[],
-                        help="opt in to a credentialed read source, with separate request quotas")
+    parser.add_argument("--public-source", action="append", choices=("x", "twitterapi_io", "tavily", "searxng"), default=[],
+                        help="opt in to a public read source, with separate request quotas")
     parser.add_argument("--source-daily", type=int, default=0)
     parser.add_argument("--source-per-scope", type=int, default=0)
     parser.add_argument("--account-ocr",type=Path,
@@ -165,7 +165,7 @@ def main():
         ports = Sources.configured(args.public_source, args.source_daily, args.source_per_scope,
                                    recognizer=LocalRecognizer(args.account_ocr) if args.account_ocr else None)
     except ValueError:
-        parser.error("Check source credentials, local helper and positive --source-daily / --source-per-scope limits")
+        parser.error("Check source credentials, local endpoint addresses, local helper and positive --source-daily / --source-per-scope limits")
     if args.native_effort and not args.native_read:
         parser.error("--native-effort requires --native-read")
     if args.native_actions and not args.native_read:

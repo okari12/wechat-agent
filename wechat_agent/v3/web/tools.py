@@ -17,6 +17,7 @@ from ..hosted.contract import hosted_requested, mandate
 from ..hosted.search import Search as HostedSearch
 from ..persistence.runtime import check_lease
 from ..policy.egress import Site, public_text, unquoted
+from ..policy.egress import query as public_query
 from ..sites import profiles
 from ..sites.content import index_query, public_permalink
 from ..sites.services import excludes_x, is_x
@@ -143,6 +144,17 @@ class PublicTools:
     def _read(self, args, browser, timeout):
         ref = args["ref"]  # run_one validates targets and the complete argument set before I/O.
         row = self.sources[ref]
+        if row["url"].startswith("amagi:"):
+            if not row.get("event") or row.get("s") != self.run["s"] or "cursor" in args:
+                raise Rejected("invalid_arguments")
+            _, site, code = row["url"].split(":", 2)
+            public_query(code, withheld=self.egress.withheld)
+            end = time.monotonic() + timeout
+            result = self.routes.resolve_work(site, code, timeout, command=True)
+            timeout = self.timeout = max(0, end - time.monotonic())
+            if not result.target or timeout < 1:
+                return public_evidence.routed(self, "amagi", result, "", ref=ref)
+            row = dict(row, url=result.target)
         route = share_sources.shared_request(self.turn.web, self.run, row)
         wire = self.egress.open(route.initial, route=route) if route else self.egress.open(row["url"])
         url = self.turn.web.redact(wire) if route else wire
@@ -178,12 +190,23 @@ class PublicTools:
                 return public_evidence.collect(self, [(ref, page)], [], search=False, cached=media, visual=bool(media))
             end = time.monotonic() + timeout
             page = self.turn.web.read(wire, browser=browser, media=self.fetch_media, timeout_s=timeout, **options)
+            page = self._supplement(page, end, route)
             self.timeout = max(0, end - time.monotonic())
             reply = public_evidence.article(self, ref, url, row, page)
             if key and not page.links and not page.video_gap and not page.truncated and reply["safe_code"] == "ok" and not (reply.get("gaps") or reply.get("preview")):
                 share_sources.remember(self, key, row, page, reply)
             return reply
         return public_evidence.article(self, ref, url, row, page)
+
+    def _supplement(self, page, end, route):
+        port = self.routes.ports.amagi
+        if not port or (left := end - time.monotonic()) < 1:
+            return page
+        if not (work := port.supplement(page, self.fetch_media, route)):
+            return page
+        self.egress.open(page.url, route=page.provenance)
+        value = self.routes.resolve_work(*work, left, route=route)
+        return value.pages[0] if value.pages else page
 
     def deny(self):
         self.blocked = True
@@ -209,11 +232,13 @@ class PublicTools:
         routed = self.routes.search(query, args, timeout, media=self.fetch_media)
         self.timeout = max(0, end - time.monotonic())
         if routed:
-            return public_evidence.routed(self, *routed)
-        return self._index(query, timeout)
+            return public_evidence.search_results(self, routed, query, args, end)
+        return self._index(query, self.timeout)
 
     def _index(self, query, timeout, *, original=""):
+        end = time.monotonic() + timeout
         pages, attempts = self.routes.index(query, timeout)
+        self.timeout = max(0, end - time.monotonic())
         if not pages:
             return {"safe_code": attempts[-1]["detail"] if attempts else "empty_result", "attempts": attempts}
         if original:

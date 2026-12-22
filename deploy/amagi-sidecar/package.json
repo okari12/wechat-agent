@@ -1,0 +1,7 @@
+{
+  "name": "wechat-v3-amagi",
+  "private": true,
+  "type": "module",
+  "scripts": {"start": "node server.mjs", "test": "node --test server.test.mjs"},
+  "dependencies": {"@ikenxuan/amagi": "7.0.0-beta.13"}
+}

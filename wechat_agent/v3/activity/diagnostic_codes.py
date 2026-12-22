@@ -61,6 +61,8 @@ PROVIDERS = frozenset(
         "twitterapi_io",
         "x_api",
         "tavily",
+        "searxng",
+        "amagi",
         "local",
         "hosted",
         "hosted_image",

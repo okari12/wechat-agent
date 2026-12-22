@@ -11,6 +11,7 @@ from ..persistence.runtime import check_lease
 from ..persistence.storage import capabilities, invalidate, policy, trace
 from ..policy import features
 from ..policy.egress import redact
+from ..sites.commands import standalone
 from ..workspace import artifacts, assets
 from .http import Unsafe, public_url
 from .http import redact as citation
@@ -41,20 +42,28 @@ def settings(db, s, *, search=False):
     return db.execute(sql + (" AND search" if search else ""), (s,)).fetchone()
 
 
-def register(db, s, msg):
-    if not msg.link and (msg.kind != "text" or "://" not in msg.text):
+def register(db, s, msg, *, ports=None):
+    extra = ""
+    if not msg.link and "://" not in msg.text and (
+        msg.kind != "text" or not (extra := standalone(msg.text, amagi=getattr(ports, "amagi", None)))
+    ):
         return False
     cfg = settings(db, s)
     if not cfg or not features.allowed(db, s, "shares"):
         return False
     card = ShareCard.from_fields(msg.link, msg.text[:256], msg.description) if msg.link else None
-    urls = ([card.url] if card else []) if msg.kind == "card" else extract_urls(msg.text)[:2]
+    if msg.kind == "card":
+        urls = [card.url] if card else []
+    else:
+        urls = [extra] if extra else extract_urls(msg.text)[:2]
     for ordinal, url in enumerate(urls, 1):
         if len(url) <= 2048:
             db.execute("INSERT INTO share_sources VALUES(?,?,?,?,?,?)",
                        (s, msg.key, ordinal, url, card.title if card else "", card.description if card else ""))
     if not cfg["auto"] or len(urls) != 1 or "links.read" not in capabilities(db, s, msg.actor):
         return False
+    if extra:
+        return True
     try:
         public_url(urls[0])
     except Unsafe:

@@ -192,6 +192,13 @@ class Routes:
     def _execute(self, service, op, call):
         return execute(self.turn, self.run, service, op, call)
 
+    def resolve_work(self, site, value, timeout, *, command=False, route=None):
+        port = self.ports.amagi
+        if not port:
+            return Result("service_unavailable")
+        return self._execute(port, ("command" if command else "work", site, value),
+                             lambda: port.resolve(site, value, timeout, command=command, route=route))
+
     def read(self, url, args, timeout, *, direct):
         action = self.ports.identify(url, self.request) if self.ports else None
         if not action:
@@ -244,6 +251,10 @@ class Routes:
             if "cursor" in args:
                 raise Rejected("invalid_arguments", field="cursor")
             return None
+        return self.search_port(service, query, args, timeout, media=media)
+
+    def search_port(self, service, query, args, timeout, *, media):
+        scope = args.get("scope", self.scope)
         canonical = service.search_key(query, media=media).casefold()
         key = digest("search", scope, canonical, self.ports.identity)
         page, token, _ = resolve(self.turn, self.run, service, key, args.get("cursor"))
