@@ -89,7 +89,8 @@ def expand(chat, scope, row):
         from .documents import card as file_card
         from .messages import _card
         app = candidate.removeprefix(str(row.get("sender_username")) + ":\n")
-        if kind == "引用" or file_card(candidate) or _card(app)[2]:
+        parsed = _card(app)
+        if kind == "引用" or file_card(candidate) or parsed[2] or parsed[3]:
             return dict(row, content=candidate, server_id=full["server_id"])
     if raw and (kind == "聊天记录" or record(raw) is not None):
         item = record(candidate)

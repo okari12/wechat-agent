@@ -82,7 +82,7 @@ def _card(text):
         return "text", title, source_key(ref), "", ""
     if kind == "19":
         return "card", "[转发聊天记录]", "", "", ""
-    if kind in ("5", "33", "36", "51", "76"):
+    if kind not in ("6", "19", "57", "2000", "2001"):
         link = (app.findtext("url") or "").strip()
         description = " ".join((app.findtext("des") or "").split())[:1024]
         card = ShareCard.from_fields(link, title, description)
