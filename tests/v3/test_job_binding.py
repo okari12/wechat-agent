@@ -41,9 +41,9 @@ def test_automatic_handoff_pauses_until_the_same_connection_is_restored(
     assert t.app.status(ROOM, ALICE, rid)["reason"] == "job_connection_changed"
     paused = current(t)
     assert paused.state == "paused" and paused.revision == job.revision + 1
-    assert (
-        not t.model.calls and not t.web.calls and not t.app.delivery.claim(ROOM, "desk")
-    )
+    assert not t.model.calls and not t.web.calls
+    assert "连接" in deliver(t).text
+    assert not t.app.delivery.claim(ROOM, "desk")
     assert not t.app.work_one()
     t.now[0] = paused.next_at
     assert not t.app.register_due()
@@ -76,6 +76,7 @@ def test_expired_binding_does_not_leave_a_ghost_one_off_or_affect_fixed_text(bou
     assert t.app.work_one()
     assert deliver(t).text == "定时提醒 · 开会"
     assert not t.app.jobs(ROOM, ALICE) and not t.model.calls and not t.web.calls
+    assert "连接" in deliver(t).text
     assert not t.app.work_one() and not t.app.delivery.claim(ROOM, "desk")
 
 
@@ -88,7 +89,9 @@ def test_unbound_executor_never_uses_a_chat_model_or_suspends_a_matching_plan(bo
     rid = t.app.work_one()
     assert t.app.status(ROOM, ALICE, rid)["reason"] == "service_unavailable"
     assert current(t).state == "active"
-    assert not t.model.calls and not t.web.calls and not t.app.delivery.claim(ROOM, "desk")
+    assert not t.model.calls and not t.web.calls
+    assert "没能完成" in deliver(t).text
+    assert not t.app.delivery.claim(ROOM, "desk")
 
 
 def test_console_cannot_adopt_a_different_connection(delegated):  # noqa: F811

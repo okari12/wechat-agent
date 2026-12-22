@@ -6,6 +6,7 @@ from ..context.history import LIVE_MS
 from ..contracts import Rejected, identity
 from ..intake import burst
 from ..reporting import sharing as report_sharing
+from ..scheduling import alerts
 from .storage import policy, trace, valid
 
 RUN_LIMIT = 3
@@ -59,7 +60,7 @@ def status(db, scope, actor, run_id):
         [
             e[0]
             for e in db.execute(
-                "SELECT state FROM outbox WHERE s=? AND run=? ORDER BY part",
+                "SELECT state FROM outbox WHERE s=? AND run=? AND part>=0 ORDER BY part",
                 (s, owner),
             )
         ]
@@ -75,8 +76,13 @@ def status(db, scope, actor, run_id):
         result = "partial"
     durations = dispatch.timings(timeline, committed=row["state"] == "committed",
                                  confirmed=owner == run_id and outcome(delivery) == "confirmed")
-    return dict(row, trace=timeline, delivery=delivery, outcome=result, parent=link[0] if link else None,
-                timings_ms=durations)
+    status = dict(row, trace=timeline, delivery=delivery, outcome=result, parent=link[0] if link else None,
+                  timings_ms=durations)
+    if any(t["stage"] == "job_failure" for t in timeline):
+        notice = db.execute("SELECT state FROM outbox WHERE s=? AND run=? AND part=?",
+                            (s, run_id, alerts.NOTICE)).fetchone()
+        status["failure_notice"] = notice[0] if notice else "merged"
+    return status
 
 
 def revise(db, run, event, now):
@@ -117,6 +123,8 @@ def finish_run(db, row, state, reason, now):
         db.execute("DELETE FROM media_wait WHERE s=? AND run=?", (row["s"], row["id"]))
         db.execute("UPDATE clues SET terms='[]' WHERE s=? AND run=?", (row["s"], row["id"]))
     trace(db, row["s"], row["id"], "run", reason, now)
+    if state in ("failed", "expired") and row["job"]:
+        alerts.notify(db, row["s"], row["id"], reason, now)
 
 
 def _expire_runs(db, now):

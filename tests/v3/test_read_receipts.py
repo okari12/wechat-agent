@@ -22,10 +22,10 @@ def test_original_caption_cannot_predict_a_wechat_confirmation(gallery, caption)
     load(r, 2)
     r.model.replies.extend([approved(r, (1, 0)), caption])
     rid = run(r, MEDIA)
-    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending", "pending"]
+    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["pending"] * 3
     message = deliver(r).text
     assert message == caption
-    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["confirmed", "pending"]
+    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["confirmed", "pending", "pending"]
 
 
 def test_generated_but_unselected_picture_explains_the_failure_on_follow_up(paid):

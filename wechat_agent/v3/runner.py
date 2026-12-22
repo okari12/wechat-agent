@@ -16,7 +16,7 @@ from .intake import interrupts
 from .persistence import runtime
 from .persistence.storage import trace
 from .scheduling.dispatch import request as scheduled_request
-from .scheduling.job_tasks import connection_failure
+from .scheduling.job_tasks import connection_failure, missing_output
 
 _RECOVERABLE = {"stale_fact", "memory_full", "duplicate_change", "duplicate_job", "schedule_limit", "stale_job"}
 
@@ -77,6 +77,8 @@ class Runner:
                     db.execute("SAVEPOINT local_changes")
                 try:
                     args, rows = plan.checked(db, now) if plan else (args, ())
+                    if run.get("bound_task") and missing_output(run["bound_task"]["task"], rows):
+                        raise Rejected("incomplete_material")
                     action = "batch" if isinstance(args, list) else args["action"]
                     reply = self.actions.apply(db, run, args, now, prepared)
                 except Rejected as exc:

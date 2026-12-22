@@ -13,6 +13,24 @@ from . import assets
 TTL = 15 * 60_000
 
 
+def previous_images(db, run, ref, now):
+    """Keep direct parts in the same original order as a merged card."""
+    return db.execute(
+        "WITH last AS (SELECT o.s,o.run,r.event FROM runs r JOIN outbox o ON o.s=r.s AND o.run=r.id "
+        "WHERE r.s=? AND r.actor=? AND r.state='committed' AND r.through_seq<? "
+        "AND (o.kind IN ('image','forward_bundle') OR EXISTS "
+        "(SELECT 1 FROM presentations p WHERE p.s=o.s AND p.item=o.id)) AND (?='' OR o.id=? OR r.event=?) "
+        "ORDER BY r.through_seq DESC,o.part DESC LIMIT 1), originals AS ("
+        "SELECT p.asset,o.s,o.id,o.state,o.kind,a.expires,row_number() OVER (ORDER BY o.part,p.position) AS ordinal "
+        "FROM last l JOIN outbox o ON o.s=l.s AND o.run=l.run "
+        "JOIN presentations p ON p.s=o.s AND p.item=o.id JOIN artifacts a ON a.s=p.s AND a.id=p.asset "
+        "WHERE (? IN ('',o.id,l.event)) AND a.source NOT IN ('derived','automatic') AND a.mime LIKE 'image/%') "
+        "SELECT asset,ordinal FROM originals o WHERE kind!='text' AND state='confirmed' AND expires>? "
+        "AND NOT EXISTS (SELECT 1 FROM assistant_parts m WHERE m.s=o.s AND m.item=o.id AND m.withdrawn) "
+        "ORDER BY ordinal",
+        (run["s"], run["actor"], run["through_seq"], ref, ref, ref, ref, now))
+
+
 def lookup(db, run, now, *, handle=None, asset=None):
     s = run["s"]
     row = db.execute(

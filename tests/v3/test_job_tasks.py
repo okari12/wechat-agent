@@ -155,7 +155,8 @@ def test_late_single_task_expires_without_enabling_repeat_or_model(t):
     with t.app.store.read() as db:
         assert db.execute("SELECT reason FROM runs").fetchone()[0] == "missed_window"
         assert not db.execute("SELECT 1 FROM read_runs").fetchone()
-        assert not db.execute("SELECT 1 FROM outbox").fetchone()
+    assert "超时" in deliver(t).text
+    assert not t.app.delivery.claim(ROOM, "desk") and not t.model.calls
 
 
 def test_task_is_internal_group_only_with_bounded_objective(t):

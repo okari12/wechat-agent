@@ -2,13 +2,13 @@
 
 import re
 
-from ..contracts import Rejected
+from ..contracts import MAX_SHARE_IMAGES, Rejected
 from ..execution.submission import Reply
 from ..execution.tools import choice, normalize, record, schema
 from ..host.skills import Handler, Skill
 from ..policy import egress
 from ..reporting.reports import clean
-from ..scheduling import jobs, receipts, reminder_time
+from ..scheduling import job_tasks, jobs, receipts, reminder_time
 from ..scheduling import skip as schedule_skip
 from ..scheduling.calendar import PERIODS, local
 from ..scheduling.jobs import JOB_ACTIONS
@@ -45,7 +45,27 @@ def _schedule(db, run, args, now):
                              receipt_for=run["id"], budget=run.get("budget") if isinstance(run, dict) else None))
 
 
-def spec(db=None, run=None, grants=None):
+def _delegation(db, run, string, media):
+    if db is None:
+        names = {"archive", "shares", "search"}
+        outputs = {"text": 1, "image": MAX_SHARE_IMAGES, "video": 1, "chart": 1}
+    else:
+        names, _, outputs = job_tasks.available(db, run["s"], run["actor"])
+    fields = {
+        "objective": {**string, "description": "用户原话中不含触发时间的任务全文，保留交付要求。"},
+        "output": choice("必交付的结果。发视频选 video，发照片选 image，画图表选 chart，只有文字任务才选 text。缺权限不可降成文字任务。",
+                         [k for k in outputs if media or k not in ("image", "video")]),
+    }
+    if "archive" in names:
+        fields["window"] = choice("取材时间窗。", sorted(PERIODS))
+    if sources := job_tasks.evidence_options(names):
+        fields["sources"] = choice("信息来源。", sources)
+    if media and "image" in outputs:
+        fields["count"] = {"type": "integer", "minimum": 1, "maximum": outputs["image"], "description": "需交付的不同图片张数，默认一张。"}
+    return record("到点重新取证或计算，结果发回本群。", fields, ["objective", "output"])
+
+
+def spec(db=None, run=None, grants=None, *, media=True):
     string = {"type": "string", "minLength": 1, "maxLength": 200}
     delta = {k: {"type": "integer", "description": label} for k, label in (
         ("hour", "北京时间 0–23 时"), ("minute", "分钟 0–59"), ("weekday", "每周一至日为 1–7"),
@@ -57,10 +77,6 @@ def spec(db=None, run=None, grants=None):
         "op": choice("查本人的定时任务或提醒只传 list。创建只选一种内容。改期用 edit。", JOB_ACTIONS),
         "trigger": record("创建时按请求填写北京时间。周期缺时刻默认 09:00；时间不明先问。", {"kind": kind, **delta}, ["kind"]),
         "text": {**string, "description": "固定提醒，截取本人原话中的事项，到点直接发送，保留书名与必要标点。"},
-        "task": record("到点需要重新取证或计算的委托。", {
-            "objective": {**string, "description": "用户原话中不含触发时间的任务全文。"},
-            "window": choice("取材时间窗。", sorted(PERIODS)), "sources": choice("信息来源。", ["chat", "public", "both"]),
-            "output": choice("交付图表或文本。", ["chart", "text"])}, ["objective"]),
         "report": record("定期本群报告。", {"period": choice("统计周期。", sorted(PERIODS)),
             "format": choice("输出形式。", ["text", "wordcloud", "image"])}, ["period"]),
         "evidence": {**string, "description": "多项创建时，分别给出本人本次的原话证据。"},
@@ -69,8 +85,8 @@ def spec(db=None, run=None, grants=None):
         "changes": record("仅改期时传变动字段。单次提醒改期给 local。", delta),
         "occurrence": choice("仅跳过时指定待发、下次或下月。", ["pending", "next", "next_month"]),
     }
-    if grants is not None and "schedule.agent" not in grants:
-        del fields["task"]
+    if grants is None or "schedule.agent" in grants:
+        fields["task"] = _delegation(db, run, string, media)
     if db is not None and not db.execute("SELECT 1 FROM open_jobs WHERE s=? AND owner=? LIMIT 1", (run["s"], run["actor"])).fetchone():
         fields["op"] = choice("list 查询本人定时任务和提醒，create 创建一项。", ("create", "list"))
         fields = {k: v for k, v in fields.items() if k not in ("target", "refs", "changes", "occurrence")}
@@ -125,7 +141,7 @@ def create(run, body, args, prior=None):
     result = {"action": "create", "trigger": when}
     if "task" in data:
         if (set(data) != {"task"} or not isinstance(task, dict) or not objective
-                or task.keys() - {"objective", "sources", "window", "output"}):
+                or task.keys() - {"objective", "sources", "window", "output", "count"}):
             raise Rejected("invalid_arguments", field="task")
         if (not isinstance(objective, str) or objective not in evidence or evidence == objective
                 or egress.redact(evidence) != evidence):

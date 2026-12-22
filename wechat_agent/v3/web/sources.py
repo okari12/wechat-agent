@@ -67,6 +67,9 @@ def automatic(run):
 
 
 def candidates(db, run, events, grants, *, combine=False):
+    if run["job"]:
+        # A scheduled objective has no inbound share envelope or recent chat authority.
+        return "direct", [{"url": url, "title": ""} for url in extract_urls(events[-1]["body"])]
     s = run["s"]
     ref = next((e["reply_to"] for e in reversed(events) if e["reply_to"]), "")
     base = ("SELECT c.* FROM share_sources c JOIN events e ON c.s=e.s AND c.event=e.key "
@@ -101,7 +104,7 @@ def candidates(db, run, events, grants, *, combine=False):
 
 def can_render(db, run, grants, cfg):
     return bool(cfg and cfg["browser"] and {"links.read", "links.render"} <= grants
-                and not automatic(run) and not run["job"] and policy(db, run["s"])["kind"] == "group")
+                and not automatic(run) and policy(db, run["s"])["kind"] == "group")
 
 
 def access(db, run, *, search=False):
@@ -110,7 +113,7 @@ def access(db, run, *, search=False):
     if isinstance(run, dict) and (bound := run.get("bound_task")):
         grants &= bound["grants"]
         if cfg:
-            cfg = dict(cfg, browser=0, search=int("search" in bound["skills"]))
+            cfg = dict(cfg, search=cfg["search"] and "search" in bound["skills"])
     auto = automatic(run)
     permit = cfg and ((cfg["search"] and "web.search" in grants and not auto) if search else
                       ("links.read" in grants and (not auto or cfg["auto"])))

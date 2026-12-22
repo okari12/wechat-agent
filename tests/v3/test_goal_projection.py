@@ -65,7 +65,7 @@ def test_recent_private_goals_filter_revision_recheck_receipt_and_hide_on_public
     r.app.delivery.receipt(ROOM, "desk", packet.attempt, "confirmed")
     assert all(g["receipt"] == "微信已确认" for g in inspect(r, rid)["goals"])
     assert followup(r,"public",actor="bob",reply_to=packet.item)["last_activity"]=={"delivery":{"state":"confirmed"}}
-    assert followup(r,"own")["last_activity"]["goals"][0]["result"]=="partial"
+    assert followup(r,"own",reply_to=packet.item)["last_activity"]["goals"][0]["result"]=="partial"
 
 
 def test_bundle_evidence_is_never_an_individual_receipt(native):

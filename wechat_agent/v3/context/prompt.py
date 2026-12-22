@@ -59,8 +59,11 @@ class Context:
             self.data["previous_originals"] = originals
         direct_link = any(row.get("origin") != "recent" for row in workspace.sources.values())
         fresh = not (record or purpose.assessment or direct_link or target or event.get("binding"))
-        if fresh and (previous := activity.previous(db, run, now, request=event['body'])):
+        if fresh and (previous := activity.previous(db, run, now, request=event["body"])):
             self.data.update(previous)
+            prior = previous.get("last_activity", {})
+            if "objective" in prior and ("last_issue" in previous or prior.get("historical")):
+                self.data["turns"] = []
             self.instructions += activity.GUIDE
         vision = "vision" in visible and turn.native_read.image_in
         self.rows, self.info = material.select(db, run, events, grants, vision, now)

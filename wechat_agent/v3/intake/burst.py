@@ -1,8 +1,7 @@
 """Bounded input coalescing before the first model call. Original events stay immutable."""
 from __future__ import annotations
 
-import re
-
+from ..activity import lookup
 from ..contracts import Rejected
 from ..persistence.storage import capabilities, grant_version, trace, valid
 
@@ -18,22 +17,14 @@ def question(text):
     return bool(marks) and not marks.strip("?？")
 
 
-def follow_up(db,scope,msg,seq,now):
-    """One same-speaker reply to the bot's last delivered question, never a standing invitation."""
-    if (scope["kind"]!="group" or msg.kind!="text" or msg.addressed or directed_elsewhere(msg)
-            or "://" not in msg.text or re.search(r"[@＠]",msg.text)
-            or not re.match(r"^\s*(?:好[的啊]?[，, ]*)?(?:请|麻烦|那就)?(?:接着|继续|按)(?:刚才|刚刚|上轮|上次|你说的|你刚)",msg.text)):
+def follow_up(db, scope, msg, seq, now):
+    """Only the most recent request can open a short, read-only continuation."""
+    if (scope["kind"] != "group" or msg.kind != "text" or msg.addressed or msg.link
+            or not msg.text.strip() or msg.reply_to or "@" in msg.text or "＠" in msg.text):
         return False
-    row=db.execute(
-        "SELECT r.*,o.text AS sent FROM events e JOIN runs r ON r.s=e.s AND r.event=e.key "
-        "JOIN outbox o ON o.s=r.s AND o.run=r.id AND o.part=0 "
-        "WHERE e.s=? AND NOT e.excluded AND e.actor=? AND e.origin='live' AND e.request "
-        "AND e.seq<? AND e.at<=? AND r.state='committed' AND r.reason='answer' AND r.request_key LIKE 'event:%' "
-        "AND r.anchor>=? AND o.kind='text' AND o.state='confirmed' "
-        "AND NOT EXISTS(SELECT 1 FROM events b WHERE b.s=e.s AND b.origin='live' AND b.seq>e.seq AND b.seq<? "
-        "AND b.actor!=?) ORDER BY e.seq DESC LIMIT 1",
-        (scope["s"],msg.actor,seq,msg.at,now-120_000,seq,scope["account"])).fetchone()
-    return bool(row and row["sent"].rstrip().endswith(("?","？")) and valid(db,row))
+    row = lookup.target(db, scope["s"], msg.actor, seq - 1, now, automatic=True,
+                        include_views=not question(msg.text))
+    return bool(row and not row["request_key"].startswith("join:") and lookup.uninterrupted(db, row, seq - 1, now))
 
 
 def preceding(db, scope, msg, now):

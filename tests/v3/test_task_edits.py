@@ -228,6 +228,8 @@ def test_user_can_mix_chat_and_public_evidence_and_attach_original_plus_chart(ga
     else:
         assert "15" in deliver(r).text
         packet, state = confirm(r)
-        assert state == "confirmed" and packet.kind == "forward_bundle" and len(packet.parts) == 2
-        assert packet.parts[0][1] == sha256(r.web.files[PICTURES[0]]).hexdigest() != packet.parts[1][1]
+        assert state == "confirmed" and packet.kind == "image"
+        assert packet.parts[0][1] == sha256(r.web.files[PICTURES[0]]).hexdigest()
+        chart = deliver(r)
+        assert chart.kind == "image" and chart.asset != packet.asset
     assert not r.app.delivery.claim(ROOM, "desk")

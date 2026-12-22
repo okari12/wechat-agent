@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from ..persistence.storage import capabilities, valid
+from ..scheduling import alerts
 from ..scheduling.calendar import DAY
 
 PROMPT_MS = 300_000
+ISSUE_MS = 900_000
+FOLLOW_MS = 90_000
 HISTORY_MS = 7 * DAY
 MAX_HISTORY = 6
 
@@ -19,7 +22,9 @@ EXCLUDE_VIEWS = "AND NOT EXISTS(SELECT 1 FROM trace t WHERE t.s=r.s AND t.run=r.
 
 def visible(db, row, now):
     """Delivery can outlive access to the original context. Apply the stricter read boundary here."""
-    if not valid(db, row, now=now):
+    if not valid(db, row, now=now) and not (
+        row["job"] and row["state"] in ("failed", "expired") and alerts.authorized(db, row)
+    ):
         return False
     return bool(
         db.execute(
@@ -27,6 +32,7 @@ def visible(db, row, now):
             "LEFT JOIN conversation_resets c ON c.s=s.s AND c.actor=? "
             "WHERE s.s=? AND s.enabled AND s.policy=? AND s.memory=? AND coalesce(m.revision,0)=? "
             "AND (c.through_seq IS NULL OR c.through_seq<=?) "
+            "AND NOT EXISTS(SELECT 1 FROM assistant_parts p WHERE p.s=s.s AND p.run=? AND p.withdrawn) "
             "AND NOT EXISTS(SELECT 1 FROM events e WHERE e.s=s.s AND e.key=? AND e.excluded) "
             "AND NOT EXISTS(SELECT 1 FROM amendments a JOIN events e ON e.s=a.s AND e.key=a.event "
             "WHERE a.s=s.s AND a.run=? AND e.excluded) "
@@ -42,6 +48,7 @@ def visible(db, row, now):
                 row["memory"],
                 row["access"],
                 row["through_seq"],
+                row["id"],
                 row["event"],
                 row["id"],
                 row["id"],
@@ -49,6 +56,26 @@ def visible(db, row, now):
             ),
         ).fetchone()
     )
+
+
+def uninterrupted(db, row, through, now, *, window=FOLLOW_MS):
+    """Measure from the last real receipt, including a late confirmation after submission."""
+    result = db.execute(
+        "SELECT c.received,coalesce(p.through_seq,r.through_seq) AS at_seq, s.account "
+        "FROM runs r JOIN scopes s ON s.s=r.s JOIN outbox o ON o.s=r.s AND o.run=r.id "
+        "JOIN receipts c ON c.s=o.s AND c.attempt=o.current AND c.result='confirmed' "
+        "LEFT JOIN assistant_parts p ON p.s=o.s AND p.item=o.id "
+        "WHERE r.s=? AND r.id=? AND o.state='confirmed' AND NOT coalesce(p.withdrawn,0) "
+        "ORDER BY c.received DESC,o.part DESC LIMIT 1",
+        (row["s"], row["id"]),
+    ).fetchone()
+    if not result or not 0 <= now - result["received"] <= window:
+        return False
+    return not db.execute(
+        "SELECT 1 FROM events WHERE s=? AND seq>? AND seq<=? AND received>=? AND origin='live' "
+        "AND actor NOT IN (?,?) AND kind NOT IN ('system','bot') LIMIT 1",
+        (row["s"], result["at_seq"], through, result["received"], row["actor"], result["account"]),
+    ).fetchone()
 
 
 def public_visible(db, row, actor):
@@ -62,7 +89,7 @@ def public_visible(db, row, actor):
     )
 
 
-def target(db, s, actor, through, now, *, quote="", automatic=False, before=None):
+def target(db, s, actor, through, now, *, quote="", automatic=False, before=None, include_views=False):
     """A quote must match exactly. A non-owner may only inspect a confirmed public output."""
     if quote:
         select = (
@@ -76,10 +103,11 @@ def target(db, s, actor, through, now, *, quote="", automatic=False, before=None
         select += " AND r.rowid<(SELECT rowid FROM runs WHERE s=? AND id=?)"
         params += (s, before)
     eligible = f"({_INPUTS} OR {_AUTOMATIC})" if automatic or quote else _INPUTS
+    exclude = "" if include_views else EXCLUDE_VIEWS
     row = db.execute(
         "SELECT r.* FROM runs r LEFT JOIN events e ON e.s=r.s AND e.key=r.event "
         "WHERE r.s=? AND r.through_seq<=? AND (r.job IS NOT NULL OR e.seq<=?) "
-        f"AND {eligible} AND r.state!='silent' AND {select} {EXCLUDE_VIEWS} ORDER BY r.rowid DESC LIMIT 1",
+        f"AND {eligible} AND r.state!='silent' AND {select} {exclude} ORDER BY r.rowid DESC LIMIT 1",
         (s, through, through, *params),
     ).fetchone()
     if not row or not visible(db, row, now):

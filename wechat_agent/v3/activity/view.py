@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import re
 
+from ..context.excerpts import excerpt
 from ..contracts import Rejected, encode
+from ..persistence.runtime import inputs
 from ..persistence.storage import trace
+from ..policy.egress import redact
 from . import diagnostics, lookup, projection
 
 GUIDE = (
-    "last_activity 只说明本人上次请求的处理结果。区分业务执行与每项微信回执，"
+    "按 last_activity.objective 核对原任务，勿用助手旧话推断失败原因。区分业务执行与每项微信回执，"
     "goals 逐项区分执行结果 result 和回执 receipt，缺项不推断。回执不等于对方已读，旧记录不能授权重做。"
 )
 MAX_BYTES = 768
@@ -21,8 +24,10 @@ _HISTORY = re.compile(
 )
 
 
-def previous(db, run, now, *, quote='', request=""):
-    recent = diagnostics.previous(db, run, now, quote=quote)
+def previous(db, run, now, *, quote='', request="", explain=False):
+    continuation = run["request_key"].startswith("follow:")
+    explain = explain or continuation
+    recent = diagnostics.previous(db, run, now, quote=quote, explain=explain or bool(request))
     if not recent:
         return {}
     row, info, expires, public = recent
@@ -37,9 +42,29 @@ def previous(db, run, now, *, quote='', request=""):
                    (run["s"], run["id"], row["id"], row["revision"], expires))
         trace(db, run["s"], run["id"], "view", "activity", now)
     result = {}
-    if info["status"] != "completed":
+    failed = info["status"] in ("partial", "failed")
+    historical = info.get("historical", False)
+    if info["status"] != "completed" and (explain or not historical):
         result["last_issue"] = diagnostics.compact(info)
     data = projection.describe(db, row, info)
+    if historical:
+        data["historical"] = True
+    if continuation or failed and (explain or info["delivery"]["state"] == "confirmed" or row["job"]):
+        # Re-read the authorized revision, including edits/merged fragments. Never persist the text.
+        if not db.execute("SELECT 1 FROM memory_lookups WHERE s=? AND run=?", (row["s"], row["id"])).fetchone():
+            try:
+                if row["event"]:
+                    data["objective"] = excerpt(redact(inputs(db, row)[-1]["body"]), 88)
+                elif row["job"] and (binding := db.execute(
+                    "SELECT objective FROM job_bindings WHERE s=? AND job=?", (row["s"], row["job"])
+                ).fetchone()):
+                    data["objective"] = excerpt(redact(binding[0]), 88)
+            except Rejected:
+                return {}
+        if (request and not quote and failed
+                and (continuation or lookup.uninterrupted(db, row, run["through_seq"], now))):
+            db.execute("INSERT OR IGNORE INTO diagnostic_refs VALUES(?,?,?,?,?,0)",
+                       (run["s"], run["id"], row["id"], row["revision"], expires))
     if (
         data["source"] == "对话"
         and row["reason"] == "answer"

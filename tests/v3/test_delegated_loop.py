@@ -200,7 +200,7 @@ def test_new_grants_do_not_expand_a_scheduled_loop(bench):  # noqa: F811
     grants = {"schedule.agent", "schedule.repeat", "history.read"}
     r.app.grant(ROOM, ALICE, grants, denied={"web.search", "links.read"})
     objective = "给大家讲个科学小故事"
-    order = {"op": "create", "task": {"objective": objective}, "trigger": ORDER["trigger"]}
+    order = {"op": "create", "task": {"objective": objective, "output": "text"}, "trigger": ORDER["trigger"]}
     r.model.replies = [tools(("j", "schedule", order)), "等回执。"]
     run(r, "每周一早上九点，" + objective)
     (job,) = r.app.jobs(ROOM, ALICE)

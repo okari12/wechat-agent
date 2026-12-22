@@ -50,10 +50,10 @@ def gallery(trial):
     return r
 
 
-def approved(r, indices=(1,), *, call="media", name="select"):
+def approved(r, indices=(1,), *, call="media", name="select", layout="auto"):
     def select():
         ids = result(r.model.calls[-1], call)["asset_ids"]
-        return tools((name, "attach", {"asset_ids": [ids[i] for i in indices]}))
+        return tools((name, "attach", {"asset_ids": [ids[i] for i in indices], "layout": layout}))
 
     return select
 
@@ -98,7 +98,7 @@ def test_stalled_lookup_keeps_ready_selection_without_reopening_the_loop(gallery
 def test_media_only_bundle_has_no_standalone_citation(gallery, caption):
     r = gallery
     load(r)
-    r.model.replies.extend([approved(r, (0, 1, 2)), caption])
+    r.model.replies.extend([approved(r, (0, 1, 2), layout="bundle"), caption])
     run(r, "把这三张原图按原顺序合并转发 " + LINK)
     packet, state = confirm(r)
     assert packet.kind == "forward_bundle" and len(packet.parts) == 3 and state == "confirmed"
@@ -137,9 +137,9 @@ def test_parallel_order_sparse_missing_positions_and_no_hidden_image_send(galler
     assert [a["ordinal"] for a in data["assets"]] == [1, 3] and data["gaps"][0]["ordinal"] == 2
     assert "private url" not in str(r.model.calls)
     deliver(r)
-    packet, state = confirm(r)
-    assert packet.kind == "forward_bundle" and state == "confirmed"
-    assert [assets.load_image(r.app.store.root, p) for p, _ in packet.parts] == [
+    packets = [confirm(r) for _ in range(2)]
+    assert all(p.kind == "image" and state == "confirmed" for p, state in packets)
+    assert [assets.load_image(r.app.store.root, p.asset) for p, _ in packets] == [
         r.web.files[PICTURES[i]] for i in (2, 0)
     ]
 
@@ -160,12 +160,12 @@ def test_unconfirmed_or_wrong_digest_is_uncertain_and_never_retried(gallery):
 def test_follow_up_uses_presentation_order_new_handles_and_no_read_or_review(gallery):
     r = gallery
     load(r)
-    r.model.replies.extend([approved(r, (0, 2, 1)), "三张图"])
-    run(r, MEDIA)
+    r.model.replies.extend([approved(r, (0, 2, 1)), ""])
+    run(r, "只发图，" + MEDIA)
     prior_ids = result(r.model.calls[-2], "media")["asset_ids"]
-    deliver(r)
-    _, state = confirm(r)
-    assert state == "confirmed"
+    for _ in range(3):
+        packet, state = confirm(r)
+        assert packet.kind == "image" and state == "confirmed"
     r.now[0] += 90_000
 
     def original():
@@ -241,7 +241,7 @@ def test_local_http_original_receipts_require_verified_device_and_order(gallery,
 
     r = gallery
     load(r, count)
-    r.model.replies.extend([approved(r, tuple(range(count))), "附件"])
+    r.model.replies.extend([approved(r, tuple(range(count)), layout="bundle"), "附件"])
     rid = run(r, MEDIA)
     deliver(r)
     fmt = "original_image" if count == 1 else "forward_bundle"
@@ -346,7 +346,7 @@ def test_unconfirmed_newer_album_prevents_fallthrough_to_old_confirmed_album(gal
     r = gallery
     for i in (0, 1):
         load(r, 2)
-        r.model.replies.extend([approved(r, (i, 1 - i)), "两张"])
+        r.model.replies.extend([approved(r, (i, 1 - i), layout="bundle"), "两张"])
         run(r, MEDIA, key=f"entry{i}")
         deliver(r)
         if i == 0:
@@ -624,7 +624,8 @@ def test_fresh_search_ordinal_never_selects_previous_attachment(gallery):
     r.model.replies.extend([approved(r, (0, 1)), "上一批"])
     run(r, MEDIA)
     deliver(r)
-    assert confirm(r)[1] == "confirmed"
+    for _ in range(2):
+        assert confirm(r)[1] == "confirmed"
     r.web.pages = [[replace(ARTICLE, images=(PICTURES[0], PICTURES[2]))]]
     start = len(r.model.calls)
     r.model.replies = [
@@ -660,7 +661,8 @@ def test_indirect_requests_do_not_reissue_previous_original(gallery, text):
     r.model.replies.extend([approved(r, (0, 1)), "上一批"])
     run(r, MEDIA)
     deliver(r)
-    confirm(r)
+    for _ in range(2):
+        assert confirm(r)[1] == "confirmed"
     start = len(r.model.calls)
     r.model.replies = ["明白了"]
     run(r, text, key="follow")
@@ -717,7 +719,7 @@ def test_complete_gallery_reserves_selection_and_stop_after_early_repair(gallery
         assert all(h in p[0]["text"] and p[1]["type"] == "image_url" for h, p in zip(handles, previews))
         if choice == "decline":
             return "没有选图"
-        return tools(("selected", "attach", {"asset_ids": handles if choice == "all" else handles[:2]}))
+        return tools(("selected", "attach", {"asset_ids": handles if choice == "all" else handles[:2], "layout": "bundle"}))
 
     r.model.replies.extend([choose, ""])
     run(r, ("把这三张图按原顺序合并转发 " if choice != "incomplete" else "把前两张图按顺序合并转发 ") + LINK)
@@ -791,7 +793,7 @@ def test_after_soft_deadline_only_safe_selection_is_still_possible(gallery, choi
     r.web.pages = [after(replace(ARTICLE, images=PICTURES), 43 if choice == "too_late" else 34)]
     r.model.replies = [
         after(FETCH, 42),
-        *([approved(r, (0, 1, 2))] if choice == "select" else []),
+        *([approved(r, (0, 1, 2), layout="bundle")] if choice == "select" else []),
         "无法确认合适的图" if choice != "select" else "",
     ]
     run(r, "三张原图合并转发 " + LINK)
@@ -944,10 +946,11 @@ def test_x02_screenshot_timeline_original_receipts_and_cancel(gallery, cancel):
     assert [c.url.params.get("pagination_token") for c in calls[1:]] == [None, "second", "second", "third"]
     assert r.web.downloads == list(originals) and len(set(ids)) == 3
     assert deliver(r).kind == "text"
-    packet, state = confirm(r)
-    assert packet.kind == "forward_bundle" and state == "confirmed"
-    assert [h for _, h in packet.parts] == [sha256(list(originals.values())[i]).hexdigest() for i in (2, 0)]
-    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["confirmed", "confirmed"]
+    for index in (2, 0):
+        packet, state = confirm(r)
+        assert packet.kind == "image" and state == "confirmed"
+        assert packet.parts[0][1] == sha256(list(originals.values())[index]).hexdigest()
+    assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["confirmed"] * 3
 
 
 def test_visual_lookup_needs_no_picture_keyword_and_does_not_imply_sending(gallery):
@@ -1071,12 +1074,13 @@ def test_x10_search_fallback_size_limit_and_two_private_followups(gallery):
     r.app.set_participation(ROOM, free=True)
     r.model.replies += ["视频大小超过上限，看原帖吧：[参考来源]"]
     rid = run(r, "去搜个视频，直接发给我")
-    note = deliver(r).text
+    packet = deliver(r)
+    note = packet.text
     assert "超过" in note and "https://example.org/watch/1" in note
     assert not r.web.downloads and not r.app.delivery.claim(ROOM, "desk")
     assert not question(r, "other", actor="bob")
     for key in ("first", "again"):
-        explanation = followup(r, key, answer="视频文件太大，这次只能给你链接。")
+        explanation = followup(r, key, reply_to=packet.item, answer="视频文件太大，这次只能给你链接。")
         details = str(explanation["last_issue"])
         assert "upstream_503" in details and "media_too_large" in details and "tavily" in details
     assert len(r.web.calls) == 1 and len(r.model.calls) == 5
@@ -1152,3 +1156,29 @@ def test_saved_video_preference_survives_restart_on_search_first_turn_without_gr
     assert "body 发视频本体" in initial["instructions"] and words not in str(initial)
     assert r.web.calls[0][1] == "B 站 演示视频" and r.web.downloads == [MOVIE]
     assert deliver(r).kind == "video"
+
+
+@pytest.mark.parametrize("layout", ["auto", "bundle"])
+def test_uncertain_submission_preserves_order_without_blocking_later_packets(gallery, layout):
+    r = gallery
+    load(r, 2)
+    r.model.replies.extend([approved(r, (0, 1), layout=layout), "两张图"])
+    rid = run(r, MEDIA)
+    delivery = r.app.delivery
+    first = delivery.claim(ROOM, "desk")
+    assert first.kind == "text" and not delivery.claim(ROOM, "desk")
+    assert delivery.begin(ROOM, "desk", first.attempt) and not delivery.claim(ROOM, "desk")
+    assert delivery.receipt(ROOM, "desk", first.attempt, "uncertain") == "uncertain"
+    if layout == "auto":
+        packet = deliver(r, "uncertain")
+        assert packet.kind == "image" and packet.attempt != first.attempt
+        assert confirm(r)[1] == "confirmed"
+        assert r.app.status(ROOM, ALICE, rid)["delivery"] == ["uncertain", "uncertain", "confirmed"]
+    else:
+        assert deliver(r, "uncertain").kind == "forward_bundle"
+    r.model.replies = ["后续独立任务"]
+    run(r, "还在吗", key="another")
+    previous = json.loads(r.model.calls[-1]["messages"][0]["content"]).get("previous_originals", [])
+    assert [row["ordinal"] for row in previous] == ([2] if layout == "auto" else [])
+    assert deliver(r).text == "后续独立任务"
+    assert not delivery.claim(ROOM, "desk")

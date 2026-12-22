@@ -86,7 +86,7 @@ class PublicTools:
         if share_review.screen(self.turn, self.run, text=self.routes.request):
             raise Rejected("policy_denied")
         media = self.access.may_read and not (self.access.denial and self.access.clip_denial)
-        return (ToolCall("share", "web_fetch", {"target": "link1", "include_media": media}),)
+        return (ToolCall("share", "web_fetch", {"target": "link1", **({"include_media": True} if media else {})}),)
 
     def hints(self):
         if self.hosted:
@@ -299,7 +299,7 @@ class PublicTools:
         if self.hosted:
             yield from self.hosted.offer(actions, observations)
         elif self.can_search and not self.site.unresolved:
-            yield self.routes.offer(partial(self.run_one, actions, "web_search"), self.egress)
+            yield self.routes.offer(partial(self.run_one, actions, "web_search"), self.egress, self.access, media=not self.site.host)
         yield from public_passages.offer(self, actions, observations)
         if self.can_render:
             yield from interactive.offer(self, actions)

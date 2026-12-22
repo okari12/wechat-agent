@@ -84,6 +84,7 @@ def test_bare_mention_binds_one_previous_unanswered_question_only_once_after_res
     assert rig.app.work_one() == run
     assert "今天在哪个厅" in json.loads(rig.model.calls[0]["messages"][0]["content"])["request"]
     assert deliver(rig).text == "东厅。"
+    rig.now[0] += 90_001
     assert not send(rig, "new", "晚安", direct=False)
     assert not send(rig, "ping2", "")
 
@@ -107,6 +108,7 @@ def test_bare_mention_binds_own_picture_168_seconds_ago_despite_another_sender(r
     assert rig.app.work_one() == run
     assert images(rig.model.calls[-1]) == [(255, 0, 0)]
     assert deliver(rig).text == "红色的图。"
+    rig.now[0] += 90_001
     assert not send(rig, "next", "好了", direct=False)
     assert not send(rig, "again", "")
 

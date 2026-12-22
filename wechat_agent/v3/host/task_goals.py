@@ -56,10 +56,13 @@ class Session:
             conversation.wechat_text(content)
             return self.stop(task, "")
         selected = tuple(space.chosen or ())
-        if task.run["job"] and (issue := unmet(task.run, obs, selected)):
-            if can_retry:
+        if task.run["job"]:
+            with task.turn.store.read() as db:
+                issue = unmet(task.run, obs, space.selection(db, task.turn.clock()))
+            if issue and can_retry:
                 return Repair(issue)
-            raise Rejected("incomplete_material")
+            if issue:
+                raise Rejected("incomplete_material")
         notice = ""
         for check in (partial(public_reply.assess, self.public), *self.checks):
             repair, issue = check(obs)

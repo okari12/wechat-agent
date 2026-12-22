@@ -109,7 +109,7 @@ def test_on_demand_summary_is_projected_without_parameter_or_credential_leak(tri
     run(r, "换个说法呢", "second")
     assert "last_issue" in str(r.model.calls[-1]) and "private" not in str(r.model.calls[-1])
     deliver(r)
-    assert question(r, "next") is None
+    assert "upstream_503" in str(followup(r, "next")["last_issue"])
 
 
 def test_cross_subject_and_explicit_reference_only_shows_public_delivery(trial):
@@ -134,7 +134,9 @@ def test_repeated_question_uses_original_expiry_and_stops_at_reset(trial):
     for key in ("q1", "q2"):
         assert "access_wall" in str(followup(r, key)["last_issue"])
         r.now[0] += 100000
-    assert question(r, "q3") is None and len(r.model.calls) == 4
+    assert "access_wall" in str(followup(r, "q3")["last_issue"])
+    r.now[0] += 600_000
+    assert question(r, "expired") is None and len(r.model.calls) == 5
     with r.app.store.read() as db:
         assert [tuple(row) for row in db.execute("SELECT DISTINCT source FROM diagnostic_refs")] == [(rid,)]
 
@@ -148,7 +150,8 @@ def test_unknown_delivery_does_not_become_failure_or_resend(trial):
     assert followup(r)["last_issue"]["delivery"]["state"] == "uncertain"
     assert not r.app.delivery.claim(ROOM, "desk") and len(r.model.calls) == 2
     assert r.app.delivery.receipt(ROOM, "desk", packet.attempt, "confirmed") == "confirmed"
-    assert data(r, rid)["delivery"] == {"state": "confirmed"} and not question(r, "after_receipt")
+    assert data(r, rid)["delivery"] == {"state": "confirmed"}
+    assert "last_issue" not in followup(r, "after_receipt")
 
 
 def test_superseded_old_delivery_does_not_replace_newer_success(trial):
@@ -161,7 +164,9 @@ def test_superseded_old_delivery_does_not_replace_newer_success(trial):
     assert deliver(r).text == "第二条"
     r.now[0] += 10
     r.app.delivery.receipt(ROOM, "desk", item.attempt, "uncertain")
-    assert data(r, old)["delivery"]["state"] == "uncertain" and question(r) is None
+    assert data(r, old)["delivery"]["state"] == "uncertain"
+    context = followup(r)
+    assert "last_issue" not in context and context["turns"][-1]["answer"] == "第二条"
 
 
 def test_diagnostic_reference_does_not_survive_grant_or_memory_change(trial):
@@ -231,3 +236,91 @@ def test_closed_feature_discloses_only_its_public_name_and_next_action(trial):
     assert "公开搜索" in str(followup(r)["last_issue"])
     r.app.grant(ROOM, "bob", {"history.read"})
     assert "公开搜索" not in str(followup(r, "other", actor="bob", reply_to=response.item))
+
+
+def test_explanation_tracks_failed_photo_request_without_old_video_or_echo(trial):
+    r = trial
+    r.model.replies = ["刚发的视频", FETCH, "没找到图片。"]
+    run(r, "找一个视频", "old")
+    deliver(r)
+    r.web.pages = [WALL]
+    goal = "发三张不同品种的奶家人照片"
+    rid = run(r, goal + " " + LINK, "photos")
+    deliver(r)
+    r.now[0] += 33_791
+    info = status_view(r, "为什么没完成？", "detail")
+    assert goal in info["objective"] and LINK not in str(info) and "private=" not in str(info)
+    r.now[0] += 569_182
+    prompt = followup(r, "again")
+    assert goal in prompt["last_activity"]["objective"]
+    assert prompt["last_issue"]["run_ref"] == data(r, rid)["run_ref"]
+    assert "视频" not in str(prompt) and "turns" not in prompt
+    r.now[0] += 300_000
+    r.model.replies = ["你想问哪次？"]
+    assert r.app.work_one() is None
+    latest = question(r, "late", addressed=True)
+    assert r.app.work_one() == latest
+    after = json.loads(r.model.calls[-1]["messages"][0]["content"])
+    assert not after.get("turns") and not after.get("last_issue")
+
+
+def test_fresh_task_supersedes_failed_objective_and_exclusion_prevents_revival(trial):
+    r = trial
+    issue(r)
+    r.model.replies = [SEARCH, "我换了来源。"]
+    r.web.pages = [[ARTICLE]]
+    run(r, "查行星", "next")
+    deliver(r)
+    prompt = followup(r, "explain")
+    assert "access_wall" not in str(prompt) and "web_search" in str(prompt)
+    with r.app.store.write() as db:
+        db.execute("UPDATE events SET excluded=1 WHERE s=? AND key=?", (ROOM.key, "next"))
+    assert not question(r, "excluded")
+
+
+def test_budget_failure_correction_and_late_question_stay_on_photo_task(trial):
+    from wechat_agent.v3.policy.budget import Budget
+
+    r = trial
+    r.app.set_participation(ROOM, free=True)
+    r.model.replies = ["上回的视频。"]
+    run(r, "找个视频", "video")
+    deliver(r)
+    original = r.app.budget
+    r.app.budget = Budget(window=4096, reserve=512, per_turn=2000, estimate=lambda i, p: 1120)
+    r.web.pages = [[ARTICLE]]
+    r.model.replies = [SEARCH]
+    goal = "发三张不同品种的奶家人照片"
+    photo = run(r, goal, "photo")
+    assert r.app.status(ROOM, ALICE, photo)["reason"] == "turn_budget"
+    deliver(r)
+    r.app.budget = original
+    r.now[0] += 33_791
+    assert status_view(r, "怎么了", "why")["objective"] == goal
+    r.now[0] += 64_000
+    correction = "让你找奶家人照片 又不是发视频"
+    rid = r.app.receive(ROOM, Message("correction", ALICE, correction, r.now[0]))
+    r.model.replies = ["刚才图片没取全。"]
+    assert rid and r.app.work_one() == rid
+    context = json.loads(r.model.calls[-1]["messages"][0]["content"])
+    assert context["request"] == correction and context["last_activity"]["objective"] == goal
+    assert not context.get("turns") and "budget_exhausted" in str(context["last_issue"])
+    deliver(r)
+    r.now[0] += 520_000
+    prompt = followup(r, "explain")
+    assert prompt["last_activity"]["objective"] == goal and "视频" not in str(prompt)
+    r.now[0] += 32_000
+    rid = r.app.receive(ROOM, Message("retry", ALICE, "照片呢", r.now[0]))
+    r.model.replies = ["我接着找。"]
+    assert rid and r.app.work_one() == rid
+    assert goal in str(r.model.calls[-1]["messages"][0]) and not r.app.participation(ROOM)["used"]
+
+
+def test_late_addressed_followup_uses_task_record_not_expired_fresh_diagnostic(trial):
+    r = trial
+    issue(r)
+    r.now[0] += 540_000
+    data = status_view(r, "刚才为什么没读到？", "explain")
+    assert data["historical"] and data["objective"].startswith("读")
+    prompt = json.loads(r.model.calls[-1]["messages"][0]["content"])
+    assert not prompt["turns"] and "last_issue" not in prompt

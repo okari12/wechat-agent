@@ -5,11 +5,13 @@ from __future__ import annotations
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..contracts import MAX_VIDEO_CANDIDATES, Rejected, digest
+from ..execution.tools import schema
 from ..intake import interrupts
 from ..media import library as media
 from ..media import video, vision
@@ -110,6 +112,21 @@ def original_image(raw):
         return "media_unavailable"
 
 
+def offered_read(tool, access, *, images_only=False, enabled=True):
+    """Advertise only available options. Older requests still get text and a media gap.
+
+    The underlying read validates the original typed options and checks the same live
+    grant before any download. A local preview may still specify include_media=false.
+    """
+    if enabled and access.may_read and (not access.denial or not images_only and not access.clip_denial):
+        return tool
+    fn = tool.spec["function"]
+    params = fn["parameters"]
+    fields = {k: v for k, v in params["properties"].items() if k not in ("include_media", "purpose")}
+    return replace(tool, spec=schema(tool.name, fn["description"], fields,
+                                     optional=fields.keys() - set(params["required"])), specialize=tool.resolve)
+
+
 def denial(db, run, clip=False):
     if not features.allowed(db, run["s"], "share_media") or not features.allowed(db, run["s"], "shares"):
         return "feature_disabled"
@@ -118,7 +135,13 @@ def denial(db, run, clip=False):
         return "feature_disabled"
     if share_sources.automatic(run) and not ((cfg := share_sources.settings(db, run["s"])) and cfg["auto"]):
         return "permission_denied"
-    if not {"links.read", "links.media"} <= capabilities(db, run["s"], run["actor"]):
+    grants = capabilities(db, run["s"], run["actor"])
+    if run["job"]:
+        bound = dict(run).get("bound_task", {})
+        grants &= set(bound.get("grants", ()))
+        if ("video" if clip else "image") not in bound.get("outputs", ()):
+            return "permission_denied"
+    if not {"links.read", "links.media"} <= grants:
         return "permission_denied"
     return ""
 

@@ -5,21 +5,24 @@ from __future__ import annotations
 import json
 import re
 
-from ..contracts import Rejected, encode
+from ..contracts import MAX_SHARE_IMAGES, Rejected, encode
+from ..media import video
 from ..persistence.storage import capabilities, policy
 from ..policy import features
 from ..web import sources as share_sources
 from .calendar import PERIODS, window
 
 
-def permit(db, s, actor, task, rule):
+def permit(db, s, actor, task, rule, *, check_resources=True):
     if (
         not isinstance(task, dict)
-        or not {"objective", "connection"} <= task.keys() <= {"objective", "connection", "window", "evidence", "output"}
-        or not all(isinstance(value, str) for value in task.values())
+        or not {"objective", "connection"} <= task.keys() <= {"objective", "connection", "window", "evidence", "output", "count"}
+        or not all(isinstance(value, str) for k, value in task.items() if k != "count")
         or task.get("window", "") not in ("", *PERIODS)
         or task.get("evidence", "") not in ("", "chat", "public", "both")
-        or task.get("output", "text") not in ("text", "chart")
+        or task.get("output", "text") not in ("text", "chart", "image", "video")
+        or type(task.get("count", 1)) is not int
+        or not 1 <= task.get("count", 1) <= (MAX_SHARE_IMAGES if task.get("output") == "image" else 1)
     ):
         raise Rejected("invalid_arguments")
     objective = task["objective"]
@@ -32,13 +35,19 @@ def permit(db, s, actor, task, rule):
         or rule["kind"] not in ("at", "every", "daily", "weekly", "monthly")
     ):
         raise Rejected("invalid_arguments")
+    require_owner(db, s, actor, rule["kind"])
+    if check_resources:
+        names, _, outputs = available(db, s, actor)
+        _requirements(task, names, outputs)
+
+
+def require_owner(db, s, actor, kind):
     caps = capabilities(db, s, actor)
     if policy(db, s)["kind"] != "group" or not {"chat.reply", "schedule.agent"} <= caps:
         raise Rejected("agent_forbidden")
-    if rule["kind"] != "at" and "schedule.repeat" not in caps:
+    if kind != "at" and "schedule.repeat" not in caps:
         raise Rejected("repeat_forbidden")
     features.require(db, s, "schedules")
-    _requirements(task, available(db, s, actor)[0])
 
 
 def available(db, s, actor):
@@ -46,38 +55,62 @@ def available(db, s, actor):
     caps = capabilities(db, s, actor)
     web = share_sources.settings(db, s)
     names = {"dialogue"} if "chat.reply" in caps else set()
+    outputs = {"text": 1}
+    permitted = {"chat.reply", "history.read", "web.search", "links.read", "sandbox.run", "charts.draw"}
     if "history.read" in caps and features.allowed(db, s, "archive"):
         names.add("archive")
     if "sandbox.run" in caps and features.allowed(db, s, "sandbox"):
         names.add("sandbox")
         if "charts.draw" in caps and features.allowed(db, s, "charts"):
             names.add("charts")
+            outputs["chart"] = 1
     if web and features.allowed(db, s, "shares"):
         if "links.read" in caps:
             names.add("shares")
+            if web["browser"]:
+                permitted.add("links.render")
+            limits = video.settings(db, s)
+            if "links.media" in caps and features.allowed(db, s, "share_media") and limits.enabled:
+                names.add("share_media")
+                permitted.add("links.media")
+                if limits.max_images:
+                    outputs["image"] = limits.max_images
+                if limits.download_mb:
+                    outputs["video"] = 1
         if "web.search" in caps and web["search"] and features.allowed(db, s, "search"):
             names.add("search")
-    return names, caps & {"chat.reply", "history.read", "web.search", "links.read", "sandbox.run", "charts.draw"}
+    return names, caps & permitted, outputs
 
 
-def _requirements(task, names):
+def evidence_options(names):
+    choices = []
+    if "archive" in names:
+        choices.append("chat")
+    if "shares" in names or "search" in names:
+        choices.append("public")
+    if len(choices) == 2:
+        choices.append("both")
+    return choices
+
+
+def _requirements(task, names, outputs):
     evidence = task.get("evidence", "")
-    if (task.get("window") or evidence in ("chat", "both")) and "archive" not in names:
+    if task.get("window") and "archive" not in names:
         raise Rejected("permission_denied")
-    if evidence in ("public", "both") and not {"search", "shares"} <= names:
+    if evidence and evidence not in evidence_options(names):
         raise Rejected("permission_denied")
-    if task.get("output") == "chart" and not {"sandbox", "charts"} <= names:
+    if outputs.get(task.get("output", "text"), 0) < task.get("count", 1):
         raise Rejected("permission_denied")
 
 
 def bind(db, s, actor, job, task, budget=None):
     from ..policy import quota
     from ..policy.budget import Budget
-    names, grants = available(db, s, actor)
+    names, grants, outputs = available(db, s, actor)
     limits = quota.limits(db, s, budget or Budget())
-    snapshot = {"skills": sorted(names), "grants": sorted(grants),
-                    "limits": {k: limits[k] for k in ("max_calls", "per_turn", "daily_calls")},
-                    "result": {k: task[k] for k in ("window", "evidence", "output") if k in task}}
+    snapshot = {"skills": sorted(names), "grants": sorted(grants), "outputs": outputs,
+                "limits": {k: limits[k] for k in ("max_calls", "per_turn", "daily_calls")},
+                "result": {k: task[k] for k in ("window", "evidence", "output", "count") if k in task}}
     db.execute("INSERT INTO job_bindings VALUES(?,?,?,?)", (s, job, task["objective"], task["connection"]))
     db.execute("INSERT INTO job_authority VALUES(?,?,?,?)", (s, job, actor, encode(snapshot)))
 
@@ -87,16 +120,18 @@ def scope(db, run):
     s, actor = run["s"], run["actor"]
     ceiling = json.loads(db.execute("SELECT snapshot FROM job_authority WHERE s=? AND job=? AND owner=?",
                                    (s, run["job"], actor)).fetchone()[0])
-    names, grants = available(db, s, actor)
+    names, grants, outputs = available(db, s, actor)
     names &= set(ceiling["skills"])
-    _requirements(task, names)
+    saved = ceiling.get("outputs", {"text": 1, "chart": int("charts" in names)})
+    outputs = {k: min(n, saved[k]) for k, n in outputs.items() if saved.get(k)}
+    _requirements(task, names, outputs)
     dates = window(task["window"], run["anchor"]) if task.get("window") else (0, run["anchor"] + 1)
     # Before chat.reply was named, the stored dialogue skill was its complete authority.
     ceiling_grants = set(ceiling["grants"])
     if "dialogue" in names:
         ceiling_grants.add("chat.reply")
-    return {"skills": names, "grants": grants & ceiling_grants, "start": dates[0], "end": dates[1], "task": task}
-
+    return {"skills": names, "grants": grants & ceiling_grants, "outputs": outputs,
+            "start": dates[0], "end": dates[1], "task": task}
 
 
 def stored(db, s, job_id):
@@ -128,7 +163,9 @@ def load(db, run):
         and run["read"]["connection"] != task["connection"]
     ):
         raise Rejected("service_unavailable")
-    permit(db, s, run["actor"], task, json.loads(row["rule"]))
+    # A missing input or output capability fails this occurrence in scope(), before any
+    # tool can run. Losing authority to schedule or speak still invalidates the lease.
+    permit(db, s, run["actor"], task, json.loads(row["rule"]), check_resources=run["state"] == "committed")
     return task
 
 
@@ -163,14 +200,26 @@ def connection_failure(db, run, connection):
     return "job_connection_changed"
 
 
-def unmet(run, observations, selected):
+def missing_output(task, rows):
+    """Only attested assets count. A poster, sampled frame or URL is not a video."""
+    kind = task.get("output", "text")
+    if kind == "text":
+        return ""
+    if kind == "video":
+        return "" if any(r["mime"] == "video/mp4" for r in rows) else "还缺可交付的视频本体，链接或封面不能代替。"
+    images = {r["sha"] for r in rows if r["mime"].startswith("image/") and
+              ((kind == "chart") == (r["source"] == "derived"))}
+    if len(images) < task.get("count", 1):
+        return "还没有交付图表，请核对最新图并选件。" if kind == "chart" else "还缺要求的图片，请核对数量和选件。"
+    return ""
+
+
+def unmet(run, observations, rows):
     """Never publish an answer pretending the clock itself did the work."""
     task = run["bound_task"]["task"]
     proofs = {o["tool"] for o in observations if o["result"].get("items")}
     if task.get("evidence") in ("chat", "both") and "recall" not in proofs:
         return "还缺时间窗内的本群证据，请先查证。"
-    if task.get("evidence") in ("public", "both") and not proofs & {"web_search", "web_fetch"}:
+    if task.get("evidence") in ("public", "both") and not proofs & {"web_search", "web_fetch", "browser"}:
         return "还没有公开来源，请查证。"
-    if task.get("output") == "chart" and not selected:
-        return "还没有交付图表，请核对最新图并选件。"
-    return ""
+    return missing_output(task, rows)

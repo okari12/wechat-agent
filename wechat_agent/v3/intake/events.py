@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from itertools import islice
 
-from ..activity import diagnostics
+from ..activity import diagnostics, lookup
 from ..context import scene
 from ..context.history import classify
 from ..contracts import Message, Rejected, Scope, Withdrawal, identity
@@ -185,8 +185,11 @@ def _accept(
     # Scope/TTL only determine whether to wake up without an @. No diagnostic bypass.
     follow = question and diagnostics._recent(
         db, s, message.actor, cursor.lastrowid - 1, now, quote=message.reply_to,
-        exceptional=not message.reply_to, automatic=True,
+        exceptional=not message.reply_to, automatic=True, explain=True,
     )
+    if (follow and not (accepted or message.reply_to) and follow[1]["delivery"]["state"] == "confirmed"
+            and not lookup.uninterrupted(db, follow[0], cursor.lastrowid - 1, now, window=lookup.ISSUE_MS)):
+        follow = None
     if not (follow or directed) and fresh and not amendment and native_read and native_read.actions and resolve_reply:
         directed = resolve_reply(db, scope, message, now)
     if follow or directed:

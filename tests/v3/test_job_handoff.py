@@ -76,9 +76,9 @@ def test_connection_mismatch_fails_closed_and_does_not_run_a_legacy_planner(
     rid = t.app.work_one()
     assert t.app.status(ROOM, ALICE, rid)["reason"] == "job_connection_changed"
     assert current(t).state == "paused"
-    assert (
-        not t.model.calls and not t.web.calls and not t.app.delivery.claim(ROOM, "desk")
-    )
+    assert not t.model.calls and not t.web.calls
+    assert "连接" in deliver(t).text
+    assert not t.app.delivery.claim(ROOM, "desk")
 
 
 @pytest.mark.parametrize(

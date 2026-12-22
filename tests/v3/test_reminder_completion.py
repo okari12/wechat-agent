@@ -8,7 +8,7 @@ import pytest
 from wechat_agent.v3.contracts import Message
 from wechat_agent.v3.scheduling.calendar import CN, display, stamp
 
-from .native_support import last_tool, names, receive, run, tools
+from .native_support import last_tool, names, readonly_followup, receive, run, tools
 from .support import ALICE, MONTH, ROOM, deliver
 from .test_operator_commands import OTHER
 
@@ -134,7 +134,7 @@ def test_unconfirmed_stale_interrupted_or_ambiguous_answer_is_not_authority(cale
     if issue == "intervening":
         r.app.receive(ROOM, Message("other", "bob", "在吗", r.now[0]))
     if issue == "new_turn":
-        r.app.receive(ROOM, Message("other", ALICE, "先不说这个", r.now[0]))
+        readonly_followup(r, r.app.receive(ROOM, Message("other", ALICE, "先不说这个", r.now[0])))
     target = OTHER if issue == "other_group" else ROOM
     actor = "bob" if issue == "other_actor" else ALICE
     answer = {"cancelled": "九点，先别设", "question": "上午九点？", "bare_task": "开会"}.get(

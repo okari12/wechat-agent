@@ -90,7 +90,7 @@ def _parts(db, s, owner):
     result = []
     for kind, state, count in db.execute(
         "SELECT o.kind,o.state,(SELECT count(*) FROM presentations p WHERE p.s=o.s AND p.item=o.id) "
-        "FROM outbox o WHERE o.s=? AND o.run=? ORDER BY o.part LIMIT 12",
+        "FROM outbox o WHERE o.s=? AND o.run=? AND o.part>=0 ORDER BY o.part LIMIT 12",
         (s, owner),
     ):
         item = {"kind": _FORMATS.get(kind, "消息"), "receipt": _STATES.get(state, "送达未知")}

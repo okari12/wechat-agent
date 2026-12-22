@@ -65,7 +65,7 @@ def test_confirmed_group_item_reveals_only_its_receipt(combined):
 def test_real_bundle_with_two_positions_has_one_receipt(combined):
     r = combined
     load(r, 2)
-    r.model.replies.extend([approved(r, (1, 0)), SCHEDULE, "行星周五可见。"])
+    r.model.replies.extend([approved(r, (1, 0), layout="bundle"), SCHEDULE, "行星周五可见。"])
     rid = run(r, MEDIA + SECOND)
     deliver(r)
     packet, status = confirm(r)
@@ -153,7 +153,7 @@ def test_public_reset_after_the_diagnostic_was_queued(combined):
 def test_real_bundle_text_fallback_cannot_confirm_originals(combined):
     r = combined
     load(r, 2)
-    r.model.replies.extend([approved(r, (0, 1)), SCHEDULE, "行星周五可见。"])
+    r.model.replies.extend([approved(r, (0, 1), layout="bundle"), SCHEDULE, "行星周五可见。"])
     rid = run(r, MEDIA + SECOND)
     deliver(r)
     bundle = r.app.delivery.claim(ROOM, "desk")

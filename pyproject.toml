@@ -55,6 +55,7 @@ include = ["wechat_agent*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+tmp_path_retention_policy = "failed"
 
 [tool.setuptools.package-data]
 "wechat_agent.v3.plugins" = ["guides/*.md"]

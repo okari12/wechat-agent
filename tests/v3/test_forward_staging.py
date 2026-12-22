@@ -250,7 +250,7 @@ def test_video_over_limit_keeps_caption_and_reviewed_photos(visual):
     r = visual
     grant(r)
     r.reader.response = replace(r.reader.response, video=CLIP, video_bytes=2**31)
-    forward(r, answer="新版减少了等待。视频超过上限，只附上图片。")
+    forward(r, layout="bundle", answer="新版减少了等待。视频超过上限，只附上图片。")
     assert result(r.model.calls[-2], "read")["gaps"][-1]["safe_code"] == "media_too_large"
     p = r.app.delivery.claim(ROOM, "desk")
     assert p.kind == "forward_bundle" and "上限" in p.text and "新版" in p.text
@@ -277,7 +277,7 @@ def test_video_over_limit_keeps_caption_and_reviewed_photos(visual):
 def test_no_success_from_staging_no_retry(desk, visual, tmp_path, monkeypatch, failure):
     r = visual
     grant(r)
-    forward(r)
+    forward(r, layout="bundle")
     ui = desk.gui
 
     def bad_transfer(t):
@@ -348,7 +348,7 @@ def test_single_original_is_never_staged(gallery, desk, tmp_path):
 
 def test_native_card_proof_does_not_accept_fake_digests_from_adapter(visual, tmp_path):
     grant(visual)
-    forward(visual)
+    forward(visual, layout="bundle")
     with (
         running_gateway(visual.app) as http,
         Device(tmp_path / "d", http, ROOM, "desk") as d,
@@ -465,7 +465,7 @@ def test_restart_reconciles_only_durable_evidence(
 ):
     r = visual
     grant(r)
-    forward(r)
+    forward(r, layout="bundle")
     folder = tmp_path / "d"
     with running_gateway(r.app) as http:
         with Device(folder, http, ROOM, "desk") as d:
@@ -502,7 +502,7 @@ def test_restart_reconciles_only_durable_evidence(
 def test_device_cannot_claim_confirmed_if_target_shape_changes(visual, tmp_path, desk):
     r = visual
     grant(r)
-    forward(r)
+    forward(r, layout="bundle")
     sent = []
     with (
         running_gateway(r.app) as http,
@@ -584,7 +584,7 @@ def test_no_approved_staging_or_video_degrades_before_begin(clips, tmp_path):
 
 def test_periodic_fence_extends_only_active_live_transfer(visual, tmp_path):
     grant(visual)
-    forward(visual)
+    forward(visual, layout="bundle")
     active = []
 
     def submit(p):
@@ -613,7 +613,7 @@ def test_periodic_fence_keeps_group_directory_fresh(visual, tmp_path):
         db.execute("INSERT INTO directory_rooms(s,binding,name,present,generation) VALUES(?,?,?,1,?)",
                    (ROOM.key, "bind-room", "测试群", "gen-1"))
     grant(visual)
-    forward(visual)
+    forward(visual, layout="bundle")
     with visual.app.store.write() as db:
         db.execute(
             "INSERT OR REPLACE INTO adapter_sessions VALUES(?,?,?,?,?,'ok','ready',0,0,0,0)",

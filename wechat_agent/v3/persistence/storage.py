@@ -510,11 +510,13 @@ CREATE INDEX IF NOT EXISTS scope_trace ON trace(s,at);
 CREATE INDEX IF NOT EXISTS run_trace ON trace(s,run,seq);
 -- A single scheduled occurrence has no following time (0). Keep it cancellable
 -- until generation and all pending submissions finish. Non-clock plans use -1.
-CREATE VIEW IF NOT EXISTS open_jobs AS
+-- Replace the legacy definition on upgrade. A failure notice is not pending work.
+DROP VIEW IF EXISTS open_jobs;
+CREATE VIEW open_jobs AS
  SELECT j.* FROM jobs j WHERE j.state!='cancelled' AND (j.next_at!=0 OR EXISTS (
    SELECT 1 FROM runs r WHERE r.s=j.s AND r.job=j.id AND r.job_rev=j.revision AND
    (r.state IN ('queued','running') OR EXISTS (
-      SELECT 1 FROM outbox o WHERE o.s=r.s AND o.run=r.id
+      SELECT 1 FROM outbox o WHERE o.s=r.s AND o.run=r.id AND o.part>=0
       AND o.state IN ('pending','leased','submitting')
    ))
  ));

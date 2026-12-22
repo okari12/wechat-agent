@@ -7,6 +7,7 @@ from functools import partial
 from ..context.excerpts import focused
 from ..contracts import Rejected, digest, encode
 from ..execution.tools import READ, REMOTE_READ, Tool, schema
+from .media import offered_read
 
 # A single public reader can return ten long texts. Allow for the
 # title, protocols, citations and the current conversation even on a full page.
@@ -139,15 +140,17 @@ def offer(public, actions, observations):
     fields = {"target": {"type": "string", "minLength": 1, "maxLength": 2048, "description": "公开 HTTP(S) URL、来源或正文子链 ref、expand_ref、asset_id。"},
               "cursor": {"type": "string", "maxLength": 32, "description": "续页传原游标，首次省略。"},
               "range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2, "description": "字符、行或页，零起左闭右开。"},
-              "focus": {"type": "string", "maxLength": 120, "description": "阅读重点或 metadata、sheet:2、images、video。"},
-              "include_media": {"type": "boolean", "description": "同时提取图片或视频。"}}
-    if remote and public.access.may_read:
-        fields["purpose"] = {"type": "string", "enum": ["inspect", "deliver"], "description": "默认 inspect。明确要求发原图选 deliver。"}
+              "focus": {"type": "string", "maxLength": 120, "description": "阅读重点或 metadata、sheet:2。"}}
+    types = "、".join(k for k, denied in (("images", public.access.denial), ("video", public.access.clip_denial)) if not denied)
+    fields["include_media"] = {"type": "boolean", "description": f"同时提取媒体，focus 可选 {types}。"}
+    if remote and not public.hosted and public.access.can_deliver:
+        fields["purpose"] = {"type": "string", "enum": ["inspect", "deliver"], "description": "仅查看用 inspect，要求发送原件用 deliver。"}
     spec = schema("web_fetch", "读取公开页面或本轮材料，返回正文、子链、媒体句柄或预览。", fields, optional=fields.keys() - {"target"})
-    yield Tool(spec, partial(public.run_one, actions, "web_fetch"), REMOTE_READ, bind_choices=True,
+    tool = Tool(spec, partial(public.run_one, actions, "web_fetch"), REMOTE_READ, bind_choices=True,
                specialize=partial(local, public, actions, spec, reviewed, handles), canonical=public.identify,
                progress=lambda r: ("access_wall",) if r["safe_code"] == "access_wall" else (),
                read_group=partial(_read_group, public))
+    yield offered_read(tool, public.access, enabled=remote and not public.hosted)
 
 
 def _read_group(public, args):

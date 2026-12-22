@@ -18,7 +18,7 @@ class MediaAccess:
     def __init__(self, db, turn, run, event):
         self.run, request = run, event["body"]
         self.audience = derived.Audience.from_request(request)
-        self.may_read = not run["job"] and not re.search(r"纯文字|只要文字|(?:禁止|别|不要|不用|不许|无需|不必|勿|不可).{0,9}(?:图|照片|下载|读取|上传)", unquoted(request))
+        self.may_read = not re.search(r"纯文字|只要文字|(?:禁止|别|不要|不用|不许|无需|不必|勿|不可).{0,9}(?:图|照片|下载|读取|上传)", unquoted(request))
         self.can_deliver = self.may_read and self.audience.here and not indirect_order(request)
         self.clip = False
         ready = getattr(turn.web, "allow_media", False)
@@ -27,6 +27,8 @@ class MediaAccess:
         self.clip_denial = public_media.denial(db, run, True) or denial
         limits = video.settings(db, run["s"])
         self.limit, self.search_limit = limits.max_images, limits.search_candidates or limits.max_images
+        if run["job"]:
+            self.limit = run["bound_task"]["outputs"].get("image", 0)
         self.reuse = []
 
     def authorize(self, db, clip=False):
@@ -40,17 +42,7 @@ class MediaAccess:
     def previous(self, db, workspace, event):
         if not self.can_deliver or self.denial or event.get("binding") or event.get("record"):
             return
-        ref = event["reply_to"]
-        rows = db.execute(
-            "WITH last AS (SELECT o.s,o.id,o.state,o.kind FROM runs r JOIN outbox o ON o.s=r.s AND o.run=r.id "
-            "WHERE r.s=? AND r.actor=? AND r.state='committed' AND r.through_seq<? "
-            "AND (o.kind IN ('image','forward_bundle') OR EXISTS "
-            "(SELECT 1 FROM presentations p WHERE p.s=o.s AND p.item=o.id)) AND (?='' OR o.id=? OR r.event=?) "
-            "ORDER BY r.through_seq DESC,o.part DESC LIMIT 1) "
-            "SELECT p.asset,p.position FROM last l JOIN presentations p ON p.s=l.s AND p.item=l.id "
-            "JOIN artifacts a ON a.s=p.s AND a.id=p.asset WHERE l.kind!='text' AND l.state='confirmed' AND a.expires>? "
-            "AND a.source NOT IN ('derived','automatic') AND a.mime!='video/mp4' ORDER BY p.position",
-            (self.run["s"], self.run["actor"], self.run["through_seq"], ref, ref, ref, workspace.turn.clock()))
+        rows = artifacts.previous_images(db, self.run, event["reply_to"], workspace.turn.clock())
         self.reuse = [{"target": workspace.register("original", asset), "ordinal": i} for asset, i in rows]
 
 
@@ -73,10 +65,12 @@ class Basket:
         prompt = "暂存本轮图片、视频、文件或表情包，随微信回复发送，可选直发、合并转发、引用或 @ 提醒。只发图或纯合并转发时选好附件后留空正文。"
         fields = {
             "asset_ids": {"type": "array", "items": {"type": "string", "enum": handles} if handles else {"type": "string"}, "maxItems": limit, "description": "从本轮预览中选择已核实、可安全公开的 asset_id，存疑不选。[] 清空。"},
-            "layout": {"type": "string", "enum": ["auto", "direct", "bundle"], "description": "自动、直发或合并转发。合并时可将最终正文和本轮所选图片、视频放进同一张卡片。"},
+            "layout": {"type": "string", "enum": ["auto", "direct", "bundle"], "description": "默认 auto，三件以内直发，四件起合并。要求合并转发或聊天记录卡片时选 bundle，逐件发选 direct。"},
             "reply_to": {"type": "string", "maxLength": 8, "description": "填本轮 msg，none 关闭引用。"},
             "mention_user_ids": {"type": "array", "items": {"type": "string", "maxLength": 8}, "maxItems": 3, "description": "填本轮 uid，最多三人。"},
         }
+        if not self.targets:
+            fields = {k: fields[k] for k in ("asset_ids", "layout")}
         spec = schema("attach", prompt, fields, optional=tuple(fields))
         return [Tool(spec, partial(self.select, spec, handles), SELECT, serial=bool(handles), terminal=bool(handles and not self.workspace.chosen), on_refusal=self.workspace.invalidate)]
 

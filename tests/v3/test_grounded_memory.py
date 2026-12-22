@@ -9,7 +9,7 @@ from wechat_agent.v3.app import Message, Scope
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.knowledge import ledger
 
-from .native_support import names, result, run, tools
+from .native_support import names, readonly_followup, result, run, tools
 from .support import ALICE, ROOM, deliver
 
 READ = tools(("lookup", "recall", {"collections": ["memory"]}))
@@ -387,10 +387,10 @@ def test_changing_preference_direction_matches_the_object_not_an_unrelated_avoid
     assert len(r.app.memories(ROOM, ALICE)) == 2
 
 
-def test_intervening_non_request_breaks_deictic_retraction(book):
+def test_intervening_read_only_chat_breaks_deictic_retraction(book):
     r = book
     save(r, "short", "记住我喜欢短回复")
-    r.app.receive(ROOM, Message("aside", ALICE, "我中了大奖", r.now[0], False))
+    readonly_followup(r, r.app.receive(ROOM, Message("aside", ALICE, "我中了大奖", r.now[0], False)))
     r.model.replies = [tools(("w", "memory", {"op": "retract"})), "未写入"]
     rid = run(r, "刚才开玩笑的，别当真", "clarify")
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "stale_fact"
@@ -567,7 +567,7 @@ def test_recent_retraction_uses_the_actual_message_interval(book, interruption):
     r = book
     save(r, "declared", "记住我喜欢喝茶")
     for actor in interruption.split("_then_"):
-        r.app.receive(
+        rid = r.app.receive(
             ROOM,
             Message(
                 "side-" + actor,
@@ -576,6 +576,9 @@ def test_recent_retraction_uses_the_actual_message_interval(book, interruption):
                 r.now[0],
             ),
         )
+        if rid:
+            assert actor == "self"
+            readonly_followup(r, rid)
     if interruption == "other":
         assert "忘掉" in save(r, "retract", "忘掉刚才记的", "forget")
         assert not r.app.memories(ROOM, ALICE)

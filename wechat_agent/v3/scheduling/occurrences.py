@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from ..contracts import Rejected, digest, identity
 from ..persistence.storage import grant_version, trace
+from . import alerts
 from . import dispatch as job_dispatch
 
 
 def busy(db, s, job_id, now):
     return db.execute(
         "SELECT 1 FROM runs r WHERE r.s=? AND r.job=? AND ((r.state IN ('queued','running') AND r.deadline>?) "
-        "OR EXISTS (SELECT 1 FROM outbox o WHERE o.s=r.s AND o.run=r.id AND "
+        "OR EXISTS (SELECT 1 FROM outbox o WHERE o.s=r.s AND o.run=r.id AND o.part>=0 AND "
         "(o.state='submitting' OR (o.state IN ('pending','leased') AND o.expires>?)))) LIMIT 1",
         (s, job_id, now, now),
     ).fetchone() is not None
@@ -43,6 +44,8 @@ def queue(db, scope, actor, job, now, key, occurrence, anchor, *, skip=False,
     trace(db, s, rid, "schedule", reason or state, now)
     if not reason and handoff.register:
         handoff.register(db, s, rid, job, now, deadline)
+    elif state == "expired" and job.format == "agent":
+        alerts.notify(db, s, rid, reason, now)
     return rid
 
 

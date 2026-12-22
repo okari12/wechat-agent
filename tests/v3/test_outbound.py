@@ -177,12 +177,12 @@ def test_only_selected_new_assets_are_packed_or_split_with_part_receipts(gallery
     r.model.replies.extend([pick, "图片"])
     rid = run(r, "只发图，" + MEDIA)
     parts = rows(r, rid)
-    assert [p["part"] for p in parts] == ([0, 1] if layout == "direct" else [0])
+    assert [p["part"] for p in parts] == ([0] if layout == "bundle" else [0, 1])
     assert [h for part in parts for h in json.loads(part["requested"])["asset_ids"]] == handles
     for part in parts:
         packet, state = confirm(r)
         assert state == "confirmed" and packet.item == part["id"]
-        assert packet.kind == ("image" if layout == "direct" else "forward_bundle")
+        assert packet.kind == ("forward_bundle" if layout == "bundle" else "image")
     assert all(json.loads(p["receipt"])["state"] == "confirmed" for p in rows(r, rid))
     assert not r.app.delivery.claim(ROOM, "desk")
 

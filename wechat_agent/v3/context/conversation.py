@@ -171,6 +171,19 @@ def _turns(db, run, *, limit=TURNS):
     )
 
 
+def last_exchange(db, run, now):
+    """A missing diagnostic must not fall back to unrelated or stale assistant text."""
+    recent = lookup.target(db, run["s"], run["actor"], run["through_seq"], now, before=run["id"], automatic=True)
+    if not recent or not lookup.uninterrupted(db, recent, run["through_seq"], now, window=lookup.PROMPT_MS):
+        return []
+    row = _turns(db, run, limit=1).fetchone()
+    if not row or row["id"] != recent["id"] or db.execute(
+        "SELECT 1 FROM diagnostic_refs WHERE s=? AND run=?", (run["s"], row["id"])
+    ).fetchone():
+        return []
+    return context(db, run, auto_memory=False)["turns"][-1:]
+
+
 def context(db, run, *, auto_memory=True):
     events = inputs(db, run)
     data = {"request": clean(events[-1]["body"], 2000), "turns": [], "preferences": [], "group_notes": []}

@@ -58,7 +58,7 @@ def permit(db, s, actor, period, kind, rule, focus, fmt="text", *, job_id=None, 
     if fmt == "agent":
         if job_id is not None:
             task = job_tasks.stored(db, s, job_id)
-        job_tasks.permit(db, s, actor, task, rule)
+        job_tasks.permit(db, s, actor, task, rule, check_resources=job_id is None)
         return
     caps = capabilities(db, s, actor)
     watching = rule["kind"] in ("condition", "event")

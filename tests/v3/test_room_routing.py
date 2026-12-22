@@ -103,3 +103,39 @@ def test_question_mark_does_not_split_a_still_collecting_correction(trial):
     assert len(r.model.calls) == 1
     with r.app.store.read() as db:
         assert not db.execute("SELECT 1 FROM diagnostic_refs").fetchone()
+
+
+@pytest.mark.parametrize("text", ["换一个视频", "照片呢", "让你找奶家人照片 又不是发视频"])
+def test_confirmed_same_speaker_continues_without_proactive_lottery(trial, text):
+    r = trial
+    r.app.set_participation(ROOM, free=True)
+    r.model.replies = ["上一条回复", "这就接着看。"]
+    run(r, "给我找三张照片")
+    r.now[0] += 120_000  # Count from receipt, never from original admission.
+    deliver(r)
+    rid = post(r, "correction", text, delay=90_000)
+    assert rid and r.app.work_one() == rid
+    with r.app.store.read() as db:
+        assert db.execute("SELECT request_key FROM runs WHERE id=?", (rid,)).fetchone()[0] == "follow:correction"
+    prompt = json.loads(r.model.calls[-1]["messages"][0]["content"])
+    assert prompt["request"] == text and prompt["turns"][-1]["answer"] == "上一条回复"
+    assert deliver(r).text == "这就接着看。"
+    assert not r.app.participation(ROOM)["used"]
+
+
+@pytest.mark.parametrize("case", ["expired", "other", "interrupted", "mention", "quote", "pending", "unknown", "reset"])
+def test_implicit_continuation_requires_an_uninterrupted_owned_receipt(trial, case):
+    r = trial
+    r.model.replies = ["之前的答复"]
+    run(r, "找三张照片")
+    if case != "pending":
+        deliver(r, "uncertain" if case == "unknown" else "confirmed")
+    if case in ("interrupted", "quote"):
+        assert not post(r, "b", "别人的话", actor="bob")
+    if case == "reset":
+        with r.app.store.write() as db:
+            db.execute("INSERT INTO conversation_resets VALUES(?,?,1)", (ROOM.key, ALICE))
+    assert not post(r, "again", "照片呢 @小王" if case == "mention" else "照片呢",
+                    actor="bob" if case == "other" else ALICE,
+                    reply="b" if case == "quote" else "", delay=90_001 if case == "expired" else 100)
+    assert not r.app.work_one()

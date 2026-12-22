@@ -80,7 +80,7 @@ def _delivery(db, row):
     states = [
         item[0]
         for item in db.execute(
-            "SELECT state FROM outbox WHERE s=? AND run=? ORDER BY part", (row["s"], owner)
+            "SELECT state FROM outbox WHERE s=? AND run=? AND part>=0 ORDER BY part", (row["s"], owner)
         )
     ]
     if not states:
@@ -224,11 +224,27 @@ def summary(db, row, *, public=False, item=""):
     return data
 
 
-def _recent(db, s, actor, through, now, *, quote="", exceptional=True, automatic=False, before=None):
+def _recent(db, s, actor, through, now, *, quote="", exceptional=True, automatic=False, before=None, explain=False):
     row = lookup.target(db, s, actor, through, now, quote=quote, automatic=automatic, before=before)
     if not row:
         return None
     public = row["actor"] != actor
+    # A plain response to an unresolved task is not evidence of a new operation.
+    # Follow exactly one pinned edge, never search backwards for a convenient error.
+    if not (quote or public) and row["state"] == "committed" and row["reason"] == "answer":
+        root = db.execute(
+            "SELECT r.*,d.expires AS cutoff FROM diagnostic_refs d JOIN runs r "
+            "ON r.s=d.s AND r.id=d.source AND r.revision=d.revision AND r.actor=? "
+            "WHERE d.s=? AND d.run=? AND NOT d.public AND NOT EXISTS("
+            "SELECT 1 FROM diagnostic_steps t WHERE t.s=d.s AND t.run=d.run AND t.revision=?) "
+            "AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.s=d.s AND o.run=d.run "
+            "AND (o.kind!='text' OR o.state!='confirmed'))",
+            (actor, s, row["id"], row["revision"]),
+        ).fetchone()
+        if root:
+            if now >= root["cutoff"] or not lookup.visible(db, root, now):
+                return None
+            row = root
     last = (
         db.execute(
             "SELECT max(at) FROM trace WHERE s=? AND run=? AND (stage='run' "
@@ -237,15 +253,20 @@ def _recent(db, s, actor, through, now, *, quote="", exceptional=True, automatic
         ).fetchone()[0]
         or row["anchor"]
     )
-    if not 0 <= now - last < TTL_MS:
+    if not 0 <= now - last < lookup.ISSUE_MS:
         return None
     info = summary(db, row, public=public, item=quote)
+    issue = not public and info["status"] in ("partial", "failed")
+    if now - last >= TTL_MS:
+        if not (explain and issue):
+            return None
+        info["historical"] = True
     if exceptional and (public or info["status"] == "completed"):
         return None
-    return row, info, last + TTL_MS, public
+    return row, info, last + (lookup.ISSUE_MS if issue else TTL_MS), public
 
 
-def previous(db, run, now, *, quote=''):
+def previous(db, run, now, *, quote='', explain=False):
     """Use one source for both execution and delivery, even if older receipts arrive late."""
     recent = _recent(
         db,
@@ -255,7 +276,7 @@ def previous(db, run, now, *, quote=''):
         now,
         exceptional=False,
         automatic=True,
-        before=run["id"], quote=quote,
+        before=run["id"], quote=quote, explain=explain,
     )
     bound = db.execute("SELECT source,revision,expires FROM diagnostic_refs WHERE s=? AND run=?",
                        (run["s"],run["id"])).fetchone()

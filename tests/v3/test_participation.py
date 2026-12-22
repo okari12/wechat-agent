@@ -108,7 +108,7 @@ def test_bubble_only_after_real_silence_and_no_personal_preferences_in_reply(rig
     ask(rig, "remember", "记住我爱吃饭", {"action": "remember", "text": "我爱吃饭"})
     deliver(rig)
     rig.app.set_participation(ROOM, bubble=True, quiet_s=600)
-    assert not post(rig, "quiet", "开始聊天")
+    assert not post(rig, "quiet", "开始聊天", delay=90_001)
     assert not post(rig, "still", "不够安静", delay=599_999)
     rig.model.replies = ["大家好！"]
     before = len(rig.model.calls)

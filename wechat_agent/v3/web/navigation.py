@@ -25,10 +25,9 @@ def register(public, url, title):
 
 
 def followable(public):
-    # Search permission is independent of opening a link. A request to use only the supplied
-    # originals, a scheduled delegation never grants open navigation.
+    # Navigation needs reading authority and a request permitting new public sources.
     return (public.can_fetch and public.egress.search and not public.site.unresolved
-            and not (public.auto or public.hosted or public.run["job"]))
+            and not (public.auto or public.hosted))
 
 
 def checked(public, value):

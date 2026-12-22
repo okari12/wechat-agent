@@ -39,7 +39,7 @@ def test_empty_mention_waits_only_for_the_same_person_in_the_same_room_and_only_
     rig.now[0] += 1
     rig.model.replies = ["可以帮你记住偏好。"]
     assert rig.app.work_one() == run and "记住" in deliver(rig).text
-    assert not say(rig, "new", "其他消息")
+    assert not say(rig, "new", "其他消息", ms=90_001)
     assert "隔壁" not in str(rig.model.calls) and "我有事" not in str(rig.model.calls)
 
 

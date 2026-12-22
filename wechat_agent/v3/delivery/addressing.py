@@ -10,6 +10,22 @@ PLAIN = {"plain_ambiguous", "plain_picker", "plain_unavailable", "plain_unverifi
 OMITTED = {"missing", "limit"}
 
 
+def provisional(kind, requested, caption):
+    """Record the packet's physical layout before the device reports native addressing."""
+    actual = {"kind": kind, "layout": "bundle" if kind == "forward_bundle" else "direct",
+              "asset_ids": requested["asset_ids"], "mention_user_ids": [], "reply_to": "none"}
+    if caption:
+        actual["caption"] = True
+    reasons = []
+    if requested.get("layout", "auto") not in ("auto", actual["layout"]):
+        reasons.append("layout_unsupported")
+    if requested.get("reply_to") not in (None, "", "none"):
+        reasons.append("reply_unsupported")
+    if requested.get("mention_user_ids"):
+        reasons.append("mention_unsupported")
+    return actual, reasons
+
+
 def member_id(s, actor):
     return digest("wx-member", s, actor)
 

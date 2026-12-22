@@ -10,6 +10,7 @@ from ..contracts import Rejected, digest, identity
 from ..execution.tools import REMOTE_READ, Tool, schema
 from ..persistence.runtime import check_lease, read_deadline
 from ..scheduling.calendar import window
+from .media import offered_read
 
 
 @dataclass(frozen=True)
@@ -243,15 +244,16 @@ class Routes:
         )
         return service.name, value, issue(self.turn, self.run, service, key, page, value)
 
-    def offer(self, invoke, egress):
+    def offer(self, invoke, egress, access, *, media=True):
         fields = {"query": {"type": "string", "description": "公开搜索词，可改写、翻译并使用 site:、双引号等检索操作符。", "minLength": 1, "maxLength": 160},
                   "scope": {"type": "string", "enum": self.options(), "description": "检索渠道。"},
-                  "include_media": {"type": "boolean", "description": "同时取原图。"},
                   "cursor": {"type": "string", "maxLength": 32, "description": "仅续页用上次游标，首次省略。"}}
-        spec = schema("web_search", "搜索公开资料，返回摘要、来源与媒体句柄。",
+        fields["include_media"] = {"type": "boolean", "description": "同时取原图，返回媒体句柄。"}
+        spec = schema("web_search", "搜索公开资料，返回摘要和来源。",
                       fields, optional=fields.keys() - {"query"})
-        return Tool(spec, invoke, REMOTE_READ, partial(self.after_search, egress),
+        tool = Tool(spec, invoke, REMOTE_READ, partial(self.after_search, egress),
                     bind_choices=True, canonical=self.query_key, lookup="public")
+        return offered_read(tool, access, images_only=True, enabled=media)
 
     def index(self, query, timeout):
         service = self.turn.web

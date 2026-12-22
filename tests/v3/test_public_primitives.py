@@ -11,8 +11,9 @@ from wechat_agent.v3.web import browser_worker, clips
 from wechat_agent.v3.web.http import Unsafe
 
 from .native_support import names, result, run, tools
-from .support import deliver
+from .support import ALICE, ROOM, deliver
 from .test_controlled_browser import browser_trial, html, require_chromium
+from .test_job_tasks import ONCE, change, current, request
 from .test_public_reader import BODY, HOST, reader
 from .test_read_assets import approved
 from .test_video import movies as movies  # noqa: PLC0414
@@ -25,7 +26,23 @@ def command(key, action, **args):
     return tools((key, "browser", dict(args, action=action)))
 
 
-def test_first_turn_direct_url_html_index_follow_title_then_detail(trial):
+def visit(trial, scheduled, prompt):
+    if not scheduled:
+        run(trial, prompt)
+        return
+    # An explicit public URL needs page access, not permission to search.
+    trial.app.set_web(ROOM, enabled=True, search=False)
+    trial.app.grant(ROOM, ALICE, {"links.read", "schedule.agent"}, denied={"web.search"})
+    spec = request(trial, ONCE)
+    spec["task"].update(objective=prompt + " " + INDEX, evidence="public", output="text")
+    change(trial, **spec)
+    trial.now[0] = current(trial).next_at
+    assert trial.app.register_due() == 1 and trial.app.work_one()
+    assert "web_search" not in names(trial.model.calls[0])
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_first_turn_direct_url_html_index_follow_title_then_detail(trial, scheduled):
     hits = []
 
     def page(request):
@@ -43,28 +60,31 @@ def test_first_turn_direct_url_html_index_follow_title_then_detail(trial):
 
     def follow():
         links = result(trial.model.calls[-1], "toc")["items"][0]["links"]
-        assert len(links) == 12 and "第42集" in links[0]["label"]
+        assert len(links) == 24 and "第42集" in links[0]["label"]
         assert links[1]["label"] == "第3集封面"
         assert "never-release" not in str(trial.model.calls)
         return tools(("detail", "web_fetch", {"target": links[0]["ref"]}))
 
     trial.app.web = reader(page)
     trial.model.replies = [tools(("toc", "web_fetch", {"target": INDEX})), follow, "第二页提到双口。"]
-    run(trial, "从目录页点进去看看最新的那一集")
+    visit(trial, scheduled, "从目录页点进去看看最新的那一集")
     assert hits == ["/videos/drama", DETAIL]
     assert result(trial.model.calls[-1], "detail")["items"][0]["text"] == BODY
     assert "双口" in deliver(trial).text
 
 
-def test_navigation_only_page_offers_bounded_links_without_mistaking_menu_for_article(trial):
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_navigation_only_page_offers_bounded_links_without_mistaking_menu_for_article(trial, scheduled):
     anchors = "".join(f'<a href="/p/{i}"><img alt="分集{i}"></a>' for i in range(40))
     page = f'<nav><a href="/login">登录</a><a hidden href="/private">隐藏</a>{anchors}</nav>'
     trial.app.web = reader(lambda req: html(page))
     trial.model.replies = [tools(("index", "web_fetch", {"target": INDEX})), "共有多个分集。"]
-    run(trial, "请看目录")
+    visit(trial, scheduled, "请看目录")
     item, = result(trial.model.calls[-1], "index")["items"]
     assert not item["text"]
-    assert [link["label"] for link in item["links"]] == [f"分集{i}" for i in range(12)]
+    labels = [link["label"] for link in item["links"]]
+    # A navigation-only page offers at most 24 entries, including the discarded login link.
+    assert labels == [f"分集{i}" for i in range(23)]
 
 
 @pytest.mark.parametrize("target", [

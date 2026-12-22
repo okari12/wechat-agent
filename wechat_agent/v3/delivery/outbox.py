@@ -10,6 +10,7 @@ from ..contracts import Packet, Rejected, encode, identifier, identity, parse
 from ..documents.formats import MIME
 from ..execution.submission import Route
 from ..persistence.storage import trace, valid
+from ..scheduling import alerts
 from . import addressing, devices
 
 LEASE = 60_000
@@ -53,18 +54,7 @@ def _prefix(rows, route):
 def _put(db, s, rid, now, part, kind, text, asset, *, route, handles=(), deadline=None, caption=False):
     """Persist the requested form separately from the device-safe rendering."""
     requested = {**route.declaration(), "asset_ids": list(handles)}
-    reasons = []
-    layout = "bundle" if kind == "forward_bundle" else "direct"
-    if route.layout not in ("auto", layout):
-        reasons.append("layout_unsupported")
-    if route.reply_to not in ("", "none"):
-        reasons.append("reply_unsupported")
-    if route.mentions:
-        reasons.append("mention_unsupported")
-    actual = {"kind": kind, "layout": layout, "asset_ids": list(handles),
-              "mention_user_ids": [], "reply_to": "none"}
-    if caption:
-        actual["caption"] = True
+    actual, reasons = addressing.provisional(kind, requested, caption)
     if kind == "text" and ("reply_unsupported" in reasons or route.mentions):
         run = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (s, rid)).fetchone()
         prefix = _prefix(scene.reply_targets(db, run), route)
@@ -118,17 +108,24 @@ def submit(db, run, now, plan, reply, rows, *, bundle=False):
     media_only = rows and selection.only and not plan.change
     text = plan.with_receipt(reply) if plan else reply.text
     files = any(row["mime"] in MIME.values() for row in rows)
-    if bundle and rows and not files and not (plan and plan.change) and route.layout != "direct":
-        return present(db, run, rows, now, part=0, route=route, caption="" if media_only else text)
+    caption = "" if media_only else text
+    eligible = bool(rows) and not plan.change
+    combine = not files and (
+        route.layout == "bundle" or route.layout == "auto" and len(rows) + bool(eligible and caption) >= 4
+    )
+    if combine and eligible and bundle:
+        return present(db, run, rows, now, part=0, route=route, caption=caption)
     part = 0
     if not media_only and not reply.shared:
-        enqueue(db, run["s"], run["id"], now, text, reply.asset, kind=reply.kind, route=route,
+        # A separate caption/transaction receipt is not a failed attempt at bundling the originals.
+        header = Route("direct", route.reply_to, route.mentions) if combine and len(rows) >= 2 else route
+        enqueue(db, run["s"], run["id"], now, text, reply.asset, kind=reply.kind, route=header,
                 deadline=run["deadline"] if run["job"] else None)
         part += 1
     if rows:
         if files and len(rows) > 3:
             raise Rejected("invalid_asset")
-        groups = [(row,) for row in rows] if files or route.layout == "direct" else [rows]
+        groups = [rows] if combine else [(row,) for row in rows]
         for index, group in enumerate(groups, start=part):
             present(db, run, group, now, part=index, route=Route(route.layout) if index else route)
 
@@ -178,6 +175,8 @@ def _proof(parts):
 
 def _can_send(db, item, now):
     run = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (item["s"], item["run"])).fetchone()
+    if item["part"] == alerts.NOTICE:
+        return item["kind"] == "text" and not item["asset"] and alerts.authorized(db, run)
     if (run["state"] != "committed" or not valid(db, run, now=now)
             or scene.candidate(run) and scene.overtaken(db, run)
             or run["reason"] == "progress"):
@@ -196,9 +195,11 @@ def _transition(db, item, state, now, *, ready=None):
                (state, ready, item["s"], item["id"]))
     if state in ("failed", "cancelled", "expired", "pending") and item["current"]:
         db.execute("DELETE FROM address_attempts WHERE s=? AND attempt=?", (item["s"], item["current"]))
-    if state in ("failed", "cancelled", "expired"):
+    if item["part"] >= 0 and state in ("failed", "cancelled", "expired"):
         db.execute("UPDATE outbox SET state='cancelled' WHERE s=? AND run=? AND part>? AND state='pending'",
                    (item["s"], item["run"], item["part"]))
+        if state != "cancelled":
+            alerts.notify(db, item["s"], item["run"], "delivery_" + state, now)
     trace(db, item["s"], item["run"], "delivery", state, now)
 
 
@@ -225,10 +226,12 @@ class Delivery:
 
     @staticmethod
     def _candidates(db, s, now):
+        # Preserve order until submission resolves. An unknown receipt is never a retry permit
+        # and must not strand the other independently validated packets in this submission.
         return db.execute(
             "SELECT * FROM outbox o WHERE s=? AND state='pending' AND ready<=? AND expires>? "
             "AND attempts<? AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.s=o.s AND p.run=o.run "
-            "AND p.part<o.part AND p.state!='confirmed') ORDER BY ready,rowid",
+            "AND p.part<o.part AND p.state NOT IN ('confirmed','uncertain')) ORDER BY ready,rowid",
             (s, now, now, MAX_ATTEMPTS),
         )
 

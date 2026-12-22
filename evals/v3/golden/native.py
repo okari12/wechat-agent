@@ -79,7 +79,7 @@ def scripted_exchange(data, messages, tools):
         if not ids:
             ids = [h for r in results for h in r.get("asset_ids", [])]
         if ids:
-            return call("attach", asset_ids=ids)
+            return call("attach", asset_ids=ids, layout="bundle" if "合并转发" in question else "auto")
     if results and "web_fetch" in offered and (retry := results[-1].get("same_article")):
         return call("web_fetch", **retry)
     items = [item for row in results for item in row.get("items", ())]

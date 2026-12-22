@@ -8,7 +8,7 @@ from wechat_agent.v3.app import Application, Message
 from wechat_agent.v3.hosted.providers import NativeRead
 from wechat_agent.v3.web.reader import Page
 
-from .support import ALICE, ROOM
+from .support import ALICE, ROOM, deliver
 
 
 def tools(*calls, content="不要发送的草稿", continuation=()):
@@ -28,6 +28,14 @@ def tools(*calls, content="不要发送的草稿", continuation=()):
 
 def names(call):
     return {t["function"]["name"] for t in call["tools"]}
+
+
+def readonly_followup(r, rid):
+    """An implicit continuation is an ordinary read, never another write permit."""
+    r.model.replies = ["知道了。"]
+    assert rid and r.app.work_one() == rid
+    assert not names(r.model.calls[-1]) & {"schedule", "memory"}
+    assert deliver(r).text == "知道了。"
 
 
 def attachment_choices(call):

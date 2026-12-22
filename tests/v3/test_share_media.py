@@ -140,8 +140,10 @@ def test_legal_discussion_uses_main_loop_preview_not_a_review_model(clips):
     assert rid and r.app.work_one(lane="share") == rid
     assert len(r.model.calls) == 2 and len(r.transfers) == 1
     assert "sampled_frames" in str(r.model.calls[0]) and "image_url" in str(r.model.calls[0])
-    packet = r.app.delivery.claim(ROOM, "desk")
-    assert packet.kind == "forward_bundle" and packet.asset.endswith(".mp4") and "法律" in packet.text
+    caption = deliver(r)
+    assert caption.kind == "text" and "法律" in caption.text
+    packet = deliver(r)
+    assert packet.kind == "video" and packet.asset.endswith(".mp4")
     assert not r.app.delivery.claim(ROOM, "desk")
 
 
@@ -323,3 +325,32 @@ def test_auto_share_cannot_skip_member_denials(visual):
     assert r.reader.calls and not r.transfers and not attachment_choices(r.model.calls[0])
     assert "attach 选取 asset_id" not in str(r.model.calls[0])
     assert deliver(r).kind == "text" and not r.app.delivery.claim(ROOM, "desk")
+
+
+@pytest.mark.parametrize(("layout", "expected"), [
+    ("auto", ["text", "image", "image"]),
+    ("direct", ["text", "image", "image"]),
+    ("bundle", ["forward_bundle"]),
+])
+def test_three_parts_prefer_direct_even_with_verified_bundle_device(visual, layout, expected):
+    r = visual
+    r.app.verified_original_devices = {(ROOM.key, "desk", "forward_bundle")}
+    rid = forward(r, layout=layout)
+    with r.app.store.read() as db:
+        actual = db.execute("SELECT kind FROM outbox WHERE s=? AND run=? ORDER BY part", (ROOM.key, rid))
+        assert [i[0] for i in actual] == expected
+
+
+@pytest.mark.parametrize("layout", ["auto", "bundle"])
+def test_caption_and_one_video_use_direct_unless_requested(clips, layout):
+    r = clips
+    r.app.verified_original_devices = {(ROOM.key, "desk", "forward_bundle")}
+    r.reader.response = replace(r.reader.response, images=())
+    forward(r, layout=layout, focus="video", answer="这是片中的那段镜头。")
+    if layout == "auto":
+        assert deliver(r).kind == "text"
+        assert deliver(r).kind == "video"
+    else:
+        packet = r.app.delivery.claim(ROOM, "desk")
+        assert packet.kind == "forward_bundle" and len(packet.parts) == 2
+    assert not r.app.delivery.claim(ROOM, "desk")

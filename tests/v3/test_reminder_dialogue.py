@@ -5,7 +5,7 @@ import pytest
 from wechat_agent.v3.app import Message
 from wechat_agent.v3.scheduling.receipts import TTL_MS
 
-from .native_support import names, receive, run
+from .native_support import names, readonly_followup, receive, run
 from .support import ALICE, MONTH, ROOM, deliver
 from .test_read_proposals import native as native  # noqa: PLC0414
 from .test_read_proposals import plan
@@ -78,7 +78,8 @@ def test_confirmed_question_allows_one_matching_owner_reply_after_restart(
     assert len(remaining) == 2
     assert [j.rule["hour"] for j in remaining if j.text == "发月报"] == [retained]
     assert "已取消" in deliver(r).text and not r.app.delivery.claim(ROOM, "desk")
-    assert not say(r, "下午那条", key="another") and not r.app.work_one()
+    readonly_followup(r, say(r, "下午那条", key="another"))
+    assert r.app.jobs(ROOM, ALICE) == remaining
 
 
 @pytest.mark.parametrize(
@@ -94,11 +95,11 @@ def test_question_that_never_reached_the_owner_or_is_superseded_cannot_authorize
     if state == "other":
         assert say(r, actor="bob") is None
     elif state == "changed_subject":
-        assert not say(r, "算了，已经没事了", key="stop")
-        assert not say(r)
+        readonly_followup(r, say(r, "算了，已经没事了", key="stop"))
+        readonly_followup(r, say(r))
     elif state == "superseded":
-        assert not say(r, "这个问题改天再说", key="later")
-        assert not say(r)
+        readonly_followup(r, say(r, "这个问题改天再说", key="later"))
+        readonly_followup(r, say(r))
     else:
         assert say(r) is None
     assert len(r.app.jobs(ROOM, ALICE)) == 3 and not r.app.work_one()
@@ -152,7 +153,7 @@ def test_latest_question_always_supersedes_positions_in_earlier_list(native, lat
     question(r)
     deliver(r, "uncertain" if latest == "uncertain" else "confirmed")
     if latest == "reset":
-        assert say(r, "没事了", key="stop") is None
+        readonly_followup(r, say(r, "没事了", key="stop"))
     r.model.replies = [cancel("第二项"), "已取消"]
     run(r, "取消第二项", key="go")
     saved = {(j.text, j.rule["hour"]) for j in r.app.jobs(ROOM, ALICE)}

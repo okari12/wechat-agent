@@ -52,7 +52,7 @@ def test_recheck_file_and_destination_after_desktop_gate(tmp_path, change):
 
 def queue_gallery(r):
     load(r, 3)
-    r.model.replies.extend([approved(r, (1, 2, 0)), "附件"])
+    r.model.replies.extend([approved(r, (1, 2, 0), layout="bundle"), "附件"])
     rid = run(r, MEDIA)
     deliver(r)
     r.app.verified_original_devices = {(ROOM.key, "desk", "forward_bundle")}
