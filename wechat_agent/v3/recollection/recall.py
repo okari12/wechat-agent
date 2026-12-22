@@ -12,14 +12,13 @@ from .sources import Sources
 
 def _catalog(sources, allowed=("chat",)):
     fields = {
-        "query": {"type": "string", "minLength": 1, "maxLength": 64, "description": "本地关键词，可换词。"},
+        "query": {"type": "string", "minLength": 1, "maxLength": 64, "description": "本地关键词，限时或指定发言人可省略。"},
         "collections": {
             "type": "array",
             "items": {"type": "string", "enum": list(allowed)},
             "minItems": 1,
             "maxItems": 1,
-            "description": "选一个来源，默认群聊。",
-            "uniqueItems": True,
+            "description": "选一项，默认本群。" if "chat" in allowed else "选择来源。",
         },
     }
     if "memory" in allowed:
@@ -29,9 +28,12 @@ def _catalog(sources, allowed=("chat",)):
         fields.update(
             window={
                 "type": "object",
-                "description": "群聊日期，北京时间 YYYY-MM-DD。",
-                "properties": {k: {"type": "string", "maxLength": 10, "description": label} for k, label in
-                               (("start", "起始日（含）。"), ("end", "结束日（含）。"))},
+                "description": "北京时间日期范围（YYYY-MM-DD），或近几天。",
+                "properties": {
+                    "start": {"type": "string", "maxLength": 10, "description": "起始日。"},
+                    "end": {"type": "string", "maxLength": 10, "description": "结束日。"},
+                    "days": {"type": "integer", "minimum": 1, "maximum": 90, "description": "近 N 天，与日期互斥。"},
+                },
                 "additionalProperties": False,
             },
             speaker={"type": "string", "maxLength": 36, "description": "发言人，可填我。"},
@@ -41,11 +43,9 @@ def _catalog(sources, allowed=("chat",)):
             fields["cursor"] = {"type": "string", "enum": handles, "description": "续页游标或回查原话的 ref，首次省略。"}
     return schema(
         "recall",
-        "查本会话历史或本人记录，返回原话、引用或游标。仅含本地记录，不查公开资料。",
+        "查本地对话或记忆，返回原话、记录或游标。",
         fields,
-        optional=tuple(fields)
-        if "chat" not in allowed or "cursor" in fields or "memory" in allowed
-        else set(fields) - {"query"},
+        optional=tuple(fields) if "chat" in allowed or "memory" not in allowed else fields.keys() - {"collections"},
     )
 
 
@@ -102,7 +102,7 @@ class Recall:
                 data["ref" if token in self.sources.refs else "cursor"] = token
             else:
                 window = args.get("window", {})
-                if type(window) is not dict or window.keys() - {"start", "end"}:
+                if type(window) is not dict or window.keys() - {"start", "end", "days"}:
                     raise Rejected("invalid_arguments")
                 data.update(window)
                 data.update({k: args[k] for k in ("query", "speaker") if k in args})
@@ -135,5 +135,5 @@ def _material(reply):
     if reply.get("source") == "memory":
         yield from (("note", item.get("ref"), item["text"]) for item in reply["items"])
         return
-    yield from ((k, reply[k]) for k in ("self_lines", "self_count", "activity") if k in reply)
+    yield from ((k, reply[k]) for k in ("self_count", "activity") if k in reply)
     yield from (("source", item["member"], item["at"], item["text"]) for item in reply.get("items", ()))

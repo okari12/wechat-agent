@@ -34,9 +34,10 @@ def test_text_alone_never_creates_a_schedule_or_system_receipt(service, prompt):
     assert deliver(r).text == "你希望我在哪儿提醒你？"
 
 
-def test_local_time_is_supplied_by_host_and_rechecked_when_committing(service):
+@pytest.mark.parametrize("clock", [SINGLE["trigger"], {"kind": "at", "after_minutes": 542}])
+def test_local_time_is_supplied_by_host_and_rechecked_when_committing(service, clock):
     r = service
-    r.model.replies = [tools(("write", "schedule", SINGLE)), "已经在所有群里设好了"]
+    r.model.replies = [tools(("write", "schedule", dict(SINGLE, trigger=clock))), "已经在所有群里设好了"]
     rid = run(r, ORDER)
     assert r.app.status(ROOM, ALICE, rid)["reason"] == "create"
     typ = next(t["function"] for t in r.model.calls[0]["tools"] if t["function"]["name"] == "schedule")
@@ -52,7 +53,7 @@ def test_local_time_is_supplied_by_host_and_rechecked_when_committing(service):
     [
         {"kind": "at", "local": "2027-01-01 10:00"},
         {"kind": "at", "local": LOCAL, "after_minutes": 10},
-        {"kind": "at", "after_minutes": 542},
+        {"kind": "at", "after_minutes": 543},
         {"kind": "monthly", "day": 1},
     ],
 )

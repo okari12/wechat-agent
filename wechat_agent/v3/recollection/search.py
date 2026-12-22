@@ -180,6 +180,13 @@ class Retrieval:
         return self._result
 
     def page(self, db, view, query, *, before=None, offset=0):
+        if not query:
+            # Browsing is scoped by a day range or speaker. Page over visible originals only.
+            rows = list(view.select(db, limit=PAGE + 1, predicate="AND (at,seq)<(?,?)" if before else "",
+                                    params=tuple(before or ())))
+            picked = {row["seq"]: "" for row in rows[:PAGE]}
+            pending = {"before": [rows[PAGE-1]["at"], rows[PAGE-1]["seq"]]} if len(rows) > PAGE else None
+            return picked, pending, None
         order, older, state = self._rank(db, view, query, before)
         picked = dict(order[offset : offset + PAGE])
         pending = None

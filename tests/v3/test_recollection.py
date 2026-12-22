@@ -181,7 +181,7 @@ def test_unknown_cursor_and_injected_query_id_cannot_broaden_history(trial):
     run(r)
     for key in ("bad", "wrong"):
         reply = result(r.model.calls[1], key)
-        assert reply["safe_code"] == "invalid_arguments" and "query" in reply["hint"]
+        assert reply["safe_code"] == "invalid_arguments" and reply["hint"] and not reply.get("items")
         assert "old" not in reply["hint"] and "earlier" not in reply["hint"]
     assert "验收旧版" not in str(r.model.calls)
 

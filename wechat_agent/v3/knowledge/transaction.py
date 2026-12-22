@@ -18,8 +18,8 @@ SLOTS = sorted(ledger.UNIQUE | {"likes", "avoids", "fact", "joke", "plan", "deci
 def spec(schema):
     string = {"type": "string", "minLength": 1, "maxLength": 160}
     fields = {"slot": {"type": "string", "enum": SLOTS, "description": "address 仅本人确认的称呼。自述 fact，玩笑 joke，未定 plan，授权群决议 decision。"},
-              "value": {**string, "description": "有依据的值。length 为简短或详细，order 为结论在前或自然顺序，视频交付偏好 video_delivery 为 body（发视频本体）、link（只发链接）或 ask（先问）。"},
-              "evidence": {**string, "description": "本人本次发言的原文片段。"}}
+              "value": {**string, "description": "忠于证据的精简值。第三方信息只能作本人笔记，不是本人偏好，不评人。length 为简短或详细，order 为结论在前或自然顺序，视频交付偏好 video_delivery 为 body（发视频本体）、link（只发链接）或 ask（先问）。"},
+              "evidence": {**string, "description": "本人本次正文中的原文证据，引用内容不能授权。"}}
     entry = {"type": "object", "additionalProperties": False, "required": list(fields), "properties": fields}
     return schema("memory", "按本人明确授权保存、更正或遗忘记录，返回本批暂存结果。",
         {"op": {"type": "string", "enum": ["save", "correct", "forget", "retract"], "description": "保存、更正、遗忘或撤回。"},
@@ -35,27 +35,19 @@ def _claim(body, entry, actor):
     if slot not in SLOTS or not all(isinstance(x, str) and 0 < len(x) <= 160 and clean(x, 160) == x and
                                     egress.redact(x) == x and "[已隐藏]" not in x for x in (value, quote)):
         raise Rejected("memory_evidence")
-    stage = signals.stage(body)
-    if quote not in body or quote not in egress.unquoted(body) or slot != "joke" and stage == "banter":
+    start = body.find(quote)
+    if start < 0 or not egress.unquoted(body)[start:start+len(quote)].strip("□ ") or share_review.denies(value):
         raise Rejected("memory_evidence")
-    if slot in ledger.PREFERENCES:
-        if value not in ledger.PREFERENCES[slot]:
-            raise Rejected("invalid_arguments", field="entries")
-    elif value not in quote:
-        # Keep a verifiable span instead of the model's inference. Never infer an alias.
-        if slot in {"address", "decision"}:
-            raise Rejected("memory_evidence")
-        value = quote
-    if slot == "address" and (aliases.clean_name(value, actor) != value or value in {"什么", "谁", "啥"}):
+    if slot in ledger.PREFERENCES and value not in ledger.PREFERENCES[slot]:
+        raise Rejected("invalid_arguments", field="entries")
+    if slot == "address" and (value not in quote or aliases.clean_name(value, actor) != value or value in {"什么", "谁", "啥"}):
         raise Rejected("memory_evidence")
-    if slot == "decision" and (stage != "statement" or "群" not in body or "我喜欢" in body):
+    if slot == "decision" and (value not in quote or signals.stage(body) != "statement"):
         raise Rejected("memory_forbidden")
-    if slot not in ledger.PREFERENCES and slot != "joke" and (
-        any(x in body for x in ("他", "她", "别人", "我爸")) or slot != "plan" and signals.stage(quote) == "proposal"
-        or slot != "decision" and "我" not in body
-    ):
+    if slot == "fact" and signals.stage(quote) == "proposal":
         raise Rejected("memory_evidence")
-    start = body.index(quote)
+    if Purpose.of(value).assessment:
+        raise Rejected("memory_evidence")
     return asdict(ledger.Fact(slot, value, start, start + len(quote)))
 
 
@@ -63,7 +55,7 @@ def plan(db, run, args, now, pending=()):
     event = inputs(db, run)[-1]
     body = event["body"]
     if (not run.get("read") or not run["request_key"].startswith("event:") or run["revision"] != 1
-            or event.get("binding") or event.get("parts") or egress.indirect_order(body)):
+            or event.get("binding") or event.get("parts") or not egress.authored(body)):
         raise Rejected("memory_evidence")
     if not db.execute("SELECT 1 FROM events WHERE s=? AND key=? AND actor=? AND body=? AND request "
                       "AND NOT excluded AND origin='live' AND kind='text'",
@@ -78,10 +70,12 @@ def plan(db, run, args, now, pending=()):
         raise Rejected("invalid_arguments", field="refs" if deleting or refs or op == "correct" else "entries")
     if max(len(entries), len(refs)) > 8:
         raise Rejected("batch_limit")
-    if not deleting and (event["reply_to"] or share_review.denies(body) or Purpose.of(body).assessment or
-            any(x in body for x in ("别记住", "别记下", "不要记", "不许记", "他喜欢", "她喜欢", "他说", "翻译", "能力", "人品", "很笨"))):
+    if not deleting and (share_review.denies(body) or Purpose.of(body).assessment or
+            any(x in egress.unquoted(body) for x in ("别记住", "别记下", "不要记", "不许记"))):
         raise Rejected("memory_evidence")
     claims = [_claim(body, e, run["actor"]) for e in entries]
+    if signals.stage(body) == "banter" and any(c["slot"] != "joke" for c in claims):
+        raise Rejected("memory_evidence")
     scopes = {c["slot"] == "decision" for c in claims} | {r.startswith("g-") for r in refs}
     if len(scopes) > 1:
         raise Rejected("memory_forbidden")
@@ -89,7 +83,7 @@ def plan(db, run, args, now, pending=()):
     if shared:
         ledger.authorize_shared(db, run["s"], run["actor"])
     rows = ledger.records(db, run["s"], run["actor"], now, shared=shared)
-    if event["reply_to"]:
+    if event["reply_to"] and op != "save":
         rows = ledger.quoted(db, run, rows, event["reply_to"])
     previous = {ledger.handle(run, r): r for r in rows if r["seq"] < event["seq"]}
     if any(r not in previous for r in refs):

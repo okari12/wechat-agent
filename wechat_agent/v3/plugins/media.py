@@ -83,21 +83,18 @@ ILLUSTRATIONS_HANDLER = Handler(
 )
 
 
-def voice_requested(body):
-    """Paid synthesis requires a direct request for spoken output, never a quoted instruction."""
-    return (derived.deliverable(body) and not egress.indirect_order(body) and "不要" not in body
-            and any(marker in body for marker in ("用语音", "语音回答", "语音回复", "语音说", "语音朗读",
-                                                 "条语音", "个语音", "读给我听", "念给我听")))
-
-
 def voice_spec(schema):
-    return schema("voice", "用当前角色的音色回复或朗读，返回语音暂存结果。",
+    return schema("voice", "按本人要求用当前角色音色回复或朗读，返回语音暂存结果。",
                   {"text": {"type": "string", "minLength": 1, "maxLength": 120, "description": "简短自然的口语，不承诺未执行的操作。"}})
 
 
 def voice_proposal(body, args):
     text = args.get("text")
-    if not voice_requested(body) or set(args) != {"text"} or not isinstance(text, str):
+    mandate = egress.authored(body)
+    if not mandate or not derived.deliverable(body) or any(
+            s in mandate for s in ("别用语音", "不要语音", "不要用语音", "别念", "别读出")):
+        raise Rejected("missing_authorization")
+    if set(args) != {"text"} or not isinstance(text, str):
         raise Rejected("missing_authorization")
     if (not 1 <= len(text) <= 120 or not text.isprintable() or conversation.wechat_text(text) != text
             or egress.redact(text) != text or "[已隐藏]" in text or "://" in text

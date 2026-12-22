@@ -96,7 +96,7 @@
 
 | 工具 | 模型可提供的强类型参数 | 返回与约束 |
 |---|---|---|
-| `recall` 只读 | `query`、`collections=["chat"]`、`speaker` 和 `window={start,end}`。单用 `cursor` 续页或回查本轮原话。本人记忆和群决议分别选 `["memory"]` 和 `["decisions"]` | [工具契约](../wechat_agent/v3/recollection/recall.py)限定本群、本轮、北京时间。`items` 只放群友原话，`topics` 组织演进步骤，`assistant_context` 仅供续问。 |
+| `recall` 只读 | `collections=["chat"]` 可配 `speaker` 和 `window={start,end}` 或 `window={days:3}`。日期为北京时间，天数从提问时刻向前计算，限定范围或发言人即可省略 `query`。单用 `cursor` 续页或回查本轮原话。本人记忆和群决议分别选 `["memory"]` 和 `["decisions"]` | [工具契约](../wechat_agent/v3/recollection/recall.py)限定本群、本轮、北京时间。`items` 只放群友原话，`topics` 组织演进步骤，`assistant_context` 仅供续问。 |
 | `memory` 提案 | `op` 取 `save / correct / forget / retract`。保存或更正传 `entries`，每项含 `slot, value, evidence`。更正、遗忘或撤销传本轮 `refs` | [本轮引用](../wechat_agent/v3/knowledge/transaction.py)由宿主绑定。每批至多 8 项，提交前重验主体、来源、版本和权限，统一原子提交。 |
 
 模型不得传入 `scope_id`、裸 `wxid`、自授权限、强制分类或指定另一个人的写入身份。查“我”取当前可信发言人，查别名只解析本群获准候选。`recall` 不写记忆，`memory` 不负责发消息或创建提醒。更正、遗忘不依赖模型复述旧值。遇同名、多条命中、引用失效或授权变化，返回待澄清、已失效或无权限，不能按相似度猜对象。
@@ -105,7 +105,7 @@
 
 | 边界 | 当前处理 |
 |---|---|
-| 个人记忆 | 归纳值与证据片段分开，证据必须来自获准原消息。多条变更各自绑定来源 |
+| 个人记忆 | 归纳值与证据片段分开，证据来自本人本次正文。回复他人时不能把被引用内容当授权。家人生日等信息只写入本人笔记。多条变更各自绑定来源 |
 | 群聊检索 | 支持换词和本地分词。查询词只用于找线索，不能直接成为事实或自动外发 |
 | 身份 | 在本群授权范围内解析成员和别名。同名或指代不清时先澄清 |
 

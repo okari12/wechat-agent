@@ -55,10 +55,11 @@ def paid(trial):
     return r
 
 
-def test_paid_image_must_be_reviewed_then_previewed_and_attached(paid):
+@pytest.mark.parametrize("order", [ORDER, "我同意付费，画一张小猫插画。"])
+def test_paid_image_must_be_reviewed_then_previewed_and_attached(paid, order):
     r = paid
     r.model.replies = [DRAW, ALLOW, preview(r), pick(r), "小猫来了"]
-    run(r, ORDER)
+    run(r, order)
     assert len(r.paid) == 1 and r.paid[0].prompt == "小猫插画"
     assert set(vars(r.paid[0])) == {"prompt", "request_id"}
     assert attachment_limit(r.model.calls[0]) > 0 and not attachment_choices(r.model.calls[0])
@@ -141,8 +142,12 @@ def test_invalid_or_unreviewed_image_never_published(paid, bad):
 def test_missing_or_unsafe_mandate(paid, body):
     paid.model.replies = [DRAW, "没有生成。"]
     run(paid, body)
-    assert all("create_image" not in names(call) for call in paid.model.calls)
     assert not paid.paid
+    with paid.app.store.read() as db:
+        assert not db.execute("SELECT 1 FROM model_usage WHERE stage='hosted_image'").fetchone()
+        assert not db.execute("SELECT 1 FROM rendered_assets").fetchone()
+    if paid.model.calls and "create_image" in names(paid.model.calls[0]):
+        assert last_tool(paid)["safe_code"] != "ok"
 
 
 @pytest.mark.parametrize(
@@ -177,8 +182,8 @@ def test_absent_capability_or_consent_never_spends(paid, mode):
     r.model.replies = [choose, "没有生成。", "未成功。"]
     run(r, ORDER)
     assert not r.paid
-    if mode not in ("injected", "revoke"):
-        assert not r.model.calls
+    if mode in ("disabled", "no_port", "rights", "vision"):
+        assert all("create_image" not in names(c) for c in r.model.calls)
     with r.app.store.read() as db:
         assert not db.execute("SELECT 1 FROM model_usage WHERE stage='hosted_image'").fetchone()
 

@@ -81,7 +81,7 @@ HANDLERS = (
 def local_tools(db, batch, visible, event, grants):
     """Register typed actions. Only evidence supplied directly by this speaker can authorize a write."""
     run, body = batch.run, event["body"]
-    if not batch.turn.native_read.actions or not body or egress.indirect_order(body) or assistant.addressed(db, run, event["reply_to"]):
+    if not batch.turn.native_read.actions or not egress.authored(body) or assistant.addressed(db, run, event["reply_to"]):
         return
     if "group_insights" in visible and not event["reply_to"]:
         batch.register(reports.spec(), lambda db, n, a, p: [reports.output(body, a)])
@@ -98,7 +98,7 @@ def local_tools(db, batch, visible, event, grants):
             pending = (d for a in prior for d in a.get("plan", ()))
             return [{"action": "record_memory", "plan": transaction.plan(db, run, args, now, pending)}]
         batch.register(transaction.spec(schema), save, local=True)
-    if not event["reply_to"] and "voice_output" in visible and outputs.voice_requested(body):
+    if not event["reply_to"] and "voice_output" in visible:
         batch.register(outputs.voice_spec(schema), lambda db, n, a, p: [outputs.voice_proposal(body, a)])
     if not event["reply_to"] and "stickers" in visible and (labels := outputs.labels(db, run)):
         batch.register(outputs.sticker_spec(schema, labels), lambda db, n, a, p: [outputs.sticker_proposal(db, run, a)])
@@ -141,7 +141,7 @@ def assemble(turn, run, actions):
             actions.require(db, run, "recall")
         elif direct and "grounded_memory" in visible:
             notes = view.bind(turn, run, event, actions, lambda: [d for a in batch.pending() for d in a.get("plan", ())])
-        private = bool(history and (isinstance(history, activity.ActivityHistory) or getattr(history, "count_only", False)))
+        private = bool(history)
         targets = [] if private or timer or auto or question else scene.reply_targets(db, run, device=True)
         addresses, wire = scene.project_targets(targets)
         boundary = egress.Egress.bind(body, handles=set(wire).union(wire.values(), files.withheld if files else ()),

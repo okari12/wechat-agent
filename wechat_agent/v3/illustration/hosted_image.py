@@ -15,7 +15,7 @@ from ..execution.tools import SINGLE_SEND_SECONDS, Policy, Tool, schema
 from ..hosted import billing
 from ..hosted.image_port import checked_png, refusal
 from ..media import vision
-from ..persistence.runtime import check_lease, read_deadline, renew_step
+from ..persistence.runtime import read_deadline, renew_step
 from ..persistence.storage import trace
 from ..policy import quota
 from ..web import screening as share_review
@@ -26,29 +26,25 @@ _STAGE = "hosted_image"
 _POLICY = Policy(exclusive=True, external=True, timeout_s=SINGLE_SEND_SECONDS, max_chars=512)
 
 
-def bind(db, turn, run, actions, event, *, paid=True):
-    prompt = brief(run, event, paid=paid)
-    if not prompt:
-        return None
-    port = turn.native_read.hosted_image
-    if not paid and (not port or port.billing != "included" or _STAGE not in actions.visible(db, run)[0]):
-        return None
-    actions.require(db, run, _STAGE)
-    if not port:
-        raise MissingCapability("service_unavailable", _STAGE)
+def bind(db, turn, run, actions, event, *, local):
+    """Capability selects the renderer. A billable call also needs a current spending mandate."""
+    paid = turn.native_read.hosted_image.billing != "included"
     try:
+        prompt = brief(run, event, paid=paid)
+    except Rejected:
+        prompt = None
+    if not prompt and (local or not paid):
+        return None
+    item = HostedImage(turn, run, actions, prompt)
+    try:
+        item.require(db)
         from PIL import Image
 
         Image.init()
         if "PNG" not in Image.OPEN or "PNG" not in Image.SAVE:
-            raise MissingCapability("service_unavailable", _STAGE)
-    except ImportError:
-        raise MissingCapability("service_unavailable", _STAGE) from None
-    item = HostedImage(turn, run, actions, prompt)
-    item.require(db)
-    if paid and not item.attempted(db):
-        now = turn.clock()
-        item.check_budget(db, check_lease(db, run, now), now, selecting=True)
+            return None
+    except (ImportError, Rejected):
+        return None
     return item
 
 
@@ -80,11 +76,11 @@ class HostedImage(Draft):
             (self.run["s"], self.run["id"], _STAGE),
         ).fetchone()
 
-    def check_budget(self, db, current, now, *, selecting):
+    def check_budget(self, db, current, now):
         self.port.check_limit(db, self.run["s"], now)
         budget, rates = self.turn.budget, self.port.rates
         # Visual review, selecting the preview, selecting the attachment and the final response.
-        exchanges = 4 + int(selecting)
+        exchanges = 4
         floor = budget.estimate("", '{"messages":[],"tools":[]}')
         if type(floor) is not int or floor <= 0:
             raise Rejected("turn_budget")
@@ -106,20 +102,20 @@ class HostedImage(Draft):
             for o in observations
         ):
             return
-        spec = schema(
-            "create_image",
-            "按授权生成一张图并返回待预览的图片句柄。不可重试或推断费用。",
-            {"prompt": {"type": "string", "minLength": 2, "maxLength": 320, "description": "本轮授权的绘图描述，付费时严格使用指定原文。",
-                        **({"enum": [self.prompt]} if self.port.billing == "fixed" else {})}},
-        )
-        yield Tool(spec, self.create, _POLICY, after=self.after, version=3, bind_choices=True, serial=True)
+        cost = "包含在当前额度中。" if self.port.billing == "included" else "按次收费，需本次本人明确同意付费。"
+        spec = schema("create_image", "生成一张图片并返回待预览的图片句柄。" + cost, {
+            "prompt": {"type": "string", "minLength": 2, "maxLength": 320,
+                       "description": "本人本次提供的绘图描述，付费时使用获准的完整主题。"}})
+        yield Tool(spec, self.create, _POLICY, after=self.after, version=4, serial=True)
 
     def create(self, args, timeout):
+        turn, run, port = self.turn, self.run, self.port
+        if not self.prompt:
+            return {"safe_code": "missing_authorization", "hint": "生图会扣费，未取得本次有效授权。"}
         text = args.get("prompt")
         if (set(args) != {"prompt"} or not isinstance(text, str) or text not in self.prompt
-                or (self.port.billing == "fixed" and text != self.prompt) or not checked(text)):
+                or (port.billing != "included" and text != self.prompt) or not checked(text)):
             raise Rejected("invalid_arguments")
-        turn, run, port = self.turn, self.run, self.port
         request = port.request(run, text)
         with turn.store.write() as db:
             now = turn.clock()
@@ -127,7 +123,7 @@ class HostedImage(Draft):
             self.require(db)
             if self.attempted(db):
                 return {"safe_code": "result_unknown"}
-            keep = self.check_budget(db, current, now, selecting=False)
+            keep = self.check_budget(db, current, now)
             # The shared quota ledger requires a positive output reservation. Release that
             # one-token allowance in this transaction. The port reserves the whole image call.
             ticket = turn.reserve(
@@ -188,9 +184,9 @@ class HostedImage(Draft):
 
     def assess(self, observations):
         calls = [o["result"] for o in observations if o["tool"] == "create_image"]
-        if not calls and self.port.billing == "included":
+        if not calls:
             return "", ""
-        if not calls or calls[-1]["safe_code"] == "invalid_arguments":
+        if calls[-1]["safe_code"] == "invalid_arguments":
             return "请按唯一获准主题调用 create_image。", "illustration_missing"
         code = calls[-1]["safe_code"]
         if code != "ok" or not self.latest:

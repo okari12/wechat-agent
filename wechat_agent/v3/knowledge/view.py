@@ -54,7 +54,7 @@ def bind(turn, run, event, actions, pending):
     purpose = Purpose.of(body)
     if purpose.mode == "restricted" or event.get("parts") or event.get("binding"):
         return None
-    return Notes(turn, run, actions, purpose.mode, pending, body)
+    return Notes(turn, run, actions, purpose.mode, pending)
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,6 @@ class Notes:
     actions: object
     mode: str
     pending: object
-    request: str
 
     def invoke(self, args, timeout):
         shared = args.get("collections") == ["decisions"]
@@ -94,8 +93,6 @@ class Notes:
 
             drawer = args.get("drawer", "fact")
             if drawer != "fact" and (shared or drawer not in ("tentative", "meme") or self.mode != "conversation"):
-                raise Rejected("memory_forbidden")
-            if drawer == "meme" and "梗" not in self.request:
                 raise Rejected("memory_forbidden")
             evidence = [
                 r

@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from ..policy.egress import public_text, unquoted
 
 _ASSESS = re.compile(
-    r"评价|评估|能力|人品|性格|品行|道德|水平|值不值|打分|排名|优劣|胜任|职业|岗位|技能|简历|绩效|产出|工作表现|我.{0,6}工作"
+    r"评价|评估|值不值|打分|排名|优劣|胜任|职业|岗位|简历|绩效|产出|工作表现|我.{0,6}工作|"
+    r"(?P<label>(?:人品|品行|道德|能力|性格|技能|水平)(?:最|很|太|比较|非常)?(?:差|强|好|坏|弱|一般|如何|怎么|怎样|高|低|不行)|很笨)"
 )
 _PERSON = re.compile(
     r"评价(?:一下)?我|评估(?:一下)?我|我(?:的|实际|本人|现在|平时|以后|适合|能|该|有|在|日常|工作)|结合我|针对我|我该|给我.{0,8}打分|群里谁|群友|这人|这个人|他的|她的|他是|她是"
@@ -32,7 +33,7 @@ class Purpose:
     @classmethod
     def of(cls, request):
         text = unquoted(public_text(request))
-        assessment = bool(assessment_language(text) and _PERSON.search(text))
+        assessment = any(m["label"] or _PERSON.search(text) for m in _ASSESS.finditer(text))
         if assessment or _FOREIGN.search(text):
             mode = "restricted"
         elif _SERIOUS.search(text):

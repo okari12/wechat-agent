@@ -74,6 +74,11 @@ class Timeline:
     def restrict(self, db, query):
         start = _date(query["start"]) if "start" in query else self.start
         end = _date(query["end"]) + DAY - 1 if "end" in query else self.end
+        if "days" in query:
+            days = query["days"]
+            if type(days) is not int or not 1 <= days <= 90 or query.keys() & {"start", "end"}:
+                raise Rejected("invalid_arguments", field="window")
+            start = end - days * DAY
         if end < start and "end" in query:
             raise Rejected("invalid_arguments")
         view = replace(self, start=max(self.start, start), end=min(self.end, end))

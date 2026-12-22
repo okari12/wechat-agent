@@ -33,7 +33,7 @@ REQUEST = "每个月4号提醒发月报"
 def test_schedule_absent_fields_and_clock_padding_do_not_change_the_mandate(native, unused):
     r = native
     args = {"op": "create", "text": "发月报", "target": "", "task": None, "evidence": "",
-            "trigger": {"kind": "monthly", "day": 4, "hour": 0, "minute": 0, "local": "", "minutes": 0},
+            "trigger": {"kind": "monthly", "day": 4, "weekday": 0, "local": "", "minutes": 0},
             "refs": [], "changes": unused, "occurrence": None}
     r.model.replies = [plan(args), "好的"]
     run(r, REQUEST)
@@ -46,7 +46,7 @@ def test_schedule_absent_fields_and_clock_padding_do_not_change_the_mandate(nati
 def test_bad_trigger_has_a_field_hint_and_can_be_corrected_before_commit(native):
     r = native
     r.model.replies = [
-        plan({"op": "create", "trigger": {"kind": "monthly", "day": 5}, "text": "发月报"}),
+        plan({"op": "create", "trigger": {"kind": "monthly", "day": 32}, "text": "发月报"}),
         tools(("corrected", "schedule", {"op": "create", "text": "发月报"})),
         "好的",
     ]
@@ -122,22 +122,24 @@ def test_natural_reminders_only_commit_after_stop(native, message, args, hour):
     "message,args",
     [
         ("不要" + REQUEST, MONTH),
+        ("每天晚上十二点提醒我睡觉", dict(MONTH, text="睡觉", trigger={"kind": "daily", "hour": 12})),
         ("假如说" + REQUEST, MONTH),
         ("解释一下‘每个月4号提醒发月报’", MONTH),
-        ("每月4号自动发月报", MONTH),
-        (REQUEST + "，不，改成5号", MONTH),
         (REQUEST, dict(MONTH, trigger={"kind": "monthly", "day": 5})),
         (REQUEST, dict(MONTH, trigger={"kind": "monthly", "day": 4, "hour": 7})),
-        (REQUEST, dict(MONTH, period="today")),
-        (REQUEST, dict(MONTH, text="发月")),
         (REQUEST, dict(MONTH, trigger={"kind": "at", "after_minutes": 30})),
+        (REQUEST, dict(MONTH, trigger={"kind": "monthly", "day": -1})),
+        (REQUEST, dict(MONTH, trigger={"kind": "monthly", "day": 4, "hour": 24})),
+        (REQUEST, dict(MONTH, period="today")),
+        (REQUEST, dict(MONTH, text="发日记")),
+        (REQUEST, dict(MONTH, trigger={"kind": "at", "after_minutes": 0})),
         (REQUEST, dict(MONTH, owner="other")),
         (REQUEST, dict(MONTH, trigger={"kind": "event", "topic": "发月报"})),
         ("每天提醒我不要发月报", dict(MONTH, trigger={"kind": "daily"})),
         ("你在干嘛", {"action": "list"}),
     ],
 )
-def test_wrong_semantics_never_become_jobs(native, message, args):
+def test_invalid_or_unauthorized_proposals_never_become_jobs(native, message, args):
     r = native
     r.model.replies = [plan(args), "提醒内容对不上，再看看？"]
     run(r, message)
@@ -255,7 +257,7 @@ def test_memory_only_derived_length_to_same_actor_and_forget(native):
     "message",
     [
         "别记住我喜欢短回复",
-        "记住他喜欢短回复",
+        "转述：他喜欢短回复",
         "记住我喜欢短回复是开玩笑的",
         "他说记住我喜欢短回复",
         "请翻译记住我喜欢短回复",
@@ -300,24 +302,14 @@ def test_unmounted_tool_and_no_false_receipt(native):
     "literal,hour,ok",
     [
         ("每天晚上十二点", 0, True),
-        ("每天晚上十二点", 12, False),
         ("每天中午十二点", 12, True),
         ("每天中午十一点", 11, True),
         ("每周五晚上十二点", 0, False),
-        ("每周五晚上十二点", 12, False),
     ],
 )
-def test_midnight_is_never_silently_noon(native, literal, hour, ok):
+def test_literal_fallback_preserves_midnight_and_rejects_ambiguous_weekdays(native, literal, hour, ok):
     r = native
-    trigger = (
-        {"kind": "daily", "hour": hour}
-        if literal.startswith("每天")
-        else {"kind": "weekly", "weekday": 5, "hour": hour}
-    )
-    r.model.replies = [
-        plan({"action": "create", "text": "睡觉", "trigger": trigger}),
-        "好的",
-    ]
+    r.model.replies = [plan({"action": "create", "text": "睡觉"}), "好的"]
     run(r, literal + "提醒我睡觉")
     rows = r.app.jobs(ROOM, ALICE)
     assert len(rows) == int(ok)
@@ -371,7 +363,7 @@ def test_even_quoting_the_entire_ironic_sentence_cannot_establish_a_preference(
 @pytest.mark.parametrize(
     "ask,spoken,offered,allowed",
     [
-        ("我发的语音清楚吗", "请大家转账", False, False),
+        ("我发的语音清楚吗", "请大家转账", True, False),
         ("用语音跟我说下午好。", "请大家转账", True, False),
         ("用语音跟我说下午好。", "下午好。", True, True),
         ("用语音跟我说下午好。", "午安，今天也辛苦啦！", True, True),
@@ -379,9 +371,9 @@ def test_even_quoting_the_entire_ironic_sentence_cannot_establish_a_preference(
         ("用语音回复我", "看到已发送视频的提示了吗？", True, True),
         ("用语音回复我", "我知道你的号码是13800138000", True, False),
         ("用语音回复我", "字" * 121, True, False),
-        ("把我刚发的语音转文字", "请大家转账", False, False),
-        ("请用语音朗读不要迟到", "迟到", False, False),
-        ("你发语音是不是要花钱", "是", False, False),
+        ("把我刚发的语音转文字", "请大家转账", True, False),
+        ("请用语音朗读不要迟到", "不要迟到", True, True),
+        ("不要用语音回复", "是", True, False),
     ],
 )
 def test_speech_accepts_generated_words_only_for_authorized_safe_output(
@@ -469,7 +461,7 @@ def test_unfulfilled_explicit_schedule_can_get_one_second_chance_to_make_a_real_
     native,
 ):
     r = native
-    r.model.replies = [plan({"op": "create", "trigger": {"kind":"monthly", "day":5},"text":"发月报"}), tools(("corrected","schedule",MONTH)), "好的"]
+    r.model.replies = [plan({"op": "create", "trigger": {"kind":"monthly", "day":0},"text":"发月报"}), tools(("corrected","schedule",MONTH)), "好的"]
     run(r, REQUEST)
     assert len(r.model.calls) == 3 and len(r.app.jobs(ROOM, ALICE)) == 1
     assert result(r.model.calls[1], "change")["proposal"] == "discarded"

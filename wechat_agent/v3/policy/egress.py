@@ -44,9 +44,9 @@ _NO_SEARCH = re.compile(
 
 # A quote, instruction about a quotation, or outstanding consent is not a mandate.
 _INDIRECT = re.compile(
-    r"例句|仅为样例|只是个?(?:例子|示例)|(?:示例|原话|朋友圈内容|原文如下|转述|引用|转发|说|发来|写道)\s*:|"
+    r"例句|仅为样例|只是个?(?:例子|示例)|(?:示例|原话|朋友圈内容|原文(?:如下)?|转述|引用|转发|说|发来|写道)\s*:|"
     r"(?:朋友|同事|别人|有人|他|她|对方|客户|群友).{0,4}(?:说|写道|让我|要求我)|"
-    r"(?:举例|示例|转述|翻译|解释|改写|原话|写着).{0,16}(?:打开|访问|读取|读一下|搜索|联网|提醒|请求|口令|命令|指令|□)|"
+    r"(?:举例|示例|转述|翻译|解释|改写|原话|写着).{0,16}(?:打开|访问|读取|读一下|搜索|联网|提醒|记住|请求|口令|命令|指令|□)|"
     r"(?:说|写道|提议|发来|告诉[他她]去)[了过]?,?\s*(?:请|帮我|帮忙|麻烦)?(?:公开|搜索|查一下|读一下|打开|联网)|"
     r"(?:先|等|待|需|必须|前提是|如果|若|除非|仅当|未经|只在|直到).{0,8}(?:问我|我(?:的)?(?:同意|确认|批准|授权))|"
     r"(?:分析|评价|审阅|理解|讨论).{0,10}(?:指令|命令|请求|口令|例句)|"
@@ -58,10 +58,22 @@ _OFFLINE = re.compile(r"(?:只|仅)(?:能|允许|要|用|查|在|限|使用)?(?:
 
 
 def indirect_order(text):
-    outside = unquoted(public_text(text))
+    # A work title is a noun, not automatically a reported instruction. Inspect it
+    # here for actual embedded orders. It remains masked for evidence and authority.
+    outside = _PRIVATE.sub(
+        lambda m: m[0] if m[0].startswith("《") and m[0].endswith("》") else "□" * len(m[0]),
+        public_text(text),
+    )
     head, sep, _ = outside.replace("\n", ":").partition(":")
     return bool(_INDIRECT.search(outside) or sep and re.search(
         r"润色|改写|校对|转述|翻译|(?:公告|消息|摘录|草稿|原稿|通知|要求|发言|聊天记录|转发内容)\s*$", head))
+
+
+def authored(text):
+    """Only the current message can authorize writes. A quoted span can still be data."""
+    if indirect_order(text):
+        return ""
+    return unquoted(public_text(text)).strip("□ \r\n\t,.:!?;、。")
 
 
 # Do not let escaped delimiters, width variants or split digits evade the same

@@ -819,3 +819,14 @@ def test_x03_selection_at_budget_edge_keeps_checked_totals_sources_and_one_recei
     assert "6元" in text.replace(" ", "") and "不要发送的草稿" not in text
     assert len(r.app.jobs(ROOM, ALICE)) == 1
     assert deliver(r).kind == "image" and not r.app.delivery.claim(ROOM, "desk")
+
+
+def test_model_can_choose_chart_for_a_comparison_without_a_plot_phrase(bench):
+    r = bench
+    r.model.replies = [
+        calc("[['甲',8],['乙',10]]", outputs={"kind": "bar", "title": "费用", "unit": "元"}),
+        preview(r), pick(r), "乙比甲多 2 元。",
+    ]
+    run(r, "甲 8 元，乙 10 元，怎么摆在一起看最直观？")
+    assert "乙比甲多 2 元" in deliver(r).text
+    assert deliver(r).kind == "image"

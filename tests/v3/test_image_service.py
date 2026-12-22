@@ -227,7 +227,19 @@ def test_no_implicit_credential_reuse_or_automatic_spend(api, monkeypatch):
         api.configure()
     api.model.replies = ["没有生成。"]
     run(api, "请画一张小猫插画")
-    assert not api.calls and all("create_image" not in names(c) for c in api.model.calls)
+    assert not api.calls and "create_image" in names(api.model.calls[0])
+
+
+def test_included_drawing_is_not_filtered_by_billing_or_instruction_vocabulary(paid):
+    r = paid
+    profile = r.app.native_read
+    r.app.native_read = replace(profile, hosted_image=replace(
+        profile.hosted_image, billing="included", fee_nano=0, daily=2, per_scope=1))
+    topic = "免费翻译教程封面，桌面上有一张地图"
+    r.model.replies = [tools(("poster", "create_image", {"prompt": topic})), ALLOW, preview(r, "poster"), pick(r, "poster"), "请看。"]
+    run(r, topic + "，做成清新的水彩风格。")
+    assert [request.prompt for request in r.paid] == [topic]
+    assert deliver(r).kind == "text" and deliver(r).kind == "image"
 
 
 def test_verified_allowance_uses_one_slot_without_fixed_price(paid):

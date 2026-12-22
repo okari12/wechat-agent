@@ -7,7 +7,7 @@ from dataclasses import dataclass, fields
 
 from ..context.excerpts import clean
 from ..contracts import Rejected
-from ..policy.egress import indirect_order, redact
+from ..policy.egress import authored, redact
 from ..workspace.derived import deliverable
 
 ANIMALS = ("panda", "rabbit", "dog", "bear", "cat", "fox")
@@ -19,6 +19,8 @@ MOTIFS = ("sparkles", "hearts", "loading", "rain", "notes", "none")
 _OMIT = re.compile(
     r"(?:不要|别|不用|无需|禁止|去掉|不许|不放|不写|不需要|避开|移除|删掉|取消|不加|不带|不要用|原来|原先|不是)[^，,。！；\n]{0,10}$"
 )
+
+
 @dataclass(frozen=True)
 class Scene:
     animal: str
@@ -33,11 +35,11 @@ class Scene:
 def eligible(event):
     text = event["body"]
     return (not any(event.get(k) for k in ("binding", "reply_to", "parts", "record")) and
-            0 < len(text) <= 640 and deliverable(text) and not indirect_order(text) and redact(text) == text)
+            deliverable(text) and bool(authored(text)))
 
 
 def caption(text):
-    if not isinstance(text, str) or len(text) > 22 or clean(text, None) != text or "[已隐藏]" in text:
+    if not isinstance(text, str) or len(text) > 22 or clean(text, None) != text or "[已隐藏]" in text or redact(text) != text:
         raise Rejected("illustration_text")
     if not re.fullmatch(r"[\u3400-\u9fff\u3000-\u303f\uFF01-\uFF5E ·…—a-zA-Z0-9,.!'?:+\-()%#/]*", text):
         raise Rejected("illustration_text")

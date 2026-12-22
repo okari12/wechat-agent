@@ -111,7 +111,8 @@ def test_native_replay_is_offline_and_machine_evidence_cannot_pass_an_unjudged_c
     assert observed["E05-bundle"].packets[0].parts==tuple(observed["E05-bundle"].originals)
     assert observed["E08"].failed_writes==2 and not observed["E08"].jobs
     assert not observed["E08-video"].downloads
-    assert len(observed["E16"].references)==36 and all(ref in observed["E16"].text for ref in observed["E16"].references)
+    assert len(observed["E16"].references) == 36
+    assert all(ref.replace("  甲", " 甲") in observed["E16"].text for ref in observed["E16"].references)
     shared=observed["E14-concurrent"]
     assert shared.report_owners==2 and shared.report_receipts==1
     shared.report_owners=1

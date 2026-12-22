@@ -186,15 +186,16 @@ class Sources:
                 if set(args) != {"source", "cursor"} or not isinstance(token, str) or token not in self.pages:
                     raise Rejected("invalid_arguments")
                 args, position = self.pages[token]
-            query = args.get("query")
+            query = args.get("query", "")
             if (
-                args.keys() - {"source", "query", "speaker", "start", "end"}
+                args.keys() - {"source", "query", "speaker", "start", "end", "days"}
                 or not isinstance(query, str)
                 or not query.isprintable()
-                or not 1 <= len(query.strip()) <= 64
+                or len(query) > 64
+                or not query.strip() and ("query" in args or not args.keys() & {"start", "end", "days", "speaker"})
             ):
                 raise Rejected("invalid_arguments")
-            filters = {k: args[k] for k in ("start", "end", "speaker") if k in args}
+            filters = {k: args[k] for k in ("start", "end", "days", "speaker") if k in args}
             try:
                 restricted = view.restrict(db, filters)
             except Rejected as exc:
@@ -214,7 +215,7 @@ class Sources:
                 return result
             if clean(query, None) != " ".join(query.split()) or "[已隐藏]" in query:
                 return result
-            if not position and not dict(self.run).get("job") and "speaker" not in filters:
+            if query and not position and not dict(self.run).get("job") and "speaker" not in filters:
                 context = assistant.recall(db, restricted, query.strip())
                 if context:
                     result.update(assistant_context=context, use=BOUNDARY + assistant.GUIDE)

@@ -14,18 +14,17 @@ _DESCRIPTION = "在本地绘制单只动物的卡通插画，返回待预览的�
 
 
 def enabled(db, turn, run, actions, event):
-    if "付费生图" in event["body"]:
+    if (not eligible(event) or not turn.native_read.image_in or not turn.native_read.actions
+            or share_review.denies(event["body"])):
+        return None
+    visible, _ = actions.visible(db, run)
+    local = turn.illustrator and "illustrations" in visible
+    if turn.native_read.hosted_image and "hosted_image" in visible:
         from .hosted_image import bind
 
-        return bind(db, turn, run, actions, event)
-    port = turn.native_read.hosted_image
-    if port and port.billing == "included":
-        from .hosted_image import bind
-
-        if draft := bind(db, turn, run, actions, event, paid=False):
-            return draft
-    if (eligible(event) and turn.illustrator and turn.native_read.image_in and turn.native_read.actions
-            and "illustrations" in actions.visible(db, run)[0] and not share_review.denies(event["body"])):
+        if hosted := bind(db, turn, run, actions, event, local=bool(local)):
+            return hosted
+    if local:
         return Creative(turn, run, actions, Brief(event["body"]))
 
 
@@ -60,7 +59,7 @@ class Creative(Draft):
             return "", ""
         if calls[-1]["safe_code"] != "ok" or not self.latest:
             code = calls[-1]["safe_code"]
-            return ("请按用户原文绘制插画。" if len(calls) < 2 else "", code)
+            return ("请核对本地绘图支持的参数。" if len(calls) < 2 else "", code)
         if not any(o["result"].get("preview") == self.latest for o in observations):
             return "先用 web_fetch 查看最新绘制的图片。", "illustration_missing"
         return "", ""

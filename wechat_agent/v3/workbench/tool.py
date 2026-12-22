@@ -38,7 +38,6 @@ class Workbench:
         self.workspace = workspace
         self.references = {}
         self.figures = None
-        self.wants_plot = plot.requested(body)
         if plot.permitted(body) and "charts" in visible and turn.native_read.image_in:
             self.figures = plot.Figures(turn, run, actions, workspace)
         self.full = getattr(turn.sandbox, "description", "")
@@ -223,14 +222,13 @@ class Workbench:
 
     def assess(self, observations):
         results = [o["result"] for o in observations if o["tool"] == "sandbox"]
-        if not results and not (self.wants_plot and self.figures):
+        if not results:
             return "", ""
-        if not results or results[-1]["safe_code"] != "ok":
-            last = results[-1]["safe_code"] if results else "compute_missing"
-            return "先算出可核实的结果，出错时按错误码更正。", last
+        if results[-1]["safe_code"] != "ok":
+            return "先算出可核实的结果，出错时按错误码更正。", results[-1]["safe_code"]
         if self.files and any(self.files.generated[h] == "png" for h in self.files.outputs()):
             return "", ""
-        if self.figures and (self.wants_plot or self.figures.handles):
+        if self.figures and self.figures.handles:
             if not self.figures.latest:
                 return "用户要图表，传 outputs 并返回名称和数值对。", "compute_missing"
             preview = self.figures.latest

@@ -55,15 +55,15 @@ def spec(db=None, run=None, grants=None):
     kind = choice("一次、每天、每周、每月或固定间隔。", ("at", "daily", "weekly", "monthly", "every"))
     fields = {
         "op": choice("查本人的定时任务或提醒只传 list。创建只选一种内容。改期用 edit。", JOB_ACTIONS),
-        "trigger": record("仅创建时用，原文时间明确可省略。周期未定时刻默认 09:00。", {"kind": kind, **delta}, ["kind"]),
-        "text": {**string, "description": "固定提醒的原文事项，到点直接发送。"},
+        "trigger": record("创建时按请求填写北京时间。周期缺时刻默认 09:00；时间不明先问。", {"kind": kind, **delta}, ["kind"]),
+        "text": {**string, "description": "固定提醒，截取本人原话中的事项，到点直接发送，保留书名与必要标点。"},
         "task": record("到点需要重新取证或计算的委托。", {
             "objective": {**string, "description": "用户原话中不含触发时间的任务全文。"},
             "window": choice("取材时间窗。", sorted(PERIODS)), "sources": choice("信息来源。", ["chat", "public", "both"]),
             "output": choice("交付图表或文本。", ["chart", "text"])}, ["objective"]),
         "report": record("定期本群报告。", {"period": choice("统计周期。", sorted(PERIODS)),
             "format": choice("输出形式。", ["text", "wordcloud", "image"])}, ["period"]),
-        "evidence": {**string, "description": "多项创建时逐项给出含时间和事项的原话片段。"},
+        "evidence": {**string, "description": "多项创建时，分别给出本人本次的原话证据。"},
         "target": {**string, "description": "要变更的原名，与 refs 二选一。"},
         "refs": {"type": "array", "items": string, "minItems": 1, "maxItems": 8, "description": "本轮 confirmed_schedule_refs 中的本人日程句柄。"},
         "changes": record("仅改期时传变动字段。单次提醒改期给 local。", delta),
@@ -78,37 +78,48 @@ def spec(db=None, run=None, grants=None):
                   fields, optional=fields.keys() - {"op"})
 
 
-# A negative mandate is checked against the complete message, never just the selected span.
-_WITHHELD = re.compile(
-    r"算了|撤(?:回|销)(?:吧|了)?[。！!]?$|取消吧|不是(?:命令|要求)|先不|没让|等我点头|我许可|[?？]$|是什么意思|"
-    r"(?:别|勿|不许|禁止|不必|不用|不需要|不要)(?:再|真的|实际)?(?:设|建|创建|安排|提醒|叫|改|执行|操作|取消)"
+# Only refusals and unresolved prerequisites constrain an action. They may not be
+# dropped by passing a shorter evidence span. A future task's *content* can be conditional.
+_VETO = re.compile(
+    r"(?:不(?:要|用|许|必|需要)|禁止|先不|别|勿)(?:再|真的?|实际|帮我|把[^,。]{1,24}|每[^,。]{0,20})?(?:设|建|创建|安排|提醒|叫|改|执行|操作|取消)"
+    r"|(?:^|[,。;])(?:先)?(?:算了(?:取消)?|撤回|撤销|取消)(?:吧|了)?$|没让|不是命令|等我点头|我许可"
+    r"|(?:^|[,。;])(?:如果|假如|假设|除非|只有|要是)|(?:的话|情况下|查到后|[高低]于\d+元)[,。;]|才提醒"
 )
-_CONDITION = re.compile(r"如果|假如|假设|除非|只有|要是|的话|查到后|才提醒|情况下|低于|高于")
+
+
+def _authority(body, subject=None):
+    command = egress.authored(body)
+    if not command:
+        raise Rejected("missing_authorization")
+    if isinstance(subject, str) and body.endswith(subject) and subject != body:
+        command = egress.authored(body[:-len(subject)])
+    if _VETO.search(command):
+        raise Rejected("reminder_conditional")
 
 
 def create(run, body, args, prior=None):
-    """Validate a proposed job, never choose an action on behalf of the model."""
-    if egress.indirect_order(body) or egress.unquoted(body) != body:
-        raise Rejected("missing_authorization")
+    """Validate one typed job. Parsing natural language is only a fallback for omitted triggers."""
     data = dict(args)
     evidence = data.pop("evidence", body)
-    if not isinstance(evidence, str) or not evidence or evidence not in body:
+    if not isinstance(evidence, str) or not evidence or evidence not in body or not egress.authored(evidence):
         raise Rejected("missing_authorization")
-    # Content under an explicit future mandate may itself contain a condition.
-    # A condition on *whether to schedule* may never become an unconditional write.
     task = data.get("task")
     objective = task.get("objective") if isinstance(task, dict) else None
-    prefix = body.removesuffix(objective) if isinstance(objective, str) else body
-    authority = prefix if prefix != body and reminder_time._intervals(prefix) else body
-    notice = data.get("text")
-    outside = body.removesuffix(notice) if isinstance(notice, str) else body
-    if _WITHHELD.search(body) or _CONDITION.search(authority) or "不要" in outside:
-        raise Rejected("reminder_conditional")
+    pos = body.index(evidence)
+    if not egress.unquoted(body)[pos:pos + len(evidence)].strip("□ "):
+        raise Rejected("missing_authorization")
+    _authority(body, objective)
+    if ("task" in data or "report" in data) and "提醒我" in egress.authored(body):
+        raise Rejected("missing_authorization")
     supplied = data.pop("trigger", None)
     anchor = run["anchor"]
     try:
-        when = reminder_time.verify(prior["body"] if prior else evidence, supplied,
-                                  prior["anchor"] if prior else anchor, supplement=body if prior else "", current=anchor)
+        if prior:
+            when = reminder_time.verify(prior["body"], supplied, prior["anchor"], supplement=body, current=anchor)
+        elif supplied is not None:
+            when = reminder_time.typed(supplied, anchor, evidence)
+        else:
+            when = reminder_time.verify(evidence, None, anchor)
     except Rejected as exc:
         raise Rejected(str(exc), field="trigger") from exc
     result = {"action": "create", "trigger": when}
@@ -116,8 +127,8 @@ def create(run, body, args, prior=None):
         if (set(data) != {"task"} or not isinstance(task, dict) or not objective
                 or task.keys() - {"objective", "sources", "window", "output"}):
             raise Rejected("invalid_arguments", field="task")
-        if (not isinstance(objective, str) or objective not in evidence
-                or "提醒我" in evidence or egress.redact(evidence) != evidence):
+        if (not isinstance(objective, str) or objective not in evidence or evidence == objective
+                or egress.redact(evidence) != evidence):
             raise Rejected("missing_authorization", field="task")
         command = dict(task, connection=run["read"]["connection"])
         if "sources" in command:
@@ -126,24 +137,30 @@ def create(run, body, args, prior=None):
     if "report" in data:
         report = data["report"]
         if (set(data) != {"report"} or not isinstance(report, dict) or report.keys() - {"period", "format"}
-                or "period" not in report or "提醒" in evidence):
+                or "period" not in report):
             raise Rejected("invalid_report", field="report")
         from .reports import publication
         publication(evidence, report)
         return dict(result, **report)
-    if "自动发" in evidence:
-        raise Rejected("reminder_intent_unclear")
     if data.keys() - {"text"}:
         raise Rejected("invalid_arguments", field="op")
     text = data.get("text")
     if not text:
         raise Rejected("reminder_missing_text", field="text")
-    if prior and prior["reason"] == "reminder_missing_text" and not (prior["quoted"] or "提醒" in body):
-        raise Rejected("reminder_missing_text")
-    material = prior["body"] if prior and prior["reason"] == "reminder_missing_time" else evidence
     if (not isinstance(text, str) or clean(text, 200) != text or egress.redact(text) != text
-            or not material.rstrip(" 。！!").endswith(text)):
+            or "[已隐藏]" in text):
         raise Rejected("invalid_reminder", field="text")
+    # A follow-up may only reuse the subject of a confirmed, unexpired question.
+    material = prior["body"] if prior and prior["reason"] == "reminder_missing_time" else evidence
+    if prior and prior["reason"] == "reminder_missing_text" and not prior["quoted"] and text == body:
+        raise Rejected("reminder_missing_text")
+    if text not in material or text.startswith(("，", ",")):
+        raise Rejected("invalid_reminder", field="text")
+    # A second calendar in the proposed message must not be folded into one fixed notice.
+    if any(reminder_time.split_leading(t)[0] for t in egress.public_text(text).split(",")[1:]):
+        raise Rejected("invalid_reminder", field="text")
+    if not prior and (text == evidence or material.partition(text)[0].endswith(("不要", "别", "不许"))):
+        raise Rejected("missing_authorization", field="text")
     return dict(result, text=text)
 
 
@@ -190,15 +207,13 @@ def plan(db, run, event, now, args):
     op = args.get("op")
     if op not in JOB_ACTIONS:
         raise Rejected("invalid_arguments", field="op")
-    if (not body or egress.indirect_order(body) or egress.unquoted(body) != body
-            or event.get("binding") or event.get("parts") or event.get("record")):
+    if (not egress.authored(body) or event.get("binding") or event.get("parts") or event.get("record")):
         raise Rejected("missing_authorization")
-    if op not in ("list", "create") and (_WITHHELD.search(body) or "不要" in body or _CONDITION.search(body)):
-        raise Rejected("unclear_change")
+    if op not in ("list", "create"):
+        _authority(body)
     if op == "edit" and "再取消" in body:
         raise Rejected("unclear_change")
-    target = args.get("target")
-    if target and (not isinstance(target, str) or "留着" in body and target in body.split("，")[-1]):
+    if op == "cancel" and isinstance(args.get("target"), str) and "留着" in body and args["target"] in body.split("，")[-1]:
         raise Rejected("ambiguous_job")
     data = normalize(args, spec()["function"]["parameters"])
     data.pop("op")
@@ -211,7 +226,8 @@ def plan(db, run, event, now, args):
         return [{"action": op}]
     if op == "create":
         prior = receipts.supplement(db, run, event, now)
-        if event.get("reply_to") and not prior:
+        if event.get("reply_to") and not prior and (set(data) & {"task", "report"}
+                or not isinstance(data.get("text"), str) or data["text"] not in body):
             raise Rejected("missing_authorization")
         changes = [create(run, body, data, prior)]
     else:
@@ -226,10 +242,10 @@ def plan(db, run, event, now, args):
         for job in chosen:
             command = {"action": op, "ref": job.ref}
             if op == "edit":
-                try:
-                    command["changes"] = reminder_time.verify_change(body, job.rule["kind"], data.get("changes"), run["anchor"])
-                except Rejected as exc:
-                    raise Rejected(str(exc), field="changes") from exc
+                changeset = data.get("changes")
+                if not isinstance(changeset, dict) or not changeset:
+                    raise Rejected("invalid_arguments", field="changes")
+                command["changes"] = reminder_time.fields_for(job.rule["kind"], changeset)
             elif op == "skip":
                 which = data.get("occurrence")
                 if which == "pending":

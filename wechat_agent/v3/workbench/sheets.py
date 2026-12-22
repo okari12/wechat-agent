@@ -2,25 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from ..context import conversation
 from ..context.excerpts import structured
 from ..contracts import Rejected
-from ..policy.egress import public_text, unquoted
-from . import plot, values
-
-_CALCULATION = re.compile(
-    r"计算|算下|算一|算算|统计|汇总|合计|总计|求和|平均|中位数|分组|排序|分析这[个张]?表|沙箱|沙盒|工作台|sandbox|(?:净增|净销|净额).{0,6}(?:多少|几|合计|分别是)",
-    re.IGNORECASE,
-)
-
-
-_EXPLAIN = re.compile(
-    r"(?:别|不必|不准|不能|无需|不用|不要|禁止|不需要|暂时不)(?:再|做|帮我|实际|执行)?(?:计算|统计|汇总|算|执行|运行|写代码|用沙箱)|"
-    r"只(?:想|要|用|需)?(?:了解|解释|说明|讲解|翻译|看懂)|(?:是什么意思|怎么理解|什么含义|举个例子)"
-)
+from . import values
 
 
 @dataclass(frozen=True)
@@ -29,7 +16,6 @@ class Sheet:
     rows: list[list[str]]
     quoted: bool
     notes: str
-    compute: bool
 
     def add_context(self, context):
         context.data["quoted_table" if self.quoted else "table"] = self.rows
@@ -60,8 +46,6 @@ def bind(db, run, event):
         task, body = values.partition(body)
         if not body:
             return None
-    text = unquoted(public_text(task))
-    compute = bool((_CALCULATION.search(text) or plot.requested(text)) and not _EXPLAIN.search(text))
     notes = ""
     if not db.execute(
         "SELECT 1 FROM events WHERE s=? AND key=? AND kind='text'", (run["s"], event["key"])
@@ -80,11 +64,9 @@ def bind(db, run, event):
         notes, body = values.partition(body)
     rows = values.table(body)
     if not rows:
-        if (compute or not quoted) and (
-            "\t" in body or re.search(r"表格|这张表|CSV|TSV", text, re.IGNORECASE)
-        ):
+        if "\t" in body:
             raise Rejected("table_shape")
         return None
     if quoted and values.table(task):
         raise Rejected("table_ambiguous")
-    return Sheet(task, rows, quoted, structured(notes), compute)
+    return Sheet(task, rows, quoted, structured(notes))

@@ -14,11 +14,8 @@ from ..reporting import charts
 from ..web import screening as share_review
 from ..workspace import derived
 
-_PLOT = re.compile(
-    r"柱状图|条形图|折线图|对比图|统计图|出图|图表|可视化|(?:数值|趋势|总价|数据|销量|计算结果).{0,8}(?:画图|做成图|绘图)"
-)
 _NO_PLOT = re.compile(
-    r"(?:别|不用|无需|不要|禁止|不许|不能|不必|不想|仅看|不发).{0,12}(?:图|绘制|画|可视化)|纯文字|只要文字|示例|举例|翻译|假设"
+    r"(?:别|不用|无需|不要|禁止|不许|不能|不必|不想|仅看|不发).{0,12}(?:图|绘制|画|可视化)|纯文字|只要文字"
 )
 PLOT = {
     "type": "object",
@@ -35,11 +32,6 @@ PLOT = {
 
 def permitted(text):
     return not _NO_PLOT.search(unquoted(public_text(text))) and derived.deliverable(text)
-
-
-def requested(text):
-    text = unquoted(public_text(text))
-    return bool(_PLOT.search(text) and not _NO_PLOT.search(text) and derived.deliverable(text))
 
 
 def _label(text, length):

@@ -60,7 +60,7 @@ def scripted_exchange(data, messages, tools):
                 if source["ordinal"] == int(match[1]):
                     return call("web_fetch", target=source["target"])
         if "recall" in offered and "三天" in question:
-            return call("recall", collections=["self"])
+            return call("recall", collections=["chat"], window={"days": 3}, speaker="我")
         if "recall" in offered and "哪个厅" in question:
             return call("recall", collections=["chat"], query="厅")
         if "web_fetch" in offered and data.get("links"):
@@ -83,6 +83,10 @@ def scripted_exchange(data, messages, tools):
     if results and "web_fetch" in offered and (retry := results[-1].get("same_article")):
         return call("web_fetch", **retry)
     items = [item for row in results for item in row.get("items", ())]
+    if results and "三天" in question and observed[-1]["tool"] == "recall":
+        if "recall" in offered and results[-1].get("cursor"):
+            return call("recall", cursor=results[-1]["cursor"])
+        return stop("\n".join(f"{row['at']}  {row['speaker']}\n{row['text']}" for row in items))
     if any(g.get("safe_code") in {"media_too_large", "video_duration"} for r in results for g in r.get("gaps", [])):
         return stop("视频超过了大小或时长限制，没法附上。")
     if items:

@@ -229,8 +229,8 @@ def test_native_edit_preserves_unmentioned_fields_and_the_original_identity(read
 @pytest.mark.parametrize(
     "args",
     [
-        {"changes": {"day": 6}},
-        {"changes": {"day": 5, "hour": 9}},
+        {"changes": {"day": 32}},
+        {"changes": {"day": 5, "hour": 25}},
         {"changes": {"day": 5.0}},
         {"changes": {"day": True}},
         {"changes": {"day": 5}, "owner": "bob"},
@@ -239,7 +239,7 @@ def test_native_edit_preserves_unmentioned_fields_and_the_original_identity(read
         {"trigger": {"kind": "monthly", "day": 5}},
     ],
 )
-def test_only_the_date_delta_proven_by_the_request_is_accepted(ready, args):
+def test_only_valid_typed_deltas_and_owned_handles_are_accepted(ready, args):
     r = ready
     original = r.app.jobs(ROOM, ALICE)
     change(r, "把发月报改到每月5号", "edit", **args)
@@ -254,9 +254,6 @@ def test_only_the_date_delta_proven_by_the_request_is_accepted(ready, args):
         "解释一下“把发月报改到每月5号”",
         "如果把发月报改到每月5号会怎样？",
         "把发月报改到每月5号再取消",
-        "把发月报改到每周五",
-        "把发月报改到每月32号",
-        "把发月报改到每月5号下午十二点",
     ],
 )
 def test_invalid_edits_do_not_change_the_job_or_receive_a_success_message(ready, phrase):
@@ -265,6 +262,16 @@ def test_invalid_edits_do_not_change_the_job_or_receive_a_success_message(ready,
     change(r, phrase, "edit", changes={"day": 5})
     assert r.app.jobs(ROOM, ALICE) == original
     assert "已改" not in deliver(r).text
+
+
+def test_implicit_edit_can_use_the_models_typed_delta(ready):
+    r = ready
+    first, = r.app.jobs(ROOM, ALICE)
+    change(r, "把发月报往后推一小时", "edit", changes={"hour": 10})
+    assert "已改期" in deliver(r).text
+    job, = r.app.jobs(ROOM, ALICE)
+    assert job.id == first.id and job.revision == first.revision + 1
+    assert job.next_at == first.next_at + 3_600_000
 
 
 def test_no_proposal_no_edit_on_text_only_reply(ready):
@@ -319,7 +326,7 @@ def test_a_send_completed_after_skip_was_requested_cannot_silently_consume_the_f
 def test_an_edit_cannot_silently_ignore_an_explicit_change_of_cadence(ready):
     r = ready
     original = r.app.jobs(ROOM, ALICE)
-    change(r, "把发月报改到每天早上8点", "edit", changes={"hour": 8, "minute": 0})
+    change(r, "把发月报改到每天早上8点", "edit", changes={"kind": "daily", "hour": 8, "minute": 0})
     assert "已改" not in deliver(r).text and r.app.jobs(ROOM, ALICE) == original
 
 

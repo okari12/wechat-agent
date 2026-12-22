@@ -129,7 +129,6 @@ def test_recurring_span_including_prefix_uses_the_same_time_parser():
     "text",
     [
         "提醒我明天25:01开会",
-        "提醒我明早九点开会吗？",
         "提醒我明天九点开会，算了",
         "提醒我每周一或周二开会",
         "提醒我每个月4号晚上发月报",

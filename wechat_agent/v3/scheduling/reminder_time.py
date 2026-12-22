@@ -143,9 +143,6 @@ def parse(literal, anchor=None):
     return rule
 
 
-_DAY_OF_MONTH = re.compile(rf"({NUMBER})[日号]")
-
-
 def _intervals(source):
     text = "".join(unicodedata.normalize("NFKC", source).split())
     found = []
@@ -166,6 +163,39 @@ def without_padding(fields, expected):
         return fields
     zeros = {"hour", "minute", "day", "weekday", "minutes", "after_minutes"} - expected.keys()
     return {k: v for k, v in fields.items() if k not in zeros or type(v) is not int or v != 0}
+
+
+def typed(supplied, anchor, evidence):
+    """The structured trigger stands alone. A clear leading timestamp can contradict it."""
+    value = fields_for(supplied.get("kind") if isinstance(supplied, dict) else None, supplied)
+    rule = triggers.requested(value, anchor, 1)
+    if rule.kind == "at":
+        rule.next_after(anchor)
+    # Do not search the utterance for an admissible expression. Unrecognized syntax,
+    # corrections and relative instructions are left to the caller.
+    literal, rest = split_leading(evidence)
+    if literal and not any(c in rest for c in "，,。；;"):
+        try:
+            explicit = triggers.requested(parse(literal, anchor), anchor, 1)
+        except Rejected:
+            pass
+        else:
+            if rule != explicit:
+                raise Rejected("invalid_schedule")
+    return value
+
+
+def fields_for(kind, data):
+    if not isinstance(data, dict) or not isinstance(kind, str):
+        raise Rejected("invalid_schedule")
+    fields = {"at": ("local", "after_minutes"), "every": ("minutes",), "daily": ("hour", "minute"),
+              "weekly": ("hour", "minute", "weekday"), "monthly": ("hour", "minute", "day")}
+    if kind not in fields:
+        raise Rejected("invalid_schedule")
+    keep = dict.fromkeys(fields[kind])
+    if kind == "at" and data.get("local"):
+        keep.pop("after_minutes")
+    return without_padding(data, keep)
 
 
 def verify(source, supplied, anchor, *, supplement="", current=None):
@@ -203,25 +233,3 @@ def verify(source, supplied, anchor, *, supplement="", current=None):
     if value["kind"] == "at":
         rule.next_after(anchor)
     return value
-
-
-def verify_change(source, kind, changes, anchor):
-    if not isinstance(changes, dict) or not changes:
-        raise Rejected("invalid_arguments")
-    if _intervals(source):
-        given = verify(source, None, anchor)
-        if given.pop("kind") != kind:
-            raise Rejected("invalid_schedule")
-    elif kind == "weekly" and (day := re.search(r"周([一二三四五六日天1-7])", source)):
-        given = {"weekday": 7 if day[1] in "日天" else number(day[1])}
-    elif kind == "monthly" and (day := _DAY_OF_MONTH.search(source)):
-        given = {"day": number(day[1])}
-    elif clock := CLOCK.search(source):
-        given = parse("每天" + clock[0])
-        given.pop("kind")
-    else:
-        raise Rejected("invalid_schedule")
-    changes = without_padding(changes, given)
-    if changes != given or any(type(v) is not type(given[k]) for k, v in changes.items()):
-        raise Rejected("unclear_change")
-    return changes
