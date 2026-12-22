@@ -223,9 +223,14 @@ def test_wait_for_complete_stable_clip_and_reject_unsafe_files(monkeypatch, tmp_
         out.truncate(video.INBOUND_BYTES + 1)
     assert clips.local(chat, ROOM, original, full, missing=missing) == {}
     target.unlink()
+    dedup = target.with_name("b"*32 + ".mp4")
+    dedup.write_bytes(raw)
+    target.hardlink_to(dedup)
+    assert clips.local(chat, ROOM, original, full, missing=missing) == {"video": raw}
+    target.unlink()
     outside = tmp_path / "other.mp4"
     outside.write_bytes(raw)
-    target.hardlink_to(outside)
+    target.symlink_to(outside)
     assert clips.local(chat, ROOM, original, full, missing=missing) == {}
     missing.assert_not_called()
 

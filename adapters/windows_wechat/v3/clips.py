@@ -52,7 +52,8 @@ def _find(account, created, key):
             info = path.lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(info.st_mode) or _redirect(info) or info.st_nlink != 1 or info.st_size > INBOUND_BYTES:
+        # WeChat 4.x deduplicates repeated videos in msg/video with NTFS hard links (st_nlink > 1).
+        if not stat.S_ISREG(info.st_mode) or _redirect(info) or info.st_size > INBOUND_BYTES:
             raise Rejected("invalid_file")
         return path, info
 
