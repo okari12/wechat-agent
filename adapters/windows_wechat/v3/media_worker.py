@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from threading import Event
 
+from wechat_agent.v3.delivery import transfer
 from wechat_agent.v3.delivery.device import Device
 
 
@@ -14,6 +15,7 @@ class MediaPump:
         self.device, self.factory = device, factory
         self.cancel = Event()
         self.future = None
+        self._using_ui = False
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wx-media")
 
     @property
@@ -22,7 +24,10 @@ class MediaPump:
 
     @property
     def needs_ui(self):
-        return getattr(self.factory, "needs_ui", False)
+        if self.busy:
+            return self._using_ui
+        return getattr(self.factory, "needs_ui", False) and not (
+            hasattr(self.factory, "local") and transfer.local_clip(self.device))
 
     @property
     def using_desktop(self):
@@ -37,7 +42,10 @@ class MediaPump:
             def export(key, paths):
                 if self.cancel.is_set():
                     return None
-                handle = self.factory(copy, self.cancel) if self.factory else nullcontext(None)
+                factory = self.factory
+                if not self._using_ui or paths == ("video",):
+                    factory = getattr(factory, "local", factory)
+                handle = factory(copy, self.cancel) if factory else nullcontext(None)
                 try:
                     with handle as capture:
                         files = capture(key, paths) if capture else {}
@@ -47,11 +55,12 @@ class MediaPump:
 
             if self.voice:
                 copy.upload_voice(export)
+            elif transfer.local_clip(copy):
+                copy.upload_media(export)
+            elif copy.files_pending():
+                copy.upload_files(export)
             else:
-                if copy.files_pending():
-                    copy.upload_files(export)
-                else:
-                    copy.upload_media(export)
+                copy.upload_media(export)
 
     def finish(self, *, timeout=None):
         if self.future:
@@ -70,6 +79,7 @@ class MediaPump:
         pending = bool(self.factory) if self.voice else self.device.media_pending() or self.device.files_pending()
         if pending:
             self.cancel.clear()
+            self._using_ui = self.needs_ui
             self.future = self.executor.submit(self._transfer, self.device.lease)
 
     def close(self):

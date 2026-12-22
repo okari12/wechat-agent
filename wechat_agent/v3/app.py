@@ -18,7 +18,7 @@ from .host.turn import Turn
 from .intake import burst, participation
 from .intake.events import Intake
 from .knowledge import memory, sharing
-from .media import image_index, speech, stickers, video, voice
+from .media import clips, image_index, speech, stickers, video, voice
 from .media import library as media
 from .persistence.storage import Store, policy
 from .policy import access, features
@@ -53,6 +53,7 @@ class Application(Intake):
         merge_ms=burst.QUIET_MS,
         extra_handlers=(),
         speech_service=None,
+        video_analyzer=None,
         native_read=None,
         verified_original_devices=(),
         sandbox=None,
@@ -69,6 +70,7 @@ class Application(Intake):
         self.native_read = native_read
         self.budget = budget
         self.speech = speech_service
+        self.video_analyzer = video_analyzer
         self.sandbox = sandbox
         self.illustrator = illustrator
         self.history_encoder = history_encoder
@@ -98,6 +100,7 @@ class Application(Intake):
         self.renderer = renderer
         self.web = web
         self.delivery = Delivery(self.store, clock)
+        self.clips = clips.Inbox(self.store, clock)
         self.media = media.Library(self.store, clock)
         self.files = FileLibrary(self.store, clock)
         self.voice = voice.Inbox(self.store, clock, handlers.availability["voice_input"])
@@ -309,5 +312,6 @@ class Application(Intake):
             self.context_hooks,
             self.extension,
             frozenset(s for s, _, fmt in self.verified_original_devices if fmt == "forward_bundle"),
+            self.video_analyzer,
         )
         return self.runner.step(turn, lane=lane)

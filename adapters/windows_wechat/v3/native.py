@@ -120,6 +120,8 @@ def export_factory(mode, title):
                 yield Capture(chat, scope, root, viewer=viewer, alias=alias, verify=verify, download=download)
 
     factory.needs_ui = mode == "preview"
+    if factory.needs_ui:
+        factory.local = export_factory("files", title)
     return factory
 
 

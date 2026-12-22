@@ -11,7 +11,7 @@ from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.media.library import MAX_BATCH, MAX_BYTES
 
 from ..managed import RecordFiles, _redirect, message_anchors
-from . import documents, records
+from . import clips, documents, records
 from .desktop import _matches
 from .inbound import _aliases, check_account
 from .messages import numeric, row_key, source_key
@@ -104,6 +104,12 @@ class Capture:
             if self.verify and not self.verify(source, dict(row, server_id=sid)):
                 return None
             check_account(self.chat, self.scope)
+            if paths == ("video",):
+                if not self.verify:
+                    return {}
+                result = clips.local(self.chat, self.scope, row, full)
+                check_account(self.chat, self.scope)
+                return result if self.verify(source, dict(row, server_id=sid)) else {}
             if paths == ("1",) and self.scope.kind == "group" and documents.card(full.get("content")):
                 if not self.verify:
                     return {}

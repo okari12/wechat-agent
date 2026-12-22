@@ -6,14 +6,14 @@ import re
 from itertools import islice
 
 from ..activity import diagnostics, lookup
-from ..context import scene
+from ..context import material, scene
 from ..context.history import classify
 from ..contracts import Message, Rejected, Scope, Withdrawal, identity
 from ..delivery.outbox import enqueue
 from ..documents import library as file_library
 from ..knowledge import aliases
+from ..media import clips, voice
 from ..media import library as media
-from ..media import voice
 from ..persistence.runtime import (
     _RESUMABLE,
     _WAIT_SQL,
@@ -137,7 +137,7 @@ def _accept(
     )
     accepted = request and fresh
     # Unreviewed native captions must not enter the ordinary quote, report or memory path.
-    body = "[语音]" if message.kind == "voice" else "[分享卡片]" if message.link else message.text
+    body = {"voice": "[语音]", "video": "[视频]"}.get(message.kind, "[分享卡片]" if message.link else message.text)
     # Native backfills can label our own sent text as ordinary chat.
     kind = "bot" if message.actor == scope["account"] else message.kind
     category, characters = classify(
@@ -193,7 +193,11 @@ def _accept(
         follow = None
     if not (follow or directed) and fresh and not amendment and native_read and native_read.actions and resolve_reply:
         directed = resolve_reply(db, scope, message, now)
-    if follow or directed:
+    clip = None
+    if (fresh and native_read and native_read.image_in and message.kind == "text"
+            and not (amendment or follow or directed or question or material.declined(message.text))):
+        clip = clips.source(db, scope, message, cursor.lastrowid - 1)
+    if follow or directed or clip:
         request = accepted = True
         db.execute("UPDATE events SET request=1 WHERE s=? AND key=?", (s, message.key))
     elif fresh and not amendment and not role:
@@ -302,6 +306,8 @@ def _accept(
         db.execute("INSERT INTO bound_inputs VALUES(?,?,?,?)", (s, run, bound["key"], bound["kind"]))
         if bound["kind"] == "image":
             media.renew_photo(db, s, bound["key"], run, now)
+    elif clip:
+        clips.request(db, s, run, clip, now)
     elif spoken:
         voice.request(db, s, run, message.key, "ambient" if ambient else "direct", now)
     elif accepted and not role and _link_candidate(db, scope, message, run, now):

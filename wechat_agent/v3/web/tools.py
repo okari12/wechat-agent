@@ -101,7 +101,8 @@ class PublicTools:
 
     def bind_profile(self, images, info):
         # No OCR or network work just because someone mentioned a screenshot.
-        if self.can_fetch and not (self.run["job"] or self.sources or self.hosted) and (images or info.get("image_gap")):
+        if self.can_fetch and not (self.run["job"] or self.sources or self.hosted) and (
+                images and info.get("image_count") or info.get("image_gap")):
             self.photo = (images, bool(info.get("missing_images") or info.get("image_gap")))
 
     def _corroborate(self, target, timeout):

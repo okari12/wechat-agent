@@ -217,6 +217,22 @@ CREATE TABLE IF NOT EXISTS dispatch_turn(
  tick INTEGER NOT NULL, run TEXT NOT NULL, lease TEXT NOT NULL, PRIMARY KEY(s,lane)
 );
 CREATE INDEX IF NOT EXISTS dispatch_clock ON dispatch_turn(lane,tick);
+CREATE TABLE IF NOT EXISTS clip_inputs(
+ s TEXT NOT NULL, run TEXT NOT NULL, event TEXT NOT NULL, ticket TEXT NOT NULL, expires INTEGER NOT NULL,
+ state TEXT NOT NULL DEFAULT 'pending', sha TEXT NOT NULL DEFAULT '', content BLOB, transcript TEXT,
+ PRIMARY KEY(s,run), UNIQUE(s,ticket), FOREIGN KEY(s,run) REFERENCES runs(s,id),
+ FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
+CREATE INDEX IF NOT EXISTS clip_source ON clip_inputs(s,event);
+CREATE TRIGGER IF NOT EXISTS release_clip AFTER UPDATE OF state,revision ON runs
+ WHEN NEW.state NOT IN ('queued','running') OR NEW.revision!=OLD.revision BEGIN
+ DELETE FROM clip_inputs WHERE s=NEW.s AND run=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS exclude_clip AFTER UPDATE OF excluded ON events
+ WHEN NEW.excluded AND NOT OLD.excluded BEGIN
+ UPDATE runs SET state='cancelled',reason='access_changed',lease=NULL,until_ms=NULL
+ WHERE s=NEW.s AND id IN (SELECT run FROM clip_inputs WHERE s=NEW.s AND event=NEW.key);
+END;
 CREATE TABLE IF NOT EXISTS voice_settings(
  s TEXT PRIMARY KEY REFERENCES scopes, input_enabled INTEGER NOT NULL, output_enabled INTEGER NOT NULL,
  transcribe_all INTEGER NOT NULL, max_duration INTEGER NOT NULL, daily_asr INTEGER NOT NULL, daily_tts INTEGER NOT NULL
@@ -694,6 +710,7 @@ def invalidate(db, s):
         "UPDATE runs SET memory=(SELECT memory FROM scopes WHERE s=?) WHERE s=? AND state='queued' "
         "AND attempts=0 AND model_calls=0 AND decision IS NULL AND job IS NULL AND NOT EXISTS "
         "(SELECT 1 FROM bound_inputs b WHERE b.s=runs.s AND b.run=runs.id) AND NOT EXISTS "
+        "(SELECT 1 FROM clip_inputs c WHERE c.s=runs.s AND c.run=runs.id) AND NOT EXISTS "
         "(SELECT 1 FROM fragments f JOIN events p ON f.s=p.s AND f.event=p.key "
         "WHERE f.s=runs.s AND f.run=runs.id AND p.excluded) AND NOT EXISTS "
         "(SELECT 1 FROM events e WHERE e.s=runs.s AND e.key=runs.event AND e.excluded)",

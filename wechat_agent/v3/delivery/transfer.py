@@ -1,4 +1,4 @@
-"""Bounded device-side image work. Never journal original bytes, filenames or upload tickets."""
+"""Bounded device-side media work. Never journal original bytes, filenames or upload tickets."""
 from __future__ import annotations
 
 from hashlib import sha256
@@ -11,6 +11,31 @@ from ..media import audio, video
 from ..media.library import MAX_BATCH, MAX_BYTES
 
 LIMIT = 3
+
+
+def _clip(device, message, result):
+    db, b = device.db, device.binding
+    if message["kind"] == "video":
+        mark = digest("clip", device.generation, message["actor"], message["key"])
+        db.execute("DELETE FROM photo_origins WHERE b=? AND at<?", (b, message["at"] - video.ADJACENT_MS))
+        db.execute("INSERT OR IGNORE INTO photo_origins VALUES(?,?,?)", (b, mark, message["at"]))
+    if message["kind"] != "text" or not (rows := result.get("clips")):
+        return
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise Rejected("invalid_ticket")
+    part = rows[0].get("part")
+    if not isinstance(part, str) or not part.startswith("clip:"):
+        raise Rejected("invalid_ticket")
+    target = identifier(part[5:])
+    if message.get("reply_to"):
+        if target != message["reply_to"]:
+            raise Rejected("invalid_ticket")
+    else:
+        mark = digest("clip", device.generation, message["actor"], target)
+        if not db.execute("SELECT 1 FROM photo_origins WHERE b=? AND fingerprint=? AND at BETWEEN ? AND ?",
+                          (b, mark, message["at"] - video.ADJACENT_MS, message["at"])).fetchone():
+            return
+    db.execute("INSERT OR IGNORE INTO media_uploads(b,source,part) VALUES(?,?,?)", (b, message["key"], part))
 
 
 def accepted(device, message, result):
@@ -26,6 +51,7 @@ def accepted(device, message, result):
     db, binding = device.db, device.binding
     db.execute("BEGIN IMMEDIATE")
     try:
+        _clip(device, message, result)
         retry = result.get("retry_photo")
         if (message["kind"] == "text" and message.get("addressed") and not message["text"].strip()
                 and retry and isinstance(retry, str)):
@@ -74,17 +100,28 @@ def _send(device, ticket, data, channel="media"):
         raise
 
 
+def _next(device, queue):
+    return device.db.execute(
+        f"SELECT source,max(attempts),min(part) FROM {queue} WHERE b=? GROUP BY source "
+        "ORDER BY min(part) LIKE 'clip:%' DESC,max(attempts),min(rowid) LIMIT 1", (device.binding,),
+    ).fetchone()
+
+
+def local_clip(device):
+    row = _next(device, "media_uploads")
+    return bool(row and row[2].startswith("clip:"))
+
+
 def _source(device, *, documents, probe=False):
     """A UI probe can prune stale tickets but must not consume a native export attempt."""
     db, b = device.db, device.binding
     channel, queue = ("files", "file_uploads") if documents else ("media", "media_uploads")
-    row = db.execute(
-        f"SELECT source,max(attempts) FROM {queue} WHERE b=? GROUP BY source "
-        "ORDER BY max(attempts),min(rowid) LIMIT 1", (b,),
-    ).fetchone()
+    row = _next(device, queue)
     if not row:
         return
-    key, attempts = row
+    key, attempts, first = row
+    if not documents and first.startswith("clip:"):
+        channel = "clips"
     if attempts > LIMIT:
         db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
         return
@@ -121,8 +158,13 @@ def step(device, export, *, documents=False):
     channel, queue, key, attempts, tickets = source
     db, b = device.db, device.binding
     per_file, batch = (formats.MAX_BYTES, formats.MAX_BATCH) if documents else (MAX_BYTES, MAX_BATCH)
+    if channel == "clips":
+        per_file = batch = video.INBOUND_BYTES
+        target, paths = next(iter(tickets))[5:], ("video",)
+    else:
+        target, paths = key, tuple(tickets)
     try:
-        files = export(key, tuple(tickets)) if attempts < LIMIT and export else {}
+        files = export(target, paths) if attempts < LIMIT and export else {}
     except (OSError, ValueError, RuntimeError):
         files = None
     if files is None and attempts + 1 < LIMIT:
@@ -131,7 +173,7 @@ def step(device, export, *, documents=False):
         files = {}
     total = 0
     for path, ticket in tickets.items():
-        data = files.get(path)
+        data = files.get("video" if channel == "clips" else path)
         if not isinstance(data, bytes) or not 0 < len(data) <= per_file or total + len(data) > batch:
             data = None
         if data:

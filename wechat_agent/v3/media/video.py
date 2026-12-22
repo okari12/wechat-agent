@@ -8,15 +8,20 @@ import re
 import shutil
 import subprocess
 import time
+import wave
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
+from io import BytesIO
 from pathlib import Path
 
 from ..contracts import MAX_SHARE_IMAGES, Rejected, encode, identity
 from ..persistence.storage import policy
+from . import audio
 
 MiB = 1024 * 1024
 MAX_SIZE = 200 * MiB
+INBOUND_BYTES = 24 * MiB
+ADJACENT_MS = 180_000
 CHUNK = 2 * MiB
 RANGES = {"download_mb": (0, 200), "target_mb": (0, 100), "send_mb": (1, 200),
           "duration_s": (0, 3600), "analysis_mb": (0, 100),
@@ -87,6 +92,7 @@ class Info:
     width: int
     height: int
     compatible: bool
+    has_audio: bool = False
 
 
 def _run(cmd, end, allowed):
@@ -137,7 +143,7 @@ def probe(path, end):
         compatible = (main["codec_name"] == "h264" and main["pix_fmt"] == "yuv420p"
                       and (not audio or audio[0]["codec_name"] == "aac")
                       and max(width, height) <= 1920 and fps <= 60 and not (width % 2 or height % 2))
-        return Info(duration, width, height, compatible)
+        return Info(duration, width, height, compatible, bool(audio))
     except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
         raise Rejected("video_invalid") from None
 
@@ -147,15 +153,30 @@ def check_duration(info, seconds):
         raise Rejected("video_duration")
 
 
-def frames(path, info, end):
-    filters = (f"fps=fps={9/info.duration:.9f}:round=up:start_time=0,"
-               "scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2,"
-               "setsar=1,tile=3x3")
+def frames(path, info, end, *, grid=3, width=320, height=240):
+    filters = (f"fps=fps={grid * grid / info.duration:.9f}:round=up:start_time=0,"
+               f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+               f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,tile={grid}x{grid}")
     raw = _run(["ffmpeg", "-nostdin", *_input(path), "-map", "0:v:0", "-an", "-frames:v", "1",
                 "-vf", filters, "-threads", "2", "-c:v", "png", "-f", "image2pipe", "pipe:1"], end, 16)
     if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
         raise Rejected("video_invalid")
     return raw
+
+
+def audio_track(path, end, seconds):
+    """Decode only the authorized prefix as mono PCM. Never reuse container metadata."""
+    if not 0 < seconds <= audio.MAX_SECONDS:
+        raise Rejected("invalid_audio")
+    pcm = _run(["ffmpeg", "-nostdin", *_input(path), "-map", "0:a:0", "-vn", "-t", str(seconds),
+                "-ac", "1", "-ar", str(audio.RATE), "-f", "s16le", "pipe:1"], end, 5)
+    if not 0 < len(pcm) <= audio.RATE * seconds * 2 or len(pcm) % 2:
+        raise Rejected("invalid_audio")
+    out = BytesIO()
+    with wave.open(out, "wb") as dst:
+        dst.setparams((1, 2, audio.RATE, 0, "NONE", ""))
+        dst.writeframes(pcm)
+    return out.getvalue()
 
 
 def fit(source, folder, info, cfg, end):

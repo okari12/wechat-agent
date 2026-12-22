@@ -193,8 +193,12 @@ class _Channel:
             return devices.require(db, self.scope.key, self.device, lease, now)
         return check
 
+    def _input(self, path):
+        return {"/v3/voice": self.app.voice, "/v3/media": self.app.media,
+                "/v3/files": self.app.files, "/v3/clips": self.app.clips}[path]
+
     def upload(self, body, lease, ticket, checksum, *, path):
-        channel = {"/v3/voice": self.app.voice, "/v3/media": self.app.media, "/v3/files": self.app.files}[path]
+        channel = self._input(path)
         with self.decoders:
             state = channel.upload(self.scope, ticket, body, checksum, guard=self.guard(lease))
         return {"state": state}
@@ -227,20 +231,20 @@ class _Channel:
                                        (scope.key, result["run"])).fetchone()
                 if prior and app.media.tickets(scope, prior[0]):
                     result["retry_photo"] = prior[0]
+            elif result["run"] and message.kind == "text" and (tickets := app.clips.tickets(scope, message.key)):
+                result["clips"] = tickets
             return result
-        if path == "/v3/files/pending" and set(data) == {"source"}:
-            return {"files": app.files.tickets(scope, data["source"])}
-        if path == "/v3/files/unavailable" and set(data) == {"ticket"}:
-            return {"state": app.files.unavailable(scope, data["ticket"], guard=self.guard(lease))}
-        if path == "/v3/media/pending" and set(data) == {"source"}:
-            return {"media": app.media.tickets(scope, data["source"])}
         if path == "/v3/voice/pending" and not data:
             return {"voice": app.voice.pending(scope)}
-        if path in ("/v3/media/unavailable", "/v3/voice/unavailable"):
-            channel = app.voice if path == "/v3/voice/unavailable" else app.media
-            if set(data) != {"ticket"}:
-                raise Rejected("invalid_ticket")
-            return {"state": channel.unavailable(scope, data["ticket"], guard=self.guard(lease))}
+        route, _, action = path.rpartition("/")
+        if route in ("/v3/media", "/v3/files", "/v3/voice", "/v3/clips"):
+            channel = self._input(route)
+            if action == "pending" and route != "/v3/voice" and set(data) == {"source"}:
+                return {route[4:]: channel.tickets(scope, data["source"])}
+            if action == "unavailable":
+                if set(data) != {"ticket"}:
+                    raise Rejected("invalid_ticket")
+                return {"state": channel.unavailable(scope, data["ticket"], guard=self.guard(lease))}
         if path == "/v3/history":
             rows = data.get("events")
             if set(data) != {"events"} or not isinstance(rows, list) or not 1 <= len(rows) <= 128:
@@ -349,7 +353,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reject_unread(403 if str(exc) == "scope_disabled" else 409, str(exc))
         except sqlite3.Error:
             return self.reject_unread(503, "storage_unavailable")
-        raw = self.path in ("/v3/media", "/v3/voice", "/v3/files")
+        limits = {"/v3/media": media.MAX_BYTES, "/v3/voice": audio.MAX_WAV,
+                  "/v3/files": file_formats.MAX_BYTES, "/v3/clips": video.INBOUND_BYTES}
+        raw = self.path in limits
         expected = "application/octet-stream" if raw else "application/json"
         if self.headers.get_content_type() != expected or len(self.headers.get_all("Content-Type", [])) != 1:
             return self.reject_unread(415, "binary_required" if raw else "json_required")
@@ -358,8 +364,7 @@ class _Handler(BaseHTTPRequestHandler):
                 or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0]) > 9):
             return self.respond(400, {"error": "invalid_length"})
         length = int(lengths[0])
-        limit = {"/v3/voice": audio.MAX_WAV, "/v3/files": file_formats.MAX_BYTES}.get(self.path, media.MAX_BYTES)
-        if length > (limit if raw else MAX_BODY):
+        if length > limits.get(self.path, MAX_BODY):
             return self.reject_unread(413, "too_large")
         leases = self.headers.get_all("X-V3-Lease", [])
         lease = leases[0] if len(leases) == 1 else ""
