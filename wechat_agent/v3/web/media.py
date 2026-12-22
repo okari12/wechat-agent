@@ -228,6 +228,8 @@ class Collector:
         result = self._clip_asset(ref, page, timeout, inspect)
         if isinstance(result, str):
             reply.setdefault("gaps", []).append({"ref": ref, "safe_code": result, "kind": "video"})
+            if result == "media_unavailable" and (not page or not page.video):
+                reply.setdefault("hint", "该网页未提供可提取的视频流；如需发视频本体，请用 web_search 搜 B站/抖音/小红书（如 site:bilibili.com 关键词）再 web_fetch。")
         elif inspect:
             reply.update(result, coverage="sampled_frames")
         else:

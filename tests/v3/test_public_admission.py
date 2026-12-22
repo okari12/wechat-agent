@@ -120,3 +120,12 @@ def test_public_resource_number_does_not_exempt_host_or_query_from_dlp():
     ]:
         with pytest.raises(Unsafe):
             destination(url)
+
+
+def test_public_site_search_operator_allows_public_domains_only():
+    boundary = Egress.bind("帮我搜个视频")
+    assert boundary.release("site:bilibili.com 奶蛙") == "site:bilibili.com 奶蛙"
+    assert boundary.release("site:douyin.com 可爱小猫") == "site:douyin.com 可爱小猫"
+    for bad in ("site:internal 奶蛙", "site:machine.internal 奶蛙", "site:192.168.1.22 test", "site:bilibili.com/video/1"):
+        with pytest.raises(Rejected, match="invalid_query"):
+            boundary.release(bad)

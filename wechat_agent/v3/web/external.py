@@ -244,7 +244,7 @@ class Routes:
         return service.name, value, issue(self.turn, self.run, service, key, page, value)
 
     def offer(self, invoke, egress):
-        fields = {"query": {"type": "string", "description": "仅公开词，可改写或翻译。", "minLength": 1, "maxLength": 160},
+        fields = {"query": {"type": "string", "description": "仅公开词，可改写或翻译；找可发送的视频本体时优先搜 B站/抖音/小红书（如 site:bilibili.com 关键词）。", "minLength": 1, "maxLength": 160},
                   "scope": {"type": "string", "enum": self.options(), "description": "检索渠道。"},
                   "include_media": {"type": "boolean", "description": "同时取原图。"},
                   "cursor": {"type": "string", "maxLength": 32, "description": "仅续页用上次游标，首次省略。"}}
