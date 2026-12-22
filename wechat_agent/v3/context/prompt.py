@@ -93,7 +93,7 @@ class Context:
         text = encode(egress.redact(self.data))
         return {"role": "user", "content": [{"type": "text", "text": text}, *self.images] if self.images else text}
 
-    def observe(self, messages, observations):
+    def observe(self, messages, observations, instructions, tools):
         # Earlier exchanges are already sanitized, including replacements from shrink().
         for row in reversed(messages):
             if row["role"] == "tool":
@@ -123,6 +123,7 @@ class Context:
             self.previews[handle] = {"role": "user", "content": [prompt, self.assets.preview(handle)]}
             messages.append(self.previews[handle])
             self.assets.shown.add(handle)
+        projection.compact(self, messages, observations, instructions, tools)
         self.validate()
 
     def validate(self):

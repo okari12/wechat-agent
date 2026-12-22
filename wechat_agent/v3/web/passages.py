@@ -125,8 +125,9 @@ def local(public, actions, spec, revisits, handles, args):
             return {"safe_code": "ok", "preview": handle}
         if kind == "original":
             with workspace.turn.store.write() as db:
-                issued = workspace.reissue(db, workspace.turn.clock(), value)
-            return {"safe_code": "ok", "asset_ids": [issued], "preview": issued, "verified_original": True}
+                issued, converted = workspace.reissue(db, workspace.turn.clock(), value)
+            return {"safe_code": "ok", "asset_ids": [issued], "preview": issued, "verified_media": True,
+                    "verified_original": not converted, "converted": converted}
         return {"safe_code": "ok", "kind": kind, "data": value[limits] if limits else value, "asset_id": handle}
 
     return Tool(spec, read, READ, bind_choices=True, version=2, progress=lambda r: (r["data"],) if "data" in r else ())

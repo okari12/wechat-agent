@@ -135,7 +135,7 @@ class Task:
         self.tools.synchronize(self.observed)
         raw = encode(dict(self.state, extensions=self.tools.snapshot()))
         if len(raw.encode()) > MAX_CHECKPOINT_BYTES:
-            raise Rejected("turn_budget")
+            raise Rejected("checkpoint_limit")
         with self.turn.store.write() as db:
             now = self.turn.clock()
             renew_step(db, self.run, now)

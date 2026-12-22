@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shlex
 import sys
 import time
 from base64 import b64decode, b64encode
-from contextlib import ExitStack
+from contextlib import AsyncExitStack
 from pathlib import Path
+from urllib.parse import urlsplit
 
 VIEW = {"width": 1024, "height": 768}
 HEADERS = {
@@ -83,14 +85,14 @@ _CONTROLS = r"""(index) => {
 }"""
 
 
-def _view(page):
-    data = page.evaluate(SNAPSHOT)
+async def _view(page):
+    data = await page.evaluate(SNAPSHOT)
     if data["status"] == "ok":
-        data["nodes"] = page.evaluate(_CONTROLS, -1)
+        data["nodes"] = await page.evaluate(_CONTROLS, -1)
     return data
 
 
-def _click(page, step, job, snapshot):
+async def _click(page, step, job, snapshot):
     index = step["index"]
     nodes = snapshot["nodes"]
     if not 0 <= index < len(nodes) or nodes[index] != step["node"]:
@@ -98,22 +100,18 @@ def _click(page, step, job, snapshot):
     node = nodes[index]
     if node["role"] not in ("button", "tab") or node["href"]:
         return False
-    element = page.evaluate_handle(_CONTROLS, index).as_element()
+    element = (await page.evaluate_handle(_CONTROLS, index)).as_element()
     if not element:
         return False
     try:
         # Bind the element itself. Never reselect by text or click by cached coordinates.
-        check = _view(page)
-        if check != snapshot or not element.is_visible() or not element.is_enabled():
+        check = await _view(page)
+        if check != snapshot or not await element.is_visible() or not await element.is_enabled():
             return False
-        element.click(timeout=min(1500, _timeout(job)))
+        await element.click(timeout=min(1500, _timeout(job)))
         return True
     finally:
-        element.dispose()
-
-
-def _read():
-    return json.loads(sys.stdin.buffer.readline(4 << 20))
+        await element.dispose()
 
 
 def _write(msg):
@@ -121,9 +119,51 @@ def _write(msg):
     sys.stdout.buffer.flush()
 
 
-def _get(kind, url):
-    _write({"kind": kind, "url": url})
-    return _read()
+class Channel:
+    """The parent alone performs HTTP. Deliver out-of-order replies to their own Playwright routes."""
+
+    def __init__(self, job):
+        self.slots = asyncio.Semaphore(job["parallel"])
+        self.limit = job["requests"]
+        self.pending = {}
+        self.number = 0
+
+    async def receive(self, reader):
+        try:
+            while line := await reader.readline():
+                packet = json.loads(line)
+                future = self.pending.get(packet["id"])
+                if future and not future.done():
+                    future.set_result(packet["payload"])
+        finally:
+            for future in self.pending.values():
+                if not future.done():
+                    future.cancel()
+
+    async def get(self, kind, url):
+        if self.number >= self.limit:
+            return None
+        self.number += 1
+        number = self.number
+        async with self.slots:
+            future = self.pending[number] = asyncio.get_running_loop().create_future()
+            try:
+                _write({"id": number, "kind": kind, "url": url})
+                return await future
+            finally:
+                del self.pending[number]
+
+
+def _optional(request, origin, screenshot):
+    kind = request.resource_type
+    if kind in ("font", "ping", "other") or (kind == "image" and not screenshot):
+        return True
+    target = urlsplit(request.url)
+    if target.hostname == origin or kind not in ("script", "image", "xhr", "fetch"):
+        return False
+    labels = set((target.hostname or "").split("."))
+    return bool(labels & {"ads", "analytics", "stats", "tracking", "metrics", "adservice", "beacon"}
+                or target.path.rsplit("/", 1)[-1] == "collect" or target.path.startswith("/beacon."))
 
 
 def _launcher(binary):
@@ -142,89 +182,95 @@ def _timeout(job):
     return left
 
 
-def _run(pw, job, stack):
+async def _run(pw, job, stack, channel):
     binary = os.environ.get("WECHAT_V3_CHROMIUM") or pw.chromium.executable_path
     if not Path(binary).is_file() or not os.access(binary, os.X_OK):
         return {"status": "service_unavailable", "detail": "chromium_missing"}
-    document = _get("document", job["url"])
+    document = await channel.get("document", job["url"])
     if not document or document.get("stop"):
         return {"status": "blocked"}
     url = document["url"]
-    browser = pw.chromium.launch(
+    browser = await pw.chromium.launch(
         headless=True, chromium_sandbox=True, executable_path=_launcher(binary),
         args=FLAGS, timeout=_timeout(job), proxy={"server": "http://disabled.invalid:9", "bypass": "<-loopback>"},
     )
-    stack.callback(browser.close)
-    context = browser.new_context(
+    stack.push_async_callback(browser.close)
+    context = await browser.new_context(
         viewport=VIEW, screen=VIEW, device_scale_factor=1, offline=True, java_script_enabled=True,
         service_workers="block", accept_downloads=False, permissions=[], reduced_motion="reduce",
     )
-    stack.callback(context.close)
-    page = context.new_page()
+    stack.push_async_callback(context.close)
+    page = await context.new_page()
     failure = ""
     initial = True
 
-    def route_request(route):
+    async def route_request(route):
         nonlocal failure, initial
         request = route.request
+        if not request.is_navigation_request() and _optional(request, urlsplit(url).hostname, job["screenshot"]):
+            await route.abort()
+            return
         if failure or request.method != "GET" or request.frame != page.main_frame:
             failure = "blocked"
-            route.abort()
+            await route.abort()
             return
         if request.is_navigation_request():
             if not initial or request.resource_type != "document":
                 failure = "blocked"
-                route.abort()
+                await route.abort()
                 return
             initial = False
             payload = document
         else:
-            payload = _get(request.resource_type, request.url)
+            payload = await channel.get(request.resource_type, request.url)
         if not payload or payload.get("stop"):
             if payload:
                 failure = "blocked"
-            route.abort()
+            await route.abort()
             return
-        route.fulfill(status=200, headers=HEADERS, content_type=payload["mime"],
+        await route.fulfill(status=200, headers=HEADERS, content_type=payload["mime"],
                       body=b64decode(payload["data"], validate=True))
 
     def deny(*_):
         nonlocal failure
         failure = "blocked"
 
-    def stop_dialog(dialog):
+    async def stop_dialog(dialog):
         deny()
-        dialog.dismiss()
+        await dialog.dismiss()
 
-    context.route("**/*", route_request)
-    context.route_web_socket("**/*", lambda ws: ws.close())
+    async def close_socket(ws):
+        await ws.close()
+
+    await context.route("**/*", route_request)
+    await context.route_web_socket("**/*", close_socket)
     context.on("page", deny)
     page.on("download", deny)
     page.on("dialog", stop_dialog)
-    page.goto(url, wait_until="domcontentloaded", timeout=_timeout(job))
+    await page.goto(url, wait_until="domcontentloaded", timeout=_timeout(job))
     if initial or failure:
         return {"status": "blocked"}
-    snapshot = _view(page)
+    snapshot = await _view(page)
     # Recreate this revision's read-only view without persisting browser state between calls.
     for step in [None, *job.get("steps", ())]:
         if failure or snapshot["status"] != "ok":
             return {"status": failure or snapshot["status"]}
         if step and "scroll" in step:
-            page.evaluate("n => window.scrollBy(0, n * window.innerHeight)", step["scroll"])
-        elif step and not _click(page, step, job, snapshot):
+            await page.evaluate("n => window.scrollBy(0, n * window.innerHeight)", step["scroll"])
+        elif step and not await _click(page, step, job, snapshot):
             return {"status": "stale_ref"}
-        page.wait_for_timeout(min(160, _timeout(job)))
+        await page.wait_for_timeout(min(160, _timeout(job)))
         if failure:
             return {"status": "blocked"}
-        snapshot = _view(page)
+        snapshot = await _view(page)
     if snapshot["status"] != "ok":
         return snapshot
     png = b""
     if job["screenshot"]:
-        png = page.screenshot(type="png", full_page=False, animations="disabled", timeout=_timeout(job))
+        png = await page.screenshot(type="png", full_page=False, animations="disabled", timeout=_timeout(job))
         if len(png) > job["max_png"]:
             return {"status": "media_too_large"}
-        snapshot = _view(page)
+        snapshot = await _view(page)
     if failure or snapshot["status"] != "ok":
         return {"status": failure or snapshot["status"]}
     if not png and not any(snapshot[k] for k in ("text", "nodes", "videos")):
@@ -245,16 +291,27 @@ def _failure(exc):
     return {"status": "service_unavailable", "detail": detail}
 
 
-def main():
+async def main():
     try:
-        from playwright.sync_api import Error, sync_playwright
-        from playwright.sync_api import TimeoutError as BrowserTimeout
+        from playwright.async_api import Error, async_playwright
+        from playwright.async_api import TimeoutError as BrowserTimeout
     except ImportError:
         return {"status": "service_unavailable", "detail": "playwright_missing"}
     try:
-        job = _read()
-        with sync_playwright() as pw, ExitStack() as stack:
-            return _run(pw, job, stack)
+        reader = asyncio.StreamReader(limit=4 << 20)
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
+        )
+        job = json.loads(await reader.readline())
+        channel = Channel(job)
+        receiver = asyncio.create_task(channel.receive(reader))
+        try:
+            async with async_playwright() as pw, AsyncExitStack() as stack:
+                return await _run(pw, job, stack, channel)
+        finally:
+            receiver.cancel()
+            await asyncio.gather(receiver, return_exceptions=True)
+            transport.close()
     except (BrowserTimeout, TimeoutError):
         return {"status": "read_timeout"}
     except (OSError, ValueError, Error) as exc:
@@ -262,4 +319,4 @@ def main():
 
 
 if __name__ == "__main__":
-    _write(main())
+    _write(asyncio.run(main()))

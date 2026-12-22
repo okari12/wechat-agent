@@ -8,7 +8,6 @@ from urllib.parse import unquote, urlsplit
 from wechat_agent.core.links import URL_RE
 
 from ..contracts import Rejected
-from ..sites.content import screen_reference
 from ..sites.requests import MediaRequest, Request
 from ..web.http import Unsafe, public_url, target
 
@@ -76,8 +75,7 @@ def authored(text):
     return unquoted(public_text(text)).strip("□ \r\n\t,.:!?;、。")
 
 
-# Do not let escaped delimiters, width variants or split digits evade the same
-# checks used for URL parameters, destinations and model-selected search text.
+# Credentials are never public. Free text has additional PII checks.
 _CREDENTIAL = re.compile(
     r"(?:(?<![a-z0-9])sk-|wxid_|gh[pousr]_|AKIA)[\w.=-]{3,}|\d+@chatroom|"
     r"(?:bearer\s+|(?:password|passwd|access[_-]?token|xsec_token|api[_-]?key|authorization|"
@@ -124,25 +122,23 @@ def redact(value, field_name=""):
 
 
 def destination(url, *, route=None, withheld=()):
-    """Check decoded credentials but never transform the destination being requested."""
-    if isinstance(route, MediaRequest):
-        verified = route.screen(public_url(url))
-        decoded = normalized(verified)
-        if (not decoded.isprintable() or _CREDENTIAL.search(decoded)
-                or any(secret in decoded for secret in route.scope.private)):
-            raise Unsafe("egress_denied")
-        return verified
-    if route is not None and not isinstance(route, Request):
+    """URL structure is checked on every hop. Only prose goes through numeric PII detection."""
+    media = isinstance(route, MediaRequest)
+    if route is not None and not isinstance(route, (Request, MediaRequest)):
         raise Unsafe("egress_denied")
-    validated = target(url)
+    validated = public_url(url) if media else target(url)
     checked = route.screen(validated) if route else validated
-    if route and any(_CREDENTIAL.search(field) for field in route.private_fields(validated)):
+    if route and not media and any(_CREDENTIAL.search(field) for field in route.private_fields(validated)):
         raise Unsafe("egress_denied")
-    decoded = normalized(screen_reference(checked).replace("+", " "))
+    decoded = normalized(checked.replace("+", " "))
     if (not decoded.isprintable() or re.search("%[a-f0-9]{2}", decoded, re.IGNORECASE)
-            or _SECRET.search(decoded) or _contains_private(normalized(checked.replace("+", " ")), withheld)
-            or re.search(r"(?:[?&]|/)(?:key|token|auth|api[_-]?key|passw(?:or)?d|secret|session)(?:=|/)",
-                         decoded, re.IGNORECASE)):
+            or _CREDENTIAL.search(decoded) or _contains_private(decoded, withheld)):
+        raise Unsafe("egress_denied")
+    if media:
+        if any(secret in decoded or secret in validated for secret in route.scope.private):
+            raise Unsafe("egress_denied")
+    elif re.search(r"(?:[?&]|/)(?:key|token|auth|api[_-]?key|passw(?:or)?d|secret|session)(?:=|/)",
+                   decoded, re.IGNORECASE):
         raise Unsafe("egress_denied")
     return validated
 

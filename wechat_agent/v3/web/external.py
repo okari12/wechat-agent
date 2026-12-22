@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 
 from ..activity import diagnostics
@@ -21,9 +21,10 @@ class Result:
     target: str = ""
     retry_ms: int = 0
     primary: bool = False
+    images: tuple[str, ...] = field(default=(), repr=False)
 
 
-def execute(turn, run, source, op, request):
+def execute(turn, run, source, op, request, *, alternate=None):
     """Reserve every request, including user-ID lookups and HTTP retries, before crossing the boundary."""
     provider = source.name
     if provider not in diagnostics.PROVIDERS:
@@ -45,6 +46,13 @@ def execute(turn, run, source, op, request):
             return Result(
                 "result_unknown" if last["code"] in ("pending", "result_unknown") else "repeated_request"
             )
+        # A confirmed text search and a new image search have different payloads.
+        # Changing that flag must never replay a charge with an unknown outcome.
+        if alternate and alternate != op and db.execute(
+            "SELECT 1 FROM external_attempts WHERE s=? AND run=? AND op=? AND code IN ('pending','result_unknown')",
+            (s, rid, digest(provider, alternate)),
+        ).fetchone():
+            return Result("result_unknown")
         total, local = db.execute(
             "SELECT count(*),count(*) FILTER(WHERE s=?) FROM external_attempts WHERE provider=? AND day=?",
             (s, provider, day),
@@ -239,8 +247,10 @@ class Routes:
         canonical = service.search_key(query, media=media).casefold()
         key = digest("search", scope, canonical, self.ports.identity)
         page, token, _ = resolve(self.turn, self.run, service, key, args.get("cursor"))
-        value = self._execute(
-            service, ("search", canonical, token), lambda: service.search(query, token, timeout, media=media)
+        value = execute(
+            self.turn, self.run, service, ("search", canonical, token),
+            lambda: service.search(query, token, timeout, media=media),
+            alternate=("search", service.search_key(query, media=not media).casefold(), token),
         )
         return service.name, value, issue(self.turn, self.run, service, key, page, value)
 
@@ -248,7 +258,7 @@ class Routes:
         fields = {"query": {"type": "string", "description": "公开搜索词，可改写、翻译并使用 site:、双引号等检索操作符。", "minLength": 1, "maxLength": 160},
                   "scope": {"type": "string", "enum": self.options(), "description": "检索渠道。"},
                   "cursor": {"type": "string", "maxLength": 32, "description": "仅续页用上次游标，首次省略。"}}
-        fields["include_media"] = {"type": "boolean", "description": "同时取原图，返回媒体句柄。"}
+        fields["include_media"] = {"type": "boolean", "description": "同时搜图，返回预览和可选的图片句柄。图片不足可补查结果网页或换词。"}
         spec = schema("web_search", "搜索公开资料，返回摘要和来源。",
                       fields, optional=fields.keys() - {"query"})
         tool = Tool(spec, invoke, REMOTE_READ, partial(self.after_search, egress),

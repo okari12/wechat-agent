@@ -142,19 +142,30 @@ def reserve(db, s, run, stage, now, budget, units, provider, *, fixed_nano=0, he
     ).lastrowid
 
 
-def fail(db, ticket, exc, code):
+def _release(db, ticket, hold, actual):
+    if hold:
+        db.execute(
+            "UPDATE run_budget SET reserved=reserved-?+? WHERE (s,run)="
+            "(SELECT s,run FROM model_usage WHERE ticket=?)",
+            (hold, actual, ticket),
+        )
+
+
+def fail(db, ticket, exc, code, *, token_hold=0):
     refused = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)) or code in (
         "model_auth",
         "model_rate_limit",
         "model_rejected",
     )
-    db.execute(
+    changed = db.execute(
         "UPDATE model_usage SET state=? WHERE ticket=? AND state='pending'",
         ("rejected" if refused else "uncertain", ticket),
     )
+    if refused and changed.rowcount:
+        _release(db, ticket, token_hold, 0)
 
 
-def finish(db, ticket, rates, response, *, fixed_nano=0):
+def finish(db, ticket, rates, response, *, fixed_nano=0, token_hold=0):
     original = (
         getattr(response, "input_tokens", None),
         getattr(response, "output_tokens", None),
@@ -182,10 +193,12 @@ def finish(db, ticket, rates, response, *, fixed_nano=0):
                   + outputs * rates.output_nano + fixed_nano)
     else:
         state = "unpriced"
-    db.execute(
+    changed = db.execute(
         "UPDATE model_usage SET state=?,inputs=?,cached=?,outputs=?,nano=? WHERE ticket=? AND state='pending'",
         (state, inputs, cached if cached <= inputs else 0, outputs, amount, ticket),
     )
+    if changed.rowcount and state != "uncertain":
+        _release(db, ticket, token_hold, inputs + outputs)
     return inputs, outputs
 
 

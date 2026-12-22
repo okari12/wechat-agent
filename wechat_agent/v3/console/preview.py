@@ -59,6 +59,7 @@ def run(panel, args, token, audience):
                 now = app.clock()
                 quota.reserve_call(db, s, now, limits)
                 units = app.budget.exchange(kw["instructions"], kw["messages"], kw["tools"])
+                units = app.budget.price_bound(kw["instructions"], kw["messages"], kw["tools"], units)
                 ticket = metering.reserve(db, s, digest("preview", args["request_id"]), "preview",
                                           now, app.budget, units, app.provider)
         except Rejected as exc:

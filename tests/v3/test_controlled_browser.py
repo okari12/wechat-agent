@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from io import BytesIO
 from pathlib import Path
@@ -560,3 +561,59 @@ def test_passive_security_widgets_and_sidebar_do_not_erase_visible_article(extra
     raw = extra + "<article>" + BODY + "短文也可以讨论 CAPTCHA 或安全验证。</article>"
     page = reader(lambda _: html(raw)).read(HOST)
     assert page.status == "ok" and BODY in page.text
+
+
+def test_parallel_optional_requests_fail_individually_in_real_browser():
+    require_chromium()
+    # Blocking the first two responses proves actual route concurrency, independent of wall clock.
+    gates = threading.Barrier(3, timeout=2)
+    lock = threading.Lock()
+    seen = []
+    active = peak = 0
+
+    def serve(req):
+        nonlocal active, peak
+        path = req.url.path
+        if path == "/post":
+            return html('<body>main<script src="https://analytics.example/tracker.js"></script>'
+                        '<img src="/not-needed.png">' +
+                        "".join(f'<script defer src="/{n}.js"></script>' for n in range(6)) + "</body>")
+        with lock:
+            seen.append(path)
+            batch = len(seen)
+            active += 1
+            peak = max(peak, active)
+        try:
+            if batch <= 3:
+                gates.wait()
+            if path == "/0.js":
+                raise httpx.ReadTimeout("test")
+            if path in ("/1.js", "/2.js"):
+                return httpx.Response(403 if path == "/1.js" else 429)
+            return httpx.Response(200, text=f'document.body.append("{path}");',
+                                  headers={"content-type": "application/javascript"})
+        finally:
+            with lock:
+                active -= 1
+
+    view = reader(serve).browse(HOST)
+    assert view.status == "ok" and not active and peak == 3
+    assert sorted(seen) == [f"/{i}.js" for i in range(6)]
+    assert "main" in view.text and all(f"/{i}.js" in view.text for i in (3, 4, 5))
+
+
+def test_optional_timeout_does_not_relax_document_security_or_byte_ceiling(monkeypatch):
+    def serve(req):
+        if req.url.path == "/slow":
+            assert req.extensions["timeout"]["read"] <= port.SUBRESOURCE_S
+            raise httpx.ReadTimeout("deadline")
+        return html(BODY)
+
+    task = broker(reader(serve))
+    assert task.fetch("document", HOST)
+    assert task.fetch("image", HOST.replace("/post", "/slow")) is None
+    assert task.fetch("font", HOST) is None
+    assert task.total == len(BODY.encode()) and task.count == 2
+    monkeypatch.setattr(port, "MAX_TOTAL", task.total)
+    with pytest.raises(port.Stop, match="media_too_large"):
+        task.fetch("fetch", HOST)

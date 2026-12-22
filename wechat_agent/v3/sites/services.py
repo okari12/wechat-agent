@@ -15,7 +15,7 @@ import httpx
 
 from ..activity import diagnostics
 from ..context.excerpts import article as article_text
-from ..contracts import Rejected
+from ..contracts import MAX_SHARE_IMAGES, Rejected
 from ..web.external import Result
 from ..web.http import Unsafe, public_url, trace_event_only
 from ..web.reader import Page
@@ -97,8 +97,7 @@ class Tavily(Service):
     origin = "https://api.tavily.com"
 
     def search_key(self, query, *, media):
-        # This port always requests text snippets. The caller's media preference is not sent.
-        return query
+        return ("images:" if media else "web:") + query
 
     def search(self, query, token, timeout, *, media=False):
         if token:
@@ -106,15 +105,29 @@ class Tavily(Service):
 
         def parse(data):
             pages = []
-            for hit in data["results"][:5]:
+            for hit in (data.get("results") or [])[:5]:
+                if not isinstance(hit, dict):
+                    continue
                 title, text = hit.get("title"), hit.get("content")
                 if not isinstance(title, str) or not isinstance(text, str) or not text.strip():
                     continue
                 try:
-                    pages.append(Page("ok", public_url(hit["url"]), title[:160], text[:500], self.name))
+                    pages.append(Page("ok", public_url(hit.get("url")), title[:160], text[:500], self.name))
                 except Unsafe:
                     continue
-            return Result("ok" if pages else "empty_result", tuple(pages))
+            # Images are an independent result set, never illustrations attributed to hit 1.
+            images = []
+            if media and isinstance(data.get("images"), list):
+                for image in data["images"][:MAX_SHARE_IMAGES * 2]:
+                    try:
+                        url = public_url(image.get("url") if isinstance(image, dict) else image)
+                    except Unsafe:
+                        continue
+                    if url not in images:
+                        images.append(url)
+                    if len(images) == MAX_SHARE_IMAGES:
+                        break
+            return Result("ok" if pages or images else "empty_result", tuple(pages), images=tuple(images))
 
         return self._read(
             "/search",
@@ -126,7 +139,7 @@ class Tavily(Service):
                 "max_results": 5,
                 "include_answer": False,
                 "include_raw_content": False,
-                "include_images": False,
+                "include_images": media,
                 "auto_parameters": False,
             },
         )

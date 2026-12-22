@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..contracts import Rejected, encode, parse
-from .diagnostic_codes import CODES
+from .diagnostic_codes import CODES, code
 
 _KINDS = {"reading", "answer", "computation", "schedule", "attachment"}
 _RESULTS = {"completed", "failed", "partial", "needs_input"}
@@ -16,6 +16,15 @@ class Outcome:
     kind: str
     result: str
     safe_code: str
+
+    @classmethod
+    def from_result(cls, kind, gap=""):
+        if not gap or gap == "ok":
+            return cls(kind, "completed", "ok")
+        if gap == "media_partial":
+            return cls(kind, "partial", gap)
+        pending = gap in ("reminder_conditional", "reminder_missing_time", "reminder_missing_text")
+        return cls(kind, "needs_input" if pending else "failed", code(gap))
 
 
 def _packets(db, run):
@@ -65,7 +74,7 @@ def record(outcomes, db, run, action):
                 raise Rejected("invalid_output")
         parts = primary
         if kind == "attachment":
-            if bool(attachments) != (result == "completed"):
+            if bool(attachments) != (result == "completed" or result == "partial" and reason == "media_partial"):
                 raise Rejected("invalid_packet")
             parts = attachments
         db.execute(

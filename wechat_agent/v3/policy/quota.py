@@ -3,6 +3,7 @@ from ..contracts import Rejected
 from ..persistence.runtime import MODEL_LIMIT
 from ..persistence.storage import policy
 from ..scheduling.calendar import window
+from .budget import COMPACT_TO, SOFT_TOKENS, TURN_TOKENS
 
 MAX_FACTS = 16
 
@@ -50,7 +51,7 @@ def for_run(db, s, budget, run):
     return cfg
 
 
-def remaining(db, s, now, budget, used, *, run=None, planning=False):
+def remaining(db, s, now, budget, used, *, run=None):
     cfg = for_run(db, s, budget, run)
     left = cfg["max_calls"] - used
     if cfg["daily_calls"]:
@@ -59,12 +60,20 @@ def remaining(db, s, now, budget, used, *, run=None, planning=False):
         day = window("today", now)[0]
         total = db.execute("SELECT coalesce(sum(calls),0) FROM daily_usage WHERE day=?", (day,)).fetchone()[0]
         left = min(left, budget.rates.global_daily_calls - total)
-    # Anticipate the last exchange without changing authorization, reservations or billing.
-    if planning and run and used and left > 1:
-        spent = _reserved(db, run)
-        if cfg["per_turn"] - spent < 2 * (spent / used):
-            return 1
     return left
+
+
+def plan(db, run, now, budget, used):
+    """Keep the last slice for selection and a reply. A soft close never fabricates a call."""
+    left = remaining(db, run["s"], now, budget, used, run=run)
+    if not used:
+        return left, False
+    spent = _reserved(db, run)
+    remaining_tokens = for_run(db, run["s"], budget, run)["per_turn"] - spent
+    soft = spent >= SOFT_TOKENS or remaining_tokens <= min(TURN_TOKENS - SOFT_TOKENS, budget.per_turn // 6)
+    if remaining_tokens < min(spent / used, COMPACT_TO) + 2 * budget.reserve:
+        left = min(left, 1)
+    return left, soft
 
 
 def _reserved(db, run):

@@ -88,7 +88,7 @@ class Document(NamedTuple):
     truncated: bool = False
 
 
-def _read_bounded(response, end, limit, *, html=False):
+def _read_bounded(response, end, limit, *, html=False, charge=None):
     encoding = response.headers.get("content-encoding", "identity").lower().strip() or "identity"
     length = response.headers.get("content-length")
     # Only uncompressed HTML has a usable prefix without an authentication trailer.
@@ -123,6 +123,8 @@ def _read_bounded(response, end, limit, *, html=False):
                 return None
         if len(body) + len(chunk) > limit:
             return None
+        if charge:
+            charge(len(chunk))
         body.extend(chunk)
     # eof includes verification of the checksum/trailer. flush() alone accepts truncated streams.
     if codec and not codec.eof or length is not None and raw_total != int(length):
@@ -243,7 +245,7 @@ class PublicHTTP:
         if route is not None and not isinstance(route, MediaRequest):
             raise Unsafe("egress_denied")
         types = {"video": ("video/mp4", "application/octet-stream"),
-                 "image": ("image/jpeg", "image/png", "image/webp")}.get(kind)
+                 "image": ("image/jpeg", "image/png", "image/webp", "image/gif")}.get(kind)
         if not types or type(limit) is not int or not 0 < limit <= 200 * 1024**2:
             raise Unsafe("invalid_limit")
         with self.stream(raw, end=end, accept=",".join(types), route=route) as (url, response):

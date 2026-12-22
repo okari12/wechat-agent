@@ -6,6 +6,7 @@ import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +15,7 @@ from ..contracts import MAX_VIDEO_CANDIDATES, Rejected, digest
 from ..execution.tools import schema
 from ..intake import interrupts
 from ..media import library as media
-from ..media import video, vision
+from ..media import video
 from ..persistence.runtime import check_lease, read_deadline
 from ..persistence.storage import capabilities
 from ..policy import features
@@ -22,6 +23,7 @@ from ..workspace import assets
 from . import screening as share_review
 from . import sources as share_sources
 from .http import Unsafe, remaining
+from .pictures import original_image
 
 _ERRORS = {
     "media_limit", "media_too_large", "egress_denied", "login_required", "restricted", "video_size",
@@ -43,18 +45,24 @@ def download(reader, page, url, file, kind, limit, end, boundary=None):
         raise Rejected(str(exc) if str(exc) in _ERRORS else "media_unreadable") from None
 
 
-def _source(turn, run, page, source, cap, end, boundary):
+def _source(collector, page, source, cap, end, inspect):
     """One lease, deadline and byte allowance across all variants of this exact video."""
-    links = tuple(dict.fromkeys((page.video, *page.video_candidates)))[:MAX_VIDEO_CANDIDATES]
-    for i, link in enumerate(links):
+    turn, run = collector.turn, collector.run
+    variants = tuple(dict.fromkeys((page.video, *page.video_candidates)))[:MAX_VIDEO_CANDIDATES]
+    links = [(link, "video:" + digest(link, inspect)) for link in variants]
+    links = [(link, key) for link, key in links if key not in collector.tried]
+    if not links:
+        raise Rejected("already_tried")
+    for i, (link, key) in enumerate(links):
+        collector.tried.add(key)
         with turn.store.read() as db:
             check_lease(db, run, turn.clock())
         try:
             with source.open("xb") as stream:
-                download(turn.web, page, link, stream, "video", cap, end, boundary)
+                download(turn.web, page, link, stream, "video", cap, end, collector.egress)
             if source.stat().st_size > cap:
                 raise Rejected("media_limit")
-            return video.probe(source, end)
+            return video.probe(source, end), key
         except (Rejected, OSError) as exc:
             if i + 1 == len(links) or isinstance(exc, Rejected) and str(exc) not in ("media_unreadable", "video_invalid"):
                 raise
@@ -64,7 +72,8 @@ def _source(turn, run, page, source, cap, end, boundary):
             source.unlink()
 
 
-def prepare_clip(turn, run, page, folder, cfg, end, inspect, *, boundary=None):
+def prepare_clip(collector, page, folder, cfg, end, inspect):
+    turn, run = collector.turn, collector.run
     if inspect:
         end = min(end, time.monotonic() + (cfg.analysis_timeout_s or 30))
     cap = cfg.source_limit(inspect)
@@ -79,37 +88,16 @@ def prepare_clip(turn, run, page, folder, cfg, end, inspect, *, boundary=None):
     if shutil.disk_usage(folder).free < cap + (cfg.send_mb+512)*video.MiB:
         raise Rejected("media_low_space")
     source = folder/"source.mp4"
-    info = _source(turn, run, page, source, cap, end, boundary)
+    info, key = _source(collector, page, source, cap, end, inspect)
     video.check_duration(info, seconds)
     sheet = video.frames(source, info, end)
     media.inspect_bytes(sheet)
     share_review.mark(turn, run, "video", "frames")
     if inspect:
-        return None, sheet
+        return None, sheet, key
     path, method = video.fit(source, folder, info, cfg, end)
     share_review.mark(turn, run, "video", method)
-    return path, sheet
-
-
-def original_image(raw):
-    """Originals and previews must represent the same single frame without location metadata."""
-    try:
-        from PIL import Image
-
-        if len(raw) > assets.MAX_IMAGE:
-            return "media_too_large"
-        mime, _ = media.inspect_bytes(raw)
-        if mime not in ("image/png", "image/jpeg", "image/webp"):
-            return "media_unavailable"
-        with Image.open(BytesIO(raw)) as image:
-            if getattr(image, "n_frames", 1) != 1 or image.getexif().get(34853) or "xmp" in image.info:
-                return "policy_denied"
-        preview = vision.normalized_png(raw, limit=1080)
-        if len(preview) > assets.MAX_IMAGE:
-            return "media_too_large"
-        return raw, mime, preview
-    except (TimeoutError, OSError, ValueError, ImportError):
-        return "media_unavailable"
+    return path, sheet, key
 
 
 def offered_read(tool, access, *, images_only=False, enabled=True):
@@ -151,6 +139,7 @@ class Collector:
         self.workspace, self.egress = workspace, egress
         self.turn, self.run = turn, run
         self.key = workspace.key
+        self.tried = set()
         self.denial, self.limit, self.search_limit = access.denial, access.limit, access.search_limit
         self.asked, self.access = access.may_read, access
 
@@ -160,16 +149,24 @@ class Collector:
                 check_lease(db, self.run, self.turn.clock())
             data = BytesIO()
             download(self.turn.web, page, url, data, "image", limit, end, self.egress)
-            return original_image(data.getvalue())
+            raw = data.getvalue()
+            result = original_image(raw)
+            return result if isinstance(result, str) else (result, result[0] is not raw)
         except Rejected as exc:
             if str(exc) not in _ERRORS:
                 raise
+            if limit < assets.MAX_IMAGE and str(exc) in ("media_too_large", "media_limit"):
+                return "media_bytes_limit"
             return self._failure(str(exc))
-        except (TimeoutError, OSError, ValueError, ImportError):
+        except TimeoutError:
+            return "read_timeout"
+        except (OSError, ValueError, ImportError):
             return "media_unreadable"
 
     @staticmethod
     def _failure(code):
+        if code == "media_timeout":
+            return "read_timeout"
         if code in ("video_duration", "egress_denied", "media_too_large", "login_required", "media_unreadable"):
             return code
         if code in ("media_limit", "video_size"):
@@ -178,29 +175,42 @@ class Collector:
             return "service_unavailable"
         return "access_wall" if code == "restricted" else "media_unreadable"
 
-    def _reserve(self, candidates, *, search, size=assets.MAX_IMAGE):
-        with self.turn.store.write() as db:
+    def _capacity(self, db, limit):
+        # Failed transfers only occupy a digest in the checkpoint, never the byte ledger.
+        count, size = db.execute(
+            "SELECT count(*),coalesce(sum(reserved),0) FROM media_reads "
+            "WHERE s=? AND run=? AND target!='video' AND target NOT LIKE 'video:%'", self.key[:2]
+        ).fetchone()
+        return limit - count, media.MAX_BATCH - size
+
+    def _settle(self, key, limit, db, size):
+        """Executed in the same transaction as asset + handle publication."""
+        clip = key.startswith("video:")
+        if code := denial(db, self.run, clip):
+            raise Rejected(code)
+        if clip:
+            if len(self._video_keys(db)) >= MAX_VIDEO_CANDIDATES:
+                raise Rejected("media_count_limit")
+        else:
+            count, left = self._capacity(db, limit)
+            if count <= 0:
+                raise Rejected("media_count_limit")
+            if size > left:
+                raise Rejected("media_bytes_limit")
+        if not db.execute("INSERT OR IGNORE INTO media_reads VALUES(?,?,?,?)",
+                          (*self.key[:2], key, size)).rowcount:
+            raise Rejected("already_tried")
+
+    def _available(self, limit):
+        with self.turn.store.read() as db:
             check_lease(db, self.run, self.turn.clock())
             if code := denial(db, self.run):
                 raise Rejected(code)
-            used, count = db.execute(
-                "SELECT coalesce(sum(reserved),0),count(*) FROM media_reads WHERE s=? AND run=? AND target!='video'", self.key[:2]
-            ).fetchone()
-            jobs = []
-            for ref, index, url in candidates:
-                if (
-                    count >= (self.search_limit if search else self.limit)
-                    or used + size > media.MAX_BATCH
-                ):
-                    break
-                if db.execute(
-                    "INSERT OR IGNORE INTO media_reads VALUES(?,?,?,?)",
-                    (*self.key[:2], digest(url), size),
-                ).rowcount:
-                    jobs.append((ref, index, url))
-                    count += 1
-                    used += size
-            return jobs
+            return self._capacity(db, limit)
+
+    def _video_keys(self, db):
+        return {row[0] for row in db.execute(
+            "SELECT target FROM media_reads WHERE s=? AND run=? AND target LIKE 'video:%'", self.key[:2])}
 
     def _clip_asset(self, ref, page, timeout, inspect):
         """Inspect-only reads publish sampled pixels, never the video."""
@@ -210,7 +220,7 @@ class Collector:
             return page.video_gap
         if not inspect and not self.access.can_deliver or ref not in self.workspace.sources or not page or not page.video:
             return "media_unavailable"
-        with self.turn.store.write() as db:
+        with self.turn.store.read() as db:
             now = self.turn.clock()
             check_lease(db, self.run, now)
             if code := denial(db, self.run, True):
@@ -219,19 +229,18 @@ class Collector:
             timeout = min(timeout, (read_deadline(self.run) - now) / 1000 - 3)
             if timeout < 1:
                 return "budget_exhausted"
-            if not db.execute("INSERT OR IGNORE INTO media_reads VALUES(?,?,'video',?)",
-                              (*self.key[:2], cfg.source_limit(inspect))).rowcount:
-                return "repeated_request"
+            known = self._video_keys(db)
+            if len(known) >= MAX_VIDEO_CANDIDATES:
+                return "media_count_limit"
+        self.tried.update(known)
         try:
             with TemporaryDirectory(dir=self.turn.store.root) as folder:
-                path, preview = prepare_clip(
-                    self.turn, self.run, page, Path(folder), cfg, time.monotonic() + timeout, inspect,
-                    boundary=self.egress,
-                )
+                path, preview, key = prepare_clip(self, page, Path(folder), cfg, time.monotonic() + timeout, inspect)
+                settle = partial(self._settle, key, 0)
                 interrupts.check(self.turn, self.run)
                 if inspect:
-                    return {"preview": self.workspace.publish("inspection", 1, (preview, "image/png", preview))}
-                handle = self.workspace.publish(ref, 1, (path, "video/mp4", preview))
+                    return {"preview": self.workspace.publish("inspection", 1, (preview, "image/png", preview), settle=settle)}
+                handle = self.workspace.publish(ref, 1, (path, "video/mp4", preview), settle=settle)
                 return {
                     "ref": ref,
                     "ordinal": 1,
@@ -241,6 +250,8 @@ class Collector:
                     "coverage": "sampled_frames",
                 }
         except Rejected as exc:
+            if str(exc) in ("already_tried", "media_count_limit"):
+                return str(exc)
             if str(exc) not in _ERRORS:
                 raise
             return self._failure(str(exc))
@@ -269,40 +280,70 @@ class Collector:
             return
         timeout = min(timeout, (read_deadline(self.run) - self.turn.clock()) / 1000 - 2)
         if timeout <= 0:
-            reply["gaps"] = [{"safe_code": "budget_exhausted"}]
+            reply["gaps"] = [{"safe_code": "read_timeout"}]
             return
-        slots = min(len(candidates), self.search_limit if search else self.limit)
-        size = min(assets.MAX_IMAGE, media.MAX_BATCH // max(1, slots))
-        jobs = self._reserve(candidates, search=search, size=size)
-        if not jobs:
-            reply["gaps"] = [{"safe_code": "budget_exhausted"}]
-            return
+        limit = self.search_limit if search else self.limit
         end = time.monotonic() + min(timeout, 12)
+        queue, seen, gaps = [], set(), []
+        for ref, ordinal, url in candidates:
+            key = digest(url)
+            if key in self.tried or key in seen:
+                gaps.append({"ref": ref, "ordinal": ordinal, "safe_code": "already_tried"})
+            else:
+                seen.add(key)
+                queue.append((ref, ordinal, url, key))
+        reply.update(assets=[], asset_ids=[], gaps=gaps)
+        # Refill rejected slots in order. Never start more downloads than the remaining slots.
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="public-image") as pool:
-            downloads = list(pool.map(lambda job: self._read(pages[job[:2]], job[2], end, size), jobs))
-        self._publish(candidates, jobs, downloads, reply)
+            while queue:
+                count, left = self._available(limit)
+                if count <= 0 or left <= 0 or time.monotonic() >= end:
+                    code = "media_count_limit" if count <= 0 else "media_bytes_limit" if left <= 0 else "read_timeout"
+                    gaps.extend({"ref": r, "ordinal": i, "safe_code": code} for r, i, _, _ in queue)
+                    break
+                batch, queue = queue[:min(3, count)], queue[min(3, count):]
+                self.tried.update(item[3] for item in batch)
+                futures = [pool.submit(self._read, pages[r, i], url, end, min(left, assets.MAX_IMAGE))
+                           for r, i, url, _ in batch]
+                for (ref, ordinal, _, key), work in zip(batch, futures):
+                    self._publish(ref, ordinal, key, limit, work.result(), reply)
+        if reply["assets"] and gaps:
+            reply["hint"] = "可换来源补图，仍不足就先发已核实的部分，并如实说明缺口。"
 
     def reserve_screen(self, ref, ordinal, url, scroll):
         if not self.asked or self.denial or self.access.clip:
             raise Rejected(self.denial or "permission_denied")
-        jobs = self._reserve([(ref, ordinal, digest("screen", url, scroll))], search=False)
-        if not jobs:
-            raise Rejected("budget_exhausted")
-        return jobs
+        key = digest("screen", url, scroll)
+        if key in self.tried:
+            raise Rejected("already_tried")
+        count, left = self._available(self.limit)
+        if count <= 0 or left <= 0:
+            raise Rejected("media_count_limit" if count <= 0 else "media_bytes_limit")
+        return ref, ordinal, key
 
-    def capture(self, jobs, png, reply):
-        self._publish(jobs, jobs, [original_image(png)], reply)
+    def capture(self, job, png, reply):
+        result = original_image(png)
+        if not isinstance(result, str):
+            self.tried.add(job[2])
+            result = result, result[0] is not png
+        self._publish(*job, self.limit, result, reply)
 
-    def _publish(self, candidates, jobs, downloads, reply):
+    def _publish(self, ref, ordinal, key, limit, result, reply):
         interrupts.check(self.turn, self.run)
-        images = []
-        reserved = {url for _, _, url in jobs}
-        gaps = [{"ref": ref, "ordinal": ordinal, "safe_code": "budget_exhausted"}
-                for ref, ordinal, url in candidates if url not in reserved]
-        for (ref, ordinal, _), result in zip(jobs, downloads):
-            if isinstance(result, str):
-                gaps.append({"ref": ref, "ordinal": ordinal, "safe_code": result})
+        item = {"ref": ref, "ordinal": ordinal}
+        if not isinstance(result, str):
+            data, converted = result
+            try:
+                source = "static:" + ref if converted else ref
+                aid = self.workspace.publish(source, ordinal, data, settle=partial(self._settle, key, limit))
+            except Rejected as exc:
+                if str(exc) not in ("media_count_limit", "media_bytes_limit", "already_tried"):
+                    raise
+                result = str(exc)
             else:
-                asset_id = self.workspace.publish(ref, ordinal, result)
-                images.append({"ref": ref, "ordinal": ordinal, "asset_id": asset_id})
-        reply.update(assets=images, asset_ids=[i["asset_id"] for i in images], gaps=gaps)
+                if converted:
+                    item.update(converted=True, coverage="static_frame", mime=data[1])
+                reply.setdefault("assets", []).append(dict(item, asset_id=aid))
+                reply.setdefault("asset_ids", []).append(aid)
+                return
+        reply.setdefault("gaps", []).append(dict(item, safe_code=result))

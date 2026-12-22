@@ -1,6 +1,7 @@
 """Public diagnosis is a projection of business steps and receipts, never a trace dump."""
 
 import json
+from dataclasses import replace
 
 from wechat_agent.v3.activity import diagnostics
 from wechat_agent.v3.app import Message, Scope
@@ -289,7 +290,7 @@ def test_budget_failure_correction_and_late_question_stay_on_photo_task(trial):
     original = r.app.budget
     r.app.budget = Budget(window=4096, reserve=512, per_turn=2000, estimate=lambda i, p: 1120)
     r.web.pages = [[ARTICLE]]
-    r.model.replies = [SEARCH]
+    r.model.replies = [replace(SEARCH, input_tokens=1120, output_tokens=100)]
     goal = "发三张不同品种的奶家人照片"
     photo = run(r, goal, "photo")
     assert r.app.status(ROOM, ALICE, photo)["reason"] == "turn_budget"

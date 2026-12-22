@@ -65,13 +65,14 @@ def price_issue(observations, reply):
 
 def assess(public, observations):
     calls = [o for o in observations if o["tool"] in ("web_fetch", "web_search", "browser")
-             and not o["result"].keys() & {"preview", "local", "data"}]
+             and not o["result"].keys() & {"local", "data"} and
+             ("preview" not in o["result"] or "ref" in o["result"])]
     results = [o["result"] for o in calls]
     if public.blocked or any(r["safe_code"] == "policy_denied" for r in results):
         raise Rejected("policy_denied")
     if public.hosted:
         return public.hosted.assess(calls)
-    if public.must_fetch and not any(o["result"].get("verified_original") for o in observations):
+    if public.must_fetch and not any(o["result"].get("verified_media") for o in observations):
         unread = {ref for ref in public.sources if ref.startswith("link")} - {r.get("ref") for r in results}
         if unread:
             return "指定来源还没读，请先核实。", ""

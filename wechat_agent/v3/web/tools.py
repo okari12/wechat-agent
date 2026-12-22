@@ -205,7 +205,9 @@ class PublicTools:
             query = "site:" + self.site.host + " " + query
         if share_review.screen(self.turn, self.run, text=query):
             return self.deny()
+        end = time.monotonic() + timeout
         routed = self.routes.search(query, args, timeout, media=self.fetch_media)
+        self.timeout = max(0, end - time.monotonic())
         if routed:
             return public_evidence.routed(self, *routed)
         return self._index(query, timeout)
@@ -315,7 +317,7 @@ class PublicTools:
         def dump():
             hits = {k: r for k, r in self.sources.items() if k.startswith("hit") or self.photo and k == "link1"}
             return {"key": key, "hits": hits, "accounts": self.routes.accounts, "alternate": self.routes.offered,
-                    "seen": sorted(self.seen_items), "clip": self.access.clip,
+                    "seen": sorted(self.seen_items), "clip": self.access.clip, "tried": sorted(self.media.tried),
                     **{k: getattr(self, k) for k in fields}}
 
         def restore(data):
@@ -325,6 +327,7 @@ class PublicTools:
             self.routes.accounts.update(data["accounts"])
             self.routes.offered = data["alternate"]
             self.seen_items = set(data["seen"])
+            self.media.tried.update(data.get("tried", ()))
             vars(self).update({k: data[k] for k in fields if k in data})
             self.access.clip = data["clip"]
         return State("public", dump, restore)

@@ -281,3 +281,21 @@ def test_explicit_count_is_distinct_not_repeated_handles(gallery):
     assert status(r, rid)["reason"] == "incomplete_material"
     assert "没能完成" in deliver(r).text
     assert not r.app.delivery.claim(ROOM, "desk")
+
+
+def test_due_image_shortfall_delivers_verified_subset_and_records_partial(gallery):
+    r = gallery
+    arm(r)
+    schedule(r, "搜三张不同照片", "image", count=3, evidence="public")
+    r.web.pages = [[replace(ARTICLE, images=PICTURES)]]
+    r.web.files.update({PICTURES[0]: b"broken", PICTURES[1]: b"not an image"})
+    r.model.replies = [
+        tools(("find", "web_search", {"query": "花", "include_media": True})),
+        approved(r, (0,), call="find"), "",
+    ]
+    rid = fire(r)
+    assert "1/3" in deliver(r).text and confirm(r)[1] == "confirmed"
+    with r.app.store.read() as db:
+        row = db.execute("SELECT result,safe_code FROM goal_results WHERE run=? AND kind='attachment'", (rid,)).fetchone()
+        assert tuple(row) == ("partial", "media_partial")
+    assert not r.app.delivery.claim(ROOM, "desk")

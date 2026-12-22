@@ -65,7 +65,7 @@ class Loop:
         until = task.deadline if deep else self.deadline
         while True:
             if task:
-                session.context.observe(self.messages, task.observed)
+                session.context.observe(self.messages, task.observed, instructions, tools)
             try:
                 return self.turn.exchange(self.run, instructions, list(self.messages), tools,
                                           effort=effort, deadline=until - reserve, serial=serial)
@@ -84,13 +84,13 @@ class Loop:
         task, session = self.task, self.session
         with self.turn.store.read() as db:
             used = check_lease(db, self.run, now := self.turn.clock())["model_calls"]
-            left = quota.remaining(db, self.run["s"], now, self.turn.budget, used, run=self.run, planning=True)
+            left, soft = quota.plan(db, self.run, now, self.turn.budget, used)
         remaining, state = task.deadline - now, task.state
         closed = state.get("text_only") or session.batch.closing or task.used >= MAX_TOOLS or remaining < 6000
         offered = {} if closed else task.tools.current(task.observed)
         terminal = {n: t for n, t in offered.items() if t.policy is SELECT and t.terminal}
         note = "请优先收尾。只补查影响结论的关键缺口。" if used >= 5 or task.used >= SOFT_TOOLS else ""
-        closing = closed or left <= 1 or remaining <= FINISH_MS or (left == 2 and session.batch.items and terminal)
+        closing = soft or closed or left <= 1 or remaining <= FINISH_MS or (left == 2 and session.batch.items and terminal)
         if closing or state["stall"] >= 2:
             alternate = {} if closing else task.alternate(offered)
             offered, closing = terminal | alternate, not alternate

@@ -389,7 +389,7 @@ def test_admin_and_execution_diagnostics_stay_out_of_the_public_window(trial):
 def test_plain_bot_context_drops_before_member_history_when_prompt_is_full():
     from wechat_agent.v3.policy.budget import Budget
 
-    data = {"request": "问题", "turns": [{"answer": "本人历史"}], "nearby": [{"text": "旧" * 200}]}
+    data = {"request": "问题", "turns": [{"answer": "本人历史"}], "nearby": [{"text": "旧" * 420}]}
     payload, _ = Budget(window=4500).fit("answer", "", data)
     assert not json.loads(payload)["nearby"] and "本人历史" in payload and data["nearby"]
 

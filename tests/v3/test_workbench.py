@@ -200,12 +200,16 @@ def test_final_model_exchange_can_select_an_existing_preview_without_an_extra_ca
     r = drawing
     if limit == "units":
         # Enough for the preview plus one selection, even though nine more calls are nominally available.
-        r.app.budget = Budget(estimate=lambda *_: 4000, per_turn=30000)
+        r.app.budget = Budget(estimate=lambda *_: 4000, per_turn=18200)
     else:
         with r.app.store.write() as db:
             limits = quota.limits(db, ROOM.key, r.app.budget)
             quota.configure(db, ROOM.key, r.app.budget, **dict(limits, max_calls=3))
-    r.model.replies = [calc("[['甲',8],['乙',10]]", outputs=PLOT), preview(r), pick(r)]
+    r.model.replies = [
+        replace(calc("[['甲',8],['乙',10]]", outputs=PLOT), input_tokens=4000, output_tokens=250),
+        lambda: replace(preview(r)(), input_tokens=4000, output_tokens=250),
+        pick(r),
+    ]
     run(r, DRAW)
     assert len(r.model.calls) == 3 and names(r.model.calls[-1]) == {"attach"}
     assert deliver(r).kind == "image" and not r.app.delivery.claim(ROOM, "desk")

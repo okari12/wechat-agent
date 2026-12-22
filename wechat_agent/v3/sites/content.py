@@ -97,20 +97,6 @@ def public_permalink(url):
     return "https://" + parsed.hostname + path
 
 
-def screen_reference(url):
-    """A public article/post number is meaningful only in its exact HTTPS route.
-
-    Limit this substitution to the resource ID. Host, publisher and all query data stay subject to inspection.
-    Only a verified event's Request may project a site-specific share field before this check.
-    """
-    return re.sub(
-        r"^(https://(?:(?:www\.|mobile\.)?(?:x|twitter)\.com/(?:[A-Za-z0-9_]{1,15}|i/web)/status/|x\.com/i/article/))"
-        r"[12][0-9]{18}(?=/?(?:[?#]|$)|/(?:photo|video)/[1-4](?:[?#]|$))",
-        r"\1public-id",
-        url,
-    )
-
-
 def index_query(permalink, via):
     """Two distinct search strategies, constrained to the same resource after lookup."""
     if not permalink or public_permalink(permalink) != permalink:

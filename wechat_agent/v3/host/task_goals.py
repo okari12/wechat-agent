@@ -2,35 +2,32 @@
 from dataclasses import dataclass
 from functools import partial
 
-from ..activity.diagnostic_codes import WHY, code
+from ..activity.diagnostic_codes import WHY
 from ..activity.goal_commit import Outcome, record
 from ..context import conversation
 from ..contracts import Rejected
 from ..execution.submission import CommitPlan, Repair, Reply
 from ..media import speech
-from ..scheduling.job_tasks import unmet
+from ..scheduling.job_tasks import photo_shortfall, unmet
 from ..web import reply as public_reply
 
 
 def outcomes(observed, stop):
-    entries = []
-    def add(kind, gap=""):
-        status = "needs_input" if gap in ("reminder_conditional", "reminder_missing_time", "reminder_missing_text") else "failed"
-        entries.append(Outcome(kind, status if gap else "completed", code(gap or "ok")))
+    gaps = {}
     reads = [o["result"] for o in observed if o["tool"] in ("recall", "web_fetch", "web_search", "browser") and
            not (o["result"].get("preview") or "data" in o["result"])]
     if reads:
-        add("reading", stop["missing"] if any(r.get("items") for r in reads) else reads[-1]["safe_code"])
+        gaps["reading"] = stop["missing"] if any(r.get("items") or r.get("assets") for r in reads) else reads[-1]["safe_code"]
     if calc := next((o["result"] for o in reversed(observed) if o["tool"] == "sandbox"), None):
-        add("computation", "" if "value" in calc else calc["safe_code"])
+        gaps["computation"] = "" if "value" in calc else calc["safe_code"]
     if stop["gap"] == "reminder_not_created" or any(
             o["tool"] == "schedule" and (o["result"].get("operation") == "create" or stop["gap"]) for o in observed):
-        if not entries and (stop["text"] or stop["missing"]):
-            add("answer", stop["missing"])
-        add("schedule", stop["gap"])
+        if not gaps and (stop["text"] or stop["missing"]):
+            gaps["answer"] = stop["missing"]
+        gaps["schedule"] = stop["gap"]
     if stop["selected"] or stop["transfer_gap"]:
-        add("attachment", stop["transfer_gap"])
-    return partial(record, tuple(entries)) if len(entries) > 1 else None
+        gaps["attachment"] = stop["transfer_gap"]
+    return partial(record, tuple(Outcome.from_result(k, v) for k, v in gaps.items())) if len(gaps) > 1 else None
 
 
 @dataclass(frozen=True)
@@ -87,9 +84,7 @@ class Session:
         if price == "conflict":
             return (Repair("请核对报价和币种，只用相应来源的数据。") if can_retry else
                     self.stop(task, WHY["price_unverified"] + "。", missing="price_unverified"))
-        if media and text == "[参考来源]":
-            text = ""
-        text = public_reply.compose(self.public, obs, text)
+        text = "" if media and text == "[参考来源]" else public_reply.compose(self.public, obs, text)
         only = media and (space.access.audience.only or not text)
         return self.stop(task, "" if only else text, selected, only=only, missing="price_unverified" if price else "incomplete_material" if notice else "")
 
@@ -98,6 +93,9 @@ class Session:
         if not self.batch.items:
             gap = gap or next((o["result"]["safe_code"] for o in task.observed if o["result"].get("requirement")), "")
         transfer = "attachment_unselected" if not selected and self.basket.workspace.products.latest else ""
+        if receipt := photo_shortfall(task.run, selected):
+            transfer, only = "media_partial", False
+            text = (text[:1999 - len(receipt)] + "\n" + receipt).strip()
         task.state["stopped"] = {"text": text, "selected": selected, "change": bool(self.batch.items), "gap": gap,
                    "missing": missing, "transfer_gap": transfer, "only": only}
         task.save()

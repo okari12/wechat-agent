@@ -42,13 +42,14 @@ class Turn:
         return self._invoke(run, "exchange", instructions, messages, tools, units, 30,
                             deadline=deadline, effort=effort, serial=serial)
 
-    def reserve(self, db, current, stage, now, units, *, budget=None, provider=None, fixed_nano=0, headroom=0):
+    def reserve(self, db, current, stage, now, units, *, budget=None, provider=None, fixed_nano=0, headroom=0,
+                price_bound=None):
         """Count and preauthorize every inference in the same transaction as its usage ticket."""
         s, rid = current["s"], current["id"]
         budget = self.budget if budget is None else budget
         provider = self.provider if provider is None else provider
         quota.reserve(db, current, now, budget, units)
-        ticket = metering.reserve(db, s, rid, stage, now, budget, units, provider,
+        ticket = metering.reserve(db, s, rid, stage, now, budget, price_bound or units, provider,
                                   fixed_nano=fixed_nano, headroom=headroom)
         db.execute("UPDATE runs SET model_calls=model_calls+1 WHERE s=? AND id=?", (s, rid))
         trace(db, s, rid, stage, "model_started", now)
@@ -57,6 +58,8 @@ class Turn:
     def _invoke(self, run, stage, instructions, messages, tools, units, timeout_s, *,
                 deadline=None, effort=None, serial=False):
         s, rid = run["s"], run["id"]
+        price = self.budget.price_bound(instructions, messages, tools, units)
+        hold = units + self.budget.reserve
         if isinstance(run,dict) and run.get("read"):
             deadline = min(deadline or read_deadline(run),read_deadline(run))
         with self.store.write() as db:
@@ -68,7 +71,7 @@ class Turn:
             if stage == "review" and isinstance(run, dict) and run.get("read") and not quota.can_review(
                     db, current, now, self.budget, units=units):
                 raise Rejected("budget_exhausted")
-            ticket = self.reserve(db, current, stage, now, units)
+            ticket = self.reserve(db, current, stage, now, units, price_bound=price)
             if stage == "exchange" and run.get("read") and not db.execute(
                     "INSERT OR IGNORE INTO pending_exchanges VALUES(?,?,?,?)",
                     (s, rid, run["revision"], ticket)).rowcount:
@@ -86,7 +89,7 @@ class Turn:
         except Exception as exc:  # noqa: BLE001 - Meter provider failures and omit private error details.
             with self.store.write() as db:
                 code = failure_code(exc)
-                metering.fail(db, ticket, exc, code)
+                metering.fail(db, ticket, exc, code, token_hold=hold)
                 trace(db, s, rid, stage, code, self.clock())
             raise Rejected("model_unavailable") from None
         calls = getattr(response, "tool_calls", ())
@@ -94,7 +97,7 @@ class Turn:
         done = reason == ("tool_calls" if calls else "stop")
         lost = None
         with self.store.write() as db:
-            tokens = metering.finish(db, ticket, self.budget.rates, response)
+            tokens = metering.finish(db, ticket, self.budget.rates, response, token_hold=hold)
             trace(db, s, rid, stage, "model_finished" if done else "model_incomplete", self.clock(), *tokens)
             try:
                 check_lease(db, run, self.clock())
@@ -104,7 +107,7 @@ class Turn:
         if lost:
             raise lost
         if (self.budget.rates.scope_daily_nano or self.budget.rates.global_daily_nano) and (
-                tokens[1] > self.budget.reserve or tokens[0] > units or
+                tokens[1] > self.budget.reserve or tokens[0] > price or
                 getattr(response, "raw_model", "") not in ("", self.budget.rates.model)):
             raise Rejected("cost_limit_exceeded")
         if deadline is not None and self.clock() >= deadline:

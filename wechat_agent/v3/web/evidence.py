@@ -15,6 +15,7 @@ from . import passages as public_passages
 from . import screening as share_review
 from .http import Unsafe, redact
 from .navigation import page_links, register
+from .reader import Page
 
 
 def explain(reply):
@@ -39,7 +40,7 @@ def _citation(url, sites=None):
     return sites.citation_url(url) if sites else parsed.geturl()
 
 
-def collect(public, pairs, attempts, *, search, primary=False, visual=False, cached=None):
+def collect(public, pairs, attempts, *, search, primary=False, visual=False, cached=None, native_images=()):
     items, candidates, gaps, pages = [], [], [], {}
     end = time.monotonic() + public.timeout
     video = not search and len(pairs) == 1 and (public.access.clip or public.auto_clip and pairs[0][1].video)
@@ -103,6 +104,16 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
             )
             offset += slots
             public.offsets[source_key] = offset
+    if search and public.fetch_media:
+        for url in native_images:
+            if denied_x and is_x(url):
+                continue
+            if share_review.screen(public.turn, public.run, url=url):
+                return public.deny()
+            offset += 1
+            pages["images", offset] = Page("ok", url)
+            candidates.append(("images", offset, url))
+        public.offsets[source_key] = offset
     code = "ok" if items else "empty_result" if search else "title_only"
     passages = public_passages.project(public, items, search=search)
     public.passages.update(passages)
@@ -115,11 +126,15 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
         if cached:
             reply.update(assets=cached, asset_ids=[a["asset_id"] for a in cached])
         return reply
-    if items and public.include_media:
+    if (items or candidates) and public.include_media:
         if images and (not video or candidates):
             public.media.gather(candidates, reply, public.timeout, search=search, pages=pages)
             if gaps:
                 reply["gaps"] = (gaps + reply.get("gaps", []))[:MAX_SHARE_IMAGES]
+            if reply.get("assets"):
+                reply["safe_code"] = "ok"
+            if search and public.fetch_media and (reply.get("gaps") or len(reply.get("assets", ())) < public.media.limit):
+                reply["hint"] = "图片不足可按来源编号读结果页取图，或换词补搜。仍不足时可先发核实的部分，说明缺口。"
         if video:
             public.media.gather_clip(*pairs[0], reply, max(0, end - time.monotonic()), inspect=public.inspect_clip)
     return reply
@@ -157,7 +172,7 @@ def article(public, ref, url, row, page):
 
 def routed(public, provider, value, cursor, *, ref=""):
     attempts = [diagnostics.attempt(provider, value.code)]
-    if not value.pages:
+    if not (value.pages or value.images):
         return {
             "safe_code": diagnostics.code(value.code),
             "attempts": attempts,
@@ -177,7 +192,8 @@ def routed(public, provider, value, cursor, *, ref=""):
             if cursor:
                 reply["cursor"] = cursor
             return reply
-    reply = collect(public, [(ref, p) for p in pages], attempts, search=not ref, primary=value.primary)
+    reply = collect(public, [(ref, p) for p in pages], attempts, search=not ref, primary=value.primary,
+                    native_images=value.images)
     if cursor and reply["safe_code"] == "ok":
         reply["cursor"] = cursor
     return reply

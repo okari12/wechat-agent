@@ -456,7 +456,11 @@ def test_hidden_frames_never_travel_as_original_images():
         Image.new("RGB", (48, 48), "blue") as b,
     ):
         a.save(data, "PNG", save_all=True, append_images=[b])
-    assert original_image(data.getvalue()) == "policy_denied"
+    cleaned, mime, preview = original_image(data.getvalue())
+    assert mime == "image/png" and cleaned != data.getvalue()
+    for encoded in (cleaned, preview):
+        with Image.open(BytesIO(encoded)) as frame:
+            assert frame.n_frames == 1 and frame.convert("RGB").getpixel((0, 0)) == (255, 0, 0)
 
 
 @pytest.mark.parametrize("interrupt", ["ticket", "ack"])

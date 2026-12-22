@@ -202,11 +202,13 @@ def lookup(public, key, ref):
             video = row["mime"] == "video/mp4"
             space.access.authorize(db, video)
             db.execute("INSERT INTO media_reads VALUES(?,?,?,?)",
-                       (*space.key[:2], "video" if video else row["id"], row["size"]))
+                       (*space.key[:2], "video:" + row["id"] if video else row["id"], row["size"]))
             handle = row["handle"] or artifacts.issue(db, run, row["id"])
             item = {"ref": ref, "ordinal": row["ordinal"], "asset_id": handle}
             if video:
                 item.update(kind="video", mime=row["mime"], coverage="sampled_frames")
+            elif row["source"].startswith("static:"):
+                item.update(converted=True, coverage="static_frame", mime=row["mime"])
             issued.append(item)
         trace(db, *space.key[:2], "share", "media_cache_hit" if rows else "cache_hit", now)
     channel = hit["channel"]

@@ -200,6 +200,15 @@ def connection_failure(db, run, connection):
     return "job_connection_changed"
 
 
+def photo_shortfall(run, selected):
+    """The typed goal is authoritative. Never infer a promised count from group prose."""
+    task = run.get("bound_task", {}).get("task", {})
+    expected = task.get("count", 1)
+    if task.get("output") == "image" and 0 < len(selected) < expected:
+        return f"图片 {len(selected)}/{expected} 张，其余未核实。"
+    return ""
+
+
 def missing_output(task, rows):
     """Only attested assets count. A poster, sampled frame or URL is not a video."""
     kind = task.get("output", "text")
@@ -209,15 +218,17 @@ def missing_output(task, rows):
         return "" if any(r["mime"] == "video/mp4" for r in rows) else "还缺可交付的视频本体，链接或封面不能代替。"
     images = {r["sha"] for r in rows if r["mime"].startswith("image/") and
               ((kind == "chart") == (r["source"] == "derived"))}
-    if len(images) < task.get("count", 1):
-        return "还没有交付图表，请核对最新图并选件。" if kind == "chart" else "还缺要求的图片，请核对数量和选件。"
+    if kind == "chart":
+        return "" if images else "还没有交付图表，请核对最新图并选件。"
+    if not images or len(images) != len(rows):
+        return "还缺可交付的不同图片，请核对选件。"
     return ""
 
 
 def unmet(run, observations, rows):
     """Never publish an answer pretending the clock itself did the work."""
     task = run["bound_task"]["task"]
-    proofs = {o["tool"] for o in observations if o["result"].get("items")}
+    proofs = {o["tool"] for o in observations if o["result"].get("items") or o["result"].get("assets")}
     if task.get("evidence") in ("chat", "both") and "recall" not in proofs:
         return "还缺时间窗内的本群证据，请先查证。"
     if task.get("evidence") in ("public", "both") and not proofs & {"web_search", "web_fetch", "browser"}:

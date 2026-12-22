@@ -71,7 +71,8 @@ def test_pressure_preserves_protocol_pairs_and_allows_local_reopen_with_no_secon
 def test_unfit_continuation_restarts_from_host_observations_without_an_orphaned_tool_result(trial):
     r = trial
     r.app.budget = Budget(window=10000)
-    opaque = ({"type": "reasoning", "encrypted_content": "never-copy" * 1200},)
+    # Force a restart on the full token projection, even with cheap ASCII continuation text.
+    opaque = ({"type": "reasoning", "encrypted_content": "never-copy" * 3000},)
     r.web.pages = [ARTICLE]
     r.model.replies = [replace(FETCH, continuation=opaque), "周五看得到"]
     run(r, "读一下 " + LINK)

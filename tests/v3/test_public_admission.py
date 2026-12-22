@@ -76,10 +76,12 @@ def test_private_information_is_rejected_after_normalization(value):
         "http://127.0.0.1/a",
         "https://user:pass@example.com",
         "https://example.com/?token=redacted",
-        "https://example.com/secret%40mail.example",
+        "https://example.com/secret%3Dprivate",
         "https://example.com/?q=wx%2569d_test",
         "https://example.com/#fragment\n",
-        "https://example.com/?q=138%200000%200000",
+        "https://example.com/?q=Bearer%20synthetic",
+        "https://example.com/?api%255fkey=synthetic",
+        "https://example.com/?q=sk-synthetic",
     ],
 )
 def test_untrusted_destination_is_never_opened(raw):
@@ -118,17 +120,14 @@ def test_protected_cells_stay_local_in_queries_and_destinations(restricted):
         boundary.open("https://public.example/search?q=" + quote_plus(restricted))
 
 
-def test_public_resource_number_does_not_exempt_host_or_query_from_dlp():
+def test_numeric_public_resource_paths_do_not_need_site_exemptions():
     ref = "2000000000000000301"
     link = f"https://x.com/alice/status/{ref}"
     assert destination(link) == link
-    for url in [
-        link + "?q=" + ref,
-        link.replace("x.com", "x.com.example"),
-        link.replace("alice", "wxid_test"),
-    ]:
-        with pytest.raises(Unsafe):
-            destination(url)
+    for url in [link + "?q=" + ref, link.replace("x.com", "x.com.example")]:
+        assert destination(url) == url
+    with pytest.raises(Unsafe):
+        destination(link.replace("alice", "wxid_test"))
 
 
 def test_public_site_search_operator_allows_public_domains_only():
@@ -143,5 +142,8 @@ def test_public_site_search_operator_allows_public_domains_only():
 def test_hex_asset_version_hash_is_not_mistaken_for_bank_card():
     beacon = "https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092"
     assert destination(beacon) == beacon
-    with pytest.raises(Unsafe):
-        destination("https://example.com/?card=6222000000000000")
+    for digits in ("6222000000000000", "13800000000", "11010120000101003X"):
+        url = "https://example.com/v3.1.6.0/?id=" + digits
+        assert destination(url) == url
+        with pytest.raises(Rejected, match="invalid_query"):
+            Egress.bind("公开搜图").release(digits)

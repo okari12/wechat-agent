@@ -78,9 +78,9 @@ def test_share_parameter_is_bound_to_event_and_cannot_be_self_declared(caplog):
     assert not share_sources.shared_request(
         web, {"s": "group"}, {"s": "other", "event": "x", "url": SHARED}
     )
-    for address in (SHARED, CLIP):
-        with pytest.raises(Unsafe, match="egress_denied"):
-            web.read(address)
+    with pytest.raises(Unsafe, match="egress_denied"):
+        web.read(SHARED)
+    assert Egress.bind("读取公开文件").open(CLIP) == CLIP
     route = shared(SHARED)
     with pytest.raises(Unsafe, match="egress_denied"):
         web.read(SHARED + "x", route=route)
@@ -136,7 +136,7 @@ def test_cached_article_and_summary_never_contain_share_parameter(web):
         SHARED + "&token=unrelated",
         NOTE + "?xsec_token=wxid_123456",
         NOTE + "?xsec_token=a%26token%3Db",
-        NOTE + "?xsec_token=ok&msg=18612345678",
+        NOTE + "?xsec_token=ok&cookie=synthetic",
     ],
 )
 def test_signed_link_is_not_a_global_dlp_exception(link):
@@ -196,8 +196,8 @@ def test_note_twelve_images_and_verified_cdn_path_only():
         web, page, CLIP, sink, "video", 12, time.monotonic() + 2, Egress.bind("看看")
     )
     assert sink.getvalue() == b"movie"
-    with pytest.raises(Unsafe, match="egress_denied"):
-        web.download(CLIP, sink, kind="video", max_bytes=12, timeout_s=2)
+    # A numeric path is public, but it cannot mint or extend a host-issued media grant.
+    assert web.download(CLIP, BytesIO(), kind="video", max_bytes=12, timeout_s=2) == 5
     with pytest.raises(Unsafe, match="egress_denied"):
         Egress.bind("看看").open(CLIP + "q", route=page.media_request(CLIP))
     for fake, url in [(page, CLIP + "q"), (replace(page, url=HOST), CLIP)]:
@@ -205,7 +205,7 @@ def test_note_twelve_images_and_verified_cdn_path_only():
             public_media.download(
                 web, fake, url, sink, "video", 12, time.monotonic() + 2
             )
-    assert len(visited) == 2
+    assert len(visited) == 3
 
 
 @pytest.mark.parametrize(
@@ -403,7 +403,7 @@ def test_media_provenance_not_parameter_names_controls_disclosure():
            + "&stamp=20261222071012345&future=13812345678&edge=10.99.0.1&token=CDN")
     edge = url.replace("sns-video-qc.xhscdn.com", "edge.example.net") + "&opaque=98100203042288172"
     requests = []
-    gate = Egress.bind("读分享", rows=(("采购价",), ("259",)))
+    gate = Egress.bind("读分享", rows=(("采购价",), ("569",)))
 
     def serve(req):
         requests.append(req)
@@ -429,13 +429,15 @@ def test_media_provenance_not_parameter_names_controls_disclosure():
     for args in ({}, {"route": "site_media"}, {"route": replace(route, hops=(edge,))}):
         with pytest.raises(Unsafe, match="egress_denied"):
             gate.open(edge, **args)
-    for ref in [url, "https://public.example/cost/259"]:
+    with pytest.raises(Unsafe, match="egress_denied"):
+        Egress.bind("读分享", rows=(("采购价",), ("259",))).open(url, route=route)
+    for ref in [url, "https://public.example/cost/569"]:
         with pytest.raises(Unsafe, match="egress_denied"):
             gate.open(ref)
     with pytest.raises(Unsafe):
         web.read(url, route=route)
     with pytest.raises(Rejected):
-        gate.release("查一下 259")
+        gate.release("查一下 569")
     assert len(requests) == 3
 
 

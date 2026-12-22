@@ -76,7 +76,7 @@ def issue(db, run, asset):
     return handle
 
 
-def publish(turn, run, ref, ordinal, downloaded, *, derivation=None):
+def publish(turn, run, ref, ordinal, downloaded, *, derivation=None, settle=None):
     if (ref == "derived") != bool(derivation):
         raise Rejected("invalid_asset")
     key = (run["s"], run["id"], run["revision"])
@@ -97,6 +97,8 @@ def publish(turn, run, ref, ordinal, downloaded, *, derivation=None):
         with turn.store.write() as db:
             now = turn.clock()
             check_lease(db, run, now)
+            if settle:
+                settle(db, size)
             aid = identity()
             db.execute(
                 "INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",

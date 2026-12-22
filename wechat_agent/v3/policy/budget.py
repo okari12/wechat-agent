@@ -1,4 +1,4 @@
-"""Joint prompt and action budgets independent of a provider's tokenizer."""
+"""Reserve estimated context tokens before each model call. Settle against provider usage."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -7,18 +7,39 @@ from dataclasses import dataclass, field
 from ..contracts import Rejected, encode
 from .metering import Rates
 
+COMPACT_AT = 8 * 1024
+COMPACT_TO = 6 * 1024
+SOFT_TOKENS = 80 * 1024
+TURN_TOKENS = 96 * 1024
+IMAGE_ESTIMATE = 1024
+IMAGE_CEILING = 4096
 
-def conservative(instructions, payload):
-    # One unit per UTF-8 byte plus a small allowance for the provider's envelope.
-    return len(instructions.encode("utf-8")) + len(payload.encode("utf-8")) + 128
+
+def estimate_tokens(instructions, payload):
+    """Local admission estimate, never used as a provider receipt or a price bound."""
+    text = instructions + payload
+    ascii_count = len(text.encode("ascii", "ignore"))
+    return 128 + (ascii_count * 3 + 9) // 10 + len(text) - ascii_count
+
+
+def _wire(messages, tools):
+    rows, images = [], 0
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            texts = [p for p in content if p["type"] != "image_url"]
+            images += len(content) - len(texts)
+            message = dict(message, content=texts)
+        rows.append(message)
+    return encode({"messages": rows, "tools": tools}), images
 
 
 @dataclass(frozen=True)
 class Budget:
     window: int = 65536
     reserve: int = 4096
-    per_turn: int = 160_000
-    estimate: Callable = conservative
+    per_turn: int = TURN_TOKENS
+    estimate: Callable = estimate_tokens
     rates: Rates = field(default_factory=Rates)
     heavy_ms: int = 300_000
 
@@ -42,9 +63,9 @@ class Budget:
             if type(units) is not int or units <= 0:
                 raise Rejected("input_budget")
             # Images are normalized to at most 1536 px on either axis, one frame each.
-            units += 4096 * image_count
-            if len(payload) + len(instructions) <= 20_000 and units + self.reserve <= self.window:
-                return payload, units
+            if (len(payload) + len(instructions) <= 20_000
+                    and units + IMAGE_CEILING * image_count + self.reserve <= self.window):
+                return payload, units + IMAGE_ESTIMATE * image_count
             if stage == "answer":
                 if data.get("nearby"):
                     data["nearby"].pop(0)
@@ -60,22 +81,29 @@ class Budget:
                     continue
             raise Rejected("input_budget")
 
+    def size(self, instructions, messages, tools):
+        """Estimated size of the wire transcript, including schemas and provider continuations."""
+        raw, images = _wire(messages, tools)
+        units = self.estimate(instructions, raw)
+        if type(units) is not int or units <= 0:
+            raise Rejected("input_budget")
+        return units + images * IMAGE_ESTIMATE
+
     def exchange(self, instructions, messages, tools):
-        """Count the whole wire conversation, tool schemas and opaque continuation on every call."""
-        rows, images = [], 0
-        for message in messages:
-            content = message.get("content")
-            if isinstance(content, list):
-                texts = [p for p in content if p["type"] != "image_url"]
-                images += len(content) - len(texts)
-                message = dict(message, content=texts)
-            rows.append(message)
-        raw = encode({"messages": rows, "tools": tools})
+        raw, images = _wire(messages, tools)
         units = self.estimate(instructions, raw)
         if (type(units) is not int or units <= 0 or len(raw) > 200_000 or images > 9
-                or units + images * 4096 + self.reserve > self.window):
+                or units + images * IMAGE_CEILING + self.reserve > self.window):
             raise Rejected("input_budget")
-        return units + images * 4096
+        return units + images * IMAGE_ESTIMATE
+
+    def price_bound(self, instructions, messages, tools, units):
+        # A custom tokenizer supplies its own bound. Keep the conservative cost reservation
+        # independent of the adaptive task ledger, including for cancelled or timed-out calls.
+        if not self.rates.model or self.estimate is not estimate_tokens:
+            return units
+        raw, images = _wire(messages, tools)
+        return 128 + len(instructions.encode()) + len(raw.encode()) + images * IMAGE_CEILING
 
     def charge(self, db, s, run, units, *, limit):
         limit = min(self.per_turn, limit)

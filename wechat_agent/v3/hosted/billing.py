@@ -195,7 +195,8 @@ def perform(turn, run, actions, plan, timeout):
             )
             tokens = (0, 0)
         else:
-            tokens = metering.finish(db, ticket, port.rates, response, fixed_nano=port.fee_nano)
+            tokens = metering.finish(db, ticket, port.rates, response, fixed_nano=port.fee_nano,
+                                     token_hold=port.max_input_tokens + limit)
         trace(db, run["s"], run["id"], STAGE, code, turn.clock(), *tokens)
     # Settlement is durable regardless of lease loss or revocation while the provider was running.
     with turn.store.read() as db:

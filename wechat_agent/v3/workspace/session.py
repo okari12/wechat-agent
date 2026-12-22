@@ -46,10 +46,10 @@ class Workspace:
                 raise Rejected("invalid_asset")
             return self._data[handle]
 
-    def publish(self, ref, position, downloaded, *, derivation=None):
+    def publish(self, ref, position, downloaded, *, derivation=None, settle=None):
         if derivation:
             self.invalidate()
-        return artifacts.publish(self.turn, self.run, ref, position, downloaded, derivation=derivation)
+        return artifacts.publish(self.turn, self.run, ref, position, downloaded, derivation=derivation, settle=settle)
 
     def reissue(self, db, now, asset):
         check_lease(db, self.run, now)
@@ -58,7 +58,7 @@ class Workspace:
             raise Rejected("media_unavailable")
         self.access.authorize(db)
         trace(db, *self.key[:2], "share_media", "media_cache_hit", now)
-        return row["handle"] or artifacts.issue(db, self.run, asset)
+        return (row["handle"] or artifacts.issue(db, self.run, asset)), row["source"].startswith("static:")
 
     def handles(self):
         with self.turn.store.read() as db:

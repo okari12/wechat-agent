@@ -126,6 +126,8 @@ def invoke(public, actions, args, timeout):
     except Unsafe:
         return {"safe_code": "egress_denied"}
     except Rejected as exc:
+        if str(exc) in ("already_tried", "media_count_limit", "media_bytes_limit"):
+            return {"safe_code": str(exc)}
         if str(exc) != "stale_ref":
             raise
         return {"safe_code": "stale_ref", "hint": "请用当前快照中存在的编号。"}

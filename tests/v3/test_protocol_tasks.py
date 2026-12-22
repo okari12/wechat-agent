@@ -189,7 +189,8 @@ def test_large_rebuilt_history_resets_pairing_but_keeps_operation_signatures(tri
 
     r = trial
     r.app.budget = Budget(window=10000)
-    opaque = ({"type": "reasoning", "encrypted_content": "never-copy" * 1200},)
+    # Force a restart on the full token projection, even with cheap ASCII continuation text.
+    opaque = ({"type": "reasoning", "encrypted_content": "never-copy" * 3000},)
     r.web.pages = [[ARTICLE], ARTICLE]
     search = ("zero", "web_search", {"query": "行星 北京"})
     r.model.replies = [

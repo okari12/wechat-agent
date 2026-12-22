@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from base64 import b64decode, b64encode
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib.util import find_spec
@@ -30,6 +31,9 @@ MAX_SECONDS = 20
 MAX_SCROLL = 3
 MAX_PNG = min(media.MAX_BYTES, assets.MAX_IMAGE)
 MAX_REQUESTS = 32
+PARALLEL = 3
+SUBRESOURCE_S = 2.5
+SUBRESOURCE_WINDOW_S = 4.5
 MAX_TOTAL = 6 << 20
 WORKER = Path(__file__).with_name("browser_worker.py")
 _SLOT = threading.BoundedSemaphore(1)
@@ -40,7 +44,6 @@ _TYPES = {
     "fetch": {"application/json", "text/plain", "text/html"},
     "xhr": {"application/json", "text/plain", "text/html"},
     "image": {"image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml", "image/avif"},
-    "font": {"font/woff", "font/woff2", "font/ttf", "application/font-woff"},
 }
 
 
@@ -79,6 +82,8 @@ class Broker:
         self.failure = self.document_url = ""
         self.origin = origin
         self.videos = []
+        self.lock = threading.Lock()
+        self.resources_end = None
 
     def continuation(self, candidate):
         if not candidate or candidate == self.document_url:
@@ -91,13 +96,34 @@ class Broker:
             return ""
         return url if url != self.document_url else ""
 
+    def _charge(self, size):
+        # Charge decoded chunks under one shared ceiling, including simultaneous responses.
+        with self.lock:
+            if size + self.total > MAX_TOTAL:
+                raise Stop("media_too_large")
+            self.total += size
+
     def fetch(self, kind, raw):
-        if self.failure:
-            raise Stop(self.failure)
-        if kind not in _TYPES or kind == "document" and self.document_url:
-            raise Stop("blocked")
+        if kind not in _TYPES:
+            return None
+        end = self.end
+        if kind != "document":
+            # A queue of slow scripts shares one time window, leaving room for the DOM snapshot.
+            with self.lock:
+                now = time.monotonic()
+                if self.resources_end is None:
+                    self.resources_end = min(end - .6, now + SUBRESOURCE_WINDOW_S)
+                end = min(self.resources_end, now + SUBRESOURCE_S)
+        try:
+            return self._fetch(kind, raw, end)
+        except (TimeoutError, httpx.HTTPError, OSError):
+            if kind == "document":
+                raise
+            return None
+
+    def _fetch(self, kind, raw, end):
         for _ in range(6):
-            remaining(self.end)
+            remaining(end)
             self.guard()
             url = public_url(raw)
             if kind == "document" and (reason := barrier(url)):
@@ -105,35 +131,44 @@ class Broker:
             url = self.http.destination(url)
             if kind == "document" and self.origin and urlsplit(url)[:2] != self.origin:
                 raise Stop("policy_denied")
-            self.count += 1
-            if self.count > MAX_REQUESTS:
-                raise Stop("budget_exhausted")
+            with self.lock:
+                if self.failure:
+                    raise Stop(self.failure)
+                if kind == "document" and self.document_url:
+                    raise Stop("blocked")
+                if self.count >= MAX_REQUESTS:
+                    raise Stop("budget_exhausted")
+                self.count += 1
             # Pin every hop. Never forward Location, Set-Cookie, CORS or refresh headers to Chromium.
-            with self.http.stream(url, end=self.end, accept=",".join(sorted(_TYPES[kind])),
+            with self.http.stream(url, end=end, accept=",".join(sorted(_TYPES[kind])),
                                   redirects=False) as (address, response):
                 headers = response.headers
+                if headers.get("cf-mitigated") == "challenge":
+                    raise Stop("blocked")
                 if response.status_code == 401:
                     raise Stop("login_required")
-                if response.status_code in (403, 429) or headers.get("cf-mitigated") == "challenge":
+                if response.status_code in (403, 429):
+                    if kind != "document":
+                        return None
                     raise Stop("blocked")
                 if response.is_redirect and "location" in headers:
                     raw = urljoin(address, headers["location"])
                     continue
                 mime = headers.get("content-type", "").partition(";")[0].strip().lower()
                 if kind in ("fetch", "xhr") and response.status_code == 200 and mime == "video/mp4":
-                    if len(self.videos) < 4:
-                        self.videos.append(address)
+                    with self.lock:
+                        if len(self.videos) < 4:
+                            self.videos.append(address)
                     return None  # Metadata only. Never stream video through the render process.
                 if (response.status_code != 200 or mime not in _TYPES[kind]
                         or "attachment" in headers.get("content-disposition", "").lower()):
                     if kind == "document":
                         raise Stop("empty_result")
                     return None
-                payload = _read_bounded(response, self.end, min(LIMIT, MAX_TOTAL - self.total))
+                payload = _read_bounded(response, end, LIMIT, charge=self._charge)
                 if payload is None:
                     raise Stop("media_too_large")
                 data, _ = payload
-                self.total += len(data)
                 if mime in _TYPES["document"]:
                     charset = (response.charset_encoding or "utf-8").lower()
                     if charset not in ("utf-8", "gbk", "gb18030", "gb2312", "big5"):
@@ -210,32 +245,51 @@ def _cleanup(proc, root):
 
 
 def _exchange(proc, broker, request, result):
+    """Multiplex worker requests by id. Neither the work queue nor the pipe is unbounded."""
+    writing = threading.Lock()
+    slots = threading.BoundedSemaphore(PARALLEL)
+
     def send(message):
-        proc.stdin.write(json.dumps(message, ensure_ascii=True).encode() + b"\n")
-        proc.stdin.flush()
+        line = json.dumps(message, ensure_ascii=True).encode() + b"\n"
+        with writing:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+
+    def respond(msg):
+        kind, data, failure = msg["kind"], None, ""
+        try:
+            try:
+                if kind == "document" and (msg["id"] != 1 or msg["url"] != request["url"]):
+                    raise Stop("policy_denied")
+                data = broker.fetch(kind, msg["url"])
+            except Stop as exc:
+                if kind == "document" or str(exc) not in ("media_too_large", "budget_exhausted"):
+                    failure = str(exc)
+            except (Unsafe, Rejected):
+                failure = "policy_denied"
+            except (TimeoutError, httpx.TimeoutException):
+                failure = "read_timeout"
+            except (OSError, ValueError, httpx.HTTPError):
+                failure = "connection_error"
+            if failure:
+                with broker.lock:
+                    broker.failure = broker.failure or failure
+                data = {"stop": failure}
+            send({"id": msg["id"], "payload": data})
+        finally:
+            slots.release()
 
     try:
-        send(request)
-        while line := proc.stdout.readline(2 * MAX_PNG):
-            msg = json.loads(line)
-            if "status" in msg:
-                result.append(msg)
-                return
-            try:
-                if msg["kind"] == "document" and msg["url"] != request["url"]:
-                    raise Stop("policy_denied")
-                send(broker.fetch(msg["kind"], msg["url"]))
-            except Stop as exc:
-                broker.failure = str(exc)
-            except (Unsafe, Rejected):
-                broker.failure = "policy_denied"
-            except (TimeoutError, httpx.TimeoutException):
-                broker.failure = "read_timeout"
-            except (OSError, ValueError, httpx.HTTPError):
-                broker.failure = "connection_error"
-            if broker.failure:
-                send({"stop": broker.failure})
-                return
+        send({**request, "parallel": PARALLEL, "requests": MAX_REQUESTS})
+        with ThreadPoolExecutor(max_workers=PARALLEL, thread_name_prefix="page-resource") as pool:
+            while line := proc.stdout.readline(2 * MAX_PNG):
+                msg = json.loads(line)
+                if "status" in msg:
+                    result.append(msg)
+                    return
+                if not slots.acquire(timeout=remaining(broker.end)):
+                    return
+                pool.submit(respond, msg)
     except (OSError, ValueError, KeyError, TypeError):
         return
 

@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 
 from ..contracts import encode
+from ..knowledge import window
 from ..media import vision
 from ..policy import egress
+from ..policy.budget import COMPACT_AT, COMPACT_TO
 from ..web import passages as public_passages
 from ..web.sources import automatic
 from .excerpts import focused
@@ -24,6 +26,8 @@ def _shorter(op, current, limit, query):
             rows.append(item)
             continue
         row = dict(item, text=focused(text, limit, query), compacted=True)
+        if limit < 120 and row.get("ref"):
+            row.pop("citation", None)  # The host still resolves and cites the original ref.
         if item.get("coverage") == "article":
             row["coverage"] = "excerpt"
             if len(text) > public_passages.MIN_REOPEN and not source.get("expanded_from"):
@@ -43,9 +47,9 @@ def shrink(context, messages, observations):
     if len(observations) != len(previous) + len(positions):
         return False
     current = [p["result"] for p in previous] + [json.loads(messages[i]["content"]) for i in positions]
-    for limit in (1800, 720, 300, 120):
+    for limit in (1800, 720, 300, 120, 56, 32):
         for n, op in enumerate(observations):
-            if op["result"].get("expanded_from") and n == len(observations) - 1:
+            if n == len(observations) - 1 and (op["result"].get("expanded_from") or limit < 120):
                 continue
             reduced = _shorter(op, current[n], limit, context.data["request"])
             if not reduced:
@@ -64,11 +68,50 @@ def shrink(context, messages, observations):
 
 def restart(context, messages, observations):
     """A large opaque continuation cannot be cut apart. Restart from the same trusted recovery view."""
-    if not any(m["role"] == "assistant" for m in messages):
+    if not any(m["role"] == "assistant" and m.get("tool_calls") for m in messages):
         return False
     context.data["previous_observations"] = list(observations)
-    messages[:] = [context.first(), *(m for m in messages[1:] if m["role"] == "user")]
+    messages[:] = [context.first(), *(m for m in messages[1:] if m["role"] == "user"
+                                      or m["role"] == "assistant" and not m.get("tool_calls"))]
     return True
+
+
+def compact(context, messages, observations, instructions, tools):
+    """Trim only the live projection. Retain the current request, provenance, media and receipts."""
+    def size():
+        return context.turn.budget.size(instructions, messages, tools)
+
+    if size() <= COMPACT_AT:
+        return
+    # Already-seen preview pixels are copies. Keep their asset handles, validation
+    # and tool pairs, plus every original input and the entire new batch of images.
+    previous = max((i for i, m in enumerate(messages) if m["role"] == "assistant"), default=0)
+    copies = {id(row): (table, key) for table in (context.albums, context.previews)
+              for key, row in table.items() if row is not None}
+    for row in messages[1:previous]:
+        if id(row) in copies:
+            table, key = copies[id(row)]
+            table[key] = None
+            messages[:] = [m for m in messages if m is not row]
+            if size() <= COMPACT_TO:
+                return
+    # Small continuations and valid tool pairs stay on the wire. Bulky provider state
+    # can only be removed by replaying host observations, never by slicing a tool call.
+    opaque = [m.get("_response_items") or m.get("reasoning_content") for m in messages if m["role"] == "assistant"]
+    if context.turn.budget.estimate("", encode(opaque)) > COMPACT_AT - COMPACT_TO and any(opaque):
+        restart(context, messages, observations)
+    while size() > COMPACT_TO:
+        if shrink(context, messages, observations):
+            continue
+        nearby, turns = context.data.get("nearby", ()), context.data.get("turns", ())
+        if len(nearby) > 2:
+            del nearby[:len(nearby) // 2]
+            window.detach_missing(nearby, context.data.get("quote"))
+        elif len(turns) > 1:
+            del turns[:-1]
+        else:
+            break
+        messages[0] = context.first()
 
 
 def albums(context, messages, observations):

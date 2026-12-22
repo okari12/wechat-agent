@@ -211,7 +211,7 @@ def test_search_returns_real_images_in_one_call_and_invalid_item_never_gets_a_ha
     r.web.files[PICTURES[0]] = b"broken image"
     run(r, "请搜 聊天截图，发给我")
     answer = result(r.model.calls[-2], "find")
-    assert len(answer["asset_ids"]) == 1 and answer["gaps"][0]["safe_code"] == "media_unavailable"
+    assert len(answer["asset_ids"]) == 1 and answer["gaps"][0]["safe_code"] == "media_unreadable"
     assert [c[0] for c in r.web.calls] == ["search"]
     deliver(r)
     packet, state = confirm(r)

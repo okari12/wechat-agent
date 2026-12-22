@@ -84,6 +84,8 @@ class Basket:
             if not isinstance(ids, list) or not all(isinstance(h, str) and h in handles for h in ids):
                 raise Rejected("invalid_asset")
             self.workspace.chosen = list(dict.fromkeys(ids))
+            if self.workspace.run["job"] and len(ids) != len(self.workspace.chosen):
+                raise Rejected("invalid_asset")
             with self.workspace.turn.store.read() as db:
                 if route.mentions or route.reply_to not in ("", "none"):
                     route.check(scene.reply_targets(db, self.workspace.run))
