@@ -160,6 +160,7 @@ def merge(transfer):
     _require(transfer.tail(), "merge_tail")
     opened = None
     toolbar = None
+    sent = False
     try:
         _require(desktop.controls.menu(transfer, bubble, {"多选"}) == "selected", "merge_menu")
         desktop.settle()
@@ -186,22 +187,26 @@ def merge(transfer):
         _picker(transfer, hwnd, window)
         transfer.target_sent = True
         _require(ops.send(expect=1).get("ok"), "picker_send")
+        opened = None
+        sent = True
         return before
     finally:
-        if opened:
+        if sent:
+            pass
+        else:
+            if opened:
+                with suppress(Exception):
+                    ops.close_dialog()
+                    desktop.settle()
             with suppress(Exception):
-                ops.close_dialog()
-                desktop.settle()
-        with suppress(Exception):
-            cancel = uia_driver._find_by(
-                toolbar or ui._win,
-                lambda n: n.ClassName == "mmui::XButton" and n.Name in ("取消多选", "取消", "关闭"),
-                max_depth=22,
-            )
-            if cancel and _live(cancel, transfer.gui.pid):
-                _click(transfer, cancel, toolbar=toolbar)
-            elif toolbar and _live(toolbar, transfer.gui.pid) and transfer.desktop._focused():
-                import uiautomation as auto
-
-                auto.SendKeys("{Esc}")
-                desktop.settle()
+                cancel = (
+                    uia_driver._find_by(
+                        toolbar,
+                        lambda n: n.ClassName == "mmui::XButton" and (n.Name or "").strip() in ("取消多选", "取消"),
+                        max_depth=8,
+                    )
+                    if toolbar
+                    else None
+                )
+                if cancel and _live(cancel, transfer.gui.pid):
+                    _click(transfer, cancel, toolbar=toolbar)
