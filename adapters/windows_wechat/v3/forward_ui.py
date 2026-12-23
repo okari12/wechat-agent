@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+import logging
 
 from wechat_agent.v3.contracts import Rejected
 
@@ -9,24 +10,26 @@ from . import composer, locate
 from .controls import _live
 
 
-def _require(value):
+def _require(value, step=""):
     if not value:
+        if step:
+            logging.getLogger(__name__).warning("forward_ui_fail %s", step)
         raise Rejected("staging_selection")
 
 
 def _hit(transfer, x, y):
     import win32gui
 
-    _require(transfer.desktop._focused() and transfer._target(transfer.ui.current_chat()) == "ready")
+    _require(transfer.desktop._focused() and transfer._target(transfer.ui.current_chat()) == "ready", "hit_focus")
     hit = win32gui.WindowFromPoint((x, y))
-    _require(hit and win32gui.GetAncestor(hit, 2) == transfer.gui.main_hwnd)
+    _require(hit and win32gui.GetAncestor(hit, 2) == transfer.gui.main_hwnd, f"hit_hwnd={hit}")
 
 
 def _click(transfer, node, point=None):
-    _require(_live(node, transfer.gui.pid))
+    _require(_live(node, transfer.gui.pid), "click_live")
     left, top, right, bottom = locate.bounds(node)
     x, y = point or ((left + right) // 2, (top + bottom) // 2)
-    _require(left < x < right and top < y < bottom)
+    _require(left < x < right and top < y < bottom, f"click_bounds={(left, top, right, bottom)}")
     _hit(transfer, x, y)
     transfer.ui._click_at(x, y)
     transfer.desktop.settle()
@@ -35,7 +38,7 @@ def _click(transfer, node, point=None):
 def _visible(transfer):
     ui = transfer.ui
     panel = ui._message_list(ui._win)
-    _require(panel and _live(panel, transfer.gui.pid))
+    _require(panel and _live(panel, transfer.gui.pid), "visible_panel")
     left, top, right, bottom = locate.bounds(panel)
     rows = []
     for node in panel.GetChildren():
@@ -45,10 +48,10 @@ def _visible(transfer):
         _, y, _, end = locate.bounds(node)
         if end <= top or y >= bottom:
             continue
-        _require(_live(node, transfer.gui.pid) and end - y >= 32)
+        _require(_live(node, transfer.gui.pid) and end - y >= 32, f"visible_row={role}")
         if y >= top - 5 and y + 32 <= bottom:
             rows.append(node)
-    _require(rows)
+    _require(rows, "visible_empty")
     return (left, top, right, bottom), sorted(rows, key=lambda r: locate.bounds(r)[1], reverse=True)
 
 
@@ -86,23 +89,24 @@ def _select(transfer):
     count = 1
     ui = transfer.ui
     for _ in range(48):
-        _require(transfer.tail())
+        _require(transfer.tail(), "select_tail")
         viewport, rows = _visible(transfer)
         flags = [_checked(transfer, node, viewport) for node in rows]
         overlap = sum(flags)
-        _require(0 < overlap <= count and all(flags[:overlap]))
+        _require(0 < overlap <= count and all(flags[:overlap]), f"select_overlap={flags} count={count}")
         start = count - overlap
         for index, row in enumerate(rows):
             position = start + index
             if position >= len(order):
                 break
-            _require(_matches(row, order[position], caption))
+            _require(_matches(row, order[position], caption),
+                     f"select_match pos={position} want={order[position]} got={row.ClassName}:{(row.Name or '')[:24]!r}")
             if index < overlap:
                 continue
-            _require(transfer.tail())
+            _require(transfer.tail(), "select_tail_click")
             left, top, _, _ = locate.bounds(row)
             _click(transfer, row, (left + 22, top + 26))
-            _require(_checked(transfer, row, viewport))
+            _require(_checked(transfer, row, viewport), f"select_unchecked pos={position}")
             count += 1
             if count == len(order):
                 return
@@ -129,34 +133,37 @@ def merge(transfer):
 
     ui, desktop = transfer.ui, transfer.desktop
     ops = ForwardOps(uia=ui, db=transfer.chat)
-    _require(transfer.ready() and transfer.tail() and len(transfer.ids) == len(transfer.payload.order))
+    _require(transfer.ready() and transfer.tail() and len(transfer.ids) == len(transfer.payload.order), "merge_ready")
     ui.scroll_message_list_to_bottom()
     desktop.settle()
     _, rows = _visible(transfer)
     latest = rows[0]
-    _require(_matches(latest, transfer.payload.order[-1], transfer.payload.text))
+    _require(_matches(latest, transfer.payload.order[-1], transfer.payload.text),
+             f"merge_latest want={transfer.payload.order[-1]} got={latest.ClassName}:{(latest.Name or '')[:24]!r}")
     bubble = locate.Bubble(latest, transfer.ids[-1], locate.bounds(latest), latest.ClassName, latest.Name)
-    _require(transfer.tail())
+    _require(transfer.tail(), "merge_tail")
     opened = None
+    toolbar = None
     try:
-        _require(desktop.controls.menu(transfer, bubble, {"多选"}) == "selected")
+        _require(desktop.controls.menu(transfer, bubble, {"多选"}) == "selected", "merge_menu")
         desktop.settle()
         toolbar = uia_driver._find_by(ui._win, lambda n: n.ClassName == "mmui::MultiSelectToolBar", max_depth=22)
-        _require(toolbar and _live(toolbar, transfer.gui.pid))
+        _require(toolbar and _live(toolbar, transfer.gui.pid), "merge_toolbar")
         _select(transfer)
         button = uia_driver._find_by(toolbar, lambda n: n.Name == "合并转发", max_depth=8)
-        _require(button and transfer.tail())
+        _require(button and transfer.tail(), "merge_button")
         _click(transfer, button)
         hwnd, window = ops._wait_window(FWD_TITLE)
         _picker(transfer, hwnd, window)
         opened = hwnd, window
         choice = ops.select_one(desktop.title)
         _require(choice.get("ok") and all(choice.get(k) in (None, "", desktop.scope.peer)
-                                          for k in ("username", "room_id", "chat_id")))
-        _require(choice.get("name") in (None, "", desktop.title))
+                                          for k in ("username", "room_id", "chat_id")), f"picker_choice={choice}")
+        _require(choice.get("name") in (None, "", desktop.title), f"picker_name={choice.get('name')!r}")
         before = transfer.before_forward()
         _picker(transfer, hwnd, window)
-        _require(ops.send(expect=1).get("ok"))
+        transfer.target_sent = True
+        _require(ops.send(expect=1).get("ok"), "picker_send")
         return before
     finally:
         if opened:
@@ -164,6 +171,15 @@ def merge(transfer):
                 _picker(transfer, *opened)
                 ops.close_dialog()
         with suppress(Exception):
-            cancel = uia_driver._find_by(ui._win, lambda n: n.ClassName == "mmui::XButton" and n.Name == "取消多选", max_depth=22)
+            cancel = uia_driver._find_by(
+                toolbar or ui._win,
+                lambda n: n.ClassName == "mmui::XButton" and n.Name in ("取消多选", "取消", "关闭"),
+                max_depth=22,
+            )
             if cancel:
                 _click(transfer, cancel)
+            elif toolbar and _live(toolbar, transfer.gui.pid) and transfer.desktop._focused():
+                import uiautomation as auto
+
+                auto.SendKeys("{Esc}")
+                desktop.settle()

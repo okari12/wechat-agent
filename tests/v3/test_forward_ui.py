@@ -11,7 +11,7 @@ from adapters.windows_wechat.v3.controls import NativeControls
 from adapters.windows_wechat.v3.desktop import Desktop
 from adapters.windows_wechat.v3.staging import HELPER
 from wechat_agent.v3.contracts import native_media
-from wechat_agent.v3.delivery.device import Payload
+from wechat_agent.v3.delivery.device import BeforeSend, Confirmation, Payload
 
 from .support import ROOM
 from .test_forward_staging import Client, card
@@ -199,7 +199,11 @@ def test_exact_selection_across_screens_and_one_forward_click(tmp_path, monkeypa
     assert not ui.missed
     assert ui.sent == ([(1, ui.chat.name)] if fault in ("", "unknown") else [])
     if fault:
-        assert proof is None
+        assert not isinstance(proof, Confirmation)
+        if fault not in ("late", "unknown"):
+            assert isinstance(proof, BeforeSend)
+        else:
+            assert proof is None
     else:
         assert proof and proof.native == native_media(order) and ui.offset >= 10
         assert ui.peer == ROOM.peer and ui.opened[-1] == (ui.chat.name, "群聊")

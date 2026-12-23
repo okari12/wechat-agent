@@ -106,7 +106,7 @@ def submit(db, run, now, plan, reply, rows, *, bundle=False):
     files = any(row["mime"] in MIME.values() for row in rows)
     caption = "" if media_only else text
     share = eligible and bundle and run["request_key"].startswith("auto-share:")
-    crowded = len(rows) + bool(eligible and caption) >= 4
+    crowded = len(rows) >= 5
     combine = not files and (route.layout == "bundle" or route.layout == "auto" and (share or crowded))
     if combine and eligible and bundle:
         return present(db, run, rows, now, part=0, route=route, caption=caption)
@@ -152,6 +152,33 @@ def present(db, run, rows, now, *, part, route=DEFAULT_ROUTE, caption=""):
                        ((run["s"],item,i,row["id"],row["sha"]) for i,row in enumerate(rows,1)))
 
 
+def _split_bundle(db, row, now):
+    """Degrade a pre-send failed forward_bundle into direct text + media parts."""
+    s, rid = row["s"], row["run"]
+    run = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (s, rid)).fetchone()
+    if not run or not _can_send(db, row, now):
+        return False
+    actual = parse(row["actual"]) if row["actual"] else {}
+    requested = parse(row["requested"]) if row["requested"] else {}
+    items = db.execute(
+        "SELECT a.id,a.original,a.mime,a.source,p.sha FROM presentations p JOIN artifacts a "
+        "ON a.s=p.s AND a.id=p.asset WHERE p.s=? AND p.item=? ORDER BY p.position",
+        (s, row["id"]),
+    ).fetchall()
+    if not items:
+        return False
+    handles = requested.get("asset_ids") or []
+    rows = [dict(item, handle=handles[i] if i < len(handles) else "") for i, item in enumerate(items)]
+    next_part = db.execute("SELECT coalesce(max(part),0)+1 FROM outbox WHERE s=? AND run=?", (s, rid)).fetchone()[0]
+    direct = Route("direct")
+    if actual.get("caption") and row["text"]:
+        enqueue(db, s, rid, now, row["text"], part=next_part, route=direct,
+                deadline=run["deadline"] if run["job"] else None)
+        next_part += 1
+    for offset, media in enumerate(rows):
+        present(db, run, [media], now, part=next_part + offset, route=direct)
+    trace(db, s, rid, "delivery", "forward_bundle_fallback", now, detail={"part": row["part"]})
+    return True
 def _parts(db, row):
     if row["kind"] not in ("image","forward_bundle"):
         return ()
@@ -231,7 +258,8 @@ class Delivery:
         return db.execute(
             "SELECT * FROM outbox o WHERE s=? AND state='pending' AND ready<=? AND expires>? "
             "AND attempts<? AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.s=o.s AND p.run=o.run "
-            "AND p.part<o.part AND p.state NOT IN ('confirmed','uncertain')) ORDER BY ready,rowid",
+            "AND p.part<o.part AND p.state NOT IN ('confirmed','uncertain') "
+            "AND NOT (p.kind='forward_bundle' AND p.state='cancelled')) ORDER BY ready,rowid",
             (s, now, now, MAX_ATTEMPTS),
         )
 
@@ -441,7 +469,11 @@ class Delivery:
             db.execute("DELETE FROM address_attempts WHERE s=? AND attempt=?", (s, attempt))
             db.execute("UPDATE attempts SET result=? WHERE s=? AND id=?", (result, s, attempt))
             state = result
-            if row["begun"] is not None and result != "confirmed":
+            degrade = (row["kind"] == "forward_bundle" and result == "before_submit"
+                       and _can_send(db, row, now) and bool(_parts(db, row)))
+            if degrade:
+                state = "cancelled"
+            elif row["begun"] is not None and result != "confirmed":
                 # Once the one-shot permit was issued, contradictory reports cannot prove no send.
                 state = "uncertain"
             elif result == "before_submit":
@@ -453,6 +485,8 @@ class Delivery:
                 receipt["address"] = address
             db.execute("UPDATE outbox SET receipt=? WHERE s=? AND id=?", (encode(receipt), s, row["id"]))
             _transition(db, row, state, now, ready=now + 1000 * row["attempts"] if state == "pending" else None)
+            if degrade:
+                _split_bundle(db, row, now)
             if state == "confirmed":
                 assistant.confirmed(db, row, now, reply_item is not None)
             return state

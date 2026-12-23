@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from xml.etree import ElementTree as ET
 
 from wechat_agent.v3.contracts import Rejected, Scope
+from wechat_agent.v3.delivery.device import BeforeSend
 from wechat_agent.v3.media import video
 
 from ..delivery import submit_group_text
@@ -79,6 +80,7 @@ class Transfer:
         self._guard_lock = threading.Lock()
         self._revoked = False
         self.opened = False
+        self.target_sent = False
         self.ids = []
         self.slots = []
 
@@ -258,10 +260,23 @@ class Transfer:
             raise Rejected("staging_changed")
         return self.desktop._before()
 
+    def _has_draft(self):
+        field = self.ui._chat_input()
+        if field is None or field.IsOffscreen or not field.IsEnabled:
+            return False
+        value = self.ui._read_edit_value(field)
+        return not isinstance(value, str) or bool(value.rstrip("\r\n"))
+
     def restore(self):
-        if self.opened and self.clean() and self.desktop._target(self.desktop.title) == "ready":
+        if (self.opened and self.desktop._focused()
+                and self._target(self.ui.current_chat()) == "ready"
+                and not self._has_draft()
+                and self.desktop._target(self.desktop.title) == "ready"):
             self.ui.open_chat(self.desktop.title, section="群聊", retries=1)
             self.desktop.settle()
+
+
+_PRE_SEND_FALLBACK = frozenset({"staging_selection", "staging_scroll"})
 
 
 def forward(desktop, payload):
@@ -279,11 +294,14 @@ def forward(desktop, payload):
             return desktop._confirm(payload, before, card=lambda row: card_matches(row, payload, transfer.ids))
     except Rejected as exc:
         code = str(exc)
-        return desktop._uncertain(code if code in {
+        desktop._uncertain(code if code in {
             "staging_timeout", "staging_revoked", "staging_unavailable", "staging_changed",
             "staging_mismatch", "staging_text", "staging_video", "staging_duplicate", "staging_asset",
             "staging_send", "staging_upload", "staging_selection", "staging_scroll", "ambiguous_title",
         } else "staging_interrupted")
+        if not transfer.target_sent and code in _PRE_SEND_FALLBACK:
+            return BeforeSend(code)
+        return None
     except Exception as exc:  # noqa: BLE001 - A driver failure after begin is not proof of no send.
         logging.getLogger(__name__).warning("wechat_staging_error %s: %s", type(exc).__name__, exc)
         return desktop._uncertain("staging_unavailable")

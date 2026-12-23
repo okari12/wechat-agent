@@ -64,7 +64,7 @@ class Basket:
         prompt = "暂存本轮图片、视频、文件或表情包，随微信回复发送，可选直发、合并转发、引用或 @ 提醒。只发图或纯合并转发时选好附件后留空正文。"
         fields = {
             "asset_ids": {"type": "array", "items": {"type": "string", "enum": handles} if handles else {"type": "string"}, "maxItems": limit, "description": "从本轮预览中选择要发送的 asset_id。[] 清空。"},
-            "layout": {"type": "string", "enum": ["auto", "direct", "bundle"], "description": "默认 auto，三件以内直发，四件起合并。要求合并转发或聊天记录卡片时选 bundle，逐件发选 direct。"},
+            "layout": {"type": "string", "enum": ["auto", "direct", "bundle"], "description": "默认 auto，四张图以内直发，五张起合并；要求合并转发或聊天记录卡片时选 bundle，逐件发选 direct。"},
             "reply_to": {"type": "string", "maxLength": 8, "description": "填本轮 msg，none 关闭引用。"},
             "mention_user_ids": {"type": "array", "items": {"type": "string", "maxLength": 8}, "maxItems": 3, "description": "填本轮 uid，最多三人。"},
         }

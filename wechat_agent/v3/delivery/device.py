@@ -71,6 +71,13 @@ class Confirmation:
         identifier(self.source)
 
 
+@dataclass(frozen=True)
+class BeforeSend:
+    """Staging failed before anything was submitted to the bound target group."""
+
+    reason: str = ""
+
+
 def _image_bytes(part, *, original=False):
     raw = b64decode(part["image"], validate=True)
     if part["kind"] != "image" or not 0 < len(raw) <= MAX_IMAGE or sha256(raw).hexdigest() != part["sha256"]:
@@ -157,7 +164,8 @@ def receipt_body(db, binding, attempt, result):
 
 
 def acknowledge(db, binding, attempt, result, state):
-    if state not in ("confirmed", "uncertain") or (result == "confirmed" and state != result):
+    allowed = ("cancelled", "uncertain") if result == "before_submit" else ("confirmed", "uncertain")
+    if state not in allowed or (result == "confirmed" and state != result):
         raise Rejected("conflicting_ack")
     db.execute("UPDATE submissions SET acknowledged=1 WHERE b=? AND attempt=? AND result=?",
                (binding, attempt, result))
@@ -367,6 +375,11 @@ class Device(AbstractContextManager):
                 self.db.execute("INSERT INTO native_receipts VALUES(?,?,?)", (self.binding, attempt, encode(native)))
             elif confirmed and expected:
                 self.db.execute("INSERT INTO original_receipts VALUES(?,?,?)",(self.binding,attempt,encode(expected)))
+            if isinstance(result, BeforeSend) and payload.native_output and len(payload.order) > 1:
+                self.db.execute("UPDATE submissions SET result='before_submit',acknowledged=0 WHERE b=? AND attempt=?",
+                                (self.binding, attempt))
+                self.db.commit()
+                return "before_submit"
             outcome = "confirmed" if confirmed else "uncertain"
             self.db.execute("UPDATE submissions SET result=?,acknowledged=0 WHERE b=? AND attempt=?",
                             (outcome, self.binding, attempt))

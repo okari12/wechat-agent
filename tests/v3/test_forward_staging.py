@@ -182,7 +182,7 @@ def test_automatic_share_caption_and_one_video(clips, layout, expected):
 def test_requested_share_reviewed_originals_and_video_one_target_receipt(clips, tmp_path, desk):
     r = clips
     grant(r)
-    rid = forward(r)
+    rid = forward(r, layout="bundle")
     with r.app.store.read() as db:
         rows = db.execute("SELECT * FROM outbox WHERE run=?", (rid,)).fetchall()
         assert len(rows) == 1 and rows[0]["kind"] == "forward_bundle"
@@ -455,7 +455,7 @@ def test_device_cannot_claim_confirmed_if_target_shape_changes(visual, tmp_path,
 @pytest.mark.parametrize("tamper", ["caption", "video", "wrong_order", "foreign", "text_digest", "no_device"])
 def test_mixed_manifest_tampering_rejected_before_desktop(clips, tmp_path, tamper):
     grant(clips)
-    forward(clips)
+    forward(clips, layout="bundle")
     calls = []
     with (running_gateway(clips.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
         post = d.post
@@ -489,7 +489,7 @@ def test_mixed_manifest_tampering_rejected_before_desktop(clips, tmp_path, tampe
 
 def test_no_approved_staging_or_video_degrades_before_begin(clips, tmp_path):
     grant(clips)
-    forward(clips)
+    forward(clips, layout="bundle")
     seen = []
     with (running_gateway(clips.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
         assert (d.poll(lambda: True, lambda p: seen.append(p) or True, formats=FORMATS[:-1]) == "confirmed")
@@ -619,3 +619,24 @@ def test_staging_keepalive_renews_during_slow_send_and_skips_image_double_gate(d
     assert len(pings) >= 2
     assert desk.submit(p) is not None
     assert len(gates) == 1  # Only raw UIA text is gated; send_image uses wechatauto's own gate.
+
+
+def test_pre_send_staging_selection_falls_back_to_direct_parts(visual, tmp_path, desk, monkeypatch):
+    r = visual
+    grant(r)
+    forward(r, layout="bundle")
+    monkeypatch.setattr(forward_ui, "merge", lambda t: (_ for _ in ()).throw(Rejected("staging_selection")))
+    with (running_gateway(r.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as d):
+        assert d.poll(desk.ready, desk.submit, formats=FORMATS) == "cancelled"
+        assert d.poll(desk.ready, desk.submit, formats=FORMATS) == "confirmed"
+        assert d.poll(desk.ready, desk.submit, formats=FORMATS) == "confirmed"
+        assert d.poll(desk.ready, desk.submit, formats=FORMATS) == "confirmed"
+        assert d.poll(desk.ready, desk.submit, formats=FORMATS) is None
+    with r.app.store.read() as db:
+        rows = db.execute("SELECT kind,state FROM outbox ORDER BY part").fetchall()
+        assert [(row["kind"], row["state"]) for row in rows] == [
+            ("forward_bundle", "cancelled"),
+            ("text", "confirmed"),
+            ("image", "confirmed"),
+            ("image", "confirmed"),
+        ]
