@@ -5,11 +5,11 @@ from functools import partial
 
 from ..context import conversation, scene
 from ..contracts import Rejected
-from ..execution.submission import Reply
+from ..execution.submission import Escalate, Reply
 from ..media import stickers
-from ..persistence.runtime import check_lease, finish_run, inputs
+from ..persistence.runtime import NATIVE_LEASE_MS, check_lease, finish_run, inputs
 from ..persistence.storage import policy, trace
-from ..policy import features
+from ..policy import egress, features
 from ..policy.egress import redact
 from ..reporting.reports import clean
 from ..scheduling.calendar import window
@@ -120,47 +120,85 @@ def choose(db, s, msg, seq, now):
     return "free" if cfg["free"] else ""
 
 
-def _interjection(text):
+_PROMPT = (
+    "群里没人 @ 你，你是群里一员。聊得上、觉得有意思或冷场暖场时，按 role.style 自然插一句简短纯文本"
+    "（没听过也可以顺口吃瓜/问一句，别装懂）；别人在点名私聊、刷屏或没什么好接的直接输出 [静默]。"
+    "绝不当审核员或说教（别说“没有可靠消息来源/不随便传/核实”这类官话），也别虚报进度。"
+    "free 是随缘插话，bubble 是冷场后冒泡，只有 echo 可跟着复读。没合适表情就发文字。"
+)
+_LOOKUP_HINT = "如果群里聊到你不熟的新词、热梗、作品、新闻、工具或公众人物，且查清后值得顺嘴接一句，只输出 [查一下]。"
+LOOKUP_GUIDE = (
+    "群里没人 @ 你，你是普通群友，先查清提到的新词、梗或话题再决定要不要顺嘴接一句。"
+    "查完后按 style 发一句简短自然的微信纯文本；如果觉得没啥好接的或原本是别人在私聊，直接输出 [静默]。"
+    "别说教，别列参考来源。"
+)
+
+
+def _interjection(text, *, can_search=False):
     if text == "[静默]":
         return text, {"decision": "silent"}
+    if can_search and text == "[查一下]":
+        return text, {"decision": "lookup"}
     return conversation.wechat_text(text, limit=160), {"decision": "speak"}
 
 
+def _escalate(turn, run):
+    s = run["s"]
+    with turn.store.write() as db:
+        now = turn.clock()
+        check_lease(db, run, now)
+        db.execute(
+            "INSERT OR IGNORE INTO read_runs(s,run,connection,started,lane) VALUES(?,?,?,?,'chat')",
+            (s, run["id"], turn.native_read.key, now),
+        )
+        db.execute(
+            "UPDATE runs SET until_ms=min(deadline,?) WHERE s=? AND id=?",
+            (now + NATIVE_LEASE_MS, s, run["id"]),
+        )
+        trace(db, s, run["id"], "participation", "lookup", now)
+    run["read"] = {
+        "connection": turn.native_read.key, "started": now, "tools": 0,
+        "checkpoint": None, "lane": "chat", "heavy": 0,
+    }
+    return Escalate()
+
+
+def _resolve(turn, run, mode, text, labels, can_search, value):
+    if isinstance(value, str) and value.strip() in ("", "[静默]"):
+        return None
+    if can_search and isinstance(value, str) and value.strip() == "[查一下]":
+        return _escalate(turn, run)
+    reply = conversation.wechat_text(value)
+    if not reply.startswith("[表情:"):
+        return None if mode != "echo" and reply.strip() == text.strip() else Reply(reply[:240], derived=True)
+    if not labels and reply.endswith("]") and mode in ("echo", "bubble"):
+        return Reply("来啦～", derived=True)
+    if not reply.endswith("]") or reply[4:-1] not in labels:
+        raise Rejected("invalid_participation")
+    _, asset = stickers.read(turn, run, {"action": "sticker", "label": reply[4:-1]})
+    return Reply(asset=asset, derived=True)
+
+
 def prompt(turn, run, actions):
-    """Unaddressed candidates get one inference without tools or private memory."""
+    """Unaddressed candidates get one fast inference, optionally escalating to read-only search."""
     s = run["s"]
     with turn.store.read() as db:
         check_lease(db, run, turn.clock())
         actions.require(db, run, "answer")
-        sql = "SELECT mode FROM participation_runs WHERE s=? AND run=?"
-        mode = db.execute(sql, (s, run["id"])).fetchone()[0]
+        visible, _ = actions.visible(db, {**run, "read": True} if turn.native_read else run)
+        mode = db.execute("SELECT mode FROM participation_runs WHERE s=? AND run=?", (s, run["id"])).fetchone()[0]
         text = clean(inputs(db, run)[0]["body"], 256)
-        can_react = mode in ("bubble", "echo") and features.allowed(db, s, "stickers")
-        labels = list(stickers.collection(db, s)) if can_react else []
+        labels = list(stickers.collection(db, s)) if mode in ("bubble", "echo") and features.allowed(db, s, "stickers") else []
+        can_search = bool(mode in ("free", "bubble") and turn.native_read and "search" in visible
+                          and getattr(turn.web, "allow_search", False) and egress.Egress.bind(text).search)
         role = conversation.persona(db, s)
         data = {"text": text, "mode": mode, "stickers": labels, "role": {"name": role["name"], "style": role["style"]}}
         if nearby := scene.nearby(db, run):
             data["nearby"] = nearby
-    instructions = (
-        "群里没人 @ 你，你是群里一员。只有话题有趣、接得上梗或久静暖场时，按 role.style 自然插一句简短纯文本；"
-        "别人在私聊/点名对话、看不懂的群内梗、刷屏或没啥好说的直接输出 [静默]。"
-        "绝对不要当审核员或说教（别说“没有可靠消息来源/不随便传/核实”这类官话），也别虚报进度。"
-        "free 是随缘插话，bubble 是冷场后冒泡，只有 echo 可跟着复读。没合适表情就发文字。"
-    )
+    instructions = _PROMPT + (_LOOKUP_HINT if can_search else "")
     if labels:
         instructions += "也可只发一张已有表情，输出 [表情:标签]，标签必须来自 stickers。"
-
-    def resolve(value):
-        if isinstance(value, str) and value.strip() in ("", "[静默]"):
-            return None
-        reply = conversation.wechat_text(value)
-        if not reply.startswith("[表情:"):
-            return None if mode != "echo" and reply.strip() == text.strip() else Reply(reply[:240], derived=True)
-        if not labels and reply.endswith("]") and mode in ("echo", "bubble"):
-            return Reply("来啦～", derived=True)
-        if not reply.endswith("]") or reply[4:-1] not in labels:
-            raise Rejected("invalid_participation")
-        _, asset = stickers.read(turn, run, {"action": "sticker", "label": reply[4:-1]})
-        return Reply(asset=asset, derived=True)
-    quick = partial(turn.fast_infer, run, "participation", instructions, data, timeout_s=3, decode=_interjection)
-    return conversation.TextTurn(instructions, redact(data), resolve, 8_000, quick)
+    quick = partial(turn.fast_infer, run, "participation", instructions, data, timeout_s=3,
+                    decode=partial(_interjection, can_search=can_search))
+    return conversation.TextTurn(instructions, redact(data),
+                                 partial(_resolve, turn, run, mode, text, labels, can_search), 8_000, quick)

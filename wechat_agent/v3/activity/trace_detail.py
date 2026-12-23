@@ -16,7 +16,7 @@ _FAST = {
     "route": {"bind_media", "interrupt", "participation", "fallback", "status", "delivery"},
     "kind": {"video", "image", "file", "voice", "forward_bundle"},
     "decision": {"amend", "after", "cancel", "independent", "clarify", "status", "bind", "none",
-                 "silent", "speak", "worded", "local", "invalid"},
+                 "silent", "speak", "lookup", "worded", "local", "invalid"},
 }
 _LAYOUTS = {"auto", "bundle", "direct"}
 _FALLBACK = set(DELIVERY_CAUSES) | {"device_fallback"}

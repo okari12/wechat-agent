@@ -188,3 +188,34 @@ def test_downgrade_uses_the_same_unsubmitted_attempt(queued):
     with app.store.read() as db:
         row = db.execute("SELECT state,attempts,text FROM outbox WHERE id=?", (packet["item"],)).fetchone()
         assert tuple(row) == ("submitting", 1, packet["text"])
+
+
+@pytest.mark.parametrize("answer", ["原来是指那个新出的开源项目，挺有意思。", "[静默]"])
+def test_participation_lookup_escalates_read_only_to_main_brain(trial, fast, answer):
+    from wechat_agent.v3.web.reader import Page
+
+    from .native_support import names, tools
+
+    app = trial.app
+    app.grant(ROOM, ALICE, {"chat.mention", "web.search", "links.read"})
+    app.set_web(ROOM, enabled=True, search=True)
+    app.set_participation(ROOM, free=True)
+    trial.web.allow_search = True
+    trial.web.pages = [[Page("ok", "https://example.org/mitnc", "MITNC", "MITNC 是 MIT + No Claude 许可证")]]
+    fast.replies = ["[查一下]"]
+    trial.model.replies = [tools(("s1", "web_search", {"query": "MITNC 许可证"})), answer]
+    rid = app.receive(ROOM, Message("slang", ALICE, "最近大家都在说的 MITNC 是啥啊", trial.now[0]))
+    assert app.work_one() == rid
+    assert len(fast.calls) == 1 and len(trial.model.calls) == 2
+    assert names(trial.model.calls[0]) <= {"web_search", "web_fetch"}
+    if answer == "[静默]":
+        assert app.delivery.claim(ROOM, "desk") is None
+    else:
+        assert deliver(trial).text == answer
+    with app.store.read() as db:
+        assert db.execute(
+            "SELECT 1 FROM trace WHERE run=? AND stage='participation' AND code='lookup'", (rid,)
+        ).fetchone()
+        assert db.execute(
+            "SELECT 1 FROM trace WHERE run=? AND json_extract(nullif(detail,''),'$.decision')='lookup'", (rid,)
+        ).fetchone()

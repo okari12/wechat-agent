@@ -4,7 +4,7 @@ from functools import partial
 
 from ..activity.diagnostic_codes import WHY
 from ..activity.goal_commit import Outcome, record
-from ..context import conversation
+from ..context import conversation, scene
 from ..contracts import Rejected
 from ..execution.submission import CommitPlan, Repair, Reply
 from ..media import speech
@@ -76,6 +76,8 @@ class Session:
                             if a.get("summary") and a["asset_id"] in selected), "")
             if content:
                 content += "\n[参考来源]"
+        if scene.candidate(task.run) and content.strip() in ("", "[静默]"):
+            return CommitPlan(task.deadline, prepared=None)
         text = "" if media and not content.strip() else conversation.wechat_text(content, can_retry=can_retry, limit=1800 if task.state.get("text_only") else 2000)
         text = self.disclose(text, can_retry, obs) if self.disclose and isinstance(text, str) else text
         if isinstance(text, Repair):
@@ -111,7 +113,7 @@ class Session:
         if self.batch.items:
             return CommitPlan(task.deadline, self.batch.prepare(), self.batch.checked, selection, stop["text"], record_results)
         text, asset = stop["text"], ""
-        if not (selection or self.history or self.public.must_fetch or task.observed or task.run["job"]):
+        if not (selection or self.history or self.public.must_fetch or task.observed or task.run["job"] or scene.candidate(task.run)):
             text, asset = speech.prepare_direct(task.turn, task.run, text)
         reply = Reply(text, asset=asset, derived=True, kind="voice" if asset else None, on_commit=getattr(self.history, "on_commit", None))
         return CommitPlan(task.deadline, reply, selection=selection, record_results=record_results,

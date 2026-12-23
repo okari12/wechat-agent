@@ -96,3 +96,8 @@ class CommitPlan:
 class Repair:
     prompt: str
     draft: str = ""  # Ephemeral, never put model prose in the checkpoint or instructions.
+
+
+@dataclass(frozen=True)
+class Escalate:
+    """Promote a lightweight text turn into a read-only native tool loop."""

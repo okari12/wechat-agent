@@ -8,7 +8,7 @@ from ..intake import interrupts
 from ..persistence.runtime import check_lease, read_deadline
 from ..policy import quota
 from . import steps
-from .submission import CommitPlan, Repair
+from .submission import CommitPlan, Escalate, Repair
 from .task import MAX_TOOLS, Task
 from .tools import SELECT
 
@@ -53,7 +53,7 @@ class TextTurn:
 
 class Loop:
     def __init__(self, turn, run, actions, lane, assemble):
-        self.turn, self.run = turn, run
+        self.turn, self.run, self.actions, self.lane, self.assemble = turn, run, actions, lane, assemble
         if native := run.get("read"):
             _check_connection(turn, run)
         self.session, self.messages, self.original = assemble(turn, run, actions), [], None
@@ -114,7 +114,10 @@ class Loop:
             self.messages.append({"role": "user", "content": payload})
             text = (session.quick and session.quick()) or self._exchange(session.instructions).content
             interrupts.check(self.turn, self.run)
-            return CommitPlan(self.deadline, prepared=session.resolve(text))
+            prepared = session.resolve(text)
+            if isinstance(prepared, Escalate):
+                return Loop(self.turn, self.run, self.actions, self.lane, self.assemble).execute()
+            return CommitPlan(self.deadline, prepared=prepared)
         if task.state.get("stopped"):
             return session.prepare(task)
         if not task.used and session.initial:

@@ -122,10 +122,13 @@ def assemble(turn, run, actions):
         visible, grants = actions.visible(db, run)
         batch, event = Batch(turn, run, actions), events[-1]
         auto = sources.automatic(run)
+        join = scene.candidate(run)
         question = burst.question(event["body"])
         if question:
             visible &= {"dialogue"}
-        if source and not (auto or question):
+        elif join:
+            visible &= {"shares", "search", "dialogue"}
+        if source and not (auto or question or join):
             if source.continuing:
                 visible &= {"shares", "search", "dialogue"}
             event = material.bind_record(db, run, event, grants)
@@ -135,7 +138,7 @@ def assemble(turn, run, actions):
         space.files = files = documents.load(db, space, actions, event, visible, FILE_PLUGINS)
         has_files = files and (files.inputs or files.waiting)
         events[-1] = event = dict(event, binding="files") if has_files else event
-        direct = source and not (auto or question or source.bound or source.continuing or event.get("binding") or event.get("record"))
+        direct = source and not (auto or question or join or source.bound or source.continuing or event.get("binding") or event.get("record"))
         writable = direct and local_tools(db, batch, visible, event, grants)
         body = event["body"]
         if direct and not event["reply_to"] and (history := activity.requested(body) or scene.personal_request(body)):
@@ -143,13 +146,13 @@ def assemble(turn, run, actions):
         elif direct and "grounded_memory" in visible:
             notes = view.bind(turn, run, event, actions, lambda: [d for a in batch.pending() for d in a.get("plan", ())])
         private = bool(history)
-        targets = [] if private or timer or auto or question else scene.reply_targets(db, run, device=True)
+        targets = [] if private or timer or auto or question or join else scene.reply_targets(db, run, device=True)
         addresses, wire = scene.project_targets(targets)
         boundary = egress.Egress.bind(body, handles=set(wire).union(wire.values(), files.withheld if files else ()),
                 rows=sheet.rows if sheet else (), local=private or question or event.get("binding") == "local_revision")
         extra = turn.extension.bind(db, space, boundary, batch, writable) if turn.extension and source and not (
-            auto or question or source.continuing) else None
-        if not (auto or question):
+            auto or question or join or source.continuing) else None
+        if not (auto or question or join):
             space.access.previous(db, space, event)
         public = PublicTools(db, turn, run, event, grants, visible, space, actions, boundary)
         bench = workbench.enabled(db, turn, run, actions, visible, body, space, data_rows=sheet.rows if sheet else None)
@@ -177,6 +180,8 @@ def assemble(turn, run, actions):
             context.instructions += activity.GUIDE
         elif auto:
             context.instructions += "自动分享有问题就答，没问题就说重点。"
+        elif join:
+            context.instructions += participation.LOOKUP_GUIDE
         elif timer:
             context.data.update({k: v for k, v in bound["task"].items() if k not in ("objective", "connection")})
             context.data.update(window_start=bound["start"], window_end_exclusive=bound["end"])
