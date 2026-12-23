@@ -638,3 +638,21 @@ def test_pre_send_staging_selection_falls_back_to_direct_parts(visual, tmp_path,
             ("image", "confirmed"),
             ("image", "confirmed"),
         ]
+
+
+def test_forward_ui_in_staging_accepts_hidden_input_in_multiselect():
+    from types import SimpleNamespace
+
+    toolbar = SimpleNamespace(ProcessId=42, IsOffscreen=False, IsEnabled=True,
+                              BoundingRectangle=SimpleNamespace(left=0, top=0, right=100, bottom=50))
+    transfer = SimpleNamespace(
+        gui=SimpleNamespace(pid=42),
+        ui=SimpleNamespace(current_chat=lambda: None),
+        _target=lambda name: "ready" if name == "文件传输助手" else "wrong_target",
+    )
+    assert forward_ui._in_staging(transfer, toolbar) is True
+    assert forward_ui._in_staging(transfer, None) is False
+    transfer.ui = SimpleNamespace(current_chat=lambda: "其他群")
+    assert forward_ui._in_staging(transfer, toolbar) is False
+    transfer.ui = SimpleNamespace(current_chat=lambda: "文件传输助手")
+    assert forward_ui._in_staging(transfer, None) is True

@@ -17,20 +17,27 @@ def _require(value, step=""):
         raise Rejected("staging_selection")
 
 
-def _hit(transfer, x, y):
+def _in_staging(transfer, toolbar=None):
+    current = transfer.ui.current_chat()
+    if current:
+        return transfer._target(current) == "ready"
+    return bool(toolbar and _live(toolbar, transfer.gui.pid))
+
+
+def _hit(transfer, x, y, toolbar=None):
     import win32gui
 
-    _require(transfer.desktop._focused() and transfer._target(transfer.ui.current_chat()) == "ready", "hit_focus")
+    _require(transfer.desktop._focused() and _in_staging(transfer, toolbar), "hit_focus")
     hit = win32gui.WindowFromPoint((x, y))
     _require(hit and win32gui.GetAncestor(hit, 2) == transfer.gui.main_hwnd, f"hit_hwnd={hit}")
 
 
-def _click(transfer, node, point=None):
+def _click(transfer, node, point=None, toolbar=None):
     _require(_live(node, transfer.gui.pid), "click_live")
     left, top, right, bottom = locate.bounds(node)
     x, y = point or ((left + right) // 2, (top + bottom) // 2)
     _require(left < x < right and top < y < bottom, f"click_bounds={(left, top, right, bottom)}")
-    _hit(transfer, x, y)
+    _hit(transfer, x, y, toolbar=toolbar)
     transfer.ui._click_at(x, y)
     transfer.desktop.settle()
 
@@ -69,12 +76,12 @@ def _matches(node, kind, caption):
     return kind == "video" and locate.is_video(node)
 
 
-def _checked(transfer, node, viewport):
+def _checked(transfer, node, viewport, toolbar=None):
     from PIL import ImageGrab
 
     left, top, _, end = locate.bounds(node)
     x, y = left + 22, top + 26
-    _hit(transfer, x, y)
+    _hit(transfer, x, y, toolbar=toolbar)
     # Only inspect the checkbox strip, never the picture or the avatar.
     box = (left + 4, max(viewport[1], top) + 2, left + 48, min(viewport[3] - 2, end, top + 68))
     with ImageGrab.grab(bbox=box, all_screens=True) as shot:
@@ -83,7 +90,7 @@ def _checked(transfer, node, viewport):
         return sum(g > 140 and g - r > 35 and g - b > 35 for r, g, b in data) >= 12
 
 
-def _select(transfer):
+def _select(transfer, toolbar=None):
     """Start at the checked latest message. Every scroll must overlap the checked suffix."""
     order, caption = transfer.payload.order[::-1], transfer.payload.text
     count = 1
@@ -91,7 +98,7 @@ def _select(transfer):
     for _ in range(48):
         _require(transfer.tail(), "select_tail")
         viewport, rows = _visible(transfer)
-        flags = [_checked(transfer, node, viewport) for node in rows]
+        flags = [_checked(transfer, node, viewport, toolbar=toolbar) for node in rows]
         overlap = sum(flags)
         _require(0 < overlap <= count and all(flags[:overlap]), f"select_overlap={flags} count={count}")
         start = count - overlap
@@ -106,30 +113,30 @@ def _select(transfer):
             _require(transfer.tail(), "select_tail_click")
             left, top, _, _ = locate.bounds(row)
             click_y = min(viewport[3] - 12, max(viewport[1] + 12, top + 26))
-            _click(transfer, row, (left + 22, click_y))
-            if not _checked(transfer, row, viewport):
+            _click(transfer, row, (left + 22, click_y), toolbar=toolbar)
+            if not _checked(transfer, row, viewport, toolbar=toolbar):
                 alt_y = min(viewport[3] - 12, top + 42)
                 if abs(alt_y - click_y) >= 8:
-                    _click(transfer, row, (left + 22, alt_y))
-            _require(_checked(transfer, row, viewport), f"select_unchecked pos={position}")
+                    _click(transfer, row, (left + 22, alt_y), toolbar=toolbar)
+            _require(_checked(transfer, row, viewport, toolbar=toolbar), f"select_unchecked pos={position}")
             count += 1
             if count == len(order):
                 return
         x, y, right, bottom = viewport
         point = ((x + right) // 2, (y + bottom) // 2)
-        _hit(transfer, *point)
+        _hit(transfer, *point, toolbar=toolbar)
         ui._set_cursor(*point)
         ui._mouse_wheel(120)
         transfer.desktop.settle()
     raise Rejected("staging_scroll")
 
 
-def _picker(transfer, handle, window):
+def _picker(transfer, handle, window, toolbar=None):
     import win32gui
 
-    _require(handle and window and _live(window, transfer.gui.pid))
-    _require(win32gui.GetForegroundWindow() == handle and window.NativeWindowHandle == handle)
-    _require(transfer._target(transfer.ui.current_chat()) == "ready")
+    _require(handle and window and _live(window, transfer.gui.pid), "picker_live")
+    _require(win32gui.GetForegroundWindow() == handle and window.NativeWindowHandle == handle, "picker_focus")
+    _require(_in_staging(transfer, toolbar), "picker_staging")
 
 
 def merge(transfer):
@@ -154,37 +161,40 @@ def merge(transfer):
         desktop.settle()
         toolbar = uia_driver._find_by(ui._win, lambda n: n.ClassName == "mmui::MultiSelectToolBar", max_depth=22)
         _require(toolbar and _live(toolbar, transfer.gui.pid), "merge_toolbar")
-        _select(transfer)
+        _select(transfer, toolbar=toolbar)
         button = uia_driver._find_by(toolbar, lambda n: (n.Name or "").strip() == "合并转发", max_depth=8)
         if button is None:
             button = uia_driver._find_by(ui._win, lambda n: (n.Name or "").strip() == "合并转发", max_depth=22)
         _require(button and transfer.tail(), "merge_button")
-        _click(transfer, button)
+        _click(transfer, button, toolbar=toolbar)
         hwnd, window = ops._wait_window(FWD_TITLE)
-        _picker(transfer, hwnd, window)
+        _picker(transfer, hwnd, window, toolbar=toolbar)
         opened = hwnd, window
         choice = ops.select_one(desktop.title)
         _require(choice.get("ok") and all(choice.get(k) in (None, "", desktop.scope.peer)
                                           for k in ("username", "room_id", "chat_id")), f"picker_choice={choice}")
-        _require(choice.get("name") in (None, "", desktop.title), f"picker_name={choice.get('name')!r}")
+        from .desktop import _matches as _title_matches
+
+        _require(choice.get("name") in (None, "") or _title_matches(choice.get("name", ""), desktop.title),
+                 f"picker_name={choice.get('name')!r}")
         before = transfer.before_forward()
-        _picker(transfer, hwnd, window)
+        _picker(transfer, hwnd, window, toolbar=toolbar)
         transfer.target_sent = True
         _require(ops.send(expect=1).get("ok"), "picker_send")
         return before
     finally:
         if opened:
             with suppress(Exception):
-                _picker(transfer, *opened)
                 ops.close_dialog()
+                desktop.settle()
         with suppress(Exception):
             cancel = uia_driver._find_by(
                 toolbar or ui._win,
                 lambda n: n.ClassName == "mmui::XButton" and n.Name in ("取消多选", "取消", "关闭"),
                 max_depth=22,
             )
-            if cancel:
-                _click(transfer, cancel)
+            if cancel and _live(cancel, transfer.gui.pid):
+                _click(transfer, cancel, toolbar=toolbar)
             elif toolbar and _live(toolbar, transfer.gui.pid) and transfer.desktop._focused():
                 import uiautomation as auto
 
