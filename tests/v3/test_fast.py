@@ -246,3 +246,14 @@ def test_deepseek_primary_provider_maps_effort_and_output_limit(monkeypatch):
         provider.close()
     assert sent[0]["reasoning_effort"] == "high" and sent[0]["max_tokens"] == 256
     assert resp.finish_reason == "tool_calls" and resp.chat_continuation is None
+
+
+def test_free_participation_skips_followup_after_mentioning_other(trial, fast):
+    app, now = trial.app, trial.now
+    app.set_participation(ROOM, free=True)
+    fast.replies = ["不该插话"]
+    assert app.receive(ROOM, Message("m1", ALICE, "@别人 为什么好几天没更新了", now[0])) is None
+    now[0] += 10_000
+    assert app.receive(ROOM, Message("m2", ALICE, "你到底在干嘛", now[0])) is None
+    now[0] += 65_000
+    assert app.receive(ROOM, Message("m3", ALICE, "今天晚饭吃啥", now[0])) is not None

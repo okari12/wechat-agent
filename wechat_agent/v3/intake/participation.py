@@ -107,7 +107,7 @@ def choose(db, s, msg, seq, now):
     if (counts["used"] >= cfg["max_daily"]
             or counts["latest"] is not None and now < counts["latest"] + cfg["cooldown_s"]*1000):
         return ""
-    prev = db.execute("SELECT actor,body,at,category,request,excluded FROM events "
+    prev = db.execute("SELECT actor,body,at,category,request,excluded,reply_to FROM events "
                       "WHERE s=? AND seq<? AND origin='live' ORDER BY seq DESC LIMIT 2", (s, seq)).fetchall()
     if (cfg["echo"] and len(prev) == 2 and len({msg.actor, *(r["actor"] for r in prev)}) == 3 and
             all(not r["request"] and not r["excluded"] and r["category"] == "text"
@@ -117,14 +117,18 @@ def choose(db, s, msg, seq, now):
         return ""
     if cfg["bubble"] and prev and msg.at-prev[0]["at"] >= cfg["quiet_s"]*1000:
         return "bubble"
+    if any(r["actor"] == msg.actor and not r["request"] and not r["excluded"] and msg.at - 60_000 <= r["at"] <= msg.at
+           and (bool(r["reply_to"]) or "@" in r["body"] or "＠" in r["body"]) for r in prev):
+        return ""
     return "free" if cfg["free"] else ""
 
 
 _PROMPT = (
-    "群里没人 @ 你，你是群里一员。聊得上、觉得有意思或冷场暖场时，按 role.style 自然插一句简短纯文本"
-    "（没听过也可以顺口吃瓜/问一句，别装懂）；别人在点名私聊、刷屏或没什么好接的直接输出 [静默]。"
-    "绝不当审核员或说教（别说“没有可靠消息来源/不随便传/核实”这类官话），也别虚报进度。"
-    "free 是随缘插话，bubble 是冷场后冒泡，只有 echo 可跟着复读。没合适表情就发文字。"
+    "群里没人 @ 你，默认输出 [静默]。只在当下这句真有好接的梗、明显能顺嘴接一句或冷场冒泡时，"
+    "按 role.style 发一句简短纯文本（没听过也能顺口吃瓜/问一句，别装懂）。"
+    "只接眼前这一句，不翻之前的旧话头；别人在点名找人、互怼或抱怨时直接 [静默]，"
+    "绝不劝架、不当和事佬、不教人怎么做、不说教。"
+    "free 是随缘少插话，bubble 是冷场后冒泡，只有 echo 可跟着复读。没合适表情就发文字。"
 )
 _LOOKUP_HINT = "如果群里聊到你不熟的新词、热梗、作品、新闻、工具或公众人物，且查清后值得顺嘴接一句，只输出 [查一下]。"
 LOOKUP_GUIDE = (
