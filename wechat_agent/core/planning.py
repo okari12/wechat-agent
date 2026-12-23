@@ -87,7 +87,11 @@ def plan_reply(
                                       sender_id=actor.user_id)
     persona_has_stickers = has_persona_stickers(rt.db, rt.config.stickers_dir, persona.name)
     allow_sticker = persona_has_stickers and not revoked(rt, scope.scope_id, trigger, sticker=True)
-    recent = history.load_recent_ambient(exclude_event_id=event.event_id, limit=40)
+    recent = history.load_recent_ambient(
+        exclude_event_id=event.event_id,
+        before_time=(event.source_time or event.timestamp or None),
+        limit=40,
+    )
     decision = rt.reply_planner.decide(
         scope_id=scope.scope_id, group_name=scope.display_name or scope.conversation_id,
         bot_names=tuple(n for n in (rt._self_nick, *persona.aliases) if n and n.strip()),

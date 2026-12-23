@@ -583,38 +583,104 @@ class ScopedHistory:
         self,
         *,
         exclude_event_id: str = "",
+        before_time: float | None = None,
         limit: int = 15,
     ) -> list[dict[str, Any]]:
-        """Load recent group chat messages from Silver, smoothly topping up from legacy `group_messages`."""
+        """Load recent group chat messages strictly before the current event."""
         if self.scope.scope_type != "group":
             return []
         fetch_lim = max(1, int(limit))
+        cutoff = float(before_time) if before_time and before_time > 0 else 0.0
         with self._db.read() as conn:
             excluded = prompt_exclusions(conn, self.scope.scope_id, "events")
-            silver_rows = conn.execute(
-                """
-                SELECT event_id, sender_id, sender_name, content, is_bot,
-                       refer_summary, media_id, media_summary, source_time, created_at
-                FROM normalized_messages
-                WHERE scope_id = ? AND event_id != ?
-                ORDER BY source_time DESC, id DESC
-                LIMIT ?
-                """,
-                (self.scope.scope_id, exclude_event_id, fetch_lim),
-            ).fetchall()
+            ev_silver = (
+                conn.execute(
+                    "SELECT id, source_time FROM normalized_messages WHERE scope_id = ? AND event_id = ? LIMIT 1",
+                    (self.scope.scope_id, exclude_event_id),
+                ).fetchone()
+                if exclude_event_id
+                else None
+            )
+            if ev_silver is not None:
+                silver_sql = (
+                    "SELECT event_id, sender_id, sender_name, content, is_bot, "
+                    "refer_summary, media_id, media_summary, source_time, created_at "
+                    "FROM normalized_messages "
+                    "WHERE scope_id = ? AND event_id != ? "
+                    "AND (source_time < ? OR (source_time = ? AND id < ?)) "
+                    "ORDER BY source_time DESC, id DESC LIMIT ?"
+                )
+                silver_params: tuple[Any, ...] = (
+                    self.scope.scope_id,
+                    exclude_event_id,
+                    float(ev_silver["source_time"]),
+                    float(ev_silver["source_time"]),
+                    int(ev_silver["id"]),
+                    fetch_lim,
+                )
+            elif cutoff > 0:
+                silver_sql = (
+                    "SELECT event_id, sender_id, sender_name, content, is_bot, "
+                    "refer_summary, media_id, media_summary, source_time, created_at "
+                    "FROM normalized_messages "
+                    "WHERE scope_id = ? AND event_id != ? AND source_time <= ? "
+                    "ORDER BY source_time DESC, id DESC LIMIT ?"
+                )
+                silver_params = (self.scope.scope_id, exclude_event_id, cutoff, fetch_lim)
+            else:
+                silver_sql = (
+                    "SELECT event_id, sender_id, sender_name, content, is_bot, "
+                    "refer_summary, media_id, media_summary, source_time, created_at "
+                    "FROM normalized_messages "
+                    "WHERE scope_id = ? AND event_id != ? "
+                    "ORDER BY source_time DESC, id DESC LIMIT ?"
+                )
+                silver_params = (self.scope.scope_id, exclude_event_id, fetch_lim)
+            silver_rows = conn.execute(silver_sql, silver_params).fetchall()
             items = [dict(r) for r in silver_rows]
             if len(items) < fetch_lim:
                 seen_eids = {str(it["event_id"]) for it in items}
-                leg_rows = conn.execute(
-                    """
-                    SELECT event_id, sender_id, sender_name, content, is_bot, created_at
-                    FROM group_messages
-                    WHERE scope_id = ? AND event_id != ?
-                    ORDER BY created_at DESC, id DESC
-                    LIMIT ?
-                    """,
-                    (self.scope.scope_id, exclude_event_id, fetch_lim),
-                ).fetchall()
+                ev_leg = (
+                    conn.execute(
+                        "SELECT id, created_at FROM group_messages WHERE scope_id = ? AND event_id = ? LIMIT 1",
+                        (self.scope.scope_id, exclude_event_id),
+                    ).fetchone()
+                    if exclude_event_id
+                    else None
+                )
+                if ev_leg is not None:
+                    leg_sql = (
+                        "SELECT event_id, sender_id, sender_name, content, is_bot, created_at "
+                        "FROM group_messages "
+                        "WHERE scope_id = ? AND event_id != ? "
+                        "AND (created_at < ? OR (created_at = ? AND id < ?)) "
+                        "ORDER BY created_at DESC, id DESC LIMIT ?"
+                    )
+                    leg_params: tuple[Any, ...] = (
+                        self.scope.scope_id,
+                        exclude_event_id,
+                        float(ev_leg["created_at"]),
+                        float(ev_leg["created_at"]),
+                        int(ev_leg["id"]),
+                        fetch_lim,
+                    )
+                elif cutoff > 0:
+                    leg_sql = (
+                        "SELECT event_id, sender_id, sender_name, content, is_bot, created_at "
+                        "FROM group_messages "
+                        "WHERE scope_id = ? AND event_id != ? AND created_at <= ? "
+                        "ORDER BY created_at DESC, id DESC LIMIT ?"
+                    )
+                    leg_params = (self.scope.scope_id, exclude_event_id, cutoff, fetch_lim)
+                else:
+                    leg_sql = (
+                        "SELECT event_id, sender_id, sender_name, content, is_bot, created_at "
+                        "FROM group_messages "
+                        "WHERE scope_id = ? AND event_id != ? "
+                        "ORDER BY created_at DESC, id DESC LIMIT ?"
+                    )
+                    leg_params = (self.scope.scope_id, exclude_event_id, fetch_lim)
+                leg_rows = conn.execute(leg_sql, leg_params).fetchall()
                 for lr in leg_rows:
                     eid = str(lr["event_id"])
                     if eid not in seen_eids:

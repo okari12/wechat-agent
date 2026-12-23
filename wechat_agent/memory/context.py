@@ -561,7 +561,11 @@ class ContextBuilder:
 
         # 2. Recent ambient group messages (role="user", NEVER "system"/"developer")
         if scope.scope_type == "group":
-            ambient = history.load_recent_ambient(exclude_event_id=event.event_id, limit=60)
+            ambient = history.load_recent_ambient(
+                exclude_event_id=event.event_id,
+                before_time=(event.source_time or event.timestamp or None),
+                limit=60,
+            )
             ambient_block = _format_ambient_block(ambient)
             if ambient_block:
                 messages.append({"role": "user", "content": ambient_block})
