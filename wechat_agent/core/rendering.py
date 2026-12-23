@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -110,6 +112,32 @@ def pack_for_chat(items, conversation_id, config):
     return pack_outbound_items(items, batch_images=config.image_batch_enabled)
 
 
+LONG_TEXT_FILE_CHARS: int = 600
+
+
+def _long_text_file_items(rt, text: str, addressing: dict[str, Any] | None) -> tuple[OutboundItem, ...] | None:
+    full = text.strip()
+    if len(full) < LONG_TEXT_FILE_CHARS:
+        return None
+    media_dir = getattr(getattr(rt, "config", None), "media_dir", None)
+    if media_dir is None:
+        return None
+    media_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M")
+    filename = f"reply_{stamp}_{uuid.uuid4().hex[:6]}.txt"
+    (media_dir / filename).write_text(full + "\n", encoding="utf-8")
+
+    first_line = next((line.strip() for line in full.splitlines() if line.strip()), "")
+    preview = first_line[:64].rstrip("，,、：: ")
+    if len(first_line) > 64 or len(full) > len(first_line):
+        preview += "……"
+    lead = f"{preview}\n（全文较长，共 {len(full)} 字，已整理成 txt 文件发出）"
+    return (
+        OutboundItem(kind="text", text=lead, addressing=addressing),
+        OutboundItem(kind="file", media_url=f"/wechat/agent/media/{filename}", media_file=filename),
+    )
+
+
 @dataclass
 class RenderedReply:
     result: LoopResult
@@ -138,15 +166,19 @@ class RenderedReply:
             self.items = tuple(items)
             self.state = "pending"
             self.result = voice_delivery.with_items(self.result, items, self.state)
-        elif (bubbles and self.items and self.result.final_text
+        elif (self.items and self.result.final_text
               and all(i.kind == "text" for i in self.items)):
-            parts = split_conversational_bubbles(self.result.final_text)
-            if len(parts) > 1:
-                addr = self.items[0].addressing
-                self.items = tuple(
-                    OutboundItem(text=b, addressing=addr if idx == 0 else None)
-                    for idx, b in enumerate(parts)
-                )
+            file_items = _long_text_file_items(rt, self.result.final_text, self.items[0].addressing)
+            if file_items is not None:
+                self.items = file_items
+            elif bubbles:
+                parts = split_conversational_bubbles(self.result.final_text)
+                if len(parts) > 1:
+                    addr = self.items[0].addressing
+                    self.items = tuple(
+                        OutboundItem(text=b, addressing=addr if idx == 0 else None)
+                        for idx, b in enumerate(parts)
+                    )
         self.result, self.items = sticker_delivery.pending_reply(self.result, self.items)
 
     def _text(self, state):

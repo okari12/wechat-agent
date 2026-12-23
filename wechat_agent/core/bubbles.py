@@ -11,6 +11,7 @@ import re
 
 BUBBLE_MAX_BUBBLES: int = 3
 BUBBLE_MIN_TOTAL_CHARS: int = 40
+BUBBLE_MAX_TOTAL_CHARS: int = 280
 BUBBLE_MIN_FRAGMENT_CHARS: int = 8
 
 _SENTENCE_END_RE = re.compile(r"[！？。～~!?…]")
@@ -50,7 +51,9 @@ def split_conversational_bubbles(
         or stripped.startswith(_STRUCTURED_PREFIXES)
     ):
         return [text]
-    if len(stripped) < BUBBLE_MIN_TOTAL_CHARS:
+    if len(stripped) < BUBBLE_MIN_TOTAL_CHARS or len(stripped) > BUBBLE_MAX_TOTAL_CHARS:
+        return [text]
+    if stripped.count("\n\n") >= 3:
         return [text]
     if len(_SENTENCE_END_RE.findall(stripped)) < 2:
         return [text]

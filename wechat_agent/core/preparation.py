@@ -95,6 +95,8 @@ def generate_reply(
     guidance = ""
     if links and allow_tools:
         guidance = "\n涉及链接正文时先用 read_url 核实。不要复述或另找途径展开已跳过的分享。"
+    if trigger in ("group_repeater", "ambient_bubble"):
+        guidance += "\n当前群里没人 @ 你，你是顺嘴插一句的普通群友：只发 1～2 句简短接茬（尽量不超过 60 字），绝不写长文、长信或说教。"
     observe("progress", rt.progress, event.event_id, "生成回复")
     result = rt.agent_loop.run(
         scope=scope, actor=actor, memory=memory, instructions=context.system_instructions + voice.hint + forwarded.guidance + guidance,
