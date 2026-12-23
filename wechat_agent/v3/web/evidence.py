@@ -12,6 +12,7 @@ from ..contracts import MAX_SHARE_IMAGES, digest
 from ..persistence.storage import trace
 from ..policy.egress import redact as safe_text
 from ..sites.services import excludes_x, is_x
+from . import clips as web_clips
 from . import passages as public_passages
 from . import screening as share_review
 from .http import Unsafe, redact
@@ -139,7 +140,8 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
         if cached:
             reply.update(assets=cached, asset_ids=[a["asset_id"] for a in cached])
         return reply
-    if (items or candidates) and public.include_media:
+    online_clip = bool(video and not pairs[0][1].video and web_clips.online_enabled())
+    if (items or candidates or online_clip) and public.include_media:
         if images and (not video or candidates):
             public.media.gather(candidates, reply, public.timeout, search=search, pages=pages)
             if gaps:
@@ -150,6 +152,8 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
                 reply["hint"] = "图不够可按来源编号进结果页取图或换词补搜，实在不够就先发找到的部分。"
         if video:
             public.media.gather_clip(*pairs[0], reply, max(0, end - time.monotonic()), inspect=public.inspect_clip)
+            if reply.get("assets") or reply.get("preview"):
+                reply["safe_code"] = "ok"
     return reply
 
 
@@ -159,6 +163,10 @@ def article(public, ref, url, row, page):
         "login_required": "access_wall",
         "unreadable": "empty_result",
     }.get(page.status, "ok")
+    if code == "empty_result" and public.access.clip and web_clips.online_enabled():
+        from dataclasses import replace
+
+        page, code = replace(page, status="partial", safe_code=""), "ok"
     if code != "ok":
         result = {
             "safe_code": diagnostics.code(code),

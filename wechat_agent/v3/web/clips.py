@@ -4,16 +4,84 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
-from .http import redact
+from ..contracts import Rejected
+from .http import PublicHTTP, Unsafe, _egress_proxy, public_url, redact, remaining
 
 WORKER = Path(__file__).with_name("video_worker.py")
+_YTDLP_FMT = (
+    "bestvideo[height<=720][vcodec^=avc]+bestaudio[ext=m4a]/"
+    "best[height<=720][ext=mp4]/"
+    "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+)
+
+
+def online_enabled():
+    return os.name == "posix" and os.environ.get("WECHAT_V3_YTDLP") == "1" and bool(find_spec("yt_dlp"))
+
+
+def fetch_video(url, dest, *, max_bytes, max_duration, end):
+    """Bounded online yt-dlp fetch for HLS/DASH/generic video sites without exposing host secrets."""
+    try:
+        clean_url = public_url(url)
+        host = urlsplit(clean_url).hostname
+        proxy = _egress_proxy(host)
+        if not proxy:
+            PublicHTTP().pin(clean_url, end)
+    except Unsafe:
+        raise Rejected("egress_denied") from None
+    left = min(remaining(end), 55)
+    if left < 3:
+        raise TimeoutError()
+    with TemporaryDirectory(prefix="wx-ytdlp-") as root:
+        out_tpl = str(Path(root) / "clip.%(ext)s")
+        filt = f"!is_live & !was_live & (duration <= {int(max_duration)} | !duration)" if max_duration else "!is_live & !was_live"
+        cmd = [
+            sys.executable, "-m", "yt_dlp",
+            "--no-playlist", "--no-config", "--no-cache-dir", "--no-warnings", "--quiet",
+            "--no-progress", "--socket-timeout", "10", "--retries", "1", "--fragment-retries", "2",
+            "--max-filesize", str(int(max_bytes)),
+            "--match-filter", filt,
+            "--format", _YTDLP_FMT,
+            "--merge-output-format", "mp4", "--remux-video", "mp4",
+            "-o", out_tpl,
+        ]
+        if proxy:
+            cmd += ["--proxy", proxy]
+        cmd += ["--", clean_url]
+        env = {"HOME": root, "TMPDIR": root, "LANG": "C.UTF-8",
+               "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
+        try:
+            proc = subprocess.run(
+                cmd, cwd=root, start_new_session=True, timeout=left, check=False,
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError() from None
+        files = [p for p in Path(root).iterdir() if p.is_file() and not p.is_symlink()
+                 and not p.name.endswith((".part", ".ytdl", ".temp"))]
+        mp4 = next((p for p in files if p.suffix.lower() == ".mp4"), files[0] if files else None)
+        if mp4 is None:
+            err = (proc.stderr or b"")[:2048].decode("utf-8", errors="ignore").lower()
+            if any(k in err for k in ("max-filesize", "larger than", "file is larger")):
+                raise Rejected("media_too_large")
+            if any(k in err for k in ("does not pass filter", "is_live", "duration")):
+                raise Rejected("video_duration")
+            if any(k in err for k in ("sign in", "login", "cookies", "age-restricted", "private video")):
+                raise Rejected("login_required")
+            raise Rejected("media_unavailable")
+        size = mp4.stat().st_size
+        if not 16 <= size <= max_bytes:
+            raise Rejected("media_too_large" if size > max_bytes else "video_invalid")
+        shutil.move(str(mp4), str(dest))
 
 
 def embedded(url, html, end):

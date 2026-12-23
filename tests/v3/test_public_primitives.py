@@ -9,6 +9,7 @@ from wechat_agent.v3.policy.egress import Egress
 from wechat_agent.v3.web import browser as port
 from wechat_agent.v3.web import browser_worker, clips
 from wechat_agent.v3.web.http import Unsafe
+from wechat_agent.v3.web.reader import Page
 
 from .native_support import names, result, run, tools
 from .support import ALICE, ROOM, deliver
@@ -16,6 +17,7 @@ from .test_controlled_browser import browser_trial, html, require_chromium
 from .test_job_tasks import ONCE, change, current, request
 from .test_public_reader import BODY, HOST, reader
 from .test_read_assets import approved
+from .test_read_assets import gallery as gallery  # noqa: PLC0414
 from .test_video import movies as movies  # noqa: PLC0414
 
 INDEX = "https://reading.example/videos/drama"
@@ -210,3 +212,37 @@ def test_offline_parser_accepts_html_only_and_cannot_forward_service_secrets(mon
 
     monkeypatch.setattr(clips.subprocess, "run", parse)
     assert clips.embedded(HOST+"?sign=opaque", BODY, time.monotonic()+4) == ["https://cdn.example/a.mp4"]
+
+
+def test_online_ytdlp_fallback_fetches_generic_video_and_blocks_private_urls(gallery, movies, monkeypatch, tmp_path):
+    import shutil
+    import time
+
+    from wechat_agent.v3.contracts import Rejected
+    from wechat_agent.v3.web import clips
+
+    end = time.monotonic() + 5
+    for bad in ("http://127.0.0.1/v.mp4", "https://service.internal/v.mp4", "file:///etc/passwd"):
+        with pytest.raises(Rejected, match="egress_denied"):
+            clips.fetch_video(bad, tmp_path / "out.mp4", max_bytes=10_000_000, max_duration=60, end=end)
+
+    called = []
+
+    def fake_fetch(url, dest, *, max_bytes, max_duration, end):
+        called.append((url, max_bytes, max_duration))
+        shutil.copy2(movies[0], dest)
+
+    monkeypatch.setattr(clips, "online_enabled", lambda: True)
+    monkeypatch.setattr(clips, "fetch_video", fake_fetch)
+    r = gallery
+    r.app.set_video(ROOM, enabled=True, max_images=1)
+    r.web.pages = [Page("unreadable", "https://video.example/watch?v=abc", "demo", "")]
+    r.model.replies = [
+        tools(("v", "web_fetch", {"target": "link1", "focus": "video", "purpose": "deliver"})),
+        lambda: tools(("a", "attach", {"asset_ids": result(r.model.calls[-1], "v")["asset_ids"]})),
+        "视频发给你了。",
+    ]
+    run(r, "把这个视频发群里 https://video.example/watch?v=abc")
+    assert called and called[0][0] == "https://video.example/watch?v=abc"
+    assert deliver(r).kind == "text"
+    assert deliver(r).kind == "video"

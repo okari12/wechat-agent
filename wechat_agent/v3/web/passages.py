@@ -143,7 +143,7 @@ def offer(public, actions, observations):
               "range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2, "description": "字符、行或页，零起左闭右开。"},
               "focus": {"type": "string", "maxLength": 120, "description": "阅读重点或 metadata、sheet:2。"}}
     types = "、".join(k for k, denied in (("images", public.access.denial), ("video", public.access.clip_denial)) if not denied)
-    fields["include_media"] = {"type": "boolean", "description": f"同时提取媒体，focus 可选 {types}。"}
+    fields["include_media"] = {"type": "boolean", "description": f"同时提取媒体，focus 可选 {types}（抓任意站视频传 focus='video'）。"}
     if remote and not public.hosted and public.access.can_deliver:
         fields["purpose"] = {"type": "string", "enum": ["inspect", "deliver"], "description": "仅查看用 inspect，要求发送原件用 deliver。"}
     spec = schema("web_fetch", "读取公开页面或本轮材料，返回正文、子链、媒体句柄或预览。", fields, optional=fields.keys() - {"target"})

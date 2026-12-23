@@ -20,6 +20,7 @@ from ..persistence.runtime import check_lease, read_deadline, renew_step
 from ..persistence.storage import capabilities
 from ..policy import features
 from ..workspace import assets
+from . import clips as web_clips
 from . import screening as share_review
 from . import sources as share_sources
 from .http import Unsafe, remaining
@@ -45,10 +46,25 @@ def download(reader, page, url, file, kind, limit, end, boundary=None):
         raise Rejected(str(exc) if str(exc) in _ERRORS else "media_unreadable") from None
 
 
-def _source(collector, page, source, cap, end, inspect):
+def _source(collector, page, source, cap, end, inspect, *, seconds=0):
     """One lease, deadline and byte allowance across all variants of this exact video."""
     turn, run = collector.turn, collector.run
-    variants = tuple(dict.fromkeys((page.video, *page.video_candidates)))[:MAX_VIDEO_CANDIDATES]
+    variants = tuple(dict.fromkeys(v for v in (page.video, *page.video_candidates) if v))[:MAX_VIDEO_CANDIDATES]
+    if not variants:
+        key = "video:ytdlp:" + digest(page.url, inspect)
+        if key in collector.tried:
+            raise Rejected("already_tried")
+        collector.tried.add(key)
+        with turn.store.read() as db:
+            check_lease(db, run, turn.clock())
+        try:
+            url = collector.egress.open(page.url)
+        except Unsafe:
+            raise Rejected("egress_denied") from None
+        web_clips.fetch_video(url, source, max_bytes=cap, max_duration=seconds, end=end)
+        if source.stat().st_size > cap:
+            raise Rejected("media_limit")
+        return video.probe(source, end), key
     links = [(link, "video:" + digest(link, inspect)) for link in variants]
     links = [(link, key) for link, key in links if key not in collector.tried]
     if not links:
@@ -88,7 +104,7 @@ def prepare_clip(collector, page, folder, cfg, end, inspect):
     if shutil.disk_usage(folder).free < cap + (cfg.send_mb+512)*video.MiB:
         raise Rejected("media_low_space")
     source = folder/"source.mp4"
-    info, key = _source(collector, page, source, cap, end, inspect)
+    info, key = _source(collector, page, source, cap, end, inspect, seconds=seconds)
     with turn.store.write() as db:
         renew_step(db, run, turn.clock())
     video.check_duration(info, seconds)
@@ -227,7 +243,8 @@ class Collector:
             return self.access.clip_denial
         if page and page.video_gap:
             return page.video_gap
-        if not inspect and not self.access.can_deliver or ref not in self.workspace.sources or not page or not page.video:
+        online = bool(page and not page.video and page.url and self.access.clip and web_clips.online_enabled())
+        if not inspect and not self.access.can_deliver or ref not in self.workspace.sources or not page or not (page.video or online):
             return "media_unavailable"
         with self.turn.store.read() as db:
             now = self.turn.clock()
@@ -260,7 +277,7 @@ class Collector:
                     "coverage": "sampled_frames",
                 }
         except Rejected as exc:
-            if str(exc) in ("already_tried", "media_count_limit"):
+            if str(exc) in ("already_tried", "media_count_limit", "media_unavailable"):
                 return str(exc)
             if str(exc) not in _ERRORS:
                 raise
