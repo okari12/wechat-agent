@@ -11,10 +11,7 @@ from ..persistence.storage import trace
 from ..policy.egress import redact
 from . import diagnostics, lookup, projection
 
-GUIDE = (
-    "按 last_activity.objective 核对原任务，勿用助手旧话推断失败原因。区分业务执行与每项微信回执，"
-    "goals 逐项区分执行结果 result 和回执 receipt，缺项不推断。回执不等于对方已读，旧记录不能授权重做。"
-)
+GUIDE = "按实际回执回答进度，搜图或查资料还没交付就接着找，微信确认不代表对方已读。"
 MAX_BYTES = 768
 _HISTORY = re.compile(
     r"(?:请|麻烦)?(?:帮我|给我)?(?:看看|看下|看一下|查看|查询|查一下|查查|列出|列一下|回顾|显示)?"
@@ -66,7 +63,7 @@ def previous(db, run, now, *, quote='', request="", explain=False):
             db.execute("INSERT OR IGNORE INTO diagnostic_refs VALUES(?,?,?,?,?,0)",
                        (run["s"], run["id"], row["id"], row["revision"], expires))
     if (
-        data["source"] == "对话"
+        data["source"] in ("对话", "追问")
         and row["reason"] == "answer"
         and not data.get("tools")
         and not data.get("goals")

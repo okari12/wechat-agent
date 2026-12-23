@@ -121,7 +121,7 @@ def test_confirmed_same_speaker_continues_without_proactive_lottery(trial, text)
     with trial.app.store.read() as db:
         assert db.execute("SELECT request_key FROM runs WHERE id=?", (rid,)).fetchone()[0] == "follow:correction"
     prompt = json.loads(trial.model.calls[-1]["messages"][0]["content"])
-    assert prompt["request"] == text and prompt["turns"][-1]["answer"] == "上一条回复"
+    assert prompt["request"] == text and [m["text"] for m in prompt["nearby"]] == ["给我找三张照片", "上一条回复"]
     assert deliver(trial).text == "这就接着看。"
     assert not trial.app.participation(ROOM)["used"]
 

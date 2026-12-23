@@ -14,7 +14,7 @@ from .support import ALICE, ROOM, deliver
 from .test_shares import OTHER
 
 BOB = "bob"
-QUESTION = "仅原提问者可见的请求细节"
+QUESTION = "青岩馆几点开门？"
 ANSWER = "青岩馆开门时间是八点"
 
 
@@ -95,7 +95,7 @@ def test_all_three_views_share_one_revocation_boundary(trial, op):
     with trial.app.store.read() as db:
         assert not assistant.quote(db, run, ref)
         assert not assistant.recall(db, Timeline.bind(db, run), "青岩")
-        assert not scene.nearby(db, run)
+        assert [e["text"] for e in scene.nearby(db, run)] == ([QUESTION] if op == "revoke" else [])
 
 
 @pytest.mark.parametrize("state", ["uncertain", "confirmed"])
@@ -190,3 +190,37 @@ def test_profile_and_private_chat_never_publish(rig):
     with r.app.store.read() as db:
         assert not db.execute("SELECT 1 FROM assistant_parts WHERE run IN (?,?)", (rid, personal)).fetchall()
     assert not public(r, BOB, scope=destination)
+
+
+@pytest.mark.parametrize("relay", ["direct", "quote", "free"])
+def test_public_relay_keeps_order_without_disclosing_personal_notes(trial, relay):
+    from dataclasses import replace
+
+    from .test_grounded_memory import save
+
+    r = trial
+    r.app.set_persona(ROOM, name="小夏", style="先给结论")
+    if relay == "free":
+        r.app.set_participation(ROOM, free=True)
+    if relay == "quote":
+        r.app.set_skill(ROOM, "grounded_memory", enabled=True)
+        r.app.native_read = replace(r.app.native_read, actions=True)
+        r.app.set_group_access(ROOM, defaults={"length": "简短"})
+        save(r, "private", "记住我喜欢红茶")
+        r.now[0] += 310_000
+    history = []
+    for key, actor, name, text, answer in (
+        ("373", ALICE, "okari", "给我找奶蛋照片", "和奶蛙一起的那个？"),
+        ("374", BOB, "lzz", "和奶蛙一起的那个奶蛋", "认得了。"),
+        ("375", ALICE, "okari", "在找了吗", "我接着找。"),
+    ):
+        r.model.replies = [answer]
+        target = "373" if relay == "quote" and actor == BOB else ""
+        direct = actor == ALICE or relay != "free"
+        rid = r.app.receive(ROOM, Message(key, actor, text, r.now[0], direct, author=name, reply_to=target))
+        assert rid and r.app.work_one() == rid
+        data = last(r)
+        assert [(m["speaker"], m["text"]) for m in data.get("nearby", ())] == history
+        assert data["request" if direct else "text"] == text and not data.get("turns") and "红茶" not in str(data)
+        assert deliver(r).text == answer
+        history.extend([(name, text), ("助手", answer)])

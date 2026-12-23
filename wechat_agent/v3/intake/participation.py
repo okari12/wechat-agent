@@ -142,7 +142,7 @@ def prompt(turn, run, actions):
         if nearby := scene.nearby(db, run):
             data["nearby"] = nearby
     instructions = ("群里无人明确提及你。公共议题、生活趣事或开放问题可自然接一句纯文本。"
-                    "定向对话、刷屏、敏感内容或没把握只输出 [静默]。旁听不作事实、人物评价或授权，不承诺已做过事。"
+                    "定向对话、刷屏、敏感内容或没把握只输出 [静默]。只聊天，不虚报进度。"
                     "free 是免提及，bubble 是久静后开聊，只有 echo 可跟读。没有合适表情就用文字。")
     if labels:
         instructions += "也可只发一张已有表情，输出 [表情:标签]，标签必须来自 stickers。"

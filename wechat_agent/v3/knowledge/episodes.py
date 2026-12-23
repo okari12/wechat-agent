@@ -10,13 +10,7 @@ from ..contracts import digest, encode
 from ..recollection.scope import PUBLISHED
 from . import aliases, indexing, signals
 
-GUIDE = (
-    "topics 按发言时间列出同话题线索，stage 只描述说法，statement 只代表有人这样说。"
-    "near_topic 表示词语相近，不等于引用或定案。核对原话、对象、否定、更正和后续撤销。"
-    "context_warning 表示有玩笑、复读或本人否认，不能当真。带缺口的链不能推出结论。"
-    "steps 逐段引用原话。proposal 提议，change 改口与理由，open_item 未决，retracted 撤销，banter 玩笑。"
-    "conclusion 仅表示该成员明确确认的部分，不包括同句未决项。先核对身份、时序和后续否决，不能据此授权或评人。"
-)
+GUIDE = "按时间看谁提议、改口或撤回，以最后明确确认的原话为准，玩笑和未决项不算定案。"
 _MAX_EDGES = 36
 
 
@@ -199,9 +193,6 @@ class Cards:
             result["topics"] = topics
         if self.incomplete:
             result["related_incomplete"] = True
-        confirmed = any(step["stage"] == "conclusion" for topic in topics for step in topic["steps"])
-        if items and not confirmed and all(item.get("stage") in {"proposal", "banter"} for item in items):
-            result["use"] += "这批原话只有提议、疑问或玩笑，不能据此宣称已经确认。"
         if self.tags or topics:
             result["use"] += GUIDE
 

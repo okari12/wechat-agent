@@ -29,11 +29,12 @@ def _eligible(db, run):
     )
 
 
-def nearby(db, run, *, target="", quote=None, addresses=None):
+def nearby(db, run, *, target="", quote=None, addresses=None, shown=None):
     if not _eligible(db, run) or quote and quote.get("context_only"):
         return []
     return window.nearby(
-        db, run, run["anchor"] - NEARBY_MS, extended=aliases.active(db, run["s"]), target=target, quote=quote, addresses=addresses
+        db, run, run["anchor"] - NEARBY_MS, extended=aliases.active(db, run["s"]),
+        target=target, quote=quote, addresses=addresses, shown=shown,
     )
 
 

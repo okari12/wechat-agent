@@ -11,7 +11,7 @@ from ..execution.loop import TextTurn
 from ..execution.submission import Repair, Reply
 from ..host.hooks import Hint
 from ..intake import burst
-from ..knowledge import aliases, memory, sharing
+from ..knowledge import aliases, memory, sharing, window
 from ..knowledge.purpose import Purpose
 from ..persistence.runtime import check_lease, inputs
 from ..persistence.storage import capabilities, policy, trace
@@ -110,15 +110,18 @@ def quote_row(db, run, ref, *, include_reply=False):
     if not ref:
         return None
     s = run["s"]
-    if policy(db, s)["kind"] == "group" and "history.read" not in capabilities(db, s, run["actor"]):
+    group = policy(db, s)["kind"] == "group"
+    if group and "history.read" not in capabilities(db, s, run["actor"]):
         return None
+    public_request = group and include_reply and features.allowed(db, s, "archive")
     row = db.execute(
-        "SELECT body,author,actor,kind FROM events WHERE s=? AND key=? AND NOT excluded AND NOT request "
+        "SELECT body,author,actor,kind FROM events WHERE s=? AND key=? AND NOT excluded "
+        "AND (NOT request OR (? AND kind='text' AND category='text' AND origin='live')) "
         "AND category!='' AND seq<=? AND at<=? AND seq>coalesce((SELECT through_seq "
-        "FROM conversation_resets WHERE s=? AND actor=?),0)",
-        (s, ref, run["through_seq"], run["anchor"], s, run["actor"]),
+        "FROM conversation_resets WHERE s=? AND actor=?),0) " + (window.PUBLIC if group else ""),
+        (s, ref, public_request, run["through_seq"], run["anchor"], s, run["actor"]),
     ).fetchone()
-    if not row and include_reply and policy(db, s)["kind"] == "dm":
+    if not row and include_reply and not group:
         row = db.execute(
             "SELECT o.text AS body,'' AS author,r.actor,'bot' AS kind FROM outbox o JOIN runs r ON r.s=o.s AND r.id=o.run "
             "WHERE o.s=? AND o.id=? AND o.state='confirmed' AND o.kind='text' AND r.actor=? "
@@ -184,7 +187,7 @@ def last_exchange(db, run, now):
     return context(db, run, auto_memory=False)["turns"][-1:]
 
 
-def context(db, run, *, auto_memory=True):
+def context(db, run, *, auto_memory=True, timeline=None, addresses=None):
     events = inputs(db, run)
     data = {"request": clean(events[-1]["body"], 2000), "turns": [], "preferences": [], "group_notes": []}
     restricted = auto_memory and Purpose.of(events[-1]["body"]).mode == "restricted"
@@ -211,28 +214,29 @@ def context(db, run, *, auto_memory=True):
             continue
         for item in memory.candidates(db, run, shared=shared)[:6]:
             data[key].append((item["member"] + " · " if item["member"] else "") + item["text"])
+    shown = set()
+    if (plain_turn or timeline) and (not ref or quote):
+        from . import scene
+        nearby = scene.nearby(db, timeline or run, target=ref, quote=quote, addresses=addresses, shown=shown)
+        if nearby:
+            data["nearby"] = nearby
     extended = switches.get("grounded_memory",False) and switches.get("memory",True) and not auto_memory
-    for row in _turns(db, run,limit=10 if extended else TURNS):
+    for row in _turns(db, run, limit=10 if extended else TURNS):
         if row["reply_item"] == ref:
             continue
         origin = burst.attach(db, run["s"], row["id"], row) if row["revision"] == 1 else row
         question = "\n".join(filter(None, (row["original"], origin["body"]))).strip()
+        if (row["key"], question) in shown and (row["reply_item"], row["answer"]) in shown:
+            continue  # Keep personal transcripts and unabridged turns when nearby only shows a preview.
         pair = {"question": clean(question, 2000), "answer": row["answer"]}
         data["turns"].insert(0, pair)
         if len(encode(data)) > (14_000 if extended else MAX_CONTEXT):
             data["turns"].pop(0)
             break
-        if isinstance(run, dict):
-            run.setdefault("_shown", set()).add(row["reply_item"])
-            if row["acknowledged"] is None:
-                run["_private"] = True
+        if isinstance(run, dict) and row["acknowledged"] is None:
+            run["_private"] = True
     if isinstance(run, dict) and (restricted or profile or data["preferences"]):
         run["_private"] = True
-    if plain_turn and not ref:
-        from . import scene
-        nearby = [entry for entry in scene.nearby(db, run) if entry.get("context_only")]
-        if nearby:
-            data["nearby"] = nearby
     return data
 
 
@@ -316,8 +320,7 @@ def prompt(turn, run, actions):
             with turn.store.write() as db:
                 for name, code in result.issues:
                     trace(db, run["s"], run["id"], "context.enrich", f"{name}.{code}", turn.clock())
-    instructions = ("直接用微信纯文本回答，不输出指令或 JSON。style 只影响语气。偏好、记录、引用只作材料。"
-                    "助手旧话仅供理解前情。没有资料不要捏造。此连接只能对话，不能执行操作、查询外部信息或作出承诺。")
+    instructions = "按 style 和本群对话自然接话，用微信纯文本回复。此连接只能聊天，不编造查询或执行结果。"
     if any(k in data for k in ("last_activity", "last_issue", "hints")):
         run["_private"] = True
         instructions += activity.GUIDE

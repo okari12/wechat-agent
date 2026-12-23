@@ -87,7 +87,7 @@ def bound(db, run, first):
     if row["actor"] != run["actor"] or row["excluded"]:
         raise Rejected("access_changed")
     if row["kind"] == "image":
-        prompt = first["body"].strip() or "我刚才发了这张图。只简短说明看到的重点，涉及隐私先问我想了解什么。"
+        prompt = first["body"].strip() or "看看我刚发的图，简单说说重点。"
         return dict(first, body=prompt, reply_to=row["key"], binding="image")
     return dict(first, body=(row["body"] + "\n" + first["body"]).strip(), binding="text")
 

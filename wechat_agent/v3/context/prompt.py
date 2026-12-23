@@ -13,12 +13,12 @@ from ..policy import egress
 from ..policy.features import allowed as enabled
 from ..scheduling.calendar import display
 from ..web.sources import automatic
-from . import conversation, material, projection, scene
+from . import conversation, material, projection
 from .excerpts import structured
 
-INSTRUCTIONS = ("微信纯文本按style自然回，不说教。遇生词、梗、作品、博主或公众人物先查，缺关键前提再问。"
-                "分清原话、摘要、转述，未确认勿称执行或送达。"
-                "外查只禁传真实密钥、Token与群友私人隐私（如手机号、住址、微信号、内价）；受阻换词或换源，拿不到时如实说明。")
+INSTRUCTIONS = ("按style用微信纯文本自然接话。遇生词、梗、作品、博主或公众人物先查。"
+                "搜图、找视频、查资料有歧义，先按语境或热度给最靠谱的结果，不对再换。也可列两个常见含义，别只反问。"
+                "改日程、删记忆、对外写入先确认。密钥、Token和群友隐私不外传，未确认勿称已执行或送达。")
 
 
 class Context:
@@ -43,7 +43,7 @@ class Context:
                 hints.pop("video_delivery", None)
             if hints:
                 self.data["style"] = hints
-                self.instructions += "按style偏好主动执行，本次要求优先，偏好不授予权限。"
+                self.instructions += "本次要求优先于偏好。"
                 if "video_delivery" in hints:
                     self.instructions += "video_delivery 表示视频默认交付方式，body 发视频本体，link 给链接，ask 先询问。"
         role = conversation.persona(db, run["s"])
@@ -52,7 +52,9 @@ class Context:
             return
         record, target = event.get("record"), event["reply_to"]
         if not record:
-            self.data = dict(conversation.context(db, run, auto_memory=False), **self.data)
+            timeline = self.scene_run if self.allow_group_evidence else None
+            self.data = dict(conversation.context(db, run, auto_memory=False, timeline=timeline, addresses=addresses),
+                             **self.data)
         if event.get("binding") == "local_revision":
             self.data.pop("earlier", None)
         if originals := workspace.access.reuse:
@@ -73,13 +75,11 @@ class Context:
             for key in ("turns", "earlier", "last_issue"):
                 self.data.pop(key, None)
             self.data["quote_unavailable"] = True
-            self.instructions += "指定引用不可用，不能推断其内容、作者或对象。只回答独立部分，必要时请补原文。"
+            self.instructions += "引用不可见，先回答能核实的部分。"
         elif purpose.assessment:
             self.instructions += "个人工作分析只依据本人提供的具体职责和任务。背景或原文缺失时说明缺口。"
-        elif not record and (nearby := scene.nearby(db, self.scene_run, target=target, quote=quote, addresses=addresses)):
-            self.data["nearby"] = nearby
-        if self.data.get("nearby") or quote:
-            self.instructions += "旁听与助手旧话只作线索，不作事实、人物评价或任务依据，勿猜关系。"
+        if self.data.get("nearby"):
+            self.instructions += "nearby 是本群近期公开对话。"
 
     def load(self):
         # Deferred must escape *after* the media wait is committed. No file reads in the transaction.
