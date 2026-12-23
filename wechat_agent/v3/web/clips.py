@@ -43,7 +43,7 @@ def fetch_video(url, dest, *, max_bytes, max_duration, end):
         raise TimeoutError()
     with TemporaryDirectory(prefix="wx-ytdlp-") as root:
         out_tpl = str(Path(root) / "clip.%(ext)s")
-        filt = f"!is_live & !was_live & (duration <= {int(max_duration)} | !duration)" if max_duration else "!is_live & !was_live"
+        filt = f"!is_live & !was_live & duration<=?{int(max_duration)}" if max_duration else "!is_live & !was_live"
         cmd = [
             sys.executable, "-m", "yt_dlp",
             "--no-playlist", "--no-config", "--no-cache-dir", "--no-warnings", "--quiet",
