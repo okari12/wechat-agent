@@ -143,13 +143,14 @@ class Registry:
         source = replace(page, url=self.citation_url(page.url))
         if rule.media_hosts:
             # Unbound OpenGraph tags are not evidence of a specific post's media.
-            source = replace(source, images=(), video="", video_candidates=(), media_scope=None)
+            source = replace(source, images=(), video="", video_candidates=(), videos=(), media_scope=None)
         # Optional parsers cannot turn an independent article into a failed request.
         with suppress(Exception):
             candidate = rule.extract(source, html, metadata=metadata, media=media)
             if _valid(source, candidate):
                 if rule.media_hosts and candidate is not source:
-                    links = (*candidate.images, candidate.video, *candidate.video_candidates)
+                    links = (*candidate.images, candidate.video, *candidate.video_candidates,
+                             *(u for _, cs in candidate.videos for u in cs))
                     return replace(candidate, media_scope=MediaScope(source.url, rule.media_hosts, links))
                 return candidate
         return source
