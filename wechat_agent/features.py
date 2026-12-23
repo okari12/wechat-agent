@@ -46,6 +46,8 @@ FEATURE_ALIASES: dict[str, str] = {
     "search_images": "search_images",
     "发图": "send_images",
     "send_images": "send_images",
+    "浏览器": "browser",
+    "browser": "browser",
     "自动记忆": "memory",
     "记忆": "memory",
     "memory": "memory",

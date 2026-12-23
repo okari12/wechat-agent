@@ -18,6 +18,7 @@ ADMIN = "wxid_admin"
 GUEST = "wxid_guest"
 GROUP = "g_evo@chatroom"
 CORE_VERBS = {
+    "browser",
     "inspect_media",
     "memory",
     "read_skill",

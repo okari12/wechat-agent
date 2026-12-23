@@ -452,6 +452,7 @@ def test_eight_core_verbs_and_dynamic_skill_tool_mounting(tmp_path: Path) -> Non
     rt.handle_event(InboundEvent("v1", "g8@chatroom", True, "wxid_admin", "admin", "你是谁 你能干什么", True))
     base_names = sorted(t["function"]["name"] for t in prov.calls[0]["tools"])
     assert base_names == [
+        "browser",
         "inspect_media",
         "memory",
         "read_skill",

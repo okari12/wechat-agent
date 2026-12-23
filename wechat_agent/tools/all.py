@@ -7,6 +7,7 @@ from wechat_agent.core.skills import load_skills
 from wechat_agent.core.tools import ToolRegistry
 from wechat_agent.core.voice import register_voice_tools
 from wechat_agent.tools.analytics import register_analytics_tools
+from wechat_agent.tools.browser import register_browser_tools
 from wechat_agent.tools.builtin import register_builtin_tools
 from wechat_agent.tools.core_primitives import register_core_primitives
 from wechat_agent.tools.images import register_image_tools
@@ -29,6 +30,7 @@ def register_all_tools(registry: ToolRegistry, *, config: AgentConfig) -> None:
     register_analytics_tools(registry)
     register_web_tools(registry)
     register_image_tools(registry)
+    register_browser_tools(registry)
     if "turtle_soup" in config.optional_skills:
         skill = load_skills(config.skills_dir, optional_skills=config.optional_skills).get("turtle_soup")
         if skill and "turtle_soup" in skill.tools:

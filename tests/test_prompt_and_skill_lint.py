@@ -22,6 +22,7 @@ from wechat_agent.types import Actor, InboundEvent, LLMResponse, Scope, ToolCall
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_CORE_VERBS = sorted(
     [
+        "browser",
         "inspect_media",
         "memory",
         "read_skill",
