@@ -564,6 +564,7 @@ class ContextBuilder:
             ambient = history.load_recent_ambient(
                 exclude_event_id=event.event_id,
                 before_time=(event.source_time or event.timestamp or None),
+                strict_before=True,
                 limit=60,
             )
             ambient_block = _format_ambient_block(ambient)

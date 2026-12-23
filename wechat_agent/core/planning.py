@@ -87,9 +87,11 @@ def plan_reply(
                                       sender_id=actor.user_id)
     persona_has_stickers = has_persona_stickers(rt.db, rt.config.stickers_dir, persona.name)
     allow_sticker = persona_has_stickers and not revoked(rt, scope.scope_id, trigger, sticker=True)
+    strict_order = trigger != "queued_followup"
     recent = history.load_recent_ambient(
         exclude_event_id=event.event_id,
-        before_time=(event.source_time or event.timestamp or None),
+        before_time=((event.source_time or event.timestamp or None) if strict_order else None),
+        strict_before=strict_order,
         limit=40,
     )
     decision = rt.reply_planner.decide(

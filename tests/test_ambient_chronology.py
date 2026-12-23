@@ -38,7 +38,7 @@ def test_load_recent_ambient_excludes_messages_after_current_event(tmp_path: Pat
             )
 
     history = ScopedHistory(db, scope)
-    ambient = history.load_recent_ambient(exclude_event_id="e2", before_time=1004.0, limit=20)
+    ambient = history.load_recent_ambient(exclude_event_id="e2", before_time=1004.0, strict_before=True, limit=20)
     assert [r["event_id"] for r in ambient] == ["e1"]
 
     # Also verify ContextBuilder builds ambient strictly before e2.

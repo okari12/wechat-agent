@@ -584,9 +584,10 @@ class ScopedHistory:
         *,
         exclude_event_id: str = "",
         before_time: float | None = None,
+        strict_before: bool = False,
         limit: int = 15,
     ) -> list[dict[str, Any]]:
-        """Load recent group chat messages strictly before the current event."""
+        """Load recent group chat messages (optionally bounded strictly before the current event)."""
         if self.scope.scope_type != "group":
             return []
         fetch_lim = max(1, int(limit))
@@ -598,7 +599,7 @@ class ScopedHistory:
                     "SELECT id, source_time FROM normalized_messages WHERE scope_id = ? AND event_id = ? LIMIT 1",
                     (self.scope.scope_id, exclude_event_id),
                 ).fetchone()
-                if exclude_event_id
+                if (strict_before and exclude_event_id)
                 else None
             )
             if ev_silver is not None:
@@ -645,7 +646,7 @@ class ScopedHistory:
                         "SELECT id, created_at FROM group_messages WHERE scope_id = ? AND event_id = ? LIMIT 1",
                         (self.scope.scope_id, exclude_event_id),
                     ).fetchone()
-                    if exclude_event_id
+                    if (strict_before and exclude_event_id)
                     else None
                 )
                 if ev_leg is not None:
