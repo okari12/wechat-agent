@@ -105,7 +105,12 @@ def _select(transfer):
                 continue
             _require(transfer.tail(), "select_tail_click")
             left, top, _, _ = locate.bounds(row)
-            _click(transfer, row, (left + 22, top + 26))
+            click_y = min(viewport[3] - 12, max(viewport[1] + 12, top + 26))
+            _click(transfer, row, (left + 22, click_y))
+            if not _checked(transfer, row, viewport):
+                alt_y = min(viewport[3] - 12, top + 42)
+                if abs(alt_y - click_y) >= 8:
+                    _click(transfer, row, (left + 22, alt_y))
             _require(_checked(transfer, row, viewport), f"select_unchecked pos={position}")
             count += 1
             if count == len(order):
@@ -150,7 +155,9 @@ def merge(transfer):
         toolbar = uia_driver._find_by(ui._win, lambda n: n.ClassName == "mmui::MultiSelectToolBar", max_depth=22)
         _require(toolbar and _live(toolbar, transfer.gui.pid), "merge_toolbar")
         _select(transfer)
-        button = uia_driver._find_by(toolbar, lambda n: n.Name == "合并转发", max_depth=8)
+        button = uia_driver._find_by(toolbar, lambda n: (n.Name or "").strip() == "合并转发", max_depth=8)
+        if button is None:
+            button = uia_driver._find_by(ui._win, lambda n: (n.Name or "").strip() == "合并转发", max_depth=22)
         _require(button and transfer.tail(), "merge_button")
         _click(transfer, button)
         hwnd, window = ops._wait_window(FWD_TITLE)

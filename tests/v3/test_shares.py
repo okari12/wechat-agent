@@ -85,6 +85,30 @@ def test_technical_repo_words_are_not_falsely_blocked_by_local_screening(web):
     assert "MIT" in deliver(web).text
 
 
+def test_public_proxy_skips_poisoned_local_dns_but_still_blocks_private_literals(monkeypatch):
+    import time
+
+    from wechat_agent.v3.web.http import PublicHTTP, Unsafe
+
+    monkeypatch.setenv("WECHAT_V3_PUBLIC_PROXY", "http://192.168.116.1:7897")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,.bilibili.com")
+
+    def poisoned(host, port, **kw):
+        return [(0, 0, 0, "", ("2001::c62c:b983", port, 0, 0))]
+
+    http = PublicHTTP(resolve=poisoned)
+    end = time.monotonic() + 5
+    # Overseas host routed through operator proxy skips local poisoned Teredo DNS.
+    assert http.pin("https://www.eporner.com/pornstar/momo/", end) == ""
+    # Domestic host in NO_PROXY still runs local DNS validation.
+    with pytest.raises(Unsafe):
+        http.pin("https://www.bilibili.com/video/BV1xx", end)
+    # Private IP literals and local domains are always rejected by public_url even with proxy.
+    for bad in ("http://127.0.0.1/", "http://192.168.1.1/", "https://service.internal/"):
+        with pytest.raises(Unsafe):
+            http.pin(bad, end)
+
+
 def test_no_raw_credential_in_auto_card_model_reply_or_material_cache(web):
     web.app.set_web(ROOM, enabled=True, auto=True)
     credential = SYNTHETIC_KEY

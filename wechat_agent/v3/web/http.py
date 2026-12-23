@@ -170,6 +170,10 @@ class PublicHTTP:
 
     def pin(self, url, end):
         parsed = urlsplit(public_url(url))
+        # When routing through an operator-configured HTTP proxy, the proxy resolves DNS remotely;
+        # avoid false egress_denied from domestic GFW-poisoned local DNS (e.g. fake 2001:: Teredo IPs).
+        if not self.transport and _egress_proxy(parsed.hostname):
+            return ""
         if not _SLOTS.acquire(timeout=min(1, remaining(end))):
             raise TimeoutError()
         work = _DNS.submit(self.resolve, parsed.hostname, 443 if parsed.scheme == "https" else 80,
