@@ -288,6 +288,7 @@ class CodexResponsesProvider:
 
     billing = None
     supports_serial_calls = True
+    message_formatter = None
 
     @retry_connection
     def chat(
@@ -302,10 +303,11 @@ class CodexResponsesProvider:
         max_output_tokens: int | None = None,
         parallel_tool_calls: bool = True,
     ) -> LLMResponse:
+        rendered = self.message_formatter(messages) if self.message_formatter else messages
         body: dict[str, Any] = {
             "model": self._model,
             "instructions": instructions,
-            "input": _convert_messages_to_responses_input(messages),
+            "input": _convert_messages_to_responses_input(rendered),
             "store": False,
             "stream": True,
             "tool_choice": "auto",

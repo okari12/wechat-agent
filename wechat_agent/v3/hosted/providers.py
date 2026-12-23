@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..context import dialogue
 from ..contracts import digest
 from .capabilities import ProviderCapability
 from .image_port import VerifiedImage
@@ -97,13 +98,16 @@ def provider_for(args):
     if args.codex_auth:
         from wechat_agent.providers.codex_responses import CodexResponsesProvider
         effort = "" if getattr(args,"native_read",False) and not getattr(args,"native_effort",False) else "low"
-        return CodexResponsesProvider(auth_path=args.codex_auth, model=args.model, require_completion=True,
-                                      reasoning_effort=effort)
+        provider = CodexResponsesProvider(auth_path=args.codex_auth, model=args.model, require_completion=True,
+                                          reasoning_effort=effort)
+        provider.message_formatter = dialogue.render_messages
+        return provider
     from wechat_agent.providers.openai_compat import OpenAICompatProvider
     _check_endpoint(args.base_url)
     provider = OpenAICompatProvider(base_url=args.base_url, api_key=os.environ.get("WECHAT_V3_MODEL_KEY", ""),
                                     model=args.model, require_completion=True,
                                     chat_continuation=getattr(args, "chat_continuation", False))
+    provider.message_formatter = dialogue.render_messages
     if urlsplit(args.base_url).hostname == "api.deepseek.com":
         provider.output_limit_parameter = "max_tokens"
         provider.effort_map = {"medium": "high"}
@@ -143,6 +147,7 @@ def fast_for(args):
         raise ValueError("invalid_fast_rates") from None
     provider = OpenAICompatProvider(base_url=endpoint, api_key=key, model=model, require_completion=True)
     try:
+        provider.message_formatter = dialogue.render_messages
         if urlsplit(endpoint).hostname == "api.deepseek.com":
             provider.output_limit_parameter = "max_tokens"
             provider.fast_effort = "none"

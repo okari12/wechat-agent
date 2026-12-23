@@ -79,7 +79,7 @@ class Context:
         elif purpose.assessment:
             self.instructions += "个人工作分析只依据本人提供的具体职责和任务。背景或原文缺失时说明缺口。"
         if self.data.get("nearby"):
-            self.instructions += "nearby 是本群近期公开对话。"
+            self.instructions += "近期群聊记录仅作背景参考。"
 
     def load(self):
         # Deferred must escape *after* the media wait is committed. No file reads in the transaction.

@@ -11,7 +11,7 @@ from ..documents.formats import MIME
 from ..execution.submission import Route
 from ..persistence.storage import trace, valid
 from ..scheduling import alerts
-from . import addressing, devices
+from . import addressing, bubbles, devices
 
 LEASE = 60_000
 TTL = 900_000
@@ -97,6 +97,21 @@ def _get(db, s, device, attempt):
     return row
 
 
+def _enqueue_reply(db, run, now, text, reply, header, *, split):
+    deadline = run["deadline"] if run["job"] else None
+    parts = (
+        bubbles.split_conversational_bubbles(text)
+        if split and not reply.asset and reply.kind in (None, "text")
+        and not run["job"] and run["request_key"].startswith(("event:", "follow:", "voice:"))
+        else [text]
+    ) or [text]
+    for index, chunk in enumerate(parts):
+        enqueue(db, run["s"], run["id"], now, chunk, "" if index else reply.asset, part=index,
+                kind=None if index else reply.kind, route=header if index == 0 else Route("direct"),
+                deadline=deadline)
+    return len(parts)
+
+
 def submit(db, run, now, plan, reply, rows, *, bundle=False):
     """Only the first packet may address anyone. The transaction covers all parts."""
     route = _resolve_route(db, run, now, plan.selection.route if plan and plan.selection else DEFAULT_ROUTE)
@@ -114,9 +129,7 @@ def submit(db, run, now, plan, reply, rows, *, bundle=False):
     if not media_only and not reply.shared:
         # A separate caption/transaction receipt is not a failed attempt at bundling the originals.
         header = Route("direct", route.reply_to, route.mentions) if combine and len(rows) >= 2 else route
-        enqueue(db, run["s"], run["id"], now, text, reply.asset, kind=reply.kind, route=header,
-                deadline=run["deadline"] if run["job"] else None)
-        part += 1
+        part = _enqueue_reply(db, run, now, text, reply, header, split=not rows and not (plan and plan.change))
     if files and len(rows) > 3:
         raise Rejected("invalid_asset")
     groups = [rows] if rows and combine else [(row,) for row in rows]

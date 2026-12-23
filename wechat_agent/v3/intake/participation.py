@@ -125,7 +125,7 @@ def choose(db, s, msg, seq, now):
 
 _PROMPT = (
     "群里没人 @ 你，默认输出 [静默]。只在当下这句真有好接的梗、明显能顺嘴接一句或冷场冒泡时，"
-    "按 role.style 发一句简短纯文本（没听过也能顺口吃瓜/问一句，别装懂）。"
+    "按设定人设发一句简短纯文本（没听过也能顺口吃瓜/问一句，别装懂）。"
     "只接眼前这一句，不翻之前的旧话头；别人在点名找人、互怼或抱怨时直接 [静默]，"
     "绝不劝架、不当和事佬、不教人怎么做、不说教。"
     "free 是随缘少插话，bubble 是冷场后冒泡，只有 echo 可跟着复读。没合适表情就发文字。"
@@ -201,7 +201,7 @@ def prompt(turn, run, actions):
             data["nearby"] = nearby
     instructions = f"{role['style']}\n\n{_PROMPT}" + (_LOOKUP_HINT if can_search else "")
     if labels:
-        instructions += "也可只发一张已有表情，输出 [表情:标签]，标签必须来自 stickers。"
+        instructions += "也可只发一张已有表情，输出 [表情:标签]，标签必须来自可用表情。"
     quick = partial(turn.fast_infer, run, "participation", instructions, data, timeout_s=3,
                     decode=partial(_interjection, can_search=can_search))
     return conversation.TextTurn(instructions, redact(data),

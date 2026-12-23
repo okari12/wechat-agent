@@ -187,6 +187,14 @@ def last_exchange(db, run, now):
     return context(db, run, auto_memory=False)["turns"][-1:]
 
 
+def _reply_parts(db, s, run_id, item_id, fallback):
+    rows = db.execute(
+        "SELECT id,text FROM outbox WHERE s=? AND run=? AND kind='text' AND state='confirmed' ORDER BY part",
+        (s, run_id),
+    ).fetchall()
+    return [(r["id"], r["text"]) for r in rows] if rows else [(item_id, fallback)]
+
+
 def context(db, run, *, auto_memory=True, timeline=None, addresses=None):
     events = inputs(db, run)
     data = {"request": clean(events[-1]["body"], 2000), "turns": [], "preferences": [], "group_notes": []}
@@ -226,9 +234,10 @@ def context(db, run, *, auto_memory=True, timeline=None, addresses=None):
             continue
         origin = burst.attach(db, run["s"], row["id"], row) if row["revision"] == 1 else row
         question = "\n".join(filter(None, (row["original"], origin["body"]))).strip()
-        if (row["key"], question) in shown and (row["reply_item"], row["answer"]) in shown:
+        parts = _reply_parts(db, run["s"], row["id"], row["reply_item"], row["answer"])
+        if (row["key"], question) in shown and all((pid, txt) in shown for pid, txt in parts):
             continue  # Keep personal transcripts and unabridged turns when nearby only shows a preview.
-        pair = {"question": clean(question, 2000), "answer": row["answer"]}
+        pair = {"question": clean(question, 2000), "answer": "\n".join(txt for _, txt in parts)}
         data["turns"].insert(0, pair)
         if len(encode(data)) > (14_000 if extended else MAX_CONTEXT):
             data["turns"].pop(0)

@@ -22,6 +22,7 @@ class OpenAICompatProvider:
     protocol = "chat"
     output_limit_parameter = "max_completion_tokens"
     effort_map: dict[str, str] = {}
+    message_formatter = None
 
     def __init__(
         self,
@@ -52,9 +53,10 @@ class OpenAICompatProvider:
         reasoning_effort: str | None = None,
         max_output_tokens: int | None = None,
     ) -> LLMResponse:
+        rendered = self.message_formatter(messages) if self.message_formatter else messages
         full_messages: list[dict[str, Any]] = [
             {"role": "system", "content": instructions},
-            *messages,
+            *rendered,
         ]
         body: dict[str, Any] = {
             "model": self._model,
