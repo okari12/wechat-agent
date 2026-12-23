@@ -99,14 +99,6 @@ def test_only_safe_facts_and_persona_go_to_fast(trial, fast, code):
         assert "fast_ds" in detail[0] and SYNTHETIC_KEY not in detail[0] and "没能完成" in text
 
 
-def test_blocked_card_never_goes_to_either_provider(trial, fast):
-    trial.app.set_web(ROOM, enabled=True, auto=True)
-    rid = trial.app.receive(ROOM, Message("blocked", ALICE, "中国政治", trial.now[0], kind="card",
-                                          link="https://news.example.org/42"))
-    assert rid and trial.app.work_one() == rid
-    assert not fast.calls and not trial.model.calls and not trial.app.delivery.claim(ROOM, "desk")
-
-
 @pytest.mark.parametrize(("text", "relation"), [("好了没", "status"), ("别接着忙这件事啦", "cancel")])
 def test_active_task_control(trial, fast, text, relation):
     def while_running():

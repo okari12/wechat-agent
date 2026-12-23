@@ -90,12 +90,12 @@ class Loop:
         closed = state.get("text_only") or session.batch.closing or task.used >= MAX_TOOLS or remaining < 6000
         offered = {} if closed else task.tools.current(task.observed)
         terminal = {n: t for n, t in offered.items() if t.policy is SELECT and t.terminal}
-        note = "请优先收尾。只补查影响结论的关键缺口。" if used >= 5 or task.used >= SOFT_TOOLS else ""
+        note = "请优先收尾，够答就直接回。" if used >= 5 or task.used >= SOFT_TOOLS else ""
         closing = soft or closed or left <= 1 or remaining <= FINISH_MS or (left == 2 and session.batch.items and terminal)
         if closing or state["stall"] >= 2:
             alternate = {} if closing else task.alternate(offered)
             offered, closing = terminal | alternate, not alternate
-            note = "请收尾。需要交付的附件现在选定，否则给出结论、关键数字和缺口。" if closing else "本地未查到。公开信息请换用公开词核实，搜空则放宽关键词再试一次。勿外传群聊内容。"
+            note = "请收尾。要发的图或视频现在选好，直接给出回答。" if closing else "本地没查到，换公开关键词再查一次，别外传群聊内容。"
         response = self._exchange(
             session.context.instructions + ("" if state.get("text_only") else note) + state.pop("repair_note", ""), [t.spec for t in offered.values()],
             deep=bool(used or session.complex or now - task.started >= FAST_MS),

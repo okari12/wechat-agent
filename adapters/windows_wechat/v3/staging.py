@@ -1,8 +1,10 @@
 """One approved filehelper transfer. The only receipt is a new card in the bound group."""
 from __future__ import annotations
 
+import logging
+import threading
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -74,19 +76,60 @@ class Transfer:
         self.helper = Scope(desktop.scope.account, "dm", "filehelper")
         self.deadline = time.monotonic() + 165
         self.last_check = 0
+        self._guard_lock = threading.Lock()
+        self._revoked = False
         self.opened = False
         self.ids = []
         self.slots = []
+
+    def _ping_guard(self):
+        with self._guard_lock:
+            if self._revoked:
+                return False
+            try:
+                ok = bool(self.payload.staging_guard())
+            except Exception:  # noqa: BLE001 - Preserve revocation state on transient HTTP errors.
+                self._revoked = True
+                raise
+            if not ok:
+                self._revoked = True
+            self.last_check = time.monotonic()
+            return ok
+
+    @contextmanager
+    def keepalive(self, interval=10.0):
+        """Renew staging lease while blocking native sends/merges run."""
+        stop = threading.Event()
+
+        def worker():
+            while not stop.wait(interval):
+                if time.monotonic() >= self.deadline:
+                    return
+                try:
+                    if not self._ping_guard():
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    logging.getLogger(__name__).warning("wechat_staging_keepalive %s: %s", type(exc).__name__, exc)
+                    return
+
+        thread = threading.Thread(target=worker, daemon=True, name="v3-staging-keepalive")
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=1.0)
 
     def guard(self, *, force=False):
         check_account(self.chat, self.desktop.scope)
         now = time.monotonic()
         if now >= self.deadline:
             raise Rejected("staging_timeout")
+        if self._revoked:
+            raise Rejected("staging_revoked")
         if force or not self.last_check or now - self.last_check >= 6:
-            if not self.payload.staging_guard():
+            if not self._ping_guard():
                 raise Rejected("staging_revoked")
-            self.last_check = now
         if self.desktop._target(self.desktop.title) != "ready":
             raise Rejected("ambiguous_title")
 
@@ -179,7 +222,9 @@ class Transfer:
         return len(self.ids) == count + int(pending)
 
     def stage(self, kind, data, folder):
-        self.desktop.gate()
+        # send_image/send_file already invoke wechatauto's own rhythm gate; only gate raw UIA text once.
+        if kind == "text":
+            self.desktop.gate()
         self.guard(force=True)
         if not self.ready() or not self.tail():
             raise Rejected("staging_changed")
@@ -227,9 +272,10 @@ def forward(desktop, payload):
     try:
         with TemporaryDirectory(prefix="wechat-v3-bundle-") as folder:
             transfer.start()
-            for kind, data in payload.ordered():
-                transfer.stage(kind, data, Path(folder))
-            before = forward_ui.merge(transfer)
+            with transfer.keepalive():
+                for kind, data in payload.ordered():
+                    transfer.stage(kind, data, Path(folder))
+                before = forward_ui.merge(transfer)
             return desktop._confirm(payload, before, card=lambda row: card_matches(row, payload, transfer.ids))
     except Rejected as exc:
         code = str(exc)
@@ -238,7 +284,8 @@ def forward(desktop, payload):
             "staging_mismatch", "staging_text", "staging_video", "staging_duplicate", "staging_asset",
             "staging_send", "staging_upload", "staging_selection", "staging_scroll", "ambiguous_title",
         } else "staging_interrupted")
-    except Exception:  # noqa: BLE001 - A driver failure after begin is not proof of no send.
+    except Exception as exc:  # noqa: BLE001 - A driver failure after begin is not proof of no send.
+        logging.getLogger(__name__).warning("wechat_staging_error %s: %s", type(exc).__name__, exc)
         return desktop._uncertain("staging_unavailable")
     finally:
         with suppress(Exception):

@@ -597,3 +597,25 @@ def test_forward_ui_matches_wechat_4x_refer_bubble_with_duration():
         "video",
         "",
     )
+
+
+def test_staging_keepalive_renews_during_slow_send_and_skips_image_double_gate(desk):
+    import time
+
+    pings, gates = [], []
+    desk.gate = lambda: gates.append(1)
+    p = Payload(
+        ROOM,
+        "keepalive",
+        "第一条",
+        b"",
+        originals=(picture("red"), picture("blue")),
+        order=("text", "image", "image"),
+        staging_guard=lambda: pings.append(time.monotonic()) or True,
+    )
+    transfer = staging.Transfer(desk, p)
+    with transfer.keepalive(interval=0.03):
+        time.sleep(0.11)
+    assert len(pings) >= 2
+    assert desk.submit(p) is not None
+    assert len(gates) == 1  # Only raw UIA text is gated; send_image uses wechatauto's own gate.

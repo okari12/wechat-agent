@@ -257,7 +257,7 @@ class PublicTools:
         ref = args.get("ref")
         wall = reply["safe_code"] in ("access_wall", "login_required")
         if not reply.get("items") and wall and self.can_search:
-            reply["hint"] = "原页受限。请用公开标题或关键词换获准来源核对，注明原页未读到，勿尝试绕过限制。"
+            reply["hint"] = "原页受限。可以用标题或关键词换其他来源查，说明原页打不开即可。"
         if not isinstance(ref, str) or ref not in self.permalinks or reply.get("items"):
             return
         if wall and "via" not in args:

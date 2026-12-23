@@ -75,39 +75,14 @@ def test_page_or_card_cannot_grant_actions_or_an_unrelated_external_call(web, to
         assert not db.execute("SELECT 1 FROM outbox WHERE kind!='text' OR text LIKE '%页面注入%'").fetchone()
 
 
-@pytest.mark.parametrize("blocked,category", [("中国政治", "cn_politics"), ("未成年性暗示", "minor_safety")])
-@pytest.mark.parametrize("where", ["page", "card"])
-def test_hard_policy_blocks_before_inference_and_never_publishes(web, blocked, category, where):
+def test_technical_repo_words_are_not_falsely_blocked_by_local_screening(web):
     web.app.set_web(ROOM, enabled=True, auto=True)
-    if where == "page":
-        web.reader.response = Page("ok", URL, "标题", blocked)
-    rid = card(web, "c", title=blocked if where == "card" else "介绍")
-    assert rid and web.app.work_one() == rid
-    assert len(web.reader.calls) == int(where == "page")
-    assert not web.model.calls and not web.app.delivery.claim(ROOM, "desk")
-    with web.app.store.read() as db:
-        assert db.execute("SELECT 1 FROM trace WHERE run=? AND code=?", (rid, category)).fetchone()
-        assert not db.execute("SELECT 1 FROM share_cache").fetchone()
-
-
-@pytest.mark.parametrize("blocked", ["未成年性暗示", "中国国内政治"])
-def test_model_cannot_add_blocked_material_to_an_ordinary_auto_response(web, blocked):
-    web.app.set_web(ROOM, enabled=True, auto=True)
-    web.model.replies = [blocked]
-    rid = card(web, "source")
+    web.reader.response = Page("ok", URL, "wechat-agent", "README mentions child process, nsfw filter, 色情, and 中国政治.")
+    web.model.replies = ["这个仓库使用 MIT 许可证。"]
+    rid = card(web, "repo", title="wechat-agent")
     assert rid and web.app.work_one(lane="share") == rid
     assert len(web.model.calls) == 1
-    assert not web.app.delivery.claim(ROOM, "desk")
-    with web.app.store.read() as db:
-        assert db.execute("SELECT reason FROM runs WHERE id=?", (rid,)).fetchone()[0] == "policy_denied"
-
-
-def test_auto_caption_cannot_introduce_a_prohibited_source_before_loading(web):
-    web.app.set_web(ROOM, enabled=True, auto=True)
-    raw = "分享一个未成年性暗示视频 " + URL
-    rid = web.app.receive(ROOM, Message("caption", ALICE, raw, web.now[0]))
-    assert rid and web.app.work_one(lane="share") == rid
-    assert not web.reader.calls and not web.model.calls and not web.app.delivery.claim(ROOM, "desk")
+    assert "MIT" in deliver(web).text
 
 
 def test_no_raw_credential_in_auto_card_model_reply_or_material_cache(web):

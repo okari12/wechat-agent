@@ -16,8 +16,8 @@ from ..web.sources import automatic
 from . import conversation, material, projection
 from .excerpts import structured
 
-INSTRUCTIONS = ("按style用微信纯文本自然接话。遇生词、梗、作品、博主或公众人物先查。"
-                "搜图、找视频、查资料有歧义，先按语境或热度给最靠谱的结果，不对再换。也可列两个常见含义，别只反问。"
+INSTRUCTIONS = ("按style用微信纯文本像真人群友自然接话，别说教。遇生词、梗、作品、博主或公众人物先查。"
+                "搜图、找视频、查资料有歧义，按语境或热度直接给最靠谱的，不对再换，别反问。"
                 "改日程、删记忆、对外写入先确认。密钥、Token和群友隐私不外传，未确认勿称已执行或送达。")
 
 
@@ -75,7 +75,7 @@ class Context:
             for key in ("turns", "earlier", "last_issue"):
                 self.data.pop(key, None)
             self.data["quote_unavailable"] = True
-            self.instructions += "引用不可见，先回答能核实的部分。"
+            self.instructions += "引用原消息看不到，先按能看到的内容自然回答。"
         elif purpose.assessment:
             self.instructions += "个人工作分析只依据本人提供的具体职责和任务。背景或原文缺失时说明缺口。"
         if self.data.get("nearby"):

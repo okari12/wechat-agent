@@ -11,8 +11,8 @@ from .outbox import _can_send, _get
 RECOVERABLE = {"stale_fact", "memory_full", "duplicate_change", "duplicate_job", "schedule_limit", "stale_job"}
 UNSAVED = "这次的更改没能保存。"
 FAILED = "这次没能完成，稍后再试吧。"
-_PROMPT = ("用 persona 的口吻，把 fact 改写成一两句简短自然的微信消息。仅改措辞，保留状态与不确定性。"
-           "不能声称已发送、已送达或已执行其他操作，不承诺重试，不添加原因，不提错误码。仅输出正文。")
+_PROMPT = ("用 persona 的说话风格把 fact 改写成一句自然口语的微信回复（直接给正文）。"
+           "别编造原因、别提错误码，也别说成已经发出去或已经办好了。")
 
 
 def _line(text):

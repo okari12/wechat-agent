@@ -34,7 +34,7 @@ def record_request(turn, run, url, provider, start, *, status=None, error=""):
 def explain(reply):
     code = reply["safe_code"]
     if not reply.get("items") and code in diagnostics.WHY and code not in ("ok", "policy_denied"):
-        reply.setdefault("hint", diagnostics.WHY[code] + "。可换词或核对其他获准来源。仍无材料时按当前口吻简述缺口，不猜正文或宣称已送达。")
+        reply.setdefault("hint", diagnostics.WHY[code] + "。可换词或换其他来源再查；查不到就直接说明，别瞎猜。")
     return reply
 
 
@@ -147,7 +147,7 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
             if reply.get("assets"):
                 reply["safe_code"] = "ok"
             if search and public.fetch_media and (reply.get("gaps") or len(reply.get("assets", ())) < public.media.limit):
-                reply["hint"] = "图片不足可按来源编号读结果页取图，或换词补搜。仍不足时可先发核实的部分，说明缺口。"
+                reply["hint"] = "图不够可按来源编号进结果页取图或换词补搜，实在不够就先发找到的部分。"
         if video:
             public.media.gather_clip(*pairs[0], reply, max(0, end - time.monotonic()), inspect=public.inspect_clip)
     return reply
