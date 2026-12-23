@@ -133,7 +133,8 @@ def _accept(
     spoken = message.kind == "voice" and fresh and not amendment and voice.enabled(db, s, "input")
     role = (scope["kind"] == "group" and message.kind == "text" and not message.link
             and not message.reply_to and not amendment and message.text.strip().split()[:1] == ["/人设"])
-    request = (spoken or message.kind == "text" and bool(message.text.strip())) and (
+    bare = message.kind == "text" and message.addressed and not message.text.strip()
+    request = (spoken or message.kind == "text" and (bool(message.text.strip()) or bare and bool(message.reply_to))) and (
         role or message.addressed or scope["kind"] == "dm"
     )
     accepted = request and fresh
@@ -211,7 +212,7 @@ def _accept(
         if bound and not participation.yield_to_mention(db, s, bound["key"], now):
             burst.remember_candidate(db, scope, message, now, handled=True)
             return None
-        if bound or (burst.take_address(db, scope, message, now) and (message.kind == "text" or spoken)):
+        if bound or bare and not message.reply_to or (burst.take_address(db, scope, message, now) and (message.kind == "text" or spoken)):
             request = accepted = True
             db.execute("UPDATE events SET request=1 WHERE s=? AND key=?", (s, message.key))
         if merged := burst.merge(db, scope, message, cursor.lastrowid, now, quiet):
@@ -264,7 +265,8 @@ def _accept(
         prefix = "ambient:" if ambient else "voice:"
     if isinstance(directed, interrupts.Control):
         prefix = "control:"
-    wait = quiet if accepted and not (role or follow or directed) and (bound or burst.short(message)) else 0
+    wait = (min(burst.HARD_MS, max(quiet, 2000)) if bare and not bound and not message.reply_to and quiet
+            else quiet if accepted and not (role or follow or directed) and (bound or burst.short(message)) else 0)
     db.execute(
         "INSERT INTO runs(s,id,request_key,actor,event,anchor,through_seq,policy,memory,access,state,ready,deadline)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,'queued',?,?)",

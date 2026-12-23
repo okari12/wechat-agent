@@ -27,7 +27,7 @@ class Context:
         self.turn, self.run, self.assets = turn, run, workspace
         self.rows, self.info, self.previews, self.albums = [], {}, {}, {}
         event, now = events[-1], turn.clock()
-        self.data = {"request": structured(event["body"]), "now": display(run["anchor"])}
+        self.data = {"request": structured(event["body"]) or ("看看引用的内容。" if event["reply_to"] else "（空@叫了你一声）"), "now": display(run["anchor"])}
         purpose = Purpose.of(event["body"])
         self.allow_group_evidence = not purpose.assessment
         self.scene_run = revision.scene_view(db, run, event)

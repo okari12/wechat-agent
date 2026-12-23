@@ -269,3 +269,31 @@ def test_empty_mention_binds_recent_non_question_and_persona_is_in_system_prompt
     assert rid and app.work_one() == rid
     assert "你是刻晴，做事利落。" in trial.model.calls[0]["instructions"]
     assert "人设提示词看下" in trial.model.calls[0]["messages"][0]["content"]
+
+
+def test_bare_mention_handles_quote_and_standalone_poke_and_merges_quick_followup(trial):
+    app, now = trial.app, trial.now
+    # 1. Quoted message + bare @ immediately triggers with quote context.
+    assert app.receive(ROOM, Message("orig", "bob", "今晚去吃火锅吗", now[0])) is None
+    now[0] += 1_000
+    trial.model.replies = ["可以呀，去哪家？"]
+    rid1 = app.receive(ROOM, Message("qbare", ALICE, "", now[0], addressed=True, reply_to="orig"))
+    assert rid1 and app.work_one() == rid1
+    req1 = json.loads(trial.model.calls[-1]["messages"][0]["content"])
+    assert req1["request"] == "看看引用的内容。" and req1["quote"]["text"] == "今晚去吃火锅吗"
+    # 2. Standalone bare @ without prior message still triggers (poke).
+    now[0] += 40_000
+    trial.model.replies = ["怎么了，叫我干嘛？"]
+    rid2 = app.receive(ROOM, Message("poke2", ALICE, "", now[0], addressed=True))
+    assert rid2 and app.work_one() == rid2
+    assert json.loads(trial.model.calls[-1]["messages"][0]["content"])["request"] == "（空@叫了你一声）"
+    # 3. Bare @ followed quickly by text coalesces into the same run when merge_ms > 0.
+    app.merge_ms = 600
+    now[0] += 40_000
+    rid3 = app.receive(ROOM, Message("poke3", ALICE, "", now[0], addressed=True))
+    now[0] += 500
+    assert app.receive(ROOM, Message("follow3", ALICE, "帮我看看天气", now[0])) == rid3
+    now[0] += 3_000
+    trial.model.replies = ["今天晴。"]
+    assert app.work_one() == rid3
+    assert json.loads(trial.model.calls[-1]["messages"][0]["content"])["request"] == "帮我看看天气"

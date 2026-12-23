@@ -168,7 +168,7 @@ def attach(db, s, rid, first):
     if any(e["excluded"] for e in extra):
         raise Rejected("access_changed")
     parts = [(e["key"], e["body"]) for e in (first, *extra)]
-    return dict(first, body="\n".join(body for _, body in parts), seq=extra[-1]["seq"], parts=parts)
+    return dict(first, body="\n".join(body for _, body in parts if body.strip()), seq=extra[-1]["seq"], parts=parts)
 
 
 def evidence(event, value):
