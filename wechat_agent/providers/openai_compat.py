@@ -21,6 +21,7 @@ class OpenAICompatProvider:
     billing = None
     protocol = "chat"
     output_limit_parameter = "max_completion_tokens"
+    effort_map: dict[str, str] = {}
 
     def __init__(
         self,
@@ -62,7 +63,7 @@ class OpenAICompatProvider:
         if max_output_tokens is not None:
             body[self.output_limit_parameter] = max_output_tokens
         if reasoning_effort:
-            body["reasoning_effort"] = reasoning_effort
+            body["reasoning_effort"] = self.effort_map.get(reasoning_effort, reasoning_effort)
         if any("_response_items" in m for m in messages):
             raise ValueError("wrong_protocol")
         if any("reasoning_content" in m and not (self.chat_continuation and m["role"]=="assistant"
@@ -104,7 +105,7 @@ class OpenAICompatProvider:
                 reason = "tool_calls" if parsed_calls else "stop"
             if reason != ("tool_calls" if parsed_calls else "stop"):
                 raise ValueError("invalid_finish")
-            if self.chat_continuation and parsed_calls and "reasoning_content" in msg:
+            if self.chat_continuation and parsed_calls and msg.get("reasoning_content") is not None:
                 continued = msg["reasoning_content"]
                 if not isinstance(continued,str) or len(continued)>200000:
                     raise ValueError("invalid_continuation")

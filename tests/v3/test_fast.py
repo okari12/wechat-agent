@@ -219,3 +219,30 @@ def test_participation_lookup_escalates_read_only_to_main_brain(trial, fast, ans
         assert db.execute(
             "SELECT 1 FROM trace WHERE run=? AND json_extract(nullif(detail,''),'$.decision')='lookup'", (rid,)
         ).fetchone()
+
+
+def test_deepseek_primary_provider_maps_effort_and_output_limit(monkeypatch):
+    from wechat_agent.v3.hosted.providers import provider_for
+
+    monkeypatch.setenv("WECHAT_V3_MODEL_KEY", SYNTHETIC_KEY)
+    sent = []
+
+    def respond(self, request, **kwargs):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {
+            "role": "assistant", "content": "", "reasoning_content": None,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}],
+        }, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
+
+    monkeypatch.setattr(httpx.Client, "send", respond)
+    args = SimpleNamespace(codex_auth=None, base_url="https://api.deepseek.com", model="deepseek-flash",
+                           chat_continuation=True)
+    provider = provider_for(args)
+    try:
+        resp = provider.chat(instructions="hi", messages=[{"role": "user", "content": "yo"}],
+                             tools=[{"type": "function", "function": {"name": "ping", "parameters": {}}}],
+                             reasoning_effort="medium", max_output_tokens=256)
+    finally:
+        provider.close()
+    assert sent[0]["reasoning_effort"] == "high" and sent[0]["max_tokens"] == 256
+    assert resp.finish_reason == "tool_calls" and resp.chat_continuation is None

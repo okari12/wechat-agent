@@ -101,9 +101,13 @@ def provider_for(args):
                                       reasoning_effort=effort)
     from wechat_agent.providers.openai_compat import OpenAICompatProvider
     _check_endpoint(args.base_url)
-    return OpenAICompatProvider(base_url=args.base_url, api_key=os.environ.get("WECHAT_V3_MODEL_KEY", ""),
-                                model=args.model, require_completion=True,
-                                chat_continuation=getattr(args,"chat_continuation",False))
+    provider = OpenAICompatProvider(base_url=args.base_url, api_key=os.environ.get("WECHAT_V3_MODEL_KEY", ""),
+                                    model=args.model, require_completion=True,
+                                    chat_continuation=getattr(args, "chat_continuation", False))
+    if urlsplit(args.base_url).hostname == "api.deepseek.com":
+        provider.output_limit_parameter = "max_tokens"
+        provider.effort_map = {"medium": "high"}
+    return provider
 
 
 def _check_endpoint(endpoint):
