@@ -136,12 +136,13 @@ def _select(transfer, toolbar=None):
     raise Rejected("staging_scroll")
 
 
-def _picker(transfer, handle, window, toolbar=None):
+def _picker(transfer, handle, window):
     import win32gui
 
     _require(handle and window and _live(window, transfer.gui.pid), "picker_live")
     _require(win32gui.GetForegroundWindow() == handle and window.NativeWindowHandle == handle, "picker_focus")
-    _require(_in_staging(transfer, toolbar), "picker_staging")
+    current = transfer.ui.current_chat()
+    _require(not current or transfer._target(current) == "ready", "picker_staging")
 
 
 def merge(transfer):
@@ -173,7 +174,7 @@ def merge(transfer):
         _require(button and transfer.tail(), "merge_button")
         _click(transfer, button, toolbar=toolbar)
         hwnd, window = ops._wait_window(FWD_TITLE)
-        _picker(transfer, hwnd, window, toolbar=toolbar)
+        _picker(transfer, hwnd, window)
         opened = hwnd, window
         choice = ops.select_one(desktop.title)
         _require(choice.get("ok") and all(choice.get(k) in (None, "", desktop.scope.peer)
@@ -183,7 +184,7 @@ def merge(transfer):
         _require(choice.get("name") in (None, "") or _title_matches(choice.get("name", ""), desktop.title),
                  f"picker_name={choice.get('name')!r}")
         before = transfer.before_forward()
-        _picker(transfer, hwnd, window, toolbar=toolbar)
+        _picker(transfer, hwnd, window)
         transfer.target_sent = True
         _require(ops.send(expect=1).get("ok"), "picker_send")
         return before
