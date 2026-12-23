@@ -16,7 +16,7 @@ from ..execution.tools import schema
 from ..intake import interrupts
 from ..media import library as media
 from ..media import video
-from ..persistence.runtime import check_lease, read_deadline
+from ..persistence.runtime import check_lease, read_deadline, renew_step
 from ..persistence.storage import capabilities
 from ..policy import features
 from ..workspace import assets
@@ -89,13 +89,19 @@ def prepare_clip(collector, page, folder, cfg, end, inspect):
         raise Rejected("media_low_space")
     source = folder/"source.mp4"
     info, key = _source(collector, page, source, cap, end, inspect)
+    with turn.store.write() as db:
+        renew_step(db, run, turn.clock())
     video.check_duration(info, seconds)
     sheet = video.frames(source, info, end)
     media.inspect_bytes(sheet)
     share_review.mark(turn, run, "video", "frames")
     if inspect:
         return None, sheet, key
+    with turn.store.write() as db:
+        renew_step(db, run, turn.clock())
     path, method = video.fit(source, folder, info, cfg, end)
+    with turn.store.write() as db:
+        renew_step(db, run, turn.clock())
     share_review.mark(turn, run, "video", method)
     return path, sheet, key
 
@@ -229,7 +235,7 @@ class Collector:
             if code := denial(db, self.run, True):
                 return code
             cfg = video.settings(db, self.run["s"])
-            clip_budget = max(timeout, cfg.analysis_timeout_s or 30, 45)
+            clip_budget = max(timeout, cfg.analysis_timeout_s or 30, 60)
             timeout = min(clip_budget, (read_deadline(self.run) - now) / 1000 - 3)
             if timeout < 1:
                 return "budget_exhausted"
