@@ -656,3 +656,16 @@ def test_forward_ui_in_staging_accepts_hidden_input_in_multiselect():
     assert forward_ui._in_staging(transfer, toolbar) is False
     transfer.ui = SimpleNamespace(current_chat=lambda: "文件传输助手")
     assert forward_ui._in_staging(transfer, None) is True
+
+
+def test_forward_ui_matches_wechat4_multiselect_sender_prefixed_labels():
+    from types import SimpleNamespace
+
+    video_node = SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="原神甘雨 视频 0:36")
+    image_node = SimpleNamespace(ClassName="mmui::ChatBubbleReferItemView", Name="原神甘雨 图片")
+    text_node = SimpleNamespace(ClassName="mmui::ChatTextItemView", Name="原神甘雨 【我完蛋了】\n打开终端敲汉字了")
+    wrong_node = SimpleNamespace(ClassName="mmui::ChatTextItemView", Name="原神甘雨 我在看视频真好看")
+    assert forward_ui._matches(video_node, "video", "") is True
+    assert forward_ui._matches(image_node, "image", "") is True
+    assert forward_ui._matches(text_node, "text", "【我完蛋了】\n打开终端敲汉字了") is True
+    assert forward_ui._matches(wrong_node, "video", "") is False

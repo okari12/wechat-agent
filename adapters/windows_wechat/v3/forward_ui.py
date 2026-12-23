@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import logging
+import re
 
 from wechat_agent.v3.contracts import Rejected
 
@@ -63,17 +64,21 @@ def _visible(transfer):
 
 
 _BUBBLE_ROLES = ("mmui::ChatBubbleItemView", "mmui::ChatBubbleReferItemView")
+_MULTI_VIDEO = re.compile(r"(?:^|[\s:：])(?:视频|video|\[(?:视频|video)\])(?:\s*\d{1,3}:[0-5]\d(?::[0-5]\d)?)?$", re.IGNORECASE)
+_MULTI_IMAGE = re.compile(r"(?:^|[\s:：])(?:图片|\[图片\])(?:\s.*)?$")
 
 
 def _matches(node, kind, caption):
     role, label = node.ClassName, (node.Name or "").strip()
     if kind == "text":
-        return role in (locate.TEXT, *_BUBBLE_ROLES) and composer._normalize(label) == composer._normalize(caption.strip())
+        if role not in (locate.TEXT, *_BUBBLE_ROLES):
+            return False
+        want = composer._normalize(caption.strip())
+        norm = composer._normalize(label)
+        return bool(want) and (norm == want or want in norm and len(norm) <= len(want) + 48)
     if kind == "image":
-        return role == "mmui::ChatImageItemView" or role in _BUBBLE_ROLES and (
-            label in ("图片", "[图片]") or label.startswith(("图片 ", "[图片]"))
-        )
-    return kind == "video" and locate.is_video(node)
+        return role == "mmui::ChatImageItemView" or role in _BUBBLE_ROLES and bool(_MULTI_IMAGE.search(label))
+    return kind == "video" and (locate.is_video(node) or role in _BUBBLE_ROLES and bool(_MULTI_VIDEO.search(label)))
 
 
 def _checked(transfer, node, viewport, toolbar=None):
