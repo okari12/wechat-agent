@@ -43,6 +43,12 @@ class Session:
     complex: bool
     initial: tuple = ()
 
+    def direct(self, task):
+        if (res := public_reply.direct_share(self.public, task.observed)) is None:
+            return None
+        text, selected = res
+        return self.stop(task, text, selected, only=not text) if text or selected else CommitPlan(task.deadline, prepared=None)
+
     def resolve(self, task, content, *, can_retry):
         obs, data, space = task.observed, self.context.data, self.basket.workspace
         gap, active = self.batch.error, self.batch.items
@@ -107,7 +113,7 @@ class Session:
 
     def prepare(self, task):
         stop = task.state["stopped"]
-        task.run["_summary"] = self.public.auto and any(o["result"].get("items") for o in task.observed)
+        task.run["_summary"] = self.public.auto and any(o["result"].get("items") or o["result"].get("assets") for o in task.observed)
         if stop["change"] != bool(self.batch.items):
             raise Rejected("invalid_output")
         selection = self.basket.prepare(tuple(stop["selected"]), only=stop["only"])

@@ -189,4 +189,4 @@ def test_auto_share_cache_hit_rechecks_new_member_denial(trial):
         assert db.execute("SELECT 1 FROM share_cache WHERE s=?", (ROOM.key,)).fetchone()
     r.app.grant(ROOM, NEW, set(), denied={"links.read"})
     assert not say(r, key="again", text=ARTICLE.url) and not r.app.work_one(lane="share")
-    assert len(r.web.calls) == len(r.model.calls) == 1 and not r.app.delivery.claim(ROOM, "desk")
+    assert len(r.web.calls) == 1 and not r.model.calls and not r.app.delivery.claim(ROOM, "desk")

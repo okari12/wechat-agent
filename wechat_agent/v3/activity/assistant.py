@@ -110,6 +110,8 @@ def _entry(row, size):
     else:
         caption = row["kind"] == "forward_bundle" and row["actual"] and parse(row["actual"]).get("caption")
         entry.update(kind=row["kind"], count=(row["amount"] or 1) + int(bool(caption)))
+        if caption and row["text"]:
+            entry["text"] = excerpt(redact(row["text"]), size)
     return entry
 
 

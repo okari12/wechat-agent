@@ -106,3 +106,36 @@ def compose(public, observations, text):
     head, _, tail = text.partition(marker)
     tail = tail.replace(marker, "")
     return (head + (urls if len(head + urls + tail) <= 2000 else "") + tail).strip()
+
+
+def direct_share(public, observations):
+    """Deliver an automatic share directly from verified content without calling a model."""
+    if not public.auto or not observations:
+        return None
+    result = observations[-1]["result"]
+    if public.blocked or result.get("safe_code") == "policy_denied":
+        raise Rejected("policy_denied")
+    items = result.get("items") or ()
+    assets = [a for a in result.get("assets", ()) if a.get("asset_id")]
+    selected = ()
+    if public.access.can_deliver and assets:
+        videos = [a["asset_id"] for a in assets if a.get("kind") == "video"][:1]
+        images = [a["asset_id"] for a in assets if a.get("kind") != "video"][: public.access.limit]
+        selected = tuple(videos + images)
+    parts = []
+    if items:
+        title = (items[0].get("title") or "").strip()
+        body = (items[0].get("text") or "").strip()
+        if title:
+            parts.append(f"【{title}】")
+        if body and body != title:
+            parts.append(body[:600] + ("…" if len(body) > 600 else ""))
+    text = "\n".join(parts).replace("@", "＠").strip()
+    if not text and not selected:
+        return "", ()
+    if text and share_review.screen(public.turn, public.run, text=text):
+        raise Rejected("policy_denied")
+    if selected:
+        public.workspace.shown.update(selected)
+        public.workspace.chosen = list(selected)
+    return text, selected

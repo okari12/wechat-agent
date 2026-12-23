@@ -188,7 +188,8 @@ class PublicTools:
             if route:
                 options["route"] = route
             key = share_sources.cache_key(self, row, args, wire, route, browser)
-            if key and (hit := share_sources.lookup(self, key, ref)):
+            alt = "" if self.fetch_media else share_sources.cache_key(self, row, args, wire, route, browser, fetch_media=True)
+            if key and (hit := share_sources.lookup(self, key, ref, fallback_key=alt)):
                 page, media = hit
                 return public_evidence.collect(self, [(ref, page)], [], search=False, cached=media, visual=bool(media))
             end = time.monotonic() + timeout

@@ -164,19 +164,17 @@ def test_automatic_card_max_album_and_clip_one_target_and_cache_recheck(clips, t
             assert device.poll(desk.ready, desk.submit, formats=FORMATS) is None
 
 
-@pytest.mark.parametrize(("layout", "expected"), [("auto", ["forward_bundle"]), ("direct", ["text", "video"])])
-def test_automatic_share_caption_and_one_video(clips, layout, expected):
+def test_automatic_share_caption_and_one_video(clips):
     grant(clips)
     clips.app.set_web(ROOM, enabled=True, auto=True)
     clips.reader.response = replace(clips.reader.response, images=())
-    clips.model.replies = [pick(clips, layout), OK["text"]]
     rid = incoming_card(clips, "video")
-    assert rid and clips.app.work_one() == rid
+    assert rid and clips.app.work_one() == rid and not clips.model.calls
     with clips.app.store.read() as db:
-        assert [r[0] for r in db.execute("SELECT kind FROM outbox WHERE run=? ORDER BY part", (rid,))] == expected
+        assert [r[0] for r in db.execute("SELECT kind FROM outbox WHERE run=? ORDER BY part", (rid,))] == ["forward_bundle"]
         route = db.execute("SELECT detail FROM trace WHERE run=? AND code='layout' ORDER BY seq", (rid,)).fetchone()
-        assert json.loads(route[0]) == {"part": 0, "requested_layout": layout, "fallback_reason": "",
-                                        "actual_layout": "bundle" if layout == "auto" else "direct"}
+        assert json.loads(route[0]) == {"part": 0, "requested_layout": "auto", "fallback_reason": "",
+                                        "actual_layout": "bundle"}
 
 
 def test_requested_share_reviewed_originals_and_video_one_target_receipt(clips, tmp_path, desk):

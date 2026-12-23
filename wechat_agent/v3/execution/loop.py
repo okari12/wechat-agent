@@ -123,6 +123,8 @@ class Loop:
         if not task.used and session.initial:
             steps.accept(task, session.initial, task.tools.current(), self.messages)
         steps.drain(task)
+        if direct := session.direct(task):
+            return direct
         if task.observed:
             session.context.data["previous_observations"] = list(task.observed)
         self.messages.append(session.context.first())

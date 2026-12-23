@@ -130,13 +130,12 @@ def test_carrier_is_bound_to_event_and_assets_still_use_public_reader(visual, te
     assert not visual.app.receive(ROOM, Message("disabled", ALICE, text, visual.now[0]))
     visual.reader.ports = Sources(amagi=Amagi(SERVER, transport=httpx.MockTransport(local)))
     assert not visual.app.receive(ROOM, Message("other", ALICE, text, visual.now[0], reply_to="disabled"))
-    visual.model.replies = [pick(visual), ""]
     rid = visual.app.receive(ROOM, Message("direct", ALICE, text, visual.now[0]))
     assert rid and visual.app.work_one(lane="share") == rid
-    assert len(calls) == 1 and not visual.reader.calls
-    assert seed(visual)["items"][0]["text"] == "小猫玩球"
+    assert len(calls) == 1 and not visual.reader.calls and not visual.model.calls
     assert [entry[0] for entry in visual.transfers] == [address]
-    assert deliver(visual).kind == "image"
+    first, second = deliver(visual), deliver(visual)
+    assert first.kind == "text" and "小猫玩球" in first.text and second.kind == "image"
 
 
 def test_signed_note_only_reaches_same_work_on_loopback():
@@ -179,10 +178,9 @@ def test_kuaishou_redirect_only_sends_resolved_id(web):
     r.app.web = reader(public, ports=Sources(amagi=Amagi(SERVER, transport=httpx.MockTransport(resolve))))
     r.app.set_web(ROOM, enabled=True, auto=True)
     rid = r.app.receive(ROOM, Message("ks", ALICE, "https://v.kuaishou.com/demo", r.now[0]))
-    r.model.replies = ["雨后彩虹。"]
-    assert rid and r.app.work_one(lane="share") == rid
+    assert rid and r.app.work_one(lane="share") == rid and not r.model.calls
     assert calls == [("/kuaishou/resolve", {"id": "3xabcd123456"})]
-    assert seed(r)["items"][0]["text"] == "雨后彩虹"
+    assert "雨后彩虹" in deliver(r).text
 
 
 def test_douyin_resolved_id_can_use_existing_public_reader(web):

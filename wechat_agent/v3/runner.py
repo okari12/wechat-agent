@@ -65,7 +65,7 @@ class Runner:
             prepared = self.actions.prepare(turn, run, args)
         try:
             with interrupts.submission(turn, run) as (db, now):
-                if candidate and (not prepared or scene.overtaken(db, run)):
+                if not prepared and (candidate or key.startswith("auto-share:")) or candidate and scene.overtaken(db, run):
                     return runtime.finish_run(db, run, "silent", "skipped", now)
                 # Only independent, already evidenced results can survive a late write conflict.
                 preserve = plan and plan.summary and plan.change and not prepared

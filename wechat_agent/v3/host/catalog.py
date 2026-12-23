@@ -178,8 +178,6 @@ def assemble(turn, run, actions):
             if not (previous or event["reply_to"]):
                 context.data["turns"] = conversation.last_exchange(db, run, now)
             context.instructions += activity.GUIDE
-        elif auto:
-            context.instructions += "自动分享有问题就答，没问题就说重点。"
         elif join:
             context.instructions += participation.LOOKUP_GUIDE
         elif timer:

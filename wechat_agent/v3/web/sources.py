@@ -152,15 +152,16 @@ def shared_request(reader, run, row):
     return sites.request(row["url"], event=(row["s"], row["event"], row["ordinal"]))
 
 
-def cache_key(public, row, args, wire, route, browser):
+def cache_key(public, row, args, wire, route, browser, *, fetch_media=None):
     """Only registered public inputs. A signed or unresolved link never authorizes another event."""
     if not row.get("event") or args.keys() != {"ref"} or public.hosted:
         return ""
     isolated = route and route.profile.share_parameters and (
         route.private_fields(wire) or not route.profile.resource(urlsplit(wire)))
-    return digest("public-3", public.run["actor"], public.run["policy"], public.run["access"],
-                  route.binding if isolated else wire, getattr(public.turn.web, "cache_identity", ()), browser,
-                  public.include_media, public.album, public.fetch_media, public.auto, public.access.clip, public.inspect_clip)
+    media = public.fetch_media if fetch_media is None else fetch_media
+    return digest("public-3", public.run["policy"],
+                  route.binding if isolated else wire, getattr(public.turn.web, "cache_identity", ()),
+                  media, public.access.clip, public.inspect_clip)
 
 
 def cached(db, run, key, now):
@@ -173,19 +174,21 @@ def cached(db, run, key, now):
     ).fetchone()
 
 
-def lookup(public, key, ref):
+def lookup(public, key, ref, *, fallback_key=""):
     """Rebind authorized bytes, never a previous answer, token or delivery decision."""
     turn, run, space = public.turn, public.run, public.workspace
     with turn.store.read() as db:
         check_lease(db, run, now := turn.clock())
-        hit = cached(db, run, key, now)
+        used_key, hit = key, cached(db, run, key, now)
+        if not hit and fallback_key and not public.fetch_media:
+            used_key, hit = fallback_key, cached(db, run, fallback_key, now)
         if not hit:
             return None
         rows = db.execute(
             "SELECT a.*,p.kind FROM share_payloads p LEFT JOIN artifacts a "
             "ON a.s=p.s AND a.original=p.asset AND a.preview=p.preview "
-            "WHERE p.s=? AND p.cache_key=? ORDER BY p.part", (run["s"], key)).fetchall()
-    if rows and (not public.fetch_media or not space.access.matches(rows)):
+            "WHERE p.s=? AND p.cache_key=? ORDER BY p.part", (run["s"], used_key)).fetchall() if public.fetch_media else []
+    if rows and not space.access.matches(rows):
         return None
     try:
         for row in rows:
@@ -198,7 +201,7 @@ def lookup(public, key, ref):
     issued = []
     with turn.store.write() as db:
         check_lease(db, run, now := turn.clock())
-        current = cached(db, run, key, now)
+        current = cached(db, run, used_key, now)
         if not current or tuple(hit) != tuple(current):
             return None
         try:
