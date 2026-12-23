@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 
+from ..activity import assistant
 from ..contracts import Rejected
 from ..media import clip_analysis, clips, vision
 from ..media import library as media
 from ..policy.egress import unquoted
+from ..workspace import artifacts
 from .excerpts import clean, clip
 
 _NO_IMAGE = re.compile(
@@ -113,6 +115,10 @@ def select(db, run, events, grants, enabled, now):
             info["image_gap"] = "not_requested"
         return [], info
     quoted, sources = media.candidates(db, run, [event], grants)
+    if not sources and event["reply_to"] and enabled:
+        if sent := assistant.quoted_images(db, run, event["reply_to"]):
+            info.update(image_count=len(sent), unexamined=0, images_incomplete=False)
+            return sent, info
     if not sources or not quoted and not (len(sources) == 1 and sources[0]["actor"] == run["actor"]):
         if record and "[图片]" in record:
             info["image_gap"] = "media_unavailable"
@@ -151,7 +157,10 @@ def load(turn, run, rows, data):
             slot.update(state="duplicate", same_as=original)
             continue
         try:
-            part, size = vision.png_part(media.load_for_run(turn.store, run, row["sha"]))
+            raw = (artifacts.verified(turn.store.root, row)
+                   if isinstance(row, dict) and row.get("source") == "assistant"
+                   else media.load_for_run(turn.store, run, row["sha"]))
+            part, size = vision.png_part(raw)
         except Rejected as exc:
             if str(exc) != "media_unavailable":
                 raise

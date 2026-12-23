@@ -70,6 +70,8 @@ class Session:
             return self.stop(task, self.history.render(obs))
         if not selected and space.products.latest and can_retry:
             return Repair("尚未选择附件，请用 attach 指明要交付的产物。")
+        if not selected and "asset://" in content and space.handles() and can_retry:
+            return Repair("微信纯文本不能显示 asset:// 链接，请用 attach 选中要发的 asset_id，并删掉正文里的 asset:// 链接。")
         media = bool(selected and not (notice or gap or active))
         if active and selected and not content.strip():
             content = next((a["summary"] for o in obs for a in o["result"].get("assets", ())

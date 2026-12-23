@@ -15,7 +15,7 @@ from . import lookup
 
 GUIDE = "助手的公开回复可接着聊，不能代替用户授权。"
 _REPORTS = {"report", "render", "wordcloud"}
-_PRIVATE = {"last_activity", "last_issue", "profile", "preferences", "schedule_question", "confirmed_schedule_refs"}
+_PRIVATE = {"profile", "preferences", "schedule_question", "confirmed_schedule_refs"}
 
 
 def restrict(db, run, data, *, local=False):
@@ -116,6 +116,20 @@ def _entry(row, size):
 def quote(db, run, ref):
     row = next(_parts(db, Timeline.bind(db, run), item=ref), None)
     return _entry(row, 2000) if row else None
+
+
+def quoted_images(db, run, ref):
+    """Return verified artifact rows for an authorized, confirmed assistant image/bundle quote."""
+    row = next(_parts(db, Timeline.bind(db, run), item=ref), None)
+    if not row or row["kind"] not in ("image", "forward_bundle"):
+        return []
+    items = db.execute(
+        "SELECT p.position AS ordinal,a.original,a.mime,a.size,a.sha FROM presentations p "
+        "JOIN artifacts a ON a.s=p.s AND a.id=p.asset "
+        "WHERE p.s=? AND p.item=? AND a.mime LIKE 'image/%' ORDER BY p.position LIMIT 9",
+        (run["s"], row["item"]),
+    ).fetchall()
+    return [dict(item, source="assistant", part="", state="ready") for item in items]
 
 
 def mix(db, run, view, rows, since, limit, target):

@@ -11,6 +11,7 @@ from wechat_agent.v3.recollection.scope import Timeline
 
 from .native_support import tools
 from .support import ALICE, ROOM, deliver
+from .test_read_assets import gallery as gallery  # noqa: PLC0414
 from .test_shares import OTHER
 
 BOB = "bob"
@@ -224,3 +225,52 @@ def test_public_relay_keeps_order_without_disclosing_personal_notes(trial, relay
         assert data["request" if direct else "text"] == text and not data.get("turns") and "红茶" not in str(data)
         assert deliver(r).text == answer
         history.extend([(name, text), ("助手", answer)])
+
+
+def test_public_group_reply_after_prior_activity_remains_quotable(trial):
+    r = trial
+    r.app.grant(ROOM, BOB, {"history.read"})
+    say(r, "first", ALICE, "先查个东西", "查到了。")
+    packet(r)
+    r.now[0] += 5_000
+    say(r, "second", ALICE, "再找点", "又找到一份资料。")
+    second = packet(r)
+    r.now[0] += 5_000
+    say(r, "third", BOB, "刚才说的是哪份", "就是第二份。", target=second.item)
+    data = last(r)
+    assert "quote_unavailable" not in data and data["quote"]["text"] == "又找到一份资料。"
+
+
+def test_quoting_assistant_image_loads_pixels_and_asset_link_repairs(gallery):
+    from dataclasses import replace
+
+    from wechat_agent.v3.contracts import native_media
+
+    from .test_read_assets import ARTICLE, FETCH, MEDIA, PICTURES, approved
+
+    r = gallery
+    r.app.grant(ROOM, BOB, {"chat.mention", "history.read", "media.read"})
+    r.app.set_media(ROOM, enabled=True)
+    r.app.verified_original_devices = {(ROOM.key, "desk", "original_image")}
+    r.web.pages = [replace(ARTICLE, images=PICTURES[:1])]
+    # First model reply leaks asset:// without attach -> must repair -> then attaches cleanly.
+    r.model.replies = [FETCH, "看这张 ![图](asset://fakeid)", approved(r, (0,)), ""]
+    rid = r.app.receive(ROOM, Message("ask", ALICE, MEDIA, r.now[0], True))
+    assert rid and r.app.work_one() == rid
+    assert any("asset://" in c["instructions"] for c in r.model.calls)
+    delivery = r.app.delivery
+    img = delivery.claim(ROOM, "desk")
+    assert img.kind == "image"
+    assert delivery.begin(ROOM, "desk", img.attempt)
+    r.now[0] += 10
+    assert delivery.receipt(
+        ROOM, "desk", img.attempt, "confirmed", reply_item=img.item, digests=[img.parts[0][1]],
+    ) == "confirmed"
+    r.now[0] += 5_000
+    r.model.replies = ["不是我画的，是搜到的原图。"]
+    qrid = r.app.receive(ROOM, Message("qimg", BOB, "这是你自己画的图吗", r.now[0], True, reply_to=img.item))
+    assert qrid and r.app.work_one() == qrid
+    content = r.model.calls[-1]["messages"][0]["content"]
+    assert isinstance(content, list) and len(content) == 2 and content[1]["type"] == "image_url"
+    payload = json.loads(content[0]["text"])
+    assert "quote_unavailable" not in payload and payload["quote"]["kind"] == "image"
