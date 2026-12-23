@@ -124,11 +124,14 @@ def direct_share(public, observations):
         selected = tuple(videos + images)
     parts = []
     if items:
+        meta = (items[0].get("meta") or "").strip()
         title = (items[0].get("title") or "").strip()
         body = (items[0].get("text") or "").strip()
-        if title:
-            parts.append(f"【{title}】")
-        if body and body != title:
+        if meta:
+            parts.append(meta)
+        if title and title not in meta:
+            parts.append(f"标题：{title}" if meta else f"【{title}】")
+        if body and body not in (title, "-"):
             parts.append(body[:600] + ("…" if len(body) > 600 else ""))
     text = "\n".join(parts).replace("@", "＠").strip()
     if not text and not selected:

@@ -56,19 +56,22 @@ class Page:
     provenance: Request | None = field(default=None, repr=False, compare=False)
     truncated: bool = False
     video_gap: str = ""
+    meta: str = ""
     links: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
     def media_request(self, url):
         return self.media_scope.request(self.url, url) if self.media_scope else None
 
     def without_secrets(self, fields):
-        title, text = self.title, self.text
+        title, text, meta = self.title, self.text, self.meta
         links = (self.video, *self.video_candidates, *self.images)
         for value in sorted(fields, key=len, reverse=True):
-            title, text = title.replace(value, "[已隐藏]"), text.replace(value, "[已隐藏]")
+            title = title.replace(value, "[已隐藏]")
+            text = text.replace(value, "[已隐藏]")
+            meta = meta.replace(value, "[已隐藏]")
         scope = replace(self.media_scope, private=frozenset(fields)) if self.media_scope else None
         safe = tuple((label, url) for label, url in self.links if not any(v in label or v in url for v in fields))
-        page = replace(self, title=title, text=text, media_scope=scope, links=safe)
+        page = replace(self, title=title, text=text, meta=meta, media_scope=scope, links=safe)
         if any(value in url for url in links for value in fields):
             return replace(page, video="", images=(), video_candidates=(), media_scope=None)
         return page

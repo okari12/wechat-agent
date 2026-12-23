@@ -63,6 +63,26 @@ def _text(value, limit=180):
     return " ".join(value.split())[:limit] if isinstance(value, str) else ""
 
 
+def _fmt_count(value):
+    if value is None or value == "" or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw or not raw.isdigit():
+            return raw[:16]
+        value = int(raw)
+    if isinstance(value, (int, float)):
+        n = int(value)
+        if n < 0:
+            return ""
+        return f"{n / 10000:.1f}万" if n >= 10000 else str(n)
+    return ""
+
+
+def _stats(*pairs):
+    return " ｜ ".join(f"{label}{val}" for label, raw in pairs if (val := _fmt_count(raw)))
+
+
 def _public(value):
     if not isinstance(value, str) or not value:
         return ""
@@ -105,9 +125,17 @@ def _note(page, raw, *, metadata, media):
     if not isinstance(note, dict) or (note.get("noteId") or note.get("id")) != note_id:
         return page
     title = _text(note.get("title"))
-    text, shortened = article(note.get("desc"))
+    raw_desc = note.get("desc")
+    cleaned_desc = raw_desc.replace("[话题]#", "") if isinstance(raw_desc, str) else raw_desc
+    text, shortened = article(cleaned_desc)
     if not title and not text:
         return page
+    user = note.get("user") or {}
+    author = _text(user.get("nickName") or user.get("nickname"), 60)
+    interact = note.get("interactInfo") or {}
+    stats = _stats(("👍", interact.get("likedCount")), ("⭐", interact.get("collectedCount")),
+                   ("💬", interact.get("commentCount")))
+    meta = f"📕 小红书 · {author or '小红书作者'}" + (f"（{stats}）" if stats else "") if (author or stats) else ""
     pictures = []
     for item in (note.get("imageList") or [])[:16]:
         if isinstance(item, dict):
@@ -128,7 +156,7 @@ def _note(page, raw, *, metadata, media):
         if type(value) in (int, float) and value > 0:
             duration = value/1000 if value > 10000 else value
     clips = _urls(streams_found)
-    return replace(page, status="partial" if shortened else "ok", title=title, text=text, channel="note",
+    return replace(page, status="partial" if shortened else "ok", title=title, text=text, channel="note", meta=meta,
                    images=tuple(pictures[:MAX_SHARE_IMAGES]), video=clips[0] if clips else "", video_candidates=clips, duration=duration)
 
 
@@ -163,7 +191,14 @@ def _selected_video(page, part, metadata, media):
     title, text = _text(info.get("title")), _text(info.get("desc"), 5800)
     if len(items) > 1:
         title = f"{title[:115]} · P{index} {_text(row.get('part'), 50)}"
-    result = replace(page, title=title, text=text, status="partial", channel="bilibili",
+    author = _text((info.get("owner") or {}).get("name"), 60)
+    dur_str = f"{duration // 60}:{duration % 60:02d}" if duration > 0 else ""
+    stat = info.get("stat") or {}
+    stats = _stats(("▶ ", stat.get("view")), ("👍 ", stat.get("like")),
+                   ("🪙 ", stat.get("coin")), ("⭐ ", stat.get("favorite")))
+    head = (f"📺 B站 · UP主「{author or 'UP主'}」" + (f"（时长 {dur_str}）" if dur_str else "")) if (author or dur_str or stats) else ""
+    meta = "\n".join(p for p in (head, stats) if p)
+    result = replace(page, title=title, text=text, status="partial", channel="bilibili", meta=meta,
                      video="", images=(), duration=duration)
     if not media or type(cid) is not int or cid < 1:
         return result
@@ -218,6 +253,10 @@ def _douyin(page, raw, *, metadata, media):
     if str(item.get("aweme_id", "")) != ident:
         return type(page)("unreadable", page.url)
     author = _text((item.get("author") or {}).get("nickname"), 80)
+    stat = item.get("statistics") or {}
+    stats = _stats(("👍", stat.get("digg_count")), ("💬", stat.get("comment_count")),
+                   ("⭐", stat.get("collect_count")))
+    meta = f"🎵 抖音 · {author or '抖音作者'}" + (f"（{stats}）" if stats else "") if (author or stats) else ""
     text, clipped = article(item.get("desc"))
     video = item.get("video") or {}
     images = []
@@ -228,7 +267,7 @@ def _douyin(page, raw, *, metadata, media):
     clips = _urls((video.get("play_addr") or {}).get("url_list"))
     duration = video.get("duration") or item.get("duration")
     seconds = duration / 1000 if type(duration) in (int, float) and duration > 0 else 0
-    return replace(page, channel="douyin", status="partial" if clipped or not text else "ok",
+    return replace(page, channel="douyin", status="partial" if clipped or not text else "ok", meta=meta,
                    title=author, text=text, images=_urls(images, MAX_SHARE_IMAGES) or cover, duration=seconds,
                    video=clips[0] if clips else "", video_candidates=clips)
 

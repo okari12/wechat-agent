@@ -88,16 +88,17 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
             ref = register(public, url, title)
         incomplete = page.status == "partial" or len(text) < len(body)
         coverage = "snippet" if search and not primary else "excerpt" if incomplete else "article"
-        items.append(
-            {
-                "ref": ref,
-                "source": host,
-                "title": title,
-                "text": text,
-                "coverage": coverage,
-                "citation": _citation(url, getattr(public.turn.web, "sites", None)),
-            }
-        )
+        item = {
+            "ref": ref,
+            "source": host,
+            "title": title,
+            "text": text,
+            "coverage": coverage,
+            "citation": _citation(url, getattr(public.turn.web, "sites", None)),
+        }
+        if page.meta:
+            item["meta"] = safe_text(page.meta)
+        items.append(item)
         if page.links and not search and (links := page_links(public, page)):
             items[-1]["links"] = links
         if page.truncated:
