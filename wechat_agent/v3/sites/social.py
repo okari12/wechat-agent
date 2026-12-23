@@ -136,13 +136,22 @@ def _note(page, raw, *, metadata, media):
     stats = _stats(("👍", interact.get("likedCount")), ("⭐", interact.get("collectedCount")),
                    ("💬", interact.get("commentCount")))
     meta = f"📕 小红书 · {author or '小红书作者'}" + (f"（{stats}）" if stats else "") if (author or stats) else ""
-    pictures = []
-    for item in (note.get("imageList") or [])[:16]:
+    pictures, live_videos = [], []
+    for idx, item in enumerate((note.get("imageList") or [])[:16], 1):
         if isinstance(item, dict):
             links = item.get("infoList") or [{}]
             url = _public(item.get("url") or item.get("urlDefault") or links[-1].get("url"))
             if url and url not in pictures:
                 pictures.append(url)
+            if item.get("livePhoto") and isinstance(st := item.get("stream"), dict):
+                lv = []
+                for name in ("h264", "h265"):
+                    for entry in (st.get(name) or [])[:4]:
+                        if isinstance(entry, dict):
+                            lv.append(entry.get("masterUrl"))
+                            lv.extend(_urls(entry.get("backupUrls")))
+                if lv_urls := _urls(lv):
+                    live_videos.append((idx, lv_urls))
     streams_found, duration = [], 0
     if note.get("type") == "video":
         source = note.get("video") or {}
@@ -157,7 +166,8 @@ def _note(page, raw, *, metadata, media):
             duration = value/1000 if value > 10000 else value
     clips = _urls(streams_found)
     return replace(page, status="partial" if shortened else "ok", title=title, text=text, channel="note", meta=meta,
-                   images=tuple(pictures[:MAX_SHARE_IMAGES]), video=clips[0] if clips else "", video_candidates=clips, duration=duration)
+                   images=tuple(pictures[:MAX_SHARE_IMAGES]), video=clips[0] if clips else "",
+                   video_candidates=clips, videos=tuple(live_videos[:MAX_SHARE_IMAGES]), duration=duration)
 
 
 def _video(page, raw, *, metadata, media):

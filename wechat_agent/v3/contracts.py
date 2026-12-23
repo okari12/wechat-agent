@@ -22,7 +22,8 @@ def native_media(kinds):
     """Proof of the observed WeChat shape, separate from input byte hashes."""
     kinds = list(kinds)
     if (not kinds or kinds == ["video"] or kinds == ["text"] or kinds.count("image") > MAX_SHARE_IMAGES
-            or kinds.count("video") > 1 or "text" in kinds[1:] or any(k not in ("text", "image", "video") for k in kinds)):
+            or kinds.count("video") > MAX_SHARE_IMAGES or len([k for k in kinds if k != "text"]) > MAX_SHARE_IMAGES + 1
+            or "text" in kinds[1:] or any(k not in ("text", "image", "video") for k in kinds)):
         raise Rejected("invalid_packet")
     return {"method": "native_card" if len(kinds) > 1 else "native_image", "parts": kinds}
 

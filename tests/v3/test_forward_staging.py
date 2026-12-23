@@ -336,7 +336,7 @@ def test_explicit_authorization_and_no_business_group_as_staging():
         [],
         ["text"],
         ["video"],
-        ["text", "video", "video"],
+        ["video"] * 13,
         ["image", "text"],
         ["image"] * 13,
         ["file", "image"],
@@ -669,3 +669,30 @@ def test_forward_ui_matches_wechat4_multiselect_sender_prefixed_labels():
     assert forward_ui._matches(image_node, "image", "") is True
     assert forward_ui._matches(text_node, "text", "【我完蛋了】\n打开终端敲汉字了") is True
     assert forward_ui._matches(wrong_node, "video", "") is False
+
+
+def test_multi_live_photo_bundle_preserves_order_and_delivers_multiple_videos(clips, tmp_path, desk, movies):
+    r = clips
+    grant(r)
+    r.app.set_web(ROOM, enabled=True, auto=True)
+    r.app.set_video(ROOM, enabled=True, max_images=6)
+    v1, v2 = "https://cdn.example/live1.mp4", "https://cdn.example/live2.mp4"
+    img2 = "https://cdn.example/photo2.png"
+    r.files[v1] = movies[0].read_bytes()
+    r.files[v2] = movies[1].read_bytes()
+    r.files[img2] = picture("blue")
+    r.reader.response = replace(
+        r.reader.response,
+        video="",
+        video_candidates=(),
+        images=("https://cdn.example/cover1.png", img2, "https://cdn.example/cover3.png"),
+        videos=((1, (v1,)), (3, (v2,))),
+    )
+    rid = incoming_card(r, "live-multi")
+    assert rid and r.app.work_one() == rid and not r.model.calls
+    with (running_gateway(r.app) as http, Device(tmp_path / "d", http, ROOM, "desk") as device):
+        assert device.poll(desk.ready, desk.submit, formats=FORMATS) == "confirmed"
+    with r.app.store.read() as db:
+        row = db.execute("SELECT kind, state, receipt FROM outbox WHERE run=?", (rid,)).fetchone()
+        assert row["kind"] == "forward_bundle" and row["state"] == "confirmed"
+        assert json.loads(row["receipt"])["native"] == {"method": "native_card", "parts": ["text", "video", "image", "video"]}

@@ -266,16 +266,18 @@ def voice_step(device, export):
     return True
 
 
-def receive_video(device, packet, folder):
+def receive_video(device, packet, folder, *, filename="clip.mp4", with_sha=False):
     size, checksum = packet["size"], packet["sha256"]
     if (type(size) is not int or not 16 <= size <= video.MAX_SIZE
             or not isinstance(checksum, str) or len(checksum) != 64):
         raise Rejected("invalid_video")
-    path = folder / "clip.mp4"
+    path = folder / filename
     value = sha256()
     with path.open("xb") as out:
         for offset in range(0, size, video.CHUNK):
             request = {"attempt": identifier(packet["attempt"]), "offset": offset}
+            if with_sha:
+                request["sha256"] = checksum
             expected = min(video.CHUNK, size-offset)
             with device.http.stream("POST", "outbox/chunk", json=request, headers=device.headers()) as response:
                 response.raise_for_status()

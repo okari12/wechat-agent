@@ -136,7 +136,7 @@ class _Channel:
                         size, checksum = video_info(self.app.store.root, path)
                         with self.app.store.read() as db:
                             cfg = video.settings(db, self.scope.key)
-                        if path != packet.asset or checksum != expected or not cfg.enabled or size > cfg.send_mb * video.MiB:
+                        if (packet.kind != "forward_bundle" and path != packet.asset) or checksum != expected or not cfg.enabled or size > cfg.send_mb * video.MiB:
                             raise ValueError("invalid_video")
                         ordered.append({"kind": "video", "sha256": expected, "size": size})
                         continue
@@ -272,9 +272,12 @@ class _Channel:
                 raise Rejected("invalid_claim")
             return self._claim(data["ready"], lease, formats, proof)
         if path == "/v3/outbox/chunk":
-            if set(data) != {"attempt", "offset"}:
+            if set(data) - {"sha256"} != {"attempt", "offset"}:
                 raise Rejected("invalid_chunk")
-            name = app.delivery.video_asset(scope, device, identifier(data["attempt"]), lease)
+            sha = data.get("sha256", "")
+            if sha and (not isinstance(sha, str) or len(sha) != 64):
+                raise Rejected("invalid_chunk")
+            name = app.delivery.video_asset(scope, device, identifier(data["attempt"]), lease, checksum=sha)
             return read_chunk(app.store.root, name, data["offset"])
         if path == "/v3/outbox/begin":
             if set(data) - {"originals"} != {"attempt"}:

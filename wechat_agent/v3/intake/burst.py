@@ -60,7 +60,7 @@ def remember_candidate(db, scope, msg, now, *, handled):
         return
     s, actor = scope["s"], msg.actor
     db.execute("DELETE FROM mention_candidates WHERE s=? AND expires<?", (s, now))
-    question = (msg.kind == "text" and short(msg) and msg.text.rstrip().endswith(("?", "？"))
+    question = (msg.kind == "text" and short(msg)
                 and len(msg.text.strip()) > 1 and not directed_elsewhere(msg))
     if handled or not (question or msg.kind == "image"):
         db.execute("DELETE FROM mention_candidates WHERE s=? AND actor=?", (s, actor))

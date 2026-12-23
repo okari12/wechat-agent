@@ -257,3 +257,15 @@ def test_free_participation_skips_followup_after_mentioning_other(trial, fast):
     assert app.receive(ROOM, Message("m2", ALICE, "你到底在干嘛", now[0])) is None
     now[0] += 65_000
     assert app.receive(ROOM, Message("m3", ALICE, "今天晚饭吃啥", now[0])) is not None
+
+
+def test_empty_mention_binds_recent_non_question_and_persona_is_in_system_prompt(trial):
+    app, now = trial.app, trial.now
+    app.set_persona(ROOM, name="刻晴", style="你是刻晴，做事利落。")
+    trial.model.replies = ["好的，这就看。"]
+    assert app.receive(ROOM, Message("stmt", ALICE, "人设提示词看下", now[0])) is None
+    now[0] += 7_000
+    rid = app.receive(ROOM, Message("poke", ALICE, "", now[0], addressed=True))
+    assert rid and app.work_one() == rid
+    assert "你是刻晴，做事利落。" in trial.model.calls[0]["instructions"]
+    assert "人设提示词看下" in trial.model.calls[0]["messages"][0]["content"]

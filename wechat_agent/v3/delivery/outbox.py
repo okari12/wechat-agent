@@ -54,7 +54,7 @@ def _put(db, s, rid, now, part, kind, text, asset, *, route, handles=(), deadlin
     if kind == "text" and ("reply_unsupported" in reasons or route.mentions):
         run = db.execute("SELECT * FROM runs WHERE s=? AND id=?", (s, rid)).fetchone()
         prefix = _prefix(scene.reply_targets(db, run), route)
-        if prefix and len(text) + len(prefix) < 2000:
+        if prefix and not text.lstrip().startswith((prefix, prefix.replace("@", "＠"))) and len(text) + len(prefix) < 2000:
             text = prefix + " " + text
             actual.update(text_prefix=True, prefix_size=len(prefix) + 1)
     item = identity()
@@ -346,15 +346,22 @@ class Delivery:
             return packet
         return self.notice(s, device, packet, (row["kind"], reason, caption))
 
-    def video_asset(self, scope, device, attempt, lease):
+    def video_asset(self, scope, device, attempt, lease, *, checksum=""):
         with self.store.read() as db:
             now, s = self.clock(), scope.key
             row = _get(db, s, device, attempt)
             if (not devices.require(db, s, device, lease, now) or row["state"] != "leased" or
-                    row["kind"] not in ("video", "forward_bundle") or not row["asset"].endswith(".mp4") or
+                    row["kind"] not in ("video", "forward_bundle") or
                     row["current"] != attempt or row["until_ms"] <= now or
                     not db.execute("SELECT 1 FROM attempt_leases WHERE s=? AND attempt=? AND lease=?",
                                    (s, attempt, lease)).fetchone() or not _can_send(db, row, now)):
+                raise Rejected("invalid_chunk")
+            if checksum and row["kind"] == "forward_bundle":
+                match = next((p for p, sha in _parts(db, row) if p.endswith(".mp4") and sha == checksum), "")
+                if not match:
+                    raise Rejected("invalid_chunk")
+                return match
+            if not row["asset"].endswith(".mp4"):
                 raise Rejected("invalid_chunk")
             return row["asset"]
 

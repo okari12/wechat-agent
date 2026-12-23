@@ -36,7 +36,7 @@ class MediaAccess:
 
     def matches(self, rows):
         videos = sum(r["mime"] == "video/mp4" for r in rows)
-        return not rows or self.can_deliver and videos <= 1 and len(rows) - videos <= self.limit and all(r["source"] != "inspection" for r in rows)
+        return not rows or self.can_deliver and videos <= max(1, self.limit) and len(rows) - videos <= self.limit and len(rows) <= self.limit + 1 and all(r["source"] != "inspection" for r in rows)
 
     def previous(self, db, workspace, event):
         if not self.can_deliver or self.denial or event.get("binding") or event.get("record"):

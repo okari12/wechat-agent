@@ -237,7 +237,7 @@ class Collector:
         return {row[0] for row in db.execute(
             "SELECT target FROM media_reads WHERE s=? AND run=? AND target LIKE 'video:%'", self.key[:2])}
 
-    def _clip_asset(self, ref, page, timeout, inspect):
+    def _clip_asset(self, ref, page, timeout, inspect, *, ordinal=1):
         """Inspect-only reads publish sampled pixels, never the video."""
         if self.access.clip_denial:
             return self.access.clip_denial
@@ -266,11 +266,11 @@ class Collector:
                 settle = partial(self._settle, key, 0)
                 interrupts.check(self.turn, self.run)
                 if inspect:
-                    return {"preview": self.workspace.publish("inspection", 1, (preview, "image/png", preview), settle=settle)}
-                handle = self.workspace.publish(ref, 1, (path, "video/mp4", preview), settle=settle)
+                    return {"preview": self.workspace.publish("inspection", ordinal, (preview, "image/png", preview), settle=settle)}
+                handle = self.workspace.publish(ref, ordinal, (path, "video/mp4", preview), settle=settle)
                 return {
                     "ref": ref,
-                    "ordinal": 1,
+                    "ordinal": ordinal,
                     "asset_id": handle,
                     "kind": "video",
                     "mime": "video/mp4",
@@ -287,17 +287,31 @@ class Collector:
         except (ValueError, OSError):
             return "media_unreadable"
 
-    def gather_clip(self, ref, page, reply, timeout, *, inspect=False):
-        result = self._clip_asset(ref, page, timeout, inspect)
+    def gather_clip(self, ref, page, reply, timeout, *, inspect=False, ordinal=1):
+        result = self._clip_asset(ref, page, timeout, inspect, ordinal=ordinal)
         if isinstance(result, str):
-            reply.setdefault("gaps", []).append({"ref": ref, "safe_code": result, "kind": "video"})
+            reply.setdefault("gaps", []).append({"ref": ref, "ordinal": ordinal, "safe_code": result, "kind": "video"})
             if result == "media_unavailable" and (not page or not page.video):
                 reply.setdefault("hint", "本页未找到可用视频流，可跟进详情页或核对其他公开来源。")
+            return False
         elif inspect:
             reply.update(result, coverage="sampled_frames")
         else:
             reply.setdefault("assets", []).append(result)
             reply.setdefault("asset_ids", []).append(result["asset_id"])
+        return True
+
+    def gather_clips(self, ref, page, reply, timeout):
+        done = set()
+        end = time.monotonic() + max(timeout, 0)
+        for ordinal, urls in page.videos[: min(self.limit, MAX_VIDEO_CANDIDATES)]:
+            left = end - time.monotonic()
+            if left < 2:
+                break
+            sub = replace(page, video=urls[0], video_candidates=urls, videos=(), duration=0, video_bytes=0)
+            if self.gather_clip(ref, sub, reply, left, inspect=False, ordinal=ordinal):
+                done.add(ordinal)
+        return done
 
     def gather(self, candidates, reply, timeout, *, search=False, pages):
         if not self.asked or self.denial or not candidates:
@@ -319,7 +333,9 @@ class Collector:
             else:
                 seen.add(key)
                 queue.append((ref, ordinal, url, key))
-        reply.update(assets=[], asset_ids=[], gaps=gaps)
+        reply.setdefault("assets", [])
+        reply.setdefault("asset_ids", [])
+        reply.setdefault("gaps", []).extend(gaps)
         # Refill rejected slots in order. Never start more downloads than the remaining slots.
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="public-image") as pool:
             while queue:

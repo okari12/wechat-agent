@@ -238,7 +238,7 @@ class Transfer:
         else:
             if kind == "video":
                 path, send, limit = data, self.gui.send_file, video.MAX_SIZE
-                sha = self.payload.video_sha256
+                sha = self.payload.checksums()[len(self.ids)]
             else:
                 path, send, limit = folder / f"image-{len(self.ids)}.{image_extension(data)}", self.gui.send_image, len(data)
                 path.write_bytes(data)

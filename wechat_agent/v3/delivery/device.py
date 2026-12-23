@@ -42,6 +42,8 @@ class Payload:
     video: Path | None = None
     originals: tuple[bytes, ...] = ()
     video_sha256: str = ""
+    videos: tuple[Path, ...] = ()
+    video_sha256s: tuple[str, ...] = ()
     document: Path | None = None
     document_sha256: str = ""
     address: dict | None = None
@@ -51,12 +53,14 @@ class Payload:
 
     def ordered(self):
         images = iter(self.originals)
+        clips = iter(self.videos or ((self.video,) if self.video else ()))
         # Older image-only journals and callbacks have no explicit part order.
         for kind in self.order or ("image",) * len(self.originals):
-            yield kind, self.text if kind == "text" else self.video if kind == "video" else next(images)
+            yield kind, self.text if kind == "text" else next(clips) if kind == "video" else next(images)
 
     def checksums(self):
-        return tuple(self.video_sha256 if kind == "video" else
+        vshas = iter(self.video_sha256s or ((self.video_sha256,) if self.video_sha256 else ()))
+        return tuple(next(vshas) if kind == "video" else
                      sha256(data.encode() if kind == "text" else data).hexdigest() for kind, data in self.ordered())
 
 
@@ -442,10 +446,19 @@ class Device(AbstractContextManager):
                     if "video" in payload.order:
                         if "video" not in formats:
                             raise Rejected("unsupported_video")
-                        part = packet["originals"][payload.order.index("video")]
                         folder = pending.enter_context(TemporaryDirectory(prefix="v3-submit-", dir=self.path.parent))
-                        path = transfer.receive_video(self, {**part, "attempt": attempt}, Path(folder))
-                        payload = replace(payload, video=path, video_sha256=part["sha256"])
+                        paths, shas = [], []
+                        for idx, kind in enumerate(payload.order):
+                            if kind != "video":
+                                continue
+                            part = packet["originals"][idx]
+                            paths.append(transfer.receive_video(
+                                self, {**part, "attempt": attempt}, Path(folder),
+                                filename=f"clip-{idx}.mp4", with_sha=True,
+                            ))
+                            shas.append(part["sha256"])
+                        payload = replace(payload, video=paths[0], video_sha256=shas[0],
+                                          videos=tuple(paths), video_sha256s=tuple(shas))
                     if payload.order and "native_media" in formats:
                         def active():
                             return self.post("outbox/staging", {"attempt": attempt})["active"] is True

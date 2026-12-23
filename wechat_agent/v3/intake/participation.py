@@ -199,7 +199,7 @@ def prompt(turn, run, actions):
         data = {"text": text, "mode": mode, "stickers": labels, "role": {"name": role["name"], "style": role["style"]}}
         if nearby := scene.nearby(db, run):
             data["nearby"] = nearby
-    instructions = _PROMPT + (_LOOKUP_HINT if can_search else "")
+    instructions = f"{role['style']}\n\n{_PROMPT}" + (_LOOKUP_HINT if can_search else "")
     if labels:
         instructions += "也可只发一张已有表情，输出 [表情:标签]，标签必须来自 stickers。"
     quick = partial(turn.fast_infer, run, "participation", instructions, data, timeout_s=3,

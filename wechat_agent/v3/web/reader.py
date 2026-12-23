@@ -52,6 +52,7 @@ class Page:
     image_ordinals: tuple[int, ...] = ()
     image_slots: int = 0
     video_candidates: tuple[str, ...] = field(default=(), repr=False)
+    videos: tuple[tuple[int, tuple[str, ...]], ...] = field(default=(), repr=False)
     media_scope: MediaScope | None = field(default=None, repr=False, compare=False)
     provenance: Request | None = field(default=None, repr=False, compare=False)
     truncated: bool = False
@@ -64,7 +65,7 @@ class Page:
 
     def without_secrets(self, fields):
         title, text, meta = self.title, self.text, self.meta
-        links = (self.video, *self.video_candidates, *self.images)
+        links = (self.video, *self.video_candidates, *self.images, *(u for _, cs in self.videos for u in cs))
         for value in sorted(fields, key=len, reverse=True):
             title = title.replace(value, "[已隐藏]")
             text = text.replace(value, "[已隐藏]")
@@ -73,7 +74,7 @@ class Page:
         safe = tuple((label, url) for label, url in self.links if not any(v in label or v in url for v in fields))
         page = replace(self, title=title, text=text, meta=meta, media_scope=scope, links=safe)
         if any(value in url for url in links for value in fields):
-            return replace(page, video="", images=(), video_candidates=(), media_scope=None)
+            return replace(page, video="", images=(), video_candidates=(), videos=(), media_scope=None)
         return page
 
 

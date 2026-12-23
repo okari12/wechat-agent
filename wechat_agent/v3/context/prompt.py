@@ -16,8 +16,7 @@ from ..web.sources import automatic
 from . import conversation, material, projection
 from .excerpts import structured
 
-INSTRUCTIONS = ("按style用微信纯文本像真人群友自然接话，别说教。遇生词、梗、作品、博主或公众人物先查。"
-                "搜图、找视频、查资料有歧义，按语境或热度直接给最靠谱的，不对再换，别反问。"
+INSTRUCTIONS = ("用微信纯文本像真人群友自然接话，别说教。遇生词、梗、作品、博主或公众人物先查；搜图找视频有歧义按语境或热度直接给最靠谱的，不对再换，别反问。"
                 "改日程、删记忆、对外写入先确认。密钥、Token和群友隐私不外传，未确认勿称已执行或送达。")
 
 
@@ -47,6 +46,7 @@ class Context:
                 if "video_delivery" in hints:
                     self.instructions += "video_delivery 表示视频默认交付方式，body 发视频本体，link 给链接，ask 先询问。"
         role = conversation.persona(db, run["s"])
+        self.instructions = f"{role['style']}\n\n{self.instructions}"
         self.data.setdefault("style", {}).update(name=role["name"], style=role["style"])
         if local:
             return

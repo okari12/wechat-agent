@@ -119,9 +119,17 @@ def direct_share(public, observations):
     assets = [a for a in result.get("assets", ()) if a.get("asset_id")]
     selected = ()
     if public.access.can_deliver and assets:
-        videos = [a["asset_id"] for a in assets if a.get("kind") == "video"][:1]
-        images = [a["asset_id"] for a in assets if a.get("kind") != "video"][: public.access.limit]
-        selected = tuple(videos + images)
+        limit = public.access.limit
+        picked, imgs, vids = [], 0, 0
+        for a in assets:
+            if a.get("kind") == "video":
+                if vids < max(1, limit) and len(picked) < limit + 1:
+                    picked.append(a["asset_id"])
+                    vids += 1
+            elif imgs < limit and len(picked) < limit + 1:
+                picked.append(a["asset_id"])
+                imgs += 1
+        selected = tuple(picked)
     parts = []
     if items:
         meta = (items[0].get("meta") or "").strip()

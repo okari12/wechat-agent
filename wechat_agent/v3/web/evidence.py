@@ -57,7 +57,8 @@ def _citation(url, sites=None):
 def collect(public, pairs, attempts, *, search, primary=False, visual=False, cached=None, native_images=()):
     items, candidates, gaps, pages = [], [], [], {}
     end = time.monotonic() + public.timeout
-    video = not search and len(pairs) == 1 and (public.access.clip or public.auto_clip and pairs[0][1].video)
+    video = not search and len(pairs) == 1 and (public.access.clip or public.auto_clip and bool(pairs[0][1].video))
+    live_clips = not search and len(pairs) == 1 and public.auto_clip and bool(pairs[0][1].videos) and not public.access.clip_denial
     images = not video or public.album and pairs[0][1].images and not public.access.denial
     denied_x = excludes_x(public.routes.request)
     # Preserve original positions across pages and across restarts, not across independent links.
@@ -142,8 +143,14 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
             reply.update(assets=cached, asset_ids=[a["asset_id"] for a in cached])
         return reply
     online_clip = bool(video and not pairs[0][1].video and web_clips.online_enabled())
-    if (items or candidates or online_clip) and public.include_media:
-        if images and (not video or candidates):
+    if (items or candidates or online_clip or live_clips) and public.include_media:
+        done_live = set()
+        if live_clips:
+            done_live = public.media.gather_clips(*pairs[0], reply, max(0, end - time.monotonic()))
+            if done_live:
+                candidates = [(r, o, u) for r, o, u in candidates if o not in done_live]
+                reply["safe_code"] = "ok"
+        if images and (not video or candidates) and (candidates or not done_live):
             public.media.gather(candidates, reply, public.timeout, search=search, pages=pages)
             if gaps:
                 reply["gaps"] = (gaps + reply.get("gaps", []))[:MAX_SHARE_IMAGES]
@@ -155,6 +162,9 @@ def collect(public, pairs, attempts, *, search, primary=False, visual=False, cac
             public.media.gather_clip(*pairs[0], reply, max(0, end - time.monotonic()), inspect=public.inspect_clip)
             if reply.get("assets") or reply.get("preview"):
                 reply["safe_code"] = "ok"
+        if done_live and reply.get("assets"):
+            reply["assets"].sort(key=lambda a: a.get("ordinal", 0))
+            reply["asset_ids"] = [a["asset_id"] for a in reply["assets"]]
     return reply
 
 
