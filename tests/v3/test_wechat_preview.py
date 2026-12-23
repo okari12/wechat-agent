@@ -1,13 +1,53 @@
 """Windows ordinary image exports are identified by the WeChat message, not save time."""
 import hashlib
 import io
+import sys
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from adapters.windows_wechat.v3.preview import PhotoSource, PictureSave, RecordViewer
+from adapters.windows_wechat.v3.bridge import _foreground
+from adapters.windows_wechat.v3.preview import (
+    PhotoSource,
+    PictureSave,
+    RecordViewer,
+    preview_windows,
+)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_timeout_only_closes_this_exports_save_dialog_then_preview(monkeypatch, interrupted):
+    old = ("Qt51514QWindowIcon", "图片和视频")
+    windows = {1: ("main", ""), 2: old, 3: ("#32770", "保存")}
+    closed, restored, focus = [], [], [1]
+
+    def close(h, msg, *_):
+        assert msg == 16
+        closed.append(h)
+        windows.pop(h)
+        if focus[0] == h:
+            focus[0] = 0
+
+    gui = SimpleNamespace(IsWindow=windows.__contains__, IsWindowVisible=windows.__contains__, PostMessage=close,
+                          EnumWindows=lambda f, a: [f(h, a) for h in windows], GetForegroundWindow=lambda: focus[0],
+                          GetClassName=lambda h: windows[h][0], GetWindowText=lambda h: windows[h][1],
+                          IsWindowEnabled=lambda _: True, SetForegroundWindow=restored.append)
+    monkeypatch.setitem(sys.modules, "win32gui", gui)
+    monkeypatch.setitem(sys.modules, "win32con", SimpleNamespace(WM_CLOSE=16))
+    monkeypatch.setitem(sys.modules, "uiautomation", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "win32process", SimpleNamespace(GetWindowThreadProcessId=lambda h: (1, 8 if h == 7 else 9)))
+    with pytest.raises(TimeoutError), preview_windows(SimpleNamespace(main_hwnd=1, pid=9), images=True):
+        windows.update({4: old, 5: ("#32770", "保存"), 6: ("#32770", "私密对话"), 7: old})
+        focus[0] = 6
+        assert _foreground() == "fg=#32770"
+        focus[0] = 5
+        assert _foreground() == "fg=#32770:保存"
+        if interrupted:
+            focus[0] = 7
+        raise TimeoutError
+    assert closed == [5, 4] and restored == ([] if interrupted else [1])
 
 
 def jpeg(size=(240, 320)):

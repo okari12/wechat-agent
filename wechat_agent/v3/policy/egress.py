@@ -8,8 +8,6 @@ from urllib.parse import unquote, urlsplit
 from wechat_agent.core.links import URL_RE
 
 from ..contracts import Rejected
-from ..sites.requests import MediaRequest, Request
-from ..web.http import Unsafe, public_url, target
 
 _PRIVATE = re.compile(
     r"“.*?(?:”|$)|「.*?(?:」|$)|『.*?(?:』|$)|《.*?(?:》|$)|‘.*?(?:’|$)|"
@@ -123,6 +121,10 @@ def redact(value, field_name=""):
 
 def destination(url, *, route=None, withheld=()):
     """URL structure is checked on every hop. Only prose goes through numeric PII detection."""
+    # Local trace readers use the redactors without loading any HTTP transport.
+    from ..sites.requests import MediaRequest, Request
+    from ..web.http import Unsafe, public_url, target
+
     media = isinstance(route, MediaRequest)
     if route is not None and not isinstance(route, (Request, MediaRequest)):
         raise Unsafe("egress_denied")
@@ -160,6 +162,8 @@ def _contains_private(value, withheld):
 
 
 def query(value, *, withheld=()):
+    from ..web.http import Unsafe, public_url
+
     if not isinstance(value, str) or len(value) > 256:
         raise Rejected("invalid_query", field="query")
     value = normalized(value).strip()
@@ -217,6 +221,8 @@ class Site:
 
     @classmethod
     def bind(cls, text, sources):
+        from ..web.http import target
+
         if not re.search(r"同站|站内|本站|原站|该网站|所在(?:的)?网站|(?:只|仅|限).{0,12}(?:站点|域名|官网|网站)", text):
             return cls()
         refs = list(sources.values())

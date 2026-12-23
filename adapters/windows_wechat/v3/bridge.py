@@ -8,12 +8,25 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from wechat_agent.v3.activity.trace_detail import foreground
 from wechat_agent.v3.contracts import Rejected
 from wechat_agent.v3.delivery.devices import READ_STATES
 
 from ..managed import CacheRetention
 from .inbound import Inbox, check_account
 from .media_worker import MediaPump
+
+
+def _foreground():
+    try:
+        import win32gui
+
+        hwnd = win32gui.GetForegroundWindow()
+        kind = win32gui.GetClassName(hwnd)
+        title = win32gui.GetWindowText(hwnd) if kind == "#32770" or kind.startswith("Qt") else ""
+        return "fg=" + foreground(kind, title)
+    except Exception:  # noqa: BLE001 - a transient window must not break a heartbeat
+        return ""
 
 
 def client_for(endpoint, token, *, ca=None):
@@ -86,7 +99,9 @@ class Bridge(Loop):
     def _heartbeat(self, read, desktop):
         data = (read, desktop, self.inbox.rejected, self.device.counters())
         if self._last != data or time.monotonic() >= self._next:
-            valid = self.device.heartbeat(read=read, desktop=desktop, rejected=self.inbox.rejected)
+            detail = _foreground() if desktop in ("unfocused", "wrong_window", "window_unavailable") else ""
+            valid = self.device.heartbeat(read=read, desktop=desktop, rejected=self.inbox.rejected,
+                                          **({"detail": detail} if detail else {}))
             if self.device.yield_preview:
                 self.media.cancel.set()
             self._next = time.monotonic() + min(1 if desktop == "reading_media" else 10, valid / 3000)

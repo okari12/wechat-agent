@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from threading import BoundedSemaphore
 
+from ..activity.trace_detail import MEDIA_REASONS
 from ..contracts import (
     MAX_SHARE_IMAGES,
     Message,
@@ -242,9 +243,15 @@ class _Channel:
             if action == "pending" and route != "/v3/voice" and set(data) == {"source"}:
                 return {route[4:]: channel.tickets(scope, data["source"])}
             if action == "unavailable":
-                if set(data) != {"ticket"}:
+                options = {}
+                if route in ("/v3/media", "/v3/clips") and "reason" in data:
+                    reason = data["reason"]
+                    if not isinstance(reason, str) or reason not in MEDIA_REASONS:
+                        raise Rejected("invalid_reason")
+                    options["reason"] = reason
+                if set(data) != {"ticket", *options}:
                     raise Rejected("invalid_ticket")
-                return {"state": channel.unavailable(scope, data["ticket"], guard=self.guard(lease))}
+                return {"state": channel.unavailable(scope, data["ticket"], guard=self.guard(lease), **options)}
         if path == "/v3/history":
             rows = data.get("events")
             if set(data) != {"events"} or not isinstance(rows, list) or not 1 <= len(rows) <= 128:

@@ -54,12 +54,12 @@ class MediaPump:
                     self._missing[clip] = clips.identity(full)
                     return None
                 if expected is None or self.cancel.is_set():
-                    return {}
+                    return transfer.Unavailable("cancelled" if self.cancel.is_set() else "target_changed")
                 return self.factory.fetch_clip(chat, scope, self.cancel, row, full)
 
             def export(key, paths):
                 if self.cancel.is_set():
-                    return None
+                    return None if self.voice else transfer.Unavailable("cancelled", retry=True)
                 factory = self.factory
                 if not self._using_ui or paths == ("video",):
                     factory = getattr(factory, "local", factory)
@@ -70,9 +70,13 @@ class MediaPump:
                             if not clip or clip[1] != key:
                                 return None
                             files = capture(key, paths, missing_video=missing_video, expected_clip=expected)
-                            return {} if self.cancel.is_set() else files
+                            return transfer.Unavailable("cancelled") if self.cancel.is_set() else files
                         files = capture(key, paths) if capture else {}
-                        return None if self.cancel.is_set() else files
+                        if self.cancel.is_set():
+                            return None if self.voice else transfer.Unavailable("cancelled", retry=True)
+                        return files
+                except TimeoutError:
+                    return None if self.voice else transfer.Unavailable("timeout", retry=True)
                 except Exception:  # noqa: BLE001 - native SDK failures must not stop intake
                     return None
 

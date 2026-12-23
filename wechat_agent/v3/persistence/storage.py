@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..activity import schema as activity_schema
+from ..activity.trace_detail import packed
 from ..contracts import Rejected
 from ..execution.schema import EXECUTION_SCHEMA, upgrade_receipts
 from ..host.hooks import require_host
@@ -105,7 +106,8 @@ CREATE TABLE IF NOT EXISTS media_policy(
 CREATE TABLE IF NOT EXISTS media(
  s TEXT NOT NULL, event TEXT NOT NULL, ordinal INTEGER NOT NULL, part TEXT NOT NULL,
  ticket TEXT NOT NULL, expires INTEGER NOT NULL, state TEXT NOT NULL, sha TEXT NOT NULL DEFAULT '',
- generation INTEGER NOT NULL, incomplete INTEGER NOT NULL, PRIMARY KEY(s,event,ordinal), UNIQUE(s,ticket),
+ generation INTEGER NOT NULL, incomplete INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(s,event,ordinal), UNIQUE(s,ticket),
  FOREIGN KEY(s,event) REFERENCES events(s,key)
 );
 CREATE INDEX IF NOT EXISTS media_hash ON media(s,sha);
@@ -501,7 +503,7 @@ CREATE TABLE IF NOT EXISTS adapter_sessions(
  s TEXT NOT NULL REFERENCES scopes, device TEXT NOT NULL, instance TEXT NOT NULL,
  lease TEXT NOT NULL, seen INTEGER NOT NULL, read TEXT NOT NULL, desktop TEXT NOT NULL,
  pending INTEGER NOT NULL, blocked INTEGER NOT NULL, receipts INTEGER NOT NULL, rejected INTEGER NOT NULL,
- PRIMARY KEY(s,device)
+ detail TEXT NOT NULL DEFAULT '', PRIMARY KEY(s,device)
 );
 CREATE TABLE IF NOT EXISTS attempt_leases(
  s TEXT NOT NULL, attempt TEXT NOT NULL, lease TEXT NOT NULL,
@@ -517,7 +519,7 @@ CREATE TABLE IF NOT EXISTS senders(
 CREATE TABLE IF NOT EXISTS trace(
  seq INTEGER PRIMARY KEY, s TEXT NOT NULL, run TEXT NOT NULL, stage TEXT NOT NULL,
  code TEXT NOT NULL, at INTEGER NOT NULL, tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL,
- FOREIGN KEY(s,run) REFERENCES runs(s,id)
+ detail TEXT NOT NULL DEFAULT '', FOREIGN KEY(s,run) REFERENCES runs(s,id)
 );
 CREATE TRIGGER IF NOT EXISTS trace_outbox_ready AFTER INSERT ON outbox WHEN NEW.part=0 BEGIN
  INSERT INTO trace(s,run,stage,code,at,tokens_in,tokens_out) VALUES(NEW.s,NEW.run,'delivery','enqueued',NEW.ready,0,0);
@@ -574,10 +576,14 @@ class Store:
             db.execute("UPDATE jobs SET state='paused',revision=revision+1 WHERE state='active' AND format='agent' "
                        "AND NOT EXISTS(SELECT 1 FROM job_authority a WHERE a.s=jobs.s AND a.job=jobs.id)")
             # Additive migration under the writer lock. A legacy row has no inferred device proof.
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(outbox)")}
-            for field in ("requested", "actual", "fallback_reason", "receipt"):
-                if field not in columns:
-                    db.execute(f"ALTER TABLE outbox ADD COLUMN {field} TEXT NOT NULL DEFAULT ''")
+            for table, fields in (
+                ("outbox", ("requested", "actual", "fallback_reason", "receipt")),
+                ("trace", ("detail",)), ("adapter_sessions", ("detail",)), ("media", ("reason",)),
+            ):
+                columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for field in fields:
+                    if field not in columns:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT NOT NULL DEFAULT ''")
             db.commit()
         except BaseException:
             db.close()
@@ -634,9 +640,9 @@ class Store:
             self._writer.close()
 
 
-def trace(db, s, run, stage, code, now, tokens_in=0, tokens_out=0):
-    db.execute("INSERT INTO trace(s,run,stage,code,at,tokens_in,tokens_out) VALUES(?,?,?,?,?,?,?)",
-               (s, run, stage, code, now, tokens_in, tokens_out))
+def trace(db, s, run, stage, code, at, *, tokens_in=0, tokens_out=0, detail=None):
+    db.execute("INSERT INTO trace(s,run,stage,code,at,tokens_in,tokens_out,detail) VALUES(?,?,?,?,?,?,?,?)",
+               (s, run, stage, code, at, tokens_in, tokens_out, packed(detail)))
 
 
 def policy(db, s):

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import re
 
+from ..activity.trace_detail import foreground_label, packed
 from ..contracts import Rejected, identifier, identity
-from ..persistence.storage import policy
+from ..persistence.storage import policy, trace
 
 FRESH_MS = 30_000
 READ_STATES = ("ok", "wrong_account", "group_unavailable", "history_unavailable", "history_gap",
@@ -24,12 +25,18 @@ def _fresh(row, now):
 
 
 def heartbeat(app, scope, device, data, *, guard=None):
-    if (set(data) != {"protocol", "instance", "read", "desktop", *COUNTERS}
+    detail = data.get("detail", "")
+    if (set(data) - {"detail"} != {"protocol", "instance", "read", "desktop", *COUNTERS}
+            or not isinstance(detail, str) or len(detail) > 96
             or type(data["protocol"]) is not int or data["protocol"] != 3
             or not isinstance(data["instance"], str) or not re.fullmatch("[a-f0-9]{32}", data["instance"])
             or data["read"] not in READ_STATES or data["desktop"] not in DESKTOP_STATES
             or any(type(data[k]) is not int or not 0 <= data[k] < 2**31 for k in COUNTERS)):
         raise Rejected("invalid_heartbeat")
+    if detail and data["desktop"] not in ("ready", "receive_only", "reading_media", "stopped"):
+        detail = "fg=" + foreground_label(detail.removeprefix("fg="))
+    else:
+        detail = ""
     with app.store.write() as db:
         s, now = scope.key, app.clock()
         policy(db, s)
@@ -39,9 +46,19 @@ def heartbeat(app, scope, device, data, *, guard=None):
         if _fresh(previous, now) and previous["instance"] != data["instance"]:
             raise Rejected("device_busy")
         lease = previous["lease"] if _fresh(previous, now) else identity()
-        db.execute("INSERT OR REPLACE INTO adapter_sessions VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        db.execute("INSERT OR REPLACE INTO adapter_sessions(s,device,instance,lease,seen,read,desktop,"
+                   "pending,blocked,receipts,rejected,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                    (s, device, data["instance"], lease, now, data["read"], data["desktop"],
-                    *(data[k] for k in COUNTERS)))
+                    *(data[k] for k in COUNTERS), detail))
+        if detail:
+            # A repeated heartbeat should not add a trace every ten seconds for the same stalled task.
+            for (rid,) in db.execute(
+                "SELECT DISTINCT run FROM outbox o WHERE s=? AND state='pending' AND ready<=? AND expires>? "
+                "AND NOT EXISTS (SELECT 1 FROM trace t WHERE t.s=o.s AND t.run=o.run "
+                "AND t.stage='desktop' AND t.code=? AND t.detail=?)",
+                (s, now, now, data["desktop"], packed(detail)),
+            ):
+                trace(db, s, rid, "desktop", data["desktop"], now, detail=detail)
         pending = data["desktop"] == "reading_media" and db.execute(
             "SELECT 1 FROM outbox WHERE s=? AND state='pending' AND ready<=? AND expires>? LIMIT 1",
             (s, now, now),
@@ -67,6 +84,7 @@ def status(app, scope, device):
         fresh = _fresh(row, app.clock())
         listening = fresh and row["read"] == "ok"
         return {"fresh": fresh, "receiving": listening, "ready": listening and row["desktop"] == "ready",
+                **({"detail": row["detail"]} if row["detail"] else {}),
                 **{key: row[key] for key in ("seen", "read", "desktop", *COUNTERS)}}
 
 

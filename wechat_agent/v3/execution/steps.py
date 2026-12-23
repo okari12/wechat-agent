@@ -94,12 +94,15 @@ def _attempt(task, op, tool):
     if tool.policy.external:
         op["in_flight"] = True
         task.save()
+    started = task.turn.clock()
     try:
         return tool.invoke(op["args"], min(tool.policy.timeout_s, remaining - 2))
     except Rejected as exc:
         if str(exc) not in ("invalid_arguments", "invalid_query"):
             raise
         return {"safe_code": str(exc), "hint": argument_hint(tool.spec, op["args"], exc.field)}
+    finally:
+        op["ms"] = op.get("ms", 0) + max(0, task.turn.clock() - started)
 
 
 def _run(task, op):
@@ -198,6 +201,6 @@ def drain(task: Task, messages=None):
             continue
         pending.pop(0)
         task.note(op["name"], reply)
-        task.save(recorded=True)
+        task.save(recorded=True, elapsed=op.get("ms", 0))
         if messages is not None:
             messages.append({"role": "tool", "tool_call_id": op["id"], "content": encode(reply)})

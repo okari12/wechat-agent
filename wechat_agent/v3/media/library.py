@@ -6,8 +6,9 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
+from ..activity.trace_detail import MEDIA_REASONS, packed
 from ..contracts import Rejected, digest, identifier, identity
-from ..persistence.storage import grant_version, invalidate, policy, valid
+from ..persistence.storage import grant_version, invalidate, policy, trace, valid
 from ..policy import features
 from . import image_index
 
@@ -116,7 +117,7 @@ def renew_photo(db, s, event, run, now):
     if not features.allowed(db, s, "vision"):
         return
     if db.execute(
-        "UPDATE media SET ticket=?,expires=?,state='pending' WHERE s=? AND event=? AND ordinal=1 "
+        "UPDATE media SET ticket=?,expires=?,state='pending',reason='' WHERE s=? AND event=? AND ordinal=1 "
         "AND (state='unavailable' OR (state='pending' AND expires<=?)) "
         "AND generation=(SELECT generation FROM media_policy WHERE s=? AND enabled) "
         "AND NOT EXISTS(SELECT 1 FROM media_renewals WHERE s=? AND event=?)",
@@ -145,8 +146,27 @@ def _ticket(db, s, ticket, now):
     return row
 
 
-def _finish(db, row, state, sha, now):
-    db.execute("UPDATE media SET state=?,sha=? WHERE s=? AND ticket=?", (state, sha, row["s"], row["ticket"]))
+def record_gap(db, s, rid, row, now):
+    """A device failure can precede the question that eventually references this image."""
+    seq = db.execute("SELECT seq FROM events WHERE s=? AND key=?", (s, row["event"])).fetchone()[0]
+    detail = {"event_seq": seq, "ordinal": row["ordinal"], "reason": row["reason"]}
+    if not db.execute("SELECT 1 FROM trace WHERE s=? AND run=? AND stage='media' AND detail=?",
+                      (s, rid, packed(detail))).fetchone():
+        trace(db, s, rid, "media", "unavailable", now, detail=detail)
+
+
+def _finish(db, row, state, sha, now, reason=""):
+    db.execute("UPDATE media SET state=?,sha=?,reason=? WHERE s=? AND ticket=?",
+               (state, sha, reason, row["s"], row["ticket"]))
+    if reason:
+        key = row["s"], row["event"]
+        for (rid,) in db.execute(
+            "SELECT run FROM media_wait WHERE s=? AND event=? AND ordinal=? "
+            "UNION SELECT run FROM media_renewals WHERE s=? AND event=? "
+            "UNION SELECT id FROM runs WHERE s=? AND event=?",
+            (*key, row["ordinal"], *key, *key),
+        ):
+            record_gap(db, row["s"], rid, dict(row, reason=reason), now)
     db.execute(
         "UPDATE runs SET ready=? WHERE s=? AND state='queued' AND id IN "
         "(SELECT run FROM media_wait WHERE s=? AND event=? AND ordinal=?) AND NOT EXISTS "
@@ -285,14 +305,16 @@ class Library:
             )
             return [dict(row) for row in rows]
 
-    def unavailable(self, scope, ticket, *, guard=None):
+    def unavailable(self, scope, ticket, *, guard=None, reason="not_downloaded"):
+        if not isinstance(reason, str) or reason not in MEDIA_REASONS:
+            raise Rejected("invalid_reason")
         with self.store.write() as db:
             now = self.clock()
             if guard:
                 guard(db, now)
             row = _ticket(db, scope.key, ticket, now)
             if row["state"] == "pending":
-                _finish(db, row, "unavailable", "", now)
+                _finish(db, row, "unavailable", "", now, reason)
                 return "unavailable"
             return row["state"]
 

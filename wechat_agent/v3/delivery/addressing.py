@@ -26,6 +26,12 @@ def provisional(kind, requested, caption):
     return actual, reasons
 
 
+def layout(row):
+    """Only the shape and closed reason codes leave the address record."""
+    return {"part": row["part"], "requested_layout": parse(row["requested"] or "{}").get("layout", "auto"),
+            "actual_layout": parse(row["actual"] or "{}").get("layout"), "fallback_reason": row["fallback_reason"]}
+
+
 def member_id(s, actor):
     return digest("wx-member", s, actor)
 

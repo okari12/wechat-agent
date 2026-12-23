@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from ..activity import diagnostics
 from ..context.excerpts import ARTICLE_CHARS, clean, clip, excerpt
 from ..contracts import MAX_SHARE_IMAGES, digest
+from ..persistence.storage import trace
 from ..policy.egress import redact as safe_text
 from ..sites.services import excludes_x, is_x
 from . import passages as public_passages
@@ -16,6 +17,18 @@ from . import screening as share_review
 from .http import Unsafe, redact
 from .navigation import page_links, register
 from .reader import Page
+
+
+def record_request(turn, run, url, provider, start, *, status=None, error=""):
+    # Only the final host is eligible for logging. Keep transport diagnostics out of Page and its cache.
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        host = None
+    ms = int((time.monotonic() - start) * 1000)
+    with turn.store.write() as db:
+        trace(db, run["s"], run["id"], "web", error or "response", turn.clock(),
+              detail={"provider": provider, "host": host, "http_status": status, "ms": ms})
 
 
 def explain(reply):

@@ -87,7 +87,8 @@ def _copy(t, root, destination, event, paths, truncated):
                 with media._path(destination, t.s, sha).open("xb") as stream:
                     stream.write(raw)
         t.db.execute(
-            "INSERT INTO media VALUES(?,?,?,?,?,0,?,?,0,?)",
+            "INSERT INTO media(s,event,ordinal,part,ticket,expires,state,sha,generation,incomplete) "
+            "VALUES(?,?,?,?,?,0,?,?,0,?)",
             (t.s, event, ordinal, str(ordinal), digest(t.s, event, ordinal), state, sha, truncated),
         )
     return "held:incomplete_media" if held else "imported"

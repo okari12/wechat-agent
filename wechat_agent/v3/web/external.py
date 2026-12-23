@@ -9,6 +9,7 @@ from ..activity import diagnostics
 from ..contracts import Rejected, digest, identity
 from ..execution.tools import REMOTE_READ, Tool, schema
 from ..persistence.runtime import check_lease, read_deadline
+from ..persistence.storage import trace
 from ..scheduling.calendar import window
 from .media import offered_read
 
@@ -74,9 +75,12 @@ def execute(turn, run, source, op, request, *, alternate=None):
             "INSERT INTO external_attempts VALUES(?,?,?,?,?,?,?,?,?,?)",
             (*key, attempt, provider, day, now, "pending", 0),
         )
+    started = turn.clock()
     result = request()
     with turn.store.write() as db:
         now = turn.clock()
+        trace(db, s, rid, "web", "provider_result", now,
+              detail={"provider": provider, "safe_code": diagnostics.code(result.code), "ms": max(0, now - started)})
         resume = now + max(5200, result.retry_ms) if result.code == "rate_limited" else 0
         db.execute(
             "UPDATE external_attempts SET code=?,resume=? WHERE s=? AND run=? AND revision=? "

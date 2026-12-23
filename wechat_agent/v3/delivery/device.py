@@ -249,9 +249,10 @@ class Device(AbstractContextManager):
         ).fetchone()[0]
         return {"pending": pending, "blocked": blocked, "receipts": receipts}
 
-    def heartbeat(self, *, read, desktop, rejected):
+    def heartbeat(self, *, read, desktop, rejected, detail=""):
         result = self.post("heartbeat", {"protocol": 3, "instance": self.instance, "read": read,
-                                         "desktop": desktop, "rejected": rejected, **self.counters()})
+                                         "desktop": desktop, "rejected": rejected, **self.counters(),
+                                         **({"detail": detail} if detail else {})})
         self.lease = identifier(result["lease"])
         self.yield_preview = result.get("yield_preview") is True
         return result["valid_ms"]

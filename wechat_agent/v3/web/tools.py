@@ -34,7 +34,7 @@ from .navigation import resolve_target
 class PublicTools:
     def __init__(self, db, turn, run, event, grants, visible, workspace, actions, egress):
         if egress.network and (bind := getattr(turn.web, "for_task", None)):
-            turn = replace(turn, web=bind(egress))
+            turn = replace(turn, web=bind(egress, observe=partial(public_evidence.record_request, turn, run)))
         self.turn, self.run, self.egress = turn, run, egress
         self.workspace, self.sources, self.access = workspace, workspace.sources, workspace.access
         self.media = Collector(turn, run, self.access, workspace, egress)

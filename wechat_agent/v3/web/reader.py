@@ -153,14 +153,30 @@ class PublicReader:
         self.render = render
         self.allow_browser, self.allow_search = allow_browser, allow_search
 
-    def for_task(self, boundary):
+    observe = None
+
+    def for_task(self, boundary, *, observe=None):
         """Carry the per-run disclosure policy into redirects and media I/O without mutating a shared port."""
         from copy import copy
 
         bound = copy(self)
         bound.http = copy(self.http)
         bound.http.destination = boundary.open
+        bound.observe = observe
         return bound
+
+    def _document(self, url, *, provider="http", **options):
+        start = time.monotonic()
+        try:
+            doc = Document(*self.http.get(url, **options))
+        except (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL) as exc:
+            if self.observe:
+                error = "timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else "request_failed"
+                self.observe("" if isinstance(exc, (Unsafe, Rejected)) else url, provider, start, error=error)
+            raise
+        if self.observe:
+            self.observe(doc.url, provider, start, status=doc.status)
+        return doc
 
     def with_videos(self, page, candidates):
         """DOM and optional parser hints have no detector-granted network privileges."""
@@ -216,7 +232,7 @@ class PublicReader:
             options = {"host_only": host_only} if host_only else {}
             if route:
                 options.update(route=route, private=private)
-            address, status, kind, raw, truncated = Document(*self.http.get(initial, end=end, **options))
+            address, status, kind, raw, truncated = self._document(initial, end=end, **options)
             if content_rule(address).blocked:
                 return Page("restricted", redact(address), safe_code="access_wall")
             site = self.sites.find(urlsplit(address).hostname)
@@ -307,7 +323,7 @@ class PublicReader:
             # Leave time for an independent channel without broadcasting a query in parallel.
             deadline = end if left == 1 else now + min(3.0, (end - now) / left)
             try:
-                _, status, _, raw, truncated = Document(*self.http.get(link, end=deadline))
+                _, status, _, raw, truncated = self._document(link, provider=channel, end=deadline)
                 if truncated:
                     status = 413
                 if status != 200:

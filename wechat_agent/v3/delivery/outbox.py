@@ -22,21 +22,17 @@ AUTO_REPLY_MS = 12_000
 
 def _resolve_route(db, run, now, route):
     """Auto-quote only the trigger, never another participant's interruption."""
-    if route.reply_to == "none" and not route.mentions:
-        return route
     auto = not route.reply_to and (now - run["anchor"] >= AUTO_REPLY_MS or db.execute(
         "SELECT 1 FROM events e JOIN scopes r ON e.s=r.s WHERE e.s=? AND e.seq>? "
         "AND e.origin='live' AND NOT e.excluded AND e.actor NOT IN (?,r.account) LIMIT 1",
         (run["s"], run["through_seq"], run["actor"]),
     ).fetchone())
-    if not (route.reply_to or route.mentions or auto):
+    if not auto and not route.mentions and route.reply_to in ("", "none"):
         return route
     rows = scene.reply_targets(db, run)
     route.check(rows)
-    if auto:
-        anchor = next((r["reply_to"] for r in rows if r.get("trigger")), "")
-        return Route(route.layout, anchor, route.mentions)
-    return route
+    anchor = next((r["reply_to"] for r in rows if r.get("trigger")), "") if auto else route.reply_to
+    return Route(route.layout, anchor, route.mentions)
 
 
 def _prefix(rows, route):
@@ -76,9 +72,9 @@ def _put(db, s, rid, now, part, kind, text, asset, *, route, handles=(), deadlin
         if tuple(existing)[1:] != values:
             raise Rejected("invalid_packet")
         return existing["id"]
-    for reason in reasons:
-        if reason == "layout_unsupported":
-            trace(db, s, rid, "delivery", reason, now)
+    trace(db, s, rid, "delivery", "layout_unsupported" if "layout_unsupported" in reasons else "layout", now,
+          detail={"part": part, "requested_layout": route.layout, "actual_layout": actual["layout"],
+                  "fallback_reason": ",".join(reasons)})
     return item
 
 
@@ -103,16 +99,15 @@ def _get(db, s, device, attempt):
 
 def submit(db, run, now, plan, reply, rows, *, bundle=False):
     """Only the first packet may address anyone. The transaction covers all parts."""
-    selection = plan.selection if plan else None
-    route = _resolve_route(db, run, now, selection.route if selection else Route())
-    media_only = rows and selection.only and not plan.change
+    route = _resolve_route(db, run, now, plan.selection.route if plan and plan.selection else DEFAULT_ROUTE)
+    eligible = bool(rows) and not plan.change
+    media_only = eligible and plan.selection.only
     text = plan.with_receipt(reply) if plan else reply.text
     files = any(row["mime"] in MIME.values() for row in rows)
     caption = "" if media_only else text
-    eligible = bool(rows) and not plan.change
-    combine = not files and (
-        route.layout == "bundle" or route.layout == "auto" and len(rows) + bool(eligible and caption) >= 4
-    )
+    share = eligible and bundle and run["request_key"].startswith("auto-share:")
+    crowded = len(rows) + bool(eligible and caption) >= 4
+    combine = not files and (route.layout == "bundle" or route.layout == "auto" and (share or crowded))
     if combine and eligible and bundle:
         return present(db, run, rows, now, part=0, route=route, caption=caption)
     part = 0
@@ -122,12 +117,11 @@ def submit(db, run, now, plan, reply, rows, *, bundle=False):
         enqueue(db, run["s"], run["id"], now, text, reply.asset, kind=reply.kind, route=header,
                 deadline=run["deadline"] if run["job"] else None)
         part += 1
-    if rows:
-        if files and len(rows) > 3:
-            raise Rejected("invalid_asset")
-        groups = [rows] if combine else [(row,) for row in rows]
-        for index, group in enumerate(groups, start=part):
-            present(db, run, group, now, part=index, route=Route(route.layout) if index else route)
+    if files and len(rows) > 3:
+        raise Rejected("invalid_asset")
+    groups = [rows] if rows and combine else [(row,) for row in rows]
+    for index, group in enumerate(groups, start=part):
+        present(db, run, group, now, part=index, route=Route(route.layout) if index else route)
 
 
 def present(db, run, rows, now, *, part, route=DEFAULT_ROUTE, caption=""):
@@ -200,7 +194,8 @@ def _transition(db, item, state, now, *, ready=None):
                    (item["s"], item["run"], item["part"]))
         if state != "cancelled":
             alerts.notify(db, item["s"], item["run"], "delivery_" + state, now)
-    trace(db, item["s"], item["run"], "delivery", state, now)
+    detail = addressing.layout(item) if state == "confirmed" else {"part": item["part"]}
+    trace(db, item["s"], item["run"], "delivery", state, now, detail=detail)
 
 
 class Delivery:
@@ -270,7 +265,7 @@ class Delivery:
                        (s, attempt, row["id"], number, device, now))
             if lease is not None:
                 db.execute("INSERT INTO attempt_leases VALUES(?,?,?)", (s, attempt, lease))
-            trace(db, s, row["run"], "delivery", "leased", now)
+            trace(db, s, row["run"], "delivery", "leased", now, detail={"part": row["part"], "attempt": number})
             text, plan = addressing.issue(db, row, attempt) if native_address else (row["text"], None)
             return Packet(attempt, row["id"], row["kind"], text, row["asset"], number, _parts(db,row), plan)
 
@@ -307,7 +302,8 @@ class Delivery:
                        (text, actual, ",".join(filter(None, [row["fallback_reason"], reason])), s, row["id"]))
             if reason in ("proof_unsupported", "format_unsupported", "device_unverified", "asset_unavailable"):
                 trace(db, s, row["run"], "delivery", reason, now)
-            trace(db, s, row["run"], "delivery", row["kind"]+"_fallback", now)
+            trace(db, s, row["run"], "delivery", row["kind"]+"_fallback", now,
+                  detail=addressing.layout(dict(row, actual=actual, fallback_reason=reason)))
             return Packet(attempt, row["id"], "text", text, "", row["attempts"])
 
     def video_asset(self, scope, device, attempt, lease):
@@ -424,6 +420,7 @@ class Delivery:
             if result == "confirmed":
                 # The legacy rendering is provisional until the device confirms the actual route.
                 fallback = addressing.record(db, row, attempt, address)
+                row = dict(row, fallback_reason=fallback)
                 for reason in fallback.split(","):
                     if reason.startswith(("reply_", "mention_")):
                         trace(db, s, row["run"], "delivery", reason, now)

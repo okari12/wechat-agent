@@ -5,7 +5,7 @@ from hashlib import sha256
 
 from ..contracts import Rejected, identifier, identity
 from ..persistence.runtime import finish_run
-from ..persistence.storage import capabilities, valid
+from ..persistence.storage import capabilities, trace, valid
 from . import video
 
 WAIT_MS = 20_000
@@ -61,6 +61,8 @@ def select(db, run, now, enabled):
         db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?", (row["expires"], run["s"], run["id"]))
         finish_run(db, run, "queued", "waiting_media", now)
         return None, None
+    if row["state"] == "pending":
+        trace(db, run["s"], run["id"], "clips", "unavailable", now, detail="timeout")
     return [row], {"video": {"state": "not_downloaded" if row["state"] == "pending" else row["state"]}}
 
 
@@ -87,8 +89,8 @@ class Inbox:
                 return [{"part": "clip:" + row["event"], "ticket": row["ticket"]}]
         return []
 
-    def unavailable(self, scope, ticket, *, guard=None):
-        return self._settle(scope.key, ticket, None, "", guard)
+    def unavailable(self, scope, ticket, *, guard=None, reason="not_downloaded"):
+        return self._settle(scope.key, ticket, None, "", guard, reason)
 
     def upload(self, scope, ticket, raw, checksum, *, guard=None):
         if (not isinstance(raw, bytes) or not 16 <= len(raw) <= video.INBOUND_BYTES or raw[4:8] != b"ftyp"
@@ -96,7 +98,7 @@ class Inbox:
             raise Rejected("invalid_media")
         return self._settle(scope.key, ticket, raw, checksum, guard)
 
-    def _settle(self, s, ticket, raw, checksum, guard):
+    def _settle(self, s, ticket, raw, checksum, guard, reason=None):
         with self.store.write() as db:
             now = self.clock()
             if guard:
@@ -113,6 +115,8 @@ class Inbox:
                 used = db.execute("SELECT total(length(content)) FROM clip_inputs").fetchone()[0]
                 if (len(raw) > video.settings(db, s).source_limit(True) or used + len(raw) > MAX_PENDING):
                     raise Rejected("media_limit")
+            trace(db, s, row["run"], "clips", "ready" if raw else "unavailable", now,
+                  detail={"bytes": len(raw)} if raw else {"reason": reason})
             db.execute("UPDATE clip_inputs SET state=?,sha=?,content=? WHERE s=? AND ticket=?",
                        ("ready" if raw else "not_downloaded", checksum, raw, s, ticket))
             db.execute("UPDATE runs SET ready=? WHERE s=? AND id=? AND state='queued' AND reason='waiting_media'",

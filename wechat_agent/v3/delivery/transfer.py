@@ -5,6 +5,7 @@ from hashlib import sha256
 
 import httpx
 
+from ..activity.trace_detail import MEDIA_REASONS
 from ..contracts import Rejected, digest, identifier
 from ..documents import formats
 from ..media import audio, video
@@ -76,7 +77,15 @@ def accepted(device, message, result):
         raise
 
 
-def _send(device, ticket, data, channel="media"):
+class Unavailable(dict):
+    """An export may lack some or all parts. Only closed codes can travel to the host."""
+    def __init__(self, reason, parts=(), *, retry=False):
+        super().__init__(parts)
+        self.reason = reason if reason in MEDIA_REASONS else "unavailable"
+        self.retry = retry
+
+
+def _send(device, ticket, data, channel="media", *, reason="not_downloaded"):
     try:
         if data:
             headers = {**device.headers(), "Content-Type": "application/octet-stream",
@@ -86,7 +95,10 @@ def _send(device, ticket, data, channel="media"):
             if result.json().get("state") != "ready":
                 raise Rejected("missing_ack")
         else:
-            state = device.post(channel + "/unavailable", {"ticket": ticket}).get("state")
+            payload = {"ticket": ticket}
+            if channel in ("media", "clips"):
+                payload["reason"] = reason
+            state = device.post(channel + "/unavailable", payload).get("state")
             if state not in ("ready", "unavailable"):
                 raise Rejected("missing_ack")
     except httpx.HTTPStatusError as exc:
@@ -96,7 +108,8 @@ def _send(device, ticket, data, channel="media"):
         if error in ("invalid_ticket", "media_conflict"):
             return
         if data and error in ("invalid_media", "invalid_audio", "media_limit", "too_large", "policy_denied"):
-            return _send(device, ticket, None, channel)
+            reason = {"media_limit": "too_large", "too_large": "too_large", "policy_denied": "policy_denied"}
+            return _send(device, ticket, None, channel, reason=reason.get(error, "invalid_file"))
         raise
 
 
@@ -167,20 +180,23 @@ def step(device, export, *, documents=False):
         target, paths = key, tuple(tickets)
     try:
         files = export(target, paths) if attempts < LIMIT and export else {}
-    except (OSError, ValueError, RuntimeError):
-        files = None
-    if files is None and attempts + 1 < LIMIT:
+    except (OSError, ValueError, RuntimeError) as exc:
+        files = Unavailable("timeout" if isinstance(exc, TimeoutError) else "unavailable", retry=True)
+    if (files is None or getattr(files, "retry", False)) and attempts + 1 < LIMIT:
         return
     if not isinstance(files, dict):
         files = {}
     total = 0
     for path, ticket in tickets.items():
         data = files.get("video" if channel == "clips" else path)
-        if not isinstance(data, bytes) or not 0 < len(data) <= per_file or total + len(data) > batch:
+        reason = getattr(files, "reason", "not_downloaded")
+        if not isinstance(data, bytes) or not data:
             data = None
-        if data:
+        elif len(data) > per_file or total + len(data) > batch:
+            data, reason = None, "too_large"
+        else:
             total += len(data)
-        _send(device, ticket, data, channel)
+        _send(device, ticket, data, channel, reason=reason)
         db.execute(f"DELETE FROM {queue} WHERE b=? AND source=? AND part=?", (b, key, path))
     db.execute(f"DELETE FROM {queue} WHERE b=? AND source=?", (b, key))
 

@@ -77,6 +77,13 @@ class Turn:
                     "INSERT OR IGNORE INTO pending_exchanges VALUES(?,?,?,?)",
                     (s, rid, run["revision"], ticket)).rowcount:
                 raise Rejected("result_unknown")
+        detail = {
+            "provider": getattr(self.provider, "protocol", None) or getattr(self.native_read, "protocol", None)
+                        or type(self.provider).__name__,
+            "model": getattr(self.provider, "meter_model", None) or getattr(self.provider, "model", None)
+                     or getattr(self.native_read, "model", None),
+        }
+        started = self.clock()
         try:
             # Providers handle safe connection retries. A read timeout may already be billable.
             response = self.provider.chat(
@@ -88,18 +95,22 @@ class Turn:
                    getattr(self.provider, "supports_serial_calls", False) else {}),
             )
         except Exception as exc:  # noqa: BLE001 - Meter provider failures and omit private error details.
+            finished = self.clock()
             with self.store.write() as db:
                 code = failure_code(exc)
                 metering.fail(db, ticket, exc, code, token_hold=hold)
-                trace(db, s, rid, stage, code, self.clock())
+                trace(db, s, rid, stage, code, finished, detail=dict(detail, ms=max(0, finished - started)))
             raise Rejected("model_unavailable") from None
+        finished = self.clock()
+        detail["ms"] = max(0, finished - started)
         calls = getattr(response, "tool_calls", ())
         reason = getattr(response, "finish_reason", "stop")
         done = reason == ("tool_calls" if calls else "stop")
         lost = None
         with self.store.write() as db:
             tokens = metering.finish(db, ticket, self.budget.rates, response, token_hold=hold)
-            trace(db, s, rid, stage, "model_finished" if done else "model_incomplete", self.clock(), *tokens)
+            trace(db, s, rid, stage, "model_finished" if done else "model_incomplete", finished,
+                  tokens_in=tokens[0], tokens_out=tokens[1], detail=detail)
             try:
                 check_lease(db, run, self.clock())
             except Rejected as exc:

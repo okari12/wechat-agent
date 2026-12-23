@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from wechat_agent.v3.contracts import Rejected
+from wechat_agent.v3.delivery.transfer import Unavailable
 from wechat_agent.v3.media.library import MAX_BATCH, MAX_BYTES
 
 from ..managed import RecordFiles, _redirect, message_anchors
@@ -106,10 +107,10 @@ class Capture:
             check_account(self.chat, self.scope)
             if paths == ("video",):
                 if not self.verify or (expected_clip and clips.identity(full) != expected_clip):
-                    return {}
+                    return Unavailable("target_changed")
                 result = clips.local(self.chat, self.scope, row, full, missing=missing_video)
                 check_account(self.chat, self.scope)
-                return result if self.verify(source, dict(row, server_id=sid)) else {}
+                return result if self.verify(source, dict(row, server_id=sid)) else Unavailable("target_changed")
             if paths == ("1",) and self.scope.kind == "group" and documents.card(full.get("content")):
                 if not self.verify:
                     return {}
@@ -131,12 +132,12 @@ class Capture:
                     return {}
                 check_account(self.chat, self.scope)
                 return result
-        except Rejected:
-            return {}
+        except Rejected as exc:
+            return Unavailable(str(exc))
 
     def _photo(self, row, sid, folder):
         if not self.viewer:
-            return {}
+            return Unavailable("not_downloaded")
         body = {"conversationId": self.scope.peer, "serverMsgId": sid}
         anchors = {}
         src = PhotoSource.resolve(self.chat, body, row, records.content, anchors=anchors)
@@ -148,13 +149,12 @@ class Capture:
         try:
             path = preview.photo(src, folder)
         except TimeoutError:
-            return {}
+            return Unavailable("timeout")
         raw = _verified(folder, path, src.checks, photo=src, receipt=getattr(preview, "verified_export", None))
         if raw:
             return {"1": raw}
-        stats = getattr(preview, "stats", {})
-        if any(stats.get(k) for k in ("deadline", "not_visible", "stale_preview", "mismatch", "no_file")):
-            return {}
+        if reason := _failure(preview):
+            return Unavailable(reason)
         return None
 
     def _record(self, full, sid, paths, folder, anchors):
@@ -187,4 +187,14 @@ class Capture:
                             used += len(data)
                 if len(result) == len(paths):
                     break
+            if len(result) < len(paths) and (reason := _failure(preview)):
+                return Unavailable(reason, result)
         return result or None
+
+
+def _failure(preview):
+    stats = getattr(preview, "stats", {})
+    for key, reason in (("deadline", "timeout"), ("not_visible", "offscreen"), ("stale_preview", "stale_preview"),
+                        ("mismatch", "invalid_file"), ("no_file", "not_downloaded")):
+        if stats.get(key):
+            return reason

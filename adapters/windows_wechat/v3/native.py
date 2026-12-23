@@ -4,7 +4,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from wechat_agent.v3.contracts import Rejected
 
@@ -101,17 +101,19 @@ def export_factory(mode, title):
             import uiautomation as auto
             from wechatauto import MediaDownloader
 
-            from .preview import RecordViewer
+            from .preview import RecordViewer, preview_windows
 
-            with auto.UIAutomationInitializerInThread():
+            with auto.UIAutomationInitializerInThread(), ExitStack() as previews:
                 desktop = create_desktop(chat, scope, title)
 
                 def viewer(anchors):
                     if stop.is_set() or not desktop.ready():
                         return None
                     # Only the SDK's static window, button and save-dialog helpers are used.
-                    return RecordViewer(BoundPreview(desktop.gui, title), MediaDownloader, title, True, stop,
+                    view = RecordViewer(BoundPreview(desktop.gui, title), MediaDownloader, title, True, stop,
                                         anchors=anchors, timeout=26)
+                    view.protected = previews.enter_context(preview_windows(desktop.gui, images=True))
+                    return view
 
                 def download(source, row, full, verified):
                     from . import documents

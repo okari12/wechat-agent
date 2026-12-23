@@ -34,7 +34,7 @@ def _selection(db, run, args, events):
     quoted, sources = media.candidates(db, run, events, grants)
     if not sources or (not quoted and sources[0]["actor"] != actor and (which != "group" or len(sources) != 1)):
         raise Rejected("image_not_found")
-    query = ("SELECT m.event,m.ordinal,m.part,m.incomplete,m.state,m.expires,m.sha,f.size FROM media m "
+    query = ("SELECT m.event,m.ordinal,m.part,m.incomplete,m.state,m.expires,m.sha,m.reason,f.size FROM media m "
              "LEFT JOIN media_files f ON m.s=f.s AND m.sha=f.sha WHERE m.s=? AND m.event=? ORDER BY m.ordinal")
     if sources[0]["kind"] == "card":
         key = sources[0]["key"]
@@ -50,6 +50,9 @@ def _selection(db, run, args, events):
 
 def wait_for(db, run, rows, now):
     s, rid = run["s"], run["id"]
+    for row in rows:
+        if row["state"] == "unavailable" and row["reason"]:
+            media.record_gap(db, s, rid, row, now)
     pending = [m["expires"] for m in rows if m["state"] == "pending" and m["expires"] > now]
     until = min(run["anchor"] + WAIT_MS, *pending) if pending else now
     if until > now and not db.execute("SELECT 1 FROM media_wait WHERE s=? AND run=?", (s, rid)).fetchone():

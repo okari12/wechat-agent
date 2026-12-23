@@ -131,7 +131,7 @@ class Task:
         st["switch_at"] = len(rows)
         return public
 
-    def save(self, count=0, *, wake=None, recorded=False, split=False, promote=False):
+    def save(self, count=0, *, wake=None, recorded=False, elapsed=0, split=False, promote=False):
         self.tools.synchronize(self.observed)
         raw = encode(dict(self.state, extensions=self.tools.snapshot()))
         if len(raw.encode()) > MAX_CHECKPOINT_BYTES:
@@ -158,6 +158,11 @@ class Task:
             if recorded:
                 last = self.observed[-1]
                 diagnostics.record(db, self.run, len(self.observed), last["tool"], last["result"])
+                trace(db, *key, "tool", "observed", now, detail={
+                    "step": len(self.observed), "revision": self.run["revision"], "ms": elapsed,
+                    "tool": "mcp" if last["tool"].startswith("mcp_") else last["tool"],
+                    "safe_code": diagnostics.code(last["result"].get("safe_code")),
+                })
                 if stage := milestone(last["result"]):
                     db.execute("UPDATE task_work SET stage=? WHERE s=? AND run=?", (stage, *key))
             if stop := self.state.get("stopped"):

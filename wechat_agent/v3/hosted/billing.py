@@ -177,6 +177,7 @@ def perform(turn, run, actions, plan, timeout):
     port = turn.native_read.hosted
     response = None
     limit = body["max_output_tokens"]
+    started = turn.clock()
     # There is exactly one transport boundary. The adapter cannot see a Turn, session, or other messages.
     try:
         response = port.send_once(body, timeout)
@@ -186,6 +187,7 @@ def perform(turn, run, actions, plan, timeout):
     except (OSError, httpx.HTTPError, RuntimeError, AttributeError, TypeError, ValueError, KeyError):
         # Nothing in a transport exception proves the upstream did not already perform the search.
         code, urls = "result_unknown", ()
+    finished = turn.clock()
     with turn.store.write() as db:
         if _breach(db, run, ticket, port, response, limit):
             code, urls = "hosted_meter_anomaly", ()
@@ -197,7 +199,8 @@ def perform(turn, run, actions, plan, timeout):
         else:
             tokens = metering.finish(db, ticket, port.rates, response, fixed_nano=port.fee_nano,
                                      token_hold=port.max_input_tokens + limit)
-        trace(db, run["s"], run["id"], STAGE, code, turn.clock(), *tokens)
+        trace(db, run["s"], run["id"], STAGE, code, finished, tokens_in=tokens[0], tokens_out=tokens[1],
+              detail={"provider": "hosted", "model": body.get("model"), "ms": max(0, finished - started)})
     # Settlement is durable regardless of lease loss or revocation while the provider was running.
     with turn.store.read() as db:
         check_lease(db, run, turn.clock())

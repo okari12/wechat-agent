@@ -15,8 +15,8 @@ from ..managed import _redirect
 
 
 @contextmanager
-def video_preview(gui):
-    """Close only a newly-created WeChat player. Cancellation must not skip cleanup."""
+def preview_windows(gui, *, images=False):
+    """Track top-level handles before the first click, including previously hidden windows."""
     import uiautomation as auto
     import win32con
     import win32gui
@@ -32,25 +32,58 @@ def video_preview(gui):
         win32gui.EnumWindows(lambda hwnd, _: handles.add(hwnd), None)
         return handles
 
-    def player(hwnd):
-        if hwnd in (main, gui.main_hwnd) or not owned(hwnd) or not win32gui.IsWindowVisible(hwnd):
-            return False
+    def kind(hwnd):
+        if hwnd in before or hwnd in (main, gui.main_hwnd) or not owned(hwnd) or not win32gui.IsWindowVisible(hwnd):
+            return
+        if images:
+            role = win32gui.GetClassName(hwnd)
+            if role == "#32770":
+                if win32gui.GetWindowText(hwnd).strip() in ("保存", "另存为", "Save", "Save As"):
+                    return "save"
+                return
+            if role.startswith("Qt") and win32gui.GetWindowText(hwnd).strip() == "图片和视频":
+                return "preview"
         control = auto.ControlFromHandle(hwnd)
         role = control.ClassName or ""
-        return (role in {"mmui::PreviewWindow", "mmui::VideoPlayerWindow", "mmui::VideoPreviewWindow"}
-                or role.startswith("Qt") and (control.Name or "").strip() == "图片和视频")
+        if (role == "mmui::PreviewWindow" or role.startswith("Qt") and (control.Name or "").strip() == "图片和视频"
+                or not images and role in ("mmui::VideoPlayerWindow", "mmui::VideoPreviewWindow")):
+            return "preview"
+
+    def cleanup():
+        if not owned(main) or gui.main_hwnd != main or gui.pid != pid:
+            return
+        candidates = {}
+        for hwnd in windows() - before:
+            with suppress(Exception):
+                if role := kind(hwnd):
+                    candidates[hwnd] = role
+        focus = win32gui.GetForegroundWindow()
+        # A modal save dialog disables its owner. Close it first, even after timeout or cancellation.
+        for role in ("save", "preview"):
+            handles = [h for h, k in candidates.items() if k == role]
+            if not images and len(handles) != 1:
+                continue
+            for hwnd in handles:
+                with suppress(Exception):
+                    if owned(main) and kind(hwnd) == role:
+                        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                        if images:
+                            for _ in range(5):
+                                if not win32gui.IsWindowVisible(hwnd):
+                                    break
+                                time.sleep(.03)
+        if (images and initial == main and (not focus or focus in candidates) and owned(main)
+                and win32gui.IsWindowEnabled(main) and win32gui.GetForegroundWindow() in (0, *candidates)):
+            win32gui.SetForegroundWindow(main)
 
     if not owned(main):
         raise OSError("unbound_window")
-    before = windows()
+    before, initial = windows(), win32gui.GetForegroundWindow()
     try:
-        yield
+        yield before
     finally:
-        # A disappearing player must never redirect a close to the foreground.
         with suppress(Exception):
-            players = [h for h in windows() - before if player(h)]
-            if len(players) == 1 and owned(main) and player(players[0]):
-                win32gui.PostMessage(players[0], win32con.WM_CLOSE, 0, 0)
+            cleanup()
 
 
 class PhotoSource(managed.PhotoSource):
@@ -133,6 +166,23 @@ class PictureSave(managed.PictureSave):
 class RecordViewer(managed.RecordViewer):
     stale_preview = False
     retry_raised = False
+
+    protected = frozenset()
+
+    def _check_previews(self, root):
+        # Never use the legacy stale-dialog sweep on a window that predates this export.
+        self.previous_previews.update(h for h, _ in self.downloader._preview_windows(recheck=False))
+
+    def _close(self, hwnd):
+        import win32process
+
+        with suppress(Exception):
+            if (hwnd not in self.protected and hwnd != self.gui.main_hwnd
+                    and win32process.GetWindowThreadProcessId(hwnd)[1] == self.gui.pid):
+                super()._close(hwnd)
+
+    def _save_dialog(self, preview, dialog):
+        return dialog not in self.protected and super()._save_dialog(preview, dialog)
 
     def _image(self, hwnd, row, folder):
         self.retry_raised = self.stale_preview = False
