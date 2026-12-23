@@ -8,6 +8,7 @@ verified original images through V2's existing outbound media pipeline.
 from __future__ import annotations
 
 import base64
+import hashlib
 import ipaddress
 import math
 import os
@@ -31,7 +32,8 @@ _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
-_MAX_CANDIDATES = 9
+_MAX_CANDIDATES = 12
+_MAX_SEND_PER_TURN = 18
 _MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _MIN_EDGE_PX = 120
 _CANDIDATE_TTL_S = 1800.0
@@ -45,14 +47,16 @@ class _SavedCandidate:
     filename: str
     title: str
     source_url: str
+    sha256: str
     width: int
     height: int
     saved_at: float
 
 
-# Per-scope in-memory candidate store: scope_id -> list[_SavedCandidate] (latest batch last).
+# Per-scope in-memory candidate & recently-sent dedup stores (30-min TTL).
 _SCOPE_CANDIDATES: dict[str, dict[str, _SavedCandidate]] = {}
 _SCOPE_LATEST: dict[str, list[_SavedCandidate]] = {}
+_SCOPE_SENT_KEYS: dict[str, dict[str, float]] = {}
 
 
 def _is_public_image_url(url: str) -> bool:
@@ -176,9 +180,9 @@ def _download_valid_image(item: dict[str, str], *, timeout_s: float = 7.0) -> tu
 def _build_numbered_contact_sheet(frames: list[tuple[int, bytes]]) -> dict[str, Any]:
     from PIL import Image, ImageDraw, ImageOps
 
-    cols = min(3, max(1, math.ceil(math.sqrt(len(frames)))))
+    cols = 4 if len(frames) > 9 else min(3, max(1, math.ceil(math.sqrt(len(frames)))))
     rows = math.ceil(len(frames) / cols)
-    cell = 440 if len(frames) > 1 else 960
+    cell = 360 if cols == 4 else (440 if len(frames) > 1 else 960)
     sheet = Image.new("RGB", (cols * cell, rows * cell), (245, 245, 245))
     draw = ImageDraw.Draw(sheet)
 
@@ -192,11 +196,11 @@ def _build_numbered_contact_sheet(frames: list[tuple[int, bytes]]) -> dict[str, 
             ox = x0 + (cell - img.width) // 2
             oy = y0 + (cell - img.height) // 2
             sheet.paste(img, (ox, oy))
-        draw.rectangle([x0 + 4, y0 + 4, x0 + 54, y0 + 44], fill=(20, 20, 20))
-        draw.text((x0 + 18, y0 + 14), str(num), fill=(255, 255, 255))
+        draw.rectangle([x0 + 4, y0 + 4, x0 + 58, y0 + 44], fill=(20, 20, 20))
+        draw.text((x0 + 16, y0 + 14), str(num), fill=(255, 255, 255))
 
     out = BytesIO()
-    sheet.save(out, format="JPEG", quality=85)
+    sheet.save(out, format="JPEG", quality=84)
     b64 = base64.b64encode(out.getvalue()).decode("ascii")
     return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
 
@@ -210,6 +214,11 @@ def _prune_cache(scope_id: str, now: float) -> None:
     latest = _SCOPE_LATEST.get(scope_id)
     if latest:
         _SCOPE_LATEST[scope_id] = [c for c in latest if now - c.saved_at <= _CANDIDATE_TTL_S]
+    sent = _SCOPE_SENT_KEYS.get(scope_id)
+    if sent:
+        expired_s = [k for k, ts in sent.items() if now - ts > _CANDIDATE_TTL_S]
+        for k in expired_s:
+            sent.pop(k, None)
 
 
 def _h_search_images(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
@@ -237,18 +246,29 @@ def _h_search_images(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         want = 6
     want = max(1, min(_MAX_CANDIDATES, want))
 
+    now_ts = time.time()
+    with _CACHE_LOCK:
+        _prune_cache(ctx.scope.scope_id, now_ts)
+        recent_sent = set((_SCOPE_SENT_KEYS.get(ctx.scope.scope_id) or {}).keys())
+
     now_m = time.monotonic()
     deadline = float(getattr(ctx, "deadline_monotonic", 0.0) or 0.0)
     search_timeout = 8.0 if deadline <= 0 else max(2.0, min(8.0, deadline - now_m - 6.0))
-    candidates, err = _searxng_image_candidates(query, base_url=base_url, limit=want * 3, timeout_s=search_timeout)
+    candidates, err = _searxng_image_candidates(query, base_url=base_url, limit=max(want * 3, 24), timeout_s=search_timeout)
     if not candidates:
         msg = f"没搜到关于「{query}」的可用图片（{err}），可以换个关键词再搜一次。"
         return ToolResult(ok=False, error=err or "no_images_found", display_text=msg, llm_summary=msg)
 
+    fresh_candidates = [
+        item for item in candidates
+        if (item.get("img_src") or item.get("thumbnail_src")) not in recent_sent
+    ] or candidates
+
     dl_timeout = 7.0 if deadline <= 0 else max(2.0, min(7.0, deadline - time.monotonic() - 5.0))
-    downloaded: list[tuple[dict[str, str], bytes, str, int, int, str]] = []
-    with ThreadPoolExecutor(max_workers=min(5, len(candidates))) as pool:
-        futs = [(item, pool.submit(_download_valid_image, item, timeout_s=dl_timeout)) for item in candidates]
+    downloaded: list[tuple[dict[str, str], bytes, str, int, int, str, str]] = []
+    seen_hashes: set[str] = set()
+    with ThreadPoolExecutor(max_workers=min(6, len(fresh_candidates))) as pool:
+        futs = [(item, pool.submit(_download_valid_image, item, timeout_s=dl_timeout)) for item in fresh_candidates]
         for item, fut in futs:
             try:
                 res = fut.result()
@@ -257,18 +277,22 @@ def _h_search_images(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             if res is None:
                 continue
             raw, ext, w, h, src_url = res
-            downloaded.append((item, raw, ext, w, h, src_url))
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest in seen_hashes or digest in recent_sent or src_url in recent_sent:
+                continue
+            seen_hashes.add(digest)
+            downloaded.append((item, raw, ext, w, h, src_url, digest))
             if len(downloaded) >= want:
                 break
 
     if not downloaded:
-        msg = f"搜到了候选链接，但图片均无法下载或尺寸过小，可以换个关键词再搜「{query}」。"
+        msg = f"搜到的图片均已发过或无法下载，请换一组不同的简洁关键词再搜「{query}」。"
         return ToolResult(ok=False, error="image_download_failed", display_text=msg, llm_summary=msg)
 
     now = time.time()
     saved: list[_SavedCandidate] = []
     frames: list[tuple[int, bytes]] = []
-    for idx, (item, raw, ext, w, h, src_url) in enumerate(downloaded, 1):
+    for idx, (item, raw, ext, w, h, src_url, digest) in enumerate(downloaded, 1):
         img_id = f"img_{uuid.uuid4().hex[:8]}"
         filename = f"imgsearch_{img_id}.{ext}"
         (media_dir / filename).write_bytes(raw)
@@ -279,6 +303,7 @@ def _h_search_images(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 filename=filename,
                 title=item.get("title") or "",
                 source_url=src_url,
+                sha256=digest,
                 width=w,
                 height=h,
                 saved_at=now,
@@ -299,9 +324,9 @@ def _h_search_images(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         for c in saved
     ]
     summary = (
-        f"已搜到 {len(saved)} 张关于「{query}」的候选原图（见附带编号拼图 1~{len(saved)}）。"
-        "请根据画面质量、清晰度和匹配度直接调用 send_images(ids=[...]) 发送最合适的原图（通常选 1~4 张），"
-        "若都不合适请换关键词再搜。"
+        f"已搜到 {len(saved)} 张未重复的关于「{query}」的候选原图（见附带编号拼图 1~{len(saved)}）。"
+        "用户未指定数量时挑 1~4 张最合适的发；用户明确要求多张时可尽量多挑合适的发，"
+        "若数量仍不够可换不同关键词再搜 1~2 轮累加发送（单轮总计上限约 18 张）。"
     )
     return ToolResult(
         ok=True,
@@ -310,8 +335,8 @@ def _h_search_images(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         llm_summary=summary,
         llm_images=(sheet,),
         llm_image_note=(
-            f"这是「{query}」的搜图预览拼图（左上角标号 1~{len(saved)}）。"
-            "请肉眼挑出最贴切、清晰的图，直接调用 send_images(ids=[编号或id]) 发送，别反问用户要哪张。"
+            f"这是「{query}」的搜图预览拼图（左上角标号 1~{len(saved)}，已过滤本群刚发过的重复图）。"
+            "看清画面后直接调用 send_images(ids=[编号或id]) 发送；用户要多张且本批不够时，发完本批可换不同简洁关键词再搜一轮补齐。"
         ),
     )
 
@@ -332,15 +357,22 @@ def _h_send_images(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if media_dir is None:
         return ToolResult(ok=False, error="media_dir_unavailable", display_text="媒体目录未就绪。", llm_summary="媒体目录未就绪。")
 
+    already_queued = sum(1 for m in (ctx.pending_media or ()) if m.kind == "image")
+    room = max(0, _MAX_SEND_PER_TURN - already_queued)
+    if room == 0:
+        msg = f"本轮已暂存满 {_MAX_SEND_PER_TURN} 张原图（达到微信单轮合并转发稳定上限），直接回复收尾即可。"
+        return ToolResult(ok=True, data={"sent": [], "count": 0, "limit_reached": True}, display_text=msg, llm_summary=msg)
+
     now = time.time()
     chosen: list[_SavedCandidate] = []
-    seen_files: set[str] = set()
+    seen_files: set[str] = {m.media_file for m in (ctx.pending_media or ()) if m.media_file}
     with _CACHE_LOCK:
         _prune_cache(ctx.scope.scope_id, now)
         bucket = _SCOPE_CANDIDATES.get(ctx.scope.scope_id) or {}
         latest = _SCOPE_LATEST.get(ctx.scope.scope_id) or []
         by_num = {str(c.index): c for c in latest}
-        for token in raw_ids[:_MAX_CANDIDATES]:
+        sent_keys = _SCOPE_SENT_KEYS.setdefault(ctx.scope.scope_id, {})
+        for token in raw_ids[:room]:
             key = str(token).strip()
             cand = bucket.get(key) or by_num.get(key)
             if cand is None or cand.filename in seen_files:
@@ -349,6 +381,9 @@ def _h_send_images(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             if not path.is_file():
                 continue
             seen_files.add(cand.filename)
+            sent_keys[cand.sha256] = now
+            if cand.source_url:
+                sent_keys[cand.source_url] = now
             chosen.append(cand)
 
     if not chosen:
@@ -363,11 +398,16 @@ def _h_send_images(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         )
         for c in chosen
     )
+    total_queued = already_queued + len(chosen)
     return ToolResult(
         ok=True,
-        data={"sent": [{"num": c.index, "id": c.image_id, "file": c.filename} for c in chosen], "count": len(chosen)},
+        data={"sent": [{"num": c.index, "id": c.image_id, "file": c.filename} for c in chosen],
+              "count": len(chosen), "total_queued": total_queued},
         display_text=f"已选好 {len(chosen)} 张原图准备发送。",
-        llm_summary=f"已选好 {len(chosen)} 张原图，将在本轮回复中发出。现在直接用自然口吻简短回复即可。",
+        llm_summary=(
+            f"已追加 {len(chosen)} 张原图（本轮累计 {total_queued}/{_MAX_SEND_PER_TURN} 张），将在本轮回复中发出。"
+            "若已满足要求请直接自然回复；若用户要更多张且还有额度，可换不同关键词再调一次 search_images 补齐。"
+        ),
         outbound_media=outbound,
     )
 
@@ -384,13 +424,17 @@ def register_image_tools(registry: ToolRegistry) -> None:
             help_desc="联网搜图并生成编号预览供挑图发送",
             description=(
                 "联网搜索图片并返回带 1~N 编号的预览拼图，供你肉眼筛选后调用 send_images 发送原图。"
-                "用户要找照片、配图、表情素材、角色图、风景图、人物照时调用。"
+                "用户要找照片/配图/角色图/风景图/人物照，或者对刚发出的图片表示不满意/嫌弃（如'穿太多了'、'太糊了'、'不对'、'换一批'、'再来几张'）时，"
+                "都应主动换简洁关键词调用本工具重找，不要只嘴上调侃不干活。"
             ),
             parameters_schema={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "搜图关键词，尽量具体清晰"},
-                    "count": {"type": "integer", "minimum": 1, "maximum": 9, "description": "候选图数量，默认 6"},
+                    "query": {
+                        "type": "string",
+                        "description": "简短干净的搜索引擎关键词（2~5 个词，如 '桜空もも 水着 写真' 或 '富士山 樱花'）；绝不要写'请附预览'、'非裸露'等指令句",
+                    },
+                    "count": {"type": "integer", "minimum": 1, "maximum": 12, "description": "候选图数量，默认 6，用户要多张时可传 10~12"},
                 },
                 "required": ["query"],
                 "additionalProperties": False,
@@ -403,8 +447,9 @@ def register_image_tools(registry: ToolRegistry) -> None:
             name="send_images",
             expose_to_llm=True,
             description=(
-                "发送刚刚通过 search_images 搜到的候选原图。看清拼图编号后直接传入 ids（可传数字编号如 [1, 3] 或图片 id），"
-                "按语境挑最靠谱的直接发，别反问用户要哪张。"
+                "发送刚刚通过 search_images 搜到的候选原图。看清拼图编号后传入 ids（如 [\"1\", \"3\"]）。"
+                "用户没指定数量时挑 1~4 张最清晰的直接发；用户明确要多张（如 10 张、20 张）时可把合适的都选上，"
+                "并支持换不同关键词再搜 1~2 轮累加补齐（单轮总计最多 18 张，自动过滤已发重复图）。"
             ),
             parameters_schema={
                 "type": "object",
@@ -413,7 +458,7 @@ def register_image_tools(registry: ToolRegistry) -> None:
                         "type": "array",
                         "items": {"type": "string"},
                         "minItems": 1,
-                        "maxItems": 9,
+                        "maxItems": 12,
                         "description": "要发送的候选图编号（如 \"1\", \"3\"）或 image id 列表",
                     },
                 },

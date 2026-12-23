@@ -163,3 +163,51 @@ def test_visual_search_images_and_send_images_end_to_end_in_agent_loop(
     assert any(p.get("type") == "image_url" for p in turn2_last["content"])
     assert "data:image/jpeg;base64," not in json.dumps(res.turn_messages, ensure_ascii=False)
     db.close()
+
+
+def test_search_images_skips_recently_sent_duplicates_across_rounds(tmp_path: Path, monkeypatch) -> None:
+    c1 = _png_bytes((10, 200, 10))
+    c2 = _png_bytes((200, 10, 200))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "127.0.0.1:18790/search" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"title": "Green", "img_src": "https://img.example.org/g.png", "url": "https://example.org/1"},
+                        {"title": "Purple", "img_src": "https://img.example.org/p.png", "url": "https://example.org/2"},
+                    ]
+                },
+            )
+        return httpx.Response(200, content=c1 if url.endswith("/g.png") else c2)
+
+    monkeypatch.setattr(
+        img_tools, "_make_http_client", lambda **kw: httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    monkeypatch.setattr(img_tools, "_is_public_image_url", lambda u: True)
+
+    cfg = AgentConfig(data_dir=tmp_path, searxng_url="http://127.0.0.1:18790")
+    db = Database(cfg.db_path)
+    scope = Scope("group", "group:dedup_test@chatroom", "dedup_test@chatroom")
+    ctx = ToolContext(
+        scope=scope,
+        actor=Actor("user", "u1", "Alice"),
+        memory=ScopedMemory(db, scope),
+        db=db,
+        registry=ToolRegistry(),
+        source="llm",
+        config=cfg,
+    )
+
+    r1 = img_tools._h_search_images(ctx, {"query": "壁纸", "count": 12})
+    assert r1.ok and r1.data["count"] == 2
+    s1 = img_tools._h_send_images(ctx, {"ids": ["1"]})
+    assert s1.ok and s1.data["count"] == 1
+
+    # Second search in same scope automatically skips image #1 (already sent) and returns only #2.
+    r2 = img_tools._h_search_images(ctx, {"query": "壁纸", "count": 12})
+    assert r2.ok and r2.data["count"] == 1
+    assert r2.data["candidates"][0]["title"] == "Purple"
+    db.close()
