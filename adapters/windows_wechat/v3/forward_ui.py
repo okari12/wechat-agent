@@ -174,8 +174,9 @@ def merge(transfer):
         _require(button and transfer.tail(), "merge_button")
         _click(transfer, button, toolbar=toolbar)
         hwnd, window = ops._wait_window(FWD_TITLE)
+        if hwnd and window:
+            opened = hwnd, window
         _picker(transfer, hwnd, window)
-        opened = hwnd, window
         choice = ops.select_one(desktop.title)
         _require(choice.get("ok") and all(choice.get(k) in (None, "", desktop.scope.peer)
                                           for k in ("username", "room_id", "chat_id")), f"picker_choice={choice}")
