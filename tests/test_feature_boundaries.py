@@ -54,7 +54,7 @@ def ungrant(rt):
         c.execute("DELETE FROM member_grants")
 
 
-@pytest.mark.parametrize("feature,expected", [("", 11), ("web_search", 10)])
+@pytest.mark.parametrize("feature,expected", [("", 12), ("web_search", 11)])
 def test_one_disabled_query_per_ordinary_turn(make, feature, expected):
     rt = make()
     rt.set_group_enabled(ROOM, True)

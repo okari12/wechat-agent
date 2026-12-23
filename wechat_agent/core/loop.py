@@ -135,6 +135,7 @@ class AgentLoop:
         final_text = ""
         last_tool_summary = ""
         findings: list[str] = []
+        reply_addressing: dict[str, Any] | None = None
         synthesis_reserve_s = 6.0
 
         def partial_reply() -> str:
@@ -322,6 +323,13 @@ class AgentLoop:
                                         findings.append(snippet)
                                 if result.outbound_media:
                                     collected_media.extend(result.outbound_media)
+                                if result.ok and isinstance(result.data, dict) and isinstance(result.data.get("_reply_addressing"), dict):
+                                    addr_patch = result.data["_reply_addressing"]
+                                    reply_addressing = dict(reply_addressing or {})
+                                    if addr_patch.get("quote"):
+                                        reply_addressing["quote"] = addr_patch["quote"]
+                                    if addr_patch.get("mentions"):
+                                        reply_addressing["mentions"] = addr_patch["mentions"]
                                 if result.llm_images:
                                     for img_part in result.llm_images:
                                         if len(turn_vision_images) < 4:
@@ -421,7 +429,7 @@ class AgentLoop:
 
         outbound: list[OutboundItem] = []
         if final_text and not any(it.kind == "voice" for it in collected_media):
-            outbound.append(OutboundItem(kind="text", text=final_text))
+            outbound.append(OutboundItem(kind="text", text=final_text, addressing=reply_addressing))
         outbound.extend(collected_media)
 
         return LoopResult(

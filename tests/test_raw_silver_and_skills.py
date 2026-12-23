@@ -458,6 +458,7 @@ def test_eight_core_verbs_and_dynamic_skill_tool_mounting(tmp_path: Path) -> Non
         "read_skill",
         "read_url",
         "reminder",
+        "reply_target",
         "search_history",
         "search_images",
         "send_images",

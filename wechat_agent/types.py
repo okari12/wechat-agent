@@ -137,6 +137,7 @@ class OutboundItem:
     media_url: str = ""
     media_file: str = ""
     sticker: StickerRef | None = None
+    addressing: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

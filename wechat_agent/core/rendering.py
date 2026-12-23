@@ -142,7 +142,11 @@ class RenderedReply:
               and all(i.kind == "text" for i in self.items)):
             parts = split_conversational_bubbles(self.result.final_text)
             if len(parts) > 1:
-                self.items = tuple(OutboundItem(text=b) for b in parts)
+                addr = self.items[0].addressing
+                self.items = tuple(
+                    OutboundItem(text=b, addressing=addr if idx == 0 else None)
+                    for idx, b in enumerate(parts)
+                )
         self.result, self.items = sticker_delivery.pending_reply(self.result, self.items)
 
     def _text(self, state):

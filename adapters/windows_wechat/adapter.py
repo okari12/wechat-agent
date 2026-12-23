@@ -1969,6 +1969,13 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                                 rtype = str(row.get("type") or "")
                                 if rtype in ("\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u804a\u5929\u8bb0\u5f55"):
                                     matched_n += 1
+                            elif expected_kind == "addressed_text":
+                                from addressing import verify_addressed_content
+
+                                raw_c = str(row.get("content") or "")
+                                _, stripped_c = split_group_content(raw_c)
+                                if verify_addressed_content(stripped_c or raw_c, expected_text):
+                                    matched_n += 1
                             else:
                                 raw_c = str(row.get("content") or "")
                                 _, stripped_c = split_group_content(raw_c)
@@ -2058,6 +2065,16 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                             return "text_window_blocked"
                         if not allowed() or not _open_group_ui(gui):
                             return "group_chat_open_failed"
+                        addr = command.get("addressing") if isinstance(command.get("addressing"), dict) else None
+                        if addr:
+                            from addressing import submit_addressed_group_text
+
+                            stage_a, verify_body = submit_addressed_group_text(
+                                uia, gui, text, addr, _title_matches_group, active, allowed,
+                                gate=lambda: wx_rhythm.gate("send"),
+                            )
+                            addressed_verify["body"] = verify_body
+                            return stage_a
                         return submit_group_text(uia, text, _title_matches_group, active, allowed,
                                                  gate=lambda:wx_rhythm.gate("send"))
 
@@ -2392,6 +2409,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         elif _is_ok(response):
                             response = {"status": "error", "message": "group_file_unverified"}
                     else:
+                        addressed_verify = {"body": ""}
                         with gui_lock:
                             gui_inst = get_gui()
                             try:
@@ -2399,7 +2417,9 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                             except Exception:
                                 stage = "text_input_missing"
                         if stage in ("submitted", "group_msg_unverified"):
-                            stage = ("sent" if _verify_in_db("text", text, timeout_s=5.0)
+                            v_kind = "addressed_text" if addressed_verify["body"] else "text"
+                            v_text = addressed_verify["body"] or text
+                            stage = ("sent" if _verify_in_db(v_kind, v_text, timeout_s=5.0)
                                      else "group_msg_unverified")
                         if stage != "sent":
                             print("[group-text]", stage, flush=True)

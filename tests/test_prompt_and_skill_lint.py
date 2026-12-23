@@ -28,6 +28,7 @@ EXPECTED_CORE_VERBS = sorted(
         "read_skill",
         "read_url",
         "reminder",
+        "reply_target",
         "search_history",
         "search_images",
         "send_images",

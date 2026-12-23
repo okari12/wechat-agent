@@ -630,8 +630,8 @@ class SessionRuntime:
             conn.execute(
                 """
                 INSERT INTO outbound_commands
-                    (command_id, conversation_id, kind, text, media_url, media_file, status, attempts, lease_until, created_at, updated_at, trace_id)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?)
+                    (command_id, conversation_id, kind, text, media_url, media_file, status, attempts, lease_until, created_at, updated_at, trace_id, addressing_json)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -643,6 +643,7 @@ class SessionRuntime:
                     now,
                     now,
                     events.trace_id(conversation_id),
+                    json.dumps(item.addressing, ensure_ascii=False) if item.addressing else "",
                 ),
             )
             events.queued(self.db, conversation_id, cid, item.kind)

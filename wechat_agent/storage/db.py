@@ -185,6 +185,7 @@ CREATE TABLE IF NOT EXISTS outbound_commands (
     instance_id     TEXT NOT NULL DEFAULT '',
     delivery_started INTEGER NOT NULL DEFAULT 1,
     last_error      TEXT NOT NULL DEFAULT '',
+    addressing_json TEXT NOT NULL DEFAULT '',
     created_at      REAL NOT NULL,
     updated_at      REAL NOT NULL
 );
@@ -517,7 +518,8 @@ class Database:
             for name, column in (("trace_id", "TEXT NOT NULL DEFAULT ''"),
                                  ("attempt_id", "TEXT NOT NULL DEFAULT ''"),
                                  ("instance_id", "TEXT NOT NULL DEFAULT ''"),
-                                 ("delivery_started", "INTEGER NOT NULL DEFAULT 1")):
+                                 ("delivery_started", "INTEGER NOT NULL DEFAULT 1"),
+                                 ("addressing_json", "TEXT NOT NULL DEFAULT ''")):
                 # Older leases may already be in WeChat. Never infer a safe retry from missing data.
                 if name not in outbound_cols:
                     self._conn.execute(f"ALTER TABLE outbound_commands ADD COLUMN {name} {column}")

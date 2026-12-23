@@ -223,10 +223,21 @@ class DeliveryQueue:
             self.speech.cleanup(manifest)
         if not row:
             return None
-        return {"id": row["command_id"], "createdAt": row["created_at"],
-                "conversationId": row["conversation_id"], "kind": row["kind"], "text": row["text"],
-                "mediaUrl": row["media_url"], "mediaFile": row["media_file"],
-                "attemptId": attempt, "requiresBegin": bool(instance_id)}
+        payload: dict[str, Any] = {
+            "id": row["command_id"], "createdAt": row["created_at"],
+            "conversationId": row["conversation_id"], "kind": row["kind"], "text": row["text"],
+            "mediaUrl": row["media_url"], "mediaFile": row["media_file"],
+            "attemptId": attempt, "requiresBegin": bool(instance_id),
+        }
+        raw_addr = row["addressing_json"] if "addressing_json" in row.keys() else ""
+        if raw_addr:
+            try:
+                parsed_addr = json.loads(raw_addr)
+                if isinstance(parsed_addr, dict) and parsed_addr:
+                    payload["addressing"] = parsed_addr
+            except (TypeError, ValueError):
+                pass
+        return payload
 
     def begin(self, allowed, command_id, attempt_id, instance_id):
         if not command_id or not attempt_id or not instance_id:
