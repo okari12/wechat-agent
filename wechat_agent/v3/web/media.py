@@ -229,7 +229,8 @@ class Collector:
             if code := denial(db, self.run, True):
                 return code
             cfg = video.settings(db, self.run["s"])
-            timeout = min(timeout, (read_deadline(self.run) - now) / 1000 - 3)
+            clip_budget = max(timeout, cfg.analysis_timeout_s or 30, 45)
+            timeout = min(clip_budget, (read_deadline(self.run) - now) / 1000 - 3)
             if timeout < 1:
                 return "budget_exhausted"
             known = self._video_keys(db)
