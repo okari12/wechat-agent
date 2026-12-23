@@ -2817,15 +2817,52 @@ def _bing_search_once(client: httpx.Client, *, query: str, max_results: int) -> 
     return (results, "") if results else ([], "bing_empty")
 
 
+def _searxng_search_once(
+    client: httpx.Client, *, query: str, max_results: int, base_url: str
+) -> tuple[list[dict[str, str]], str]:
+    try:
+        r = client.get(
+            base_url.rstrip("/") + "/search",
+            params={"q": query, "format": "json"},
+            headers={"Accept": "application/json", "User-Agent": _UA},
+        )
+    except Exception as exc:
+        return [], _search_error_code(exc, "searxng")
+    if r.status_code != 200:
+        return [], "searxng_http_error"
+    try:
+        items = (r.json().get("results") or [])[:max_results]
+        snippets = [
+            {
+                "title": html.unescape(re.sub(r"<[^>]+>", "", str(it.get("title") or ""))).strip()[:240],
+                "url": str(it.get("url") or "").strip()[:2048],
+                "snippet": html.unescape(re.sub(r"<[^>]+>", "", str(it.get("content") or ""))).strip()[:300],
+            }
+            for it in items
+            if isinstance(it, dict)
+        ]
+        snippets = [s for s in snippets if (s["title"] or s["snippet"]) and s["url"].startswith(("http://", "https://"))]
+    except Exception:
+        return [], "searxng_parse_error"
+    return (snippets, "") if snippets else ([], "searxng_empty_results")
+
+
 def _search_web_with_fallback(
     query: str, *, max_results: int = 5, deadline_monotonic: float | None = None,
     tavily_key: str | None = None, twitterapi_io_key: str | None = None,
+    searxng_url: str | None = None,
 ) -> dict[str, Any]:
-    """Keep the keyless path to two requests, using independent sources."""
+    """Keep the keyless path bounded, preferring local SearXNG when configured."""
     if tavily_key is None:
         tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+    if searxng_url is None:
+        searxng_url = os.getenv("SEARXNG_URL", "").strip()
+    else:
+        searxng_url = searxng_url.strip()
     x_api_key = _resolve_twitterapi_io_key(twitterapi_io_key)
     providers = ["tavily", "duckduckgo"] if tavily_key else ["duckduckgo", "bing"]
+    if searxng_url:
+        providers = ["searxng", *providers]
     if x_api_key and _extract_x_site_search_query(query):
         providers = ["twitterapi_io", *providers]
     per_source = WEB_SEARCH_MAX_ATTEMPTS if tavily_key else 1
@@ -2842,7 +2879,7 @@ def _search_web_with_fallback(
         if deadline - _now() <= 0.05:
             break
         tried.append(name)
-        source_attempts = 1 if name == "twitterapi_io" else per_source
+        source_attempts = 1 if name in ("twitterapi_io", "searxng") else per_source
         for idx in range(source_attempts):
             remaining = deadline - _now()
             if remaining <= 0.05:
@@ -2855,11 +2892,18 @@ def _search_web_with_fallback(
                         query, max_results=max_results, api_key=x_api_key
                     )
                 else:
-                    with _make_http_client(
-                        timeout=min(_WEB_SEARCH_TIMEOUT_S, remaining),
-                        follow_redirects=(name == "duckduckgo"),
-                    ) as client:
-                        if name == "tavily":
+                    client_kwargs: dict[str, Any] = {
+                        "timeout": min(_WEB_SEARCH_TIMEOUT_S, remaining),
+                        "follow_redirects": (name == "duckduckgo"),
+                    }
+                    if name == "searxng":
+                        client_kwargs["trust_env"] = False
+                    with _make_http_client(**client_kwargs) as client:
+                        if name == "searxng":
+                            snippets, err = _searxng_search_once(
+                                client, query=query, max_results=max_results, base_url=searxng_url
+                            )
+                        elif name == "tavily":
                             snippets, err = _tavily_search_once(
                                 client, query=query, max_results=max_results, api_key=tavily_key
                             )
@@ -3154,6 +3198,9 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     x_key = getattr(ctx.config, "twitterapi_io_key", None)
     if x_key:
         fb_kwargs["twitterapi_io_key"] = x_key
+    sx_url = getattr(ctx.config, "searxng_url", None)
+    if sx_url:
+        fb_kwargs["searxng_url"] = sx_url
     result = _search_web_with_fallback(query, **fb_kwargs)
     attempts = int(result["attempts"])
     tried = list(result["providers_tried"])
@@ -3247,7 +3294,8 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     text = f"🔎 「{query}」\n{answer}"
     data = {"query": query, "provider": provider_name, "attempts": attempts,
             "providers_tried": tried, "degraded": bool(result["degraded"]),
-            "stage": "complete", "error": ""}
+            "stage": "complete", "error": "",
+            "results": [{"title": it["title"], "url": it["url"]} for it in snippets[:5]]}
     return ToolResult(ok=True, data=data, display_text=text, llm_summary=text)
 
 

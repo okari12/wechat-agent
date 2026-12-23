@@ -57,6 +57,7 @@ _ENV_NAMES = {
     "deepseek_api_key": "DEEPSEEK_API_KEY",
     "tavily_api_key": "TAVILY_API_KEY",
     "twitterapi_io_key": "TWITTERAPI_IO_KEY",
+    "searxng_url": "SEARXNG_URL",
     "wordcloud_font_path": "WORDCLOUD_FONT_PATH",
 }
 _RUNTIME_ONLY = frozenset(("voice_profiles", "voice_chances", "managed_console", "voice_bindings_dir"))
@@ -108,7 +109,7 @@ def _parse(name, raw, default):
         return value.lower() if value.lower() in ("legacy", "soft", "shadow") else default
     if name == "provider":
         return value.lower()
-    if name in ("openai_base_url", "sandbox_bay_url"):
+    if name in ("openai_base_url", "sandbox_bay_url", "searxng_url"):
         return value.rstrip("/")
     if name in ("voice_id", "sandbox_profile"):
         return value or default
@@ -214,6 +215,7 @@ class AgentConfig:
     deepseek_api_key: str | None = field(default=None, repr=False, compare=False)
     tavily_api_key: str | None = field(default=None, repr=False, compare=False)
     twitterapi_io_key: str | None = field(default=None, repr=False, compare=False)
+    searxng_url: str | None = field(default=None, repr=False, compare=False)
     wordcloud_font_path: str | None = field(default=None, repr=False, compare=False)
     voice_bindings_dir: Path | None = field(default=None, repr=False)
     _sources: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
@@ -238,7 +240,7 @@ class AgentConfig:
             in_dialog_window_s=120., proactive_cooldown_s=60., ambient_probe_every_n=4,
             auto_image_caption=True, diagnosis_interval_s=3600., consolidation_interval_s=3600.,
             heartflow_mode="soft", link_merge_forward=True, auto_url_async=True,
-            deepseek_api_key="", tavily_api_key="", twitterapi_io_key="", wordcloud_font_path="",
+            deepseek_api_key="", tavily_api_key="", twitterapi_io_key="", searxng_url="", wordcloud_font_path="",
         )
 
     @classmethod

@@ -151,6 +151,9 @@ class ToolResult:
     error: str = ""
     # A policy decision can end this turn without sending source material back to the model.
     terminal: bool = False
+    # Ephemeral multimodal image parts fed into the live loop working_messages only (never persisted).
+    llm_images: tuple[dict[str, Any], ...] = ()
+    llm_image_note: str = ""
 
 
 @dataclass(frozen=True)

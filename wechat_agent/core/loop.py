@@ -209,6 +209,8 @@ class AgentLoop:
             turn_messages.append(assistant_tc_msg)
 
             terminal = False
+            turn_vision_images: list[dict[str, Any]] = []
+            turn_vision_notes: list[str] = []
             for tc in resp.tool_calls:
                 t0 = time.monotonic()
                 authorized = False
@@ -320,6 +322,12 @@ class AgentLoop:
                                         findings.append(snippet)
                                 if result.outbound_media:
                                     collected_media.extend(result.outbound_media)
+                                if result.llm_images:
+                                    for img_part in result.llm_images:
+                                        if len(turn_vision_images) < 4:
+                                            turn_vision_images.append(img_part)
+                                    if result.llm_image_note:
+                                        turn_vision_notes.append(result.llm_image_note)
                                 # If `read_skill` activates a skill with declared tools, mount them for next turns
                                 if (
                                     allow_tools
@@ -393,6 +401,14 @@ class AgentLoop:
                 turn_messages.append(tool_msg)
             if terminal:
                 break
+            if turn_vision_images:
+                note = "\n".join(dict.fromkeys(turn_vision_notes)) or "以下是工具返回的图片预览，请直接观察画面内容。"
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": [{"type": "text", "text": note}, *turn_vision_images],
+                    }
+                )
             if any(item.kind == "voice" for item in collected_media):
                 final_text = "\n".join(item.text for item in collected_media)
                 turn_messages.append({"role": "assistant", "content": final_text})
