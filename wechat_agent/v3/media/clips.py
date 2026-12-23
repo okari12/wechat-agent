@@ -39,14 +39,22 @@ def source(db, scope, msg, through):
     return row["key"]
 
 
-def request(db, s, run, event, now):
+def request(db, s, run, event, now, *, wait_ms=WAIT_MS):
     db.execute("INSERT INTO clip_inputs(s,run,event,ticket,expires) VALUES(?,?,?,?,?)",
-               (s, run, event, identity(), now + WAIT_MS))
+               (s, run, event, identity(), now + wait_ms))
 
 
 def bind(db, run, event):
     row = db.execute("SELECT event FROM clip_inputs WHERE s=? AND run=?", (run["s"], run["id"])).fetchone()
-    return dict(event, binding="video", reply_to=row[0]) if row else event
+    if row:
+        return dict(event, binding="video", reply_to=row[0])
+    if run["revision"] == 1:
+        photo = db.execute("SELECT m.event FROM media_refs m JOIN events e ON e.s=m.s AND e.key=m.event "
+                           "WHERE m.s=? AND m.run=? AND e.kind='image' AND NOT e.excluded",
+                           (run["s"], run["id"])).fetchone()
+        if photo:
+            return dict(event, binding="image", reply_to=photo[0])
+    return event
 
 
 def select(db, run, now, enabled):

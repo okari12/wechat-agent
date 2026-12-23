@@ -1,6 +1,8 @@
 """Explicit per-room opt-in, scoped admission and held conversation slots."""
 from __future__ import annotations
 
+from functools import partial
+
 from ..context import conversation, scene
 from ..contracts import Rejected
 from ..execution.submission import Reply
@@ -118,6 +120,12 @@ def choose(db, s, msg, seq, now):
     return "free" if cfg["free"] else ""
 
 
+def _interjection(text):
+    if text == "[静默]":
+        return text, {"decision": "silent"}
+    return conversation.wechat_text(text, limit=160), {"decision": "speak"}
+
+
 def prompt(turn, run, actions):
     """Unaddressed candidates get one inference without tools or private memory."""
     s = run["s"]
@@ -151,4 +159,5 @@ def prompt(turn, run, actions):
             raise Rejected("invalid_participation")
         _, asset = stickers.read(turn, run, {"action": "sticker", "label": reply[4:-1]})
         return Reply(asset=asset, derived=True)
-    return conversation.TextTurn(instructions, redact(data), resolve, 8_000)
+    quick = partial(turn.fast_infer, run, "participation", instructions, data, timeout_s=3, decode=_interjection)
+    return conversation.TextTurn(instructions, redact(data), resolve, 8_000, quick)

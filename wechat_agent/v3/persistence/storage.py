@@ -219,6 +219,12 @@ CREATE TABLE IF NOT EXISTS dispatch_turn(
  tick INTEGER NOT NULL, run TEXT NOT NULL, lease TEXT NOT NULL, PRIMARY KEY(s,lane)
 );
 CREATE INDEX IF NOT EXISTS dispatch_clock ON dispatch_turn(lane,tick);
+-- A model-selected reference is material for one turn, never an authored quote or a write mandate.
+CREATE TABLE IF NOT EXISTS media_refs(
+ s TEXT NOT NULL, run TEXT NOT NULL, event TEXT NOT NULL, ticket TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(s,run), FOREIGN KEY(s,run) REFERENCES runs(s,id), FOREIGN KEY(s,event) REFERENCES events(s,key)
+);
+CREATE INDEX IF NOT EXISTS media_ref_source ON media_refs(s,event);
 CREATE TABLE IF NOT EXISTS clip_inputs(
  s TEXT NOT NULL, run TEXT NOT NULL, event TEXT NOT NULL, ticket TEXT NOT NULL, expires INTEGER NOT NULL,
  state TEXT NOT NULL DEFAULT 'pending', sha TEXT NOT NULL DEFAULT '', content BLOB, transcript TEXT,

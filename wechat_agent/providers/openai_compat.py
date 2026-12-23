@@ -5,19 +5,22 @@ Works out-of-the-box with DeepSeek, Qwen, OpenAI, Gemini OpenAI-compat, and loca
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 import httpx
 
 from wechat_agent.providers.base import response_usage, retry_connection
-from wechat_agent.types import LLMResponse
-from .response_events import chat_calls
 from wechat_agent.providers.tls import client_verify
+from wechat_agent.types import LLMResponse
+
+from .response_events import chat_calls
 
 
 class OpenAICompatProvider:
     billing = None
     protocol = "chat"
+    output_limit_parameter = "max_completion_tokens"
 
     def __init__(
         self,
@@ -57,7 +60,7 @@ class OpenAICompatProvider:
             "messages": full_messages,
         }
         if max_output_tokens is not None:
-            body["max_completion_tokens"] = max_output_tokens
+            body[self.output_limit_parameter] = max_output_tokens
         if reasoning_effort:
             body["reasoning_effort"] = reasoning_effort
         if any("_response_items" in m for m in messages):

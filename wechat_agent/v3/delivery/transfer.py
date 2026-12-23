@@ -12,13 +12,41 @@ from ..media import audio, video
 from ..media.library import MAX_BATCH, MAX_BYTES
 
 LIMIT = 3
+REFERENCE_MS = 30 * 60_000
+
+
+def deferred(device, rows):
+    """Both ends must have been observed locally in this binding and device generation."""
+    if not isinstance(rows, list) or len(rows) > 8:
+        raise Rejected("invalid_ticket")
+    db, b = device.db, device.binding
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") not in ("video", "image"):
+            raise Rejected("invalid_ticket")
+        key, question = identifier(row.get("source")), identifier(row.get("question"))
+        kind = row["kind"]
+        source = digest("recent", device.generation, kind, key)
+        request = digest("recent", device.generation, "text", question)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute(
+                "DELETE FROM photo_origins WHERE b=? AND fingerprint=? AND EXISTS "
+                "(SELECT 1 FROM photo_origins p WHERE p.b=? AND p.fingerprint=? "
+                "AND p.at BETWEEN photo_origins.at-? AND photo_origins.at)",
+                (b, request, b, source, REFERENCE_MS),
+            ).rowcount:
+                part = (question, "clip:" + key) if kind == "video" else (key, "1")
+                db.execute("INSERT OR IGNORE INTO media_uploads(b,source,part) VALUES(?,?,?)", (b, *part))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
 
 
 def _clip(device, message, result):
     db, b = device.db, device.binding
     if message["kind"] == "video":
         mark = digest("clip", device.generation, message["actor"], message["key"])
-        db.execute("DELETE FROM photo_origins WHERE b=? AND at<?", (b, message["at"] - video.ADJACENT_MS))
         db.execute("INSERT OR IGNORE INTO photo_origins VALUES(?,?,?)", (b, mark, message["at"]))
     if message["kind"] != "text" or not (rows := result.get("clips")):
         return
@@ -52,6 +80,12 @@ def accepted(device, message, result):
     db, binding = device.db, device.binding
     db.execute("BEGIN IMMEDIATE")
     try:
+        if message["kind"] in ("image", "video") or result.get("deferred_media"):
+            db.execute("DELETE FROM photo_origins WHERE b=? AND at<?", (binding, message["at"] - REFERENCE_MS))
+        if result.get("deferred_media") is True and (message["kind"] in ("image", "video")
+                or message["kind"] == "text" and result.get("run") and not message.get("reply_to")):
+            mark = digest("recent", device.generation, message["kind"], source)
+            db.execute("INSERT OR IGNORE INTO photo_origins VALUES(?,?,?)", (binding, mark, message["at"]))
         _clip(device, message, result)
         retry = result.get("retry_photo")
         if (message["kind"] == "text" and message.get("addressed") and not message["text"].strip()
@@ -63,7 +97,6 @@ def accepted(device, message, result):
                 db.execute("INSERT OR IGNORE INTO media_uploads(b,source,part) VALUES(?,?,'1')", (binding, retry))
         if rows:
             if message["kind"] == "image":
-                db.execute("DELETE FROM photo_origins WHERE b=? AND at<?", (binding, message["at"]-180_000))
                 db.execute("INSERT OR IGNORE INTO photo_origins VALUES(?,?,?)",
                            (binding, digest(device.generation, message["actor"], source), message["at"]))
             # Only retain the positions that the native source actually contained.

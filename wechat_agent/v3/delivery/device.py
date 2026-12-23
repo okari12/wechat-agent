@@ -255,6 +255,8 @@ class Device(AbstractContextManager):
                                          **({"detail": detail} if detail else {})})
         self.lease = identifier(result["lease"])
         self.yield_preview = result.get("yield_preview") is True
+        if read == "ok" and result.get("media_refs"):
+            transfer.deferred(self, result["media_refs"])
         return result["valid_ms"]
 
     def stage(self, message: Message, *, history=False):

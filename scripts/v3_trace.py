@@ -40,7 +40,8 @@ def show(db, run, verbose):
         if "step" in detail:
             stamps[detail.get("revision"), detail["step"]] = row["at"]
         usage = f" tokens={row['tokens_in']}/{row['tokens_out']}" if row["tokens_in"] or row["tokens_out"] else ""
-        lines.append((row["at"], f"trace {row['stage']}/{row['code']}{usage} " + (packed(detail) if detail else "")))
+        actor = " [fast_ds]" if detail.get("actor") == "fast_ds" else ""
+        lines.append((row["at"], f"trace{actor} {row['stage']}/{row['code']}{usage} " + (packed(detail) if detail else "")))
     for out in db.execute("SELECT id,part,kind,state,fallback_reason FROM outbox WHERE s=? AND run=? ORDER BY part", key):
         part = f"#{out['part']} {out['kind']}"
         reasons = [r for r in out["fallback_reason"].split(",") if r in DELIVERY_CAUSES or r == "device_fallback"]

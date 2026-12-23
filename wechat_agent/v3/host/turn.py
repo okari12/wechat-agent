@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from ..contracts import Rejected
+from ..contracts import Rejected, encode
 from ..hosted.providers import NativeRead, failure_code
 from ..persistence.runtime import check_lease, read_deadline, renew_step
 from ..persistence.storage import Store, trace
-from ..policy import metering, quota
+from ..policy import egress, metering, quota
 from ..policy.budget import Budget
 
 
@@ -29,6 +29,55 @@ class Turn:
     extension: object | None = None
     bundle_rooms: frozenset[str] = frozenset()
     video_analyzer: Callable | None = None
+    fast_provider: object | None = None
+
+    def fast_infer(self, run, stage, instructions, context, *, timeout_s=6.0, max_tokens=200, guard=None,
+                   decode=None):
+        """One tool-free, metered call. A committed notice is fenced by its delivery attempt."""
+        from ..web.screening import denies
+
+        provider, started = self.fast_provider, self.clock()
+        detail = {"actor": "fast_ds", "route": stage, "model": getattr(provider, "meter_model", None)
+                  or getattr(provider, "model", None)}
+        try:
+            if provider is None:
+                raise Rejected("fast_unconfigured")
+            if denies(encode(context)):
+                raise Rejected("policy_denied")
+            rates = self.budget.rates
+            if prices := getattr(provider, "fast_rates", None):
+                limits = ("global_daily_calls", "global_daily_nano", "scope_daily_nano")
+                rates = replace(prices, **{
+                    k: min(filter(bool, (getattr(rates, k), getattr(prices, k))), default=0) for k in limits
+                })
+            budget = replace(self.budget, rates=rates, reserve=min(self.budget.reserve, max_tokens))
+            payload, units = budget.fit(stage, instructions, egress.redact(context))
+            response = replace(self, provider=provider, native_read=None, budget=budget)._invoke(
+                run, "fast_" + stage, instructions, [{"role": "user", "content": payload}], (), units,
+                timeout_s, deadline=started + int(timeout_s * 1000), fast=stage, guard=guard,
+                effort=getattr(provider, "fast_effort", None), reply_reserve=self.budget.reserve - budget.reserve)
+            text = getattr(response, "content", "")
+            if (not isinstance(text, str) or not text.strip() or len(text) > 1024
+                    or egress.SENSITIVE.search(egress.normalized(text)) or denies(text)):
+                raise Rejected("invalid_output")
+            value, decision = decode(text.strip()) if decode else (text.strip(), {"decision": "worded"})
+            with self.store.write() as db:
+                now = self.clock()
+                (guard or check_lease)(db, run, now)
+                trace(db, run["s"], run["id"], "fast_" + stage, "decision", now,
+                      detail=dict(detail, ms=max(0, now-started), **decision))
+            return value
+        except Rejected as exc:
+            if str(exc) in ("access_changed", "lease_lost"):
+                raise
+            code = str(exc)
+        except (ValueError, TypeError, ArithmeticError):
+            code = "invalid_output"
+        if code != "model_unavailable":  # provider failures already have a sanitized call record
+            with self.store.write() as db:
+                now = self.clock()
+                trace(db, run["s"], run["id"], "fast_" + stage, code, now, detail=dict(detail, ms=max(0, now-started)))
+        return None
 
     def infer(self, run, stage, instructions, context, *, timeout_s=30.0, images=()):
         payload, units = self.budget.fit(stage, instructions, context, image_count=len(images))
@@ -57,7 +106,7 @@ class Turn:
         return ticket
 
     def _invoke(self, run, stage, instructions, messages, tools, units, timeout_s, *,
-                deadline=None, effort=None, serial=False):
+                deadline=None, effort=None, serial=False, fast=None, guard=None, reply_reserve=0):
         s, rid = run["s"], run["id"]
         price = self.budget.price_bound(instructions, messages, tools, units)
         hold = units + self.budget.reserve
@@ -65,12 +114,14 @@ class Turn:
             deadline = min(deadline or read_deadline(run),read_deadline(run))
         with self.store.write() as db:
             now = self.clock()
-            current = renew_step(db, run, now)
+            current = (guard or renew_step)(db, run, now)
             until = current["until_ms"] if deadline is None else min(current["until_ms"], deadline)
             if until <= now:
                 raise Rejected("budget_exhausted")
-            if stage == "review" and isinstance(run, dict) and run.get("read") and not quota.can_review(
-                    db, current, now, self.budget, units=units):
+            # The next call belongs to the main model and has its larger output reserve.
+            review = stage == "review" and isinstance(run, dict) and run.get("read")
+            if (review or fast in ("interrupt", "bind_media")) and not quota.can_review(
+                    db, current, now, self.budget, units=units + reply_reserve):
                 raise Rejected("budget_exhausted")
             ticket = self.reserve(db, current, stage, now, units, price_bound=price)
             if stage == "exchange" and run.get("read") and not db.execute(
@@ -83,13 +134,15 @@ class Turn:
             "model": getattr(self.provider, "meter_model", None) or getattr(self.provider, "model", None)
                      or getattr(self.native_read, "model", None),
         }
+        if fast:
+            detail.update(actor="fast_ds", route=fast)
         started = self.clock()
         try:
             # Providers handle safe connection retries. A read timeout may already be billable.
             response = self.provider.chat(
                 instructions=instructions, messages=messages, tools=tools,
                 timeout_s=min(30, timeout_s, (until - now) / 1000),
-                **metering.output_limits(self.budget, self.provider),
+                **({"max_output_tokens": self.budget.reserve} if fast else metering.output_limits(self.budget, self.provider)),
                 **({"reasoning_effort": effort} if effort else {}),
                 **({"parallel_tool_calls": False} if serial and
                    getattr(self.provider, "supports_serial_calls", False) else {}),
@@ -112,7 +165,7 @@ class Turn:
             trace(db, s, rid, stage, "model_finished" if done else "model_incomplete", finished,
                   tokens_in=tokens[0], tokens_out=tokens[1], detail=detail)
             try:
-                check_lease(db, run, self.clock())
+                (guard or check_lease)(db, run, self.clock())
             except Rejected as exc:
                 # Commit usage even when cancellation, a revision or lease loss invalidated the answer.
                 lost = exc

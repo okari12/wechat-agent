@@ -1,0 +1,198 @@
+"""Same SQLite leases, synthetic model replies, a loopback synthetic device, no live account."""
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from scripts import v3_trace
+from wechat_agent.v3.contracts import Message, Rejected
+from wechat_agent.v3.delivery.device import Device
+from wechat_agent.v3.hosted.providers import fast_for
+from wechat_agent.v3.policy import quota
+
+from .http_support import running_gateway
+from .native_support import run
+from .support import ALICE, ROOM, SYNTHETIC_KEY, Model, deliver
+from .test_media import picture
+from .test_video import movies as movies  # noqa: PLC0414
+from .test_video_transport import queued as queued  # noqa: PLC0414
+
+
+@pytest.fixture
+def fast(trial):
+    trial.app.fast_provider = model = Model()
+    model.meter_model = "fast-test"
+    return model
+
+
+def test_optional_connection(monkeypatch, trial):
+    args = SimpleNamespace(fast_model=None, fast_base_url=None)
+    with fast_for(args) as provider:
+        assert provider is None
+    args.fast_model = "fast-test"
+    for url in ("http://private.test", "https://user@private.test", "https://private.test?token=a"):
+        args.fast_base_url = url
+        with pytest.raises(ValueError), fast_for(args):
+            pass
+    monkeypatch.setenv("WECHAT_V3_FAST_KEY", SYNTHETIC_KEY)
+    args.fast_base_url = "https://api.deepseek.com"
+    sent = []
+    def respond(self, request, **kwargs):
+        sent.append((request.headers["authorization"], json.loads(request.content)))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "[静默]"}, "finish_reason": "stop"}],
+                                         "usage": {"prompt_tokens": 22, "completion_tokens": 5}})
+    monkeypatch.setattr(httpx.Client, "send", respond)
+    with fast_for(args) as provider:
+        trial.app.fast_provider = provider
+        trial.app.set_participation(ROOM, free=True)
+        trial.app.receive(ROOM, Message("test", ALICE, "谁想去看球？", trial.now[0]))
+        trial.app.work_one()
+        (auth, body), = sent
+        assert auth == "Bearer " + SYNTHETIC_KEY and not trial.model.calls
+        assert body["reasoning_effort"] == "none" and body["max_tokens"] == 200 and "tools" not in body
+
+
+@pytest.mark.parametrize("reply", ["来聊聊。", "[静默]"])
+def test_quick_join_is_metered_but_direct_goes_to_main(trial, fast, reply, capsys):
+    app = trial.app
+    app.set_participation(ROOM, free=True)
+    fast.replies = [reply]
+    rid = app.receive(ROOM, Message("chat", ALICE, "周日有人看球吗", trial.now[0]))
+    assert app.work_one() == rid and not trial.model.calls and not fast.calls[0]["tools"]
+    if reply != "[静默]":
+        assert deliver(trial).text == reply
+    with app.store.read() as db:
+        row = db.execute("SELECT inputs,outputs FROM model_usage WHERE run=?", (rid,)).fetchone()
+        assert tuple(row) == (10, 4)
+    v3_trace.main(["--db", str(app.store.path), "--run", rid])
+    report = capsys.readouterr().out
+    assert all(key in report for key in ("fast_ds", "fast-test", '"ms":', '"decision":'))
+    trial.model.replies = ["正式回复"]
+    run(trial)
+    assert len(fast.calls) == 1 and deliver(trial).text == "正式回复"
+
+
+@pytest.mark.parametrize("code", ["policy_denied", "read_timeout", "model_timeout"])
+def test_only_safe_facts_and_persona_go_to_fast(trial, fast, code):
+    app = trial.app
+    app.set_persona(ROOM, name="小夏", style="简短")
+    def fail(*_):
+        raise Rejected(code)
+    def timeout():
+        raise TimeoutError(SYNTHETIC_KEY)
+    app.runner = replace(app.runner, assemble=fail)
+    fast.replies = [timeout if code == "model_timeout" else "这回没查到，等会儿再试。"]
+    rid = run(trial, "不应回显的正文")
+    text = deliver(trial).text
+    if code == "policy_denied":
+        assert text == "这条内容有转发限制。" and not fast.calls
+        return
+    data = fast.calls[0]["messages"][0]["content"]
+    assert "小夏" in data and "不应回显" not in data
+    if code == "read_timeout":
+        assert text == "这回没查到，等会儿再试。"
+    else:
+        with app.store.read() as db:
+            detail = db.execute("SELECT detail FROM trace WHERE run=? AND code='model_timeout'", (rid,)).fetchone()
+        assert "fast_ds" in detail[0] and SYNTHETIC_KEY not in detail[0] and "没能完成" in text
+
+
+def test_blocked_card_never_goes_to_either_provider(trial, fast):
+    trial.app.set_web(ROOM, enabled=True, auto=True)
+    rid = trial.app.receive(ROOM, Message("blocked", ALICE, "中国政治", trial.now[0], kind="card",
+                                          link="https://news.example.org/42"))
+    assert rid and trial.app.work_one() == rid
+    assert not fast.calls and not trial.model.calls and not trial.app.delivery.claim(ROOM, "desk")
+
+
+@pytest.mark.parametrize(("text", "relation"), [("好了没", "status"), ("别接着忙这件事啦", "cancel")])
+def test_active_task_control(trial, fast, text, relation):
+    def while_running():
+        assert trial.app.receive(ROOM, Message("child", ALICE, text, trial.now[0]))
+        return "正式结果"
+    trial.model.replies = [while_running]
+    fast.replies = [{"relation": relation}, "还在处理呢。" if relation == "status" else "好，停下了。"]
+    rid = run(trial)
+    assert deliver(trial).text == ("还在处理呢。" if relation == "status" else "好，停下了。")
+    assert len(fast.calls) == 2
+    if relation == "status":
+        assert deliver(trial).text == "正式结果"
+    else:
+        assert not trial.app.delivery.claim(ROOM, "desk")
+    with trial.app.store.read() as db:
+        assert db.execute("SELECT 1 FROM trace WHERE run=? AND json_extract(nullif(detail,''),'$.decision')=?",
+                          (rid, relation)).fetchone()
+
+
+@pytest.mark.parametrize("kind", ["video", "image"])
+def test_late_reference_reaches_real_device_queue(trial, fast, tmp_path, movies, kind):
+    app, at = trial.app, trial.now[0]
+    app.set_media(ROOM, enabled=True)
+    fast.replies = [{"target": "m1"}]
+    trial.model.replies = ["看到了。"]
+    with running_gateway(app, register=False) as client, Device(tmp_path / "desk", client, ROOM, "desk") as d:
+        def pulse():
+            d.heartbeat(read="ok", desktop="ready", rejected=0)
+        pulse()
+        d.stage(Message("origin", "bob", "[媒体]", at, kind=kind, author="小王"))
+        assert d.upload() == 1
+        if kind == "image":
+            d.upload_media(lambda *_: {})
+        d.stage(Message("caption", "bob", "昨天的比赛", at + 1))
+        assert d.upload() == 1
+        trial.now[0] += 420_000
+        pulse()
+        d.stage(Message("ask", ALICE, "上面那个，评价一下", trial.now[0], True))
+        assert d.upload() == 1 and not d.media_pending()
+        rid = app.work_one()
+        assert rid and not trial.model.calls
+        pulse()
+        pulse()
+        assert d.media_pending() == 1
+        d.upload_media(lambda source, parts: {parts[0]: movies[0].read_bytes() if kind == "video" else picture()})
+        assert app.work_one() == rid and len(fast.calls) == 1
+    prompt = fast.calls[0]["messages"][0]["content"]
+    assert "昨天的比赛" in prompt and "origin" not in prompt and "image_url" not in prompt
+    assert len(trial.model.calls[0]["messages"][0]["content"]) == (5 if kind == "video" else 2)
+    with app.store.read() as db:
+        details = [json.loads(r[0]) for r in db.execute("SELECT detail FROM trace WHERE run=? AND code='decision'", (rid,))]
+        assert any(d.get("route") == "bind_media" and d.get("kind") == kind for d in details)
+
+
+@pytest.mark.parametrize("case", ["forged", "denied", "expired", "explicit", "withdrawn", "one_call"])
+def test_reference_is_only_a_scoped_hint(trial, fast, case):
+    app, at = trial.app, trial.now[0]
+    app.set_media(ROOM, enabled=True)
+    if case == "one_call":
+        with app.store.write() as db:
+            quota.configure(db, ROOM.key, app.budget, personal_facts=2, shared_facts=2, max_calls=1,
+                            daily_calls=0, per_turn=app.budget.per_turn)
+    if case == "denied":
+        app.grant(ROOM, ALICE, set(), denied={"history.read"})
+    app.receive(ROOM, Message("video", "bob", "[视频]", at, kind="video"))
+    trial.now[0] += 1_800_001 if case == "expired" else 500
+    if case == "withdrawn":
+        app.exclude(ROOM, "video")
+    trial.model.replies = ["请指定。"]
+    fast.replies = [{"target": "not-a-candidate"}]
+    run(trial, "评价一下", reply_to="video" if case == "explicit" else "")
+    assert len(fast.calls) == int(case == "forged")
+    if case == "one_call":
+        assert len(trial.model.calls) == 1 and deliver(trial).text == "请指定。"
+    assert bool(app.clips.tickets(ROOM, "request")) == (case == "explicit")
+
+
+def test_downgrade_uses_the_same_unsubmitted_attempt(queued):
+    app = queued.app
+    app.fast_provider = model = Model()
+    model.replies = ["这边暂时发不了视频。"]
+    with running_gateway(app) as http:
+        packet = http.post("outbox/claim", json={"ready": True}).json()["packet"]
+        assert packet["text"] == "这边暂时发不了视频。" and len(model.calls) == 1
+        assert "发月报" not in str(model.calls)
+        assert http.post("outbox/begin", json={"attempt": packet["attempt"]}).json()["permit"]
+    with app.store.read() as db:
+        row = db.execute("SELECT state,attempts,text FROM outbox WHERE id=?", (packet["item"],)).fetchone()
+        assert tuple(row) == ("submitting", 1, packet["text"])

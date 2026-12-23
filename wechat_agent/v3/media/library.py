@@ -112,23 +112,31 @@ def load(root, s, sha):
         raise Rejected("media_unavailable") from None
 
 
-def renew_photo(db, s, event, run, now):
-    """Only a new, unique same-author binding can reopen an expired or failed position."""
+def renew_photo(db, s, event, run, now, *, historical=False):
+    """A fresh binding can reopen a failed position. Never replace an in-flight ticket."""
     if not features.allowed(db, s, "vision"):
         return
+    ticket = identity()
     if db.execute(
         "UPDATE media SET ticket=?,expires=?,state='pending',reason='' WHERE s=? AND event=? AND ordinal=1 "
         "AND (state='unavailable' OR (state='pending' AND expires<=?)) "
         "AND generation=(SELECT generation FROM media_policy WHERE s=? AND enabled) "
-        "AND NOT EXISTS(SELECT 1 FROM media_renewals WHERE s=? AND event=?)",
-        (identity(), now + 35_000, s, event, now, s, s, event),
+        "AND (? OR NOT EXISTS(SELECT 1 FROM media_renewals WHERE s=? AND event=?))",
+        (ticket, now + 35_000, s, event, now, s, historical, s, event),
     ).rowcount:
-        db.execute("INSERT INTO media_renewals VALUES(?,?,?)", (s, event, run))
+        if historical:
+            if not db.execute("UPDATE media_refs SET ticket=? WHERE s=? AND run=? AND event=?",
+                              (ticket, s, run, event)).rowcount:
+                raise Rejected("access_changed")
+        else:
+            db.execute("INSERT INTO media_renewals VALUES(?,?,?)", (s, event, run))
 
 
 def renewal_valid(db, s, event, now):
-    run = db.execute("SELECT r.* FROM media_renewals m JOIN runs r ON r.s=m.s AND r.id=m.run "
-                     "WHERE m.s=? AND m.event=?", (s, event)).fetchone()
+    run = db.execute("SELECT r.* FROM media_refs x JOIN media m USING(s,event,ticket) "
+                     "JOIN runs r ON r.s=x.s AND r.id=x.run WHERE x.s=? AND x.event=? "
+                     "UNION ALL SELECT r.* FROM media_renewals m JOIN runs r ON r.s=m.s AND r.id=m.run "
+                     "WHERE m.s=? AND m.event=? LIMIT 1", (s, event, s, event)).fetchone()
     return not run or (run["state"] in ("queued", "running") and run["deadline"] > now
                        and run["revision"] == 1 and valid(db, run))
 

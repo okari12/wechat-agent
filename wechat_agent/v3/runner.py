@@ -8,6 +8,7 @@ from .activity import assistant, diagnostics
 from .context import scene
 from .contracts import MissingCapability, Rejected
 from .delivery.outbox import enqueue, submit
+from .delivery.wording import RECOVERABLE, UNSAVED, failure
 from .execution.loop import Loop
 from .execution.submission import Reply
 from .host.actions import Registry
@@ -18,8 +19,6 @@ from .persistence.storage import trace
 from .scheduling.dispatch import request as scheduled_request
 from .scheduling.job_tasks import connection_failure, missing_output
 
-_RECOVERABLE = {"stale_fact", "memory_full", "duplicate_change", "duplicate_job", "schedule_limit", "stale_job"}
-
 
 @dataclass(frozen=True)
 class Runner:
@@ -29,11 +28,8 @@ class Runner:
     assemble: Callable
 
     def _command(self, turn, run):
-        """Only the host can bind a deterministic service request. Never parse model prose as one."""
-        if run["request_key"].startswith("persona:"):
-            return {"action": "persona"}
-        if run.get("read") or not run["job"]:
-            return None
+        if not run["job"] or run.get("read"):
+            return {"action": "persona"} if run["request_key"].startswith("persona:") else None
         with turn.store.read() as db:
             runtime.check_lease(db, run, turn.clock())
             return scheduled_request(db, run)
@@ -82,13 +78,13 @@ class Runner:
                     action = "batch" if isinstance(args, list) else args["action"]
                     reply = self.actions.apply(db, run, args, now, prepared)
                 except Rejected as exc:
-                    if not preserve or str(exc) not in _RECOVERABLE:
+                    if not preserve or str(exc) not in RECOVERABLE:
                         raise
                     db.execute("ROLLBACK TO local_changes")
                     self.actions.require(db, run, "answer")
                     rows = plan.selection.checked(db, now) if plan.selection else ()
                     action, plan = str(exc), replace(plan, record_results=None)
-                    reply = Reply("这次的更改没能保存。")
+                    reply = Reply(UNSAVED)
                 if preserve:
                     db.execute("RELEASE local_changes")
                 submit(db, run, now, plan, reply, rows, bundle=s in turn.bundle_rooms)
@@ -103,27 +99,26 @@ class Runner:
             raise
 
     def _error(self, turn, run, code, retry=False, feature=""):
+        retry = retry and run["attempts"] < runtime.RUN_LIMIT
+        quiet = run["job"] or run["request_key"].startswith(("join:", "ambient:"))
+        blocked = code == "policy_denied" and run["request_key"].startswith("auto-share:")
+        message = None if retry or quiet or blocked else failure(turn, run, code)
         with turn.store.write() as db:
-            now = turn.clock()
             try:
-                runtime.check_lease(db, run, now)
+                runtime.check_lease(db, run, now := turn.clock())
             except Rejected as exc:
                 if str(exc) == "access_changed":
                     runtime.finish_run(db, run, "cancelled", "access_changed", now)
                 return
-            if retry and run["attempts"] < runtime.RUN_LIMIT:
+            if retry:
                 runtime.finish_run(db, run, "queued", code, now)
                 db.execute("UPDATE runs SET ready=? WHERE s=? AND id=?",
                            (now + 1000 * run["attempts"], run["s"], run["id"]))
-            elif code == "policy_denied" and run["request_key"].startswith("auto-share:"):
-                runtime.finish_run(db, run, "silent", code, now)
-            elif run["job"] or scene.candidate(run) or run["request_key"].startswith("ambient:"):
+            elif quiet or blocked:
                 if code == "service_unavailable" and run["job"] and run.get("read"):
-                    key = turn.native_read.key if turn.native_read else ""
-                    code = connection_failure(db, run, key)
-                runtime.finish_run(db, run, "failed", code, now)
+                    code = connection_failure(db, run, getattr(turn.native_read, "key", ""))
+                runtime.finish_run(db, run, "silent" if blocked else "failed", code, now)
             else:
-                message = "这条内容有转发限制。" if code == "policy_denied" else "这次没能完成，稍后再试吧。"
                 if feature in diagnostics.FEATURES:
                     trace(db, run["s"], run["id"], "requirement", feature, now)
                 enqueue(db, run["s"], run["id"], now, message)

@@ -108,6 +108,7 @@ def _accept(
     *,
     amendment=False,
     allow_auto=False,
+    fast=False,
     public_ports=None,
     quiet=0,
     native_read=None,
@@ -226,6 +227,10 @@ def _accept(
         request = accepted = True
         db.execute("UPDATE events SET request=1 WHERE s=? AND key=?", (s, message.key))
     can_auto = share_sources.register(db, s, message, ports=public_ports)
+    # Only a single own live task may receive a soft control. Ordinary chatter stays unaddressed.
+    probe = (fast and fresh and not (accepted or amendment or can_auto or message.link or message.files)
+             and scope["kind"] == "group" and burst.short(message) and not burst.directed_elsewhere(message)
+             and "@" not in message.text and "＠" not in message.text and len(_active(db, scope, message, now)) == 1)
     auto = (bool(native_read) and allow_auto and can_auto and fresh and not (request or amendment or message.reply_to)
             and (message.kind == "card" or not burst.directed_elsewhere(message)))
     if fresh:
@@ -236,7 +241,7 @@ def _accept(
         raise Rejected("invalid_amendment")
     mode = ""
     watched = False
-    if fresh and scope["kind"] == "group" and not (accepted or amendment):
+    if fresh and scope["kind"] == "group" and not (accepted or amendment or probe):
         watched = watches.observe(db, scope, message, category, cursor.lastrowid, now)
         if not auto and not watched:
             mode = participation.choose(db, s, message, cursor.lastrowid, now)
@@ -245,10 +250,12 @@ def _accept(
         burst.remember_candidate(
             db, scope, message, now, handled=accepted or amendment or auto or ambient or watched
         )
-    if amendment or not (accepted or auto or mode or ambient):
+    if amendment or not (accepted or auto or mode or ambient or probe):
         return None
     run = identity()
     prefix = "join:" if mode else "auto-share:" if auto else "event:"
+    if probe:
+        prefix = "probe:"
     if role:
         prefix = "persona:"
     if continuing:
@@ -310,7 +317,7 @@ def _accept(
         clips.request(db, s, run, clip, now)
     elif spoken:
         voice.request(db, s, run, message.key, "ambient" if ambient else "direct", now)
-    elif accepted and not role and _link_candidate(db, scope, message, run, now):
+    elif (accepted or probe) and not role and _link_candidate(db, scope, message, run, now):
         trace(db, s, run, "input", "ambiguous_target", now)
         return run
     if native_read and prefix in ("event:", "follow:", "voice:", "auto-share:"):
@@ -351,6 +358,7 @@ class Intake:
                 now,
                 False,
                 allow_auto=web is not None,
+                fast=getattr(self, "fast_provider", None) is not None,
                 public_ports=getattr(web, "ports", None),
                 quiet=self.merge_ms,
                 native_read=getattr(self, "native_read", None),

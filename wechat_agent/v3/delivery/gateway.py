@@ -222,6 +222,10 @@ class _Channel:
         if path == "/v3/events":
             message = _message(data)
             result = {"run": app.receive(scope, message, guard=self.guard(lease))}
+            if (getattr(app, "fast_provider", None) and scope.kind == "group"
+                    and (message.kind in ("image", "video") or result["run"] and message.kind == "text"
+                         and not message.reply_to and not message.link)):
+                result["deferred_media"] = True
             if message.files:
                 result["files"] = app.files.tickets(scope, message.key)
             elif message.kind == "image" or message.images:

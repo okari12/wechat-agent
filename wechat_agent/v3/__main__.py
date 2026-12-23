@@ -12,7 +12,7 @@ from .app import Application
 from .console import start as console
 from .contracts import Scope, encode, identifier
 from .delivery.gateway import LocalGateway
-from .hosted.providers import NativeRead, provider_for, speech_for
+from .hosted.providers import NativeRead, fast_for, provider_for, speech_for
 from .policy import metering
 from .policy.access import bind_local
 from .policy.budget import Budget
@@ -53,6 +53,11 @@ def main():
                         help="shared per-process generation slots for chat and share workers")
     parser.add_argument("--chat-workers", type=int, default=2, help="concurrent ordinary chat workers")
     parser.add_argument("--model", required=True)
+    parser.add_argument("--fast-base-url", help="optional short decisions endpoint (WECHAT_V3_FAST_KEY)")
+    parser.add_argument("--fast-model", help="Chat Completions model for short, tool-free decisions")
+    parser.add_argument("--fast-model-pricing", type=Path, help="optional rates for the second model")
+    parser.add_argument("--fast-verified-output-limit", action="store_true",
+                        help="operator verified that the fast endpoint enforces the output cap")
     parser.add_argument("--model-pricing", type=Path, help="operator-supplied price and daily limits JSON")
     parser.add_argument("--image-service", type=Path,
                         help="verified image route and per-day quotas JSON, requires opt-in and member grants")
@@ -229,9 +234,9 @@ def main():
             identifier(args.member)
         identifier(args.account)
         identifier(args.device)
-        with (closing(provider_for(args)) as provider,
+        with (closing(provider_for(args)) as provider, fast_for(args) as fast,
               speech_for(args.voice_input, args.voice_output) as speech,
-              closing(Application(args.data, provider=provider, budget=budget, speech_service=speech,
+              closing(Application(args.data, provider=provider, fast_provider=fast, budget=budget, speech_service=speech,
                                   native_read=native, sandbox=sandbox, illustrator=illustrator,
                                   history_encoder=history_encoder, mcp=mcp, verified_original_devices=verified_devices(args))) as app):
             provider.supports_vision = args.vision or args.illustrations

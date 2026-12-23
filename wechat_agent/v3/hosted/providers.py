@@ -100,13 +100,53 @@ def provider_for(args):
         return CodexResponsesProvider(auth_path=args.codex_auth, model=args.model, require_completion=True,
                                       reasoning_effort=effort)
     from wechat_agent.providers.openai_compat import OpenAICompatProvider
-    url = urlsplit(args.base_url)
-    if (not url.hostname or url.username or url.password or url.query or url.fragment
-            or not (url.scheme == "https" or (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")))):
-        raise ValueError("invalid_provider_url")
+    _check_endpoint(args.base_url)
     return OpenAICompatProvider(base_url=args.base_url, api_key=os.environ.get("WECHAT_V3_MODEL_KEY", ""),
                                 model=args.model, require_completion=True,
                                 chat_continuation=getattr(args,"chat_continuation",False))
+
+
+def _check_endpoint(endpoint):
+    url = urlsplit(endpoint)
+    if (not url.hostname or url.username is not None or url.password is not None or url.query or url.fragment
+            or url.port == 0 or "\\" in endpoint or any(c.isspace() for c in endpoint)
+            or not (url.scheme == "https" or (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")))):
+        raise ValueError("invalid_provider_url")
+
+
+@contextmanager
+def fast_for(args):
+    """Optional independent text-only connection. Never reuse the primary credential or its rates."""
+    endpoint, model = args.fast_base_url, args.fast_model
+    rates_path = getattr(args, "fast_model_pricing", None)
+    verified = getattr(args, "fast_verified_output_limit", False)
+    if not (model or endpoint or rates_path or verified):
+        yield None
+        return
+    if not endpoint or not model or not re.fullmatch(r"[\w./:-]{1,128}", model, re.ASCII):
+        raise ValueError("invalid_fast_config")
+    _check_endpoint(endpoint)
+    from wechat_agent.providers.openai_compat import OpenAICompatProvider
+
+    from ..policy import metering
+    key = os.environ.get("WECHAT_V3_FAST_KEY", "")
+    if not key and urlsplit(endpoint).hostname not in ("127.0.0.1", "::1"):
+        yield None
+        return
+    try:
+        rates = metering.load(rates_path, model) if rates_path else None
+    except (ArithmeticError, RecursionError):
+        raise ValueError("invalid_fast_rates") from None
+    provider = OpenAICompatProvider(base_url=endpoint, api_key=key, model=model, require_completion=True)
+    try:
+        if urlsplit(endpoint).hostname == "api.deepseek.com":
+            provider.output_limit_parameter = "max_tokens"
+            provider.fast_effort = "none"
+        provider.verified_output_limit = verified
+        provider.fast_rates = rates
+        yield provider
+    finally:
+        provider.close()
 
 
 @contextmanager

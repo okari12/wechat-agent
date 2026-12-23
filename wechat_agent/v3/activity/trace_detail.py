@@ -11,6 +11,13 @@ MEDIA_REASONS = frozenset({
     "offscreen", "ambiguous", "not_downloaded", "too_large", "invalid_file", "cancelled",
     "timeout", "unavailable", "target_changed", "wrong_account", "stale_preview", "busy", "policy_denied",
 })
+_FAST = {
+    "actor": {"fast_ds"},
+    "route": {"bind_media", "interrupt", "participation", "fallback", "status", "delivery"},
+    "kind": {"video", "image", "file", "voice", "forward_bundle"},
+    "decision": {"amend", "after", "cancel", "independent", "clarify", "status", "bind", "none",
+                 "silent", "speak", "worded", "local", "invalid"},
+}
 _LAYOUTS = {"auto", "bundle", "direct"}
 _FALLBACK = set(DELIVERY_CAUSES) | {"device_fallback"}
 
@@ -36,6 +43,8 @@ def _dimension(name, value):
         return value if name in counters and 0 <= value < 2**53 else None
     if not isinstance(value, str) or len(value) > 150 or redact(value) != value or SENSITIVE.search(value):
         return None
+    if value in _FAST.get(name, ()):
+        return value
     if name in ("requested_layout", "actual_layout") and value in _LAYOUTS:
         return value
     if name == "fallback_reason" and (not value or set(value.split(",")) <= _FALLBACK):

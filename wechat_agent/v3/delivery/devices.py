@@ -5,7 +5,7 @@ import re
 
 from ..activity.trace_detail import foreground_label, packed
 from ..contracts import Rejected, identifier, identity
-from ..persistence.storage import policy, trace
+from ..persistence.storage import policy, trace, valid
 
 FRESH_MS = 30_000
 READ_STATES = ("ok", "wrong_account", "group_unavailable", "history_unavailable", "history_gap",
@@ -22,6 +22,20 @@ def _row(db, s, device):
 
 def _fresh(row, now):
     return row is not None and row["read"] != "stopped" and 0 <= now - row["seen"] < FRESH_MS
+
+
+def _exports(db, s, now):
+    """A selection made after ingress can be picked up by an existing heartbeat."""
+    rows = db.execute(
+        "SELECT r.*,x.event AS source,e.kind AS media_kind FROM runs r JOIN media_refs x "
+        "ON x.s=r.s AND x.run=r.id JOIN events e ON e.s=x.s AND e.key=x.event "
+        "LEFT JOIN clip_inputs c ON c.s=r.s AND c.run=r.id AND c.event=x.event "
+        "LEFT JOIN media m ON m.s=r.s AND m.event=x.event AND m.ordinal=1 AND m.ticket=x.ticket "
+        "WHERE r.s=? AND r.state='queued' AND r.reason='waiting_media' AND NOT e.excluded "
+        "AND r.revision=1 AND r.deadline>? AND ((c.state='pending' AND c.expires>?) OR "
+        "(m.state='pending' AND m.expires>?)) LIMIT 8", (s, now, now, now))
+    return [{"source": r["source"], "question": r["event"], "kind": r["media_kind"]}
+            for r in rows if valid(db, r, now=now)]
 
 
 def heartbeat(app, scope, device, data, *, guard=None):
@@ -63,7 +77,10 @@ def heartbeat(app, scope, device, data, *, guard=None):
             "SELECT 1 FROM outbox WHERE s=? AND state='pending' AND ready<=? AND expires>? LIMIT 1",
             (s, now, now),
         ).fetchone() is not None
-        return {"lease": lease, "valid_ms": FRESH_MS, "yield_preview": pending}
+        result = {"lease": lease, "valid_ms": FRESH_MS, "yield_preview": pending}
+        if data["read"] == "ok" and getattr(app, "fast_provider", None) and (exports := _exports(db, s, now)):
+            result["media_refs"] = exports
+        return result
 
 
 def require(db, s, device, lease, now):

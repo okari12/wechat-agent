@@ -48,6 +48,7 @@ class TextTurn:
     data: dict
     resolve: Callable
     timeout_ms: int = FAST_MS
+    quick: Callable | None = None
 
 
 class Loop:
@@ -111,9 +112,9 @@ class Loop:
         if not task:
             payload, _ = self.turn.budget.fit("answer", session.instructions, session.data)
             self.messages.append({"role": "user", "content": payload})
-            response = self._exchange(session.instructions)
+            text = (session.quick and session.quick()) or self._exchange(session.instructions).content
             interrupts.check(self.turn, self.run)
-            return CommitPlan(self.deadline, prepared=session.resolve(response.content))
+            return CommitPlan(self.deadline, prepared=session.resolve(text))
         if task.state.get("stopped"):
             return session.prepare(task)
         if not task.used and session.initial:

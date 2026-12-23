@@ -8,14 +8,14 @@ from pathlib import Path
 
 from .context import conversation, evidence
 from .contracts import Message, Rejected, Scope, identifier
-from .delivery import devices
+from .delivery import devices, wording
 from .delivery.outbox import Delivery
 from .documents.library import Library as FileLibrary
 from .host.actions import HANDLERS, Registry
 from .host.catalog import assemble
 from .host.hooks import DEFAULT_HOOKS, ContextHooks
 from .host.turn import Turn
-from .intake import burst, participation
+from .intake import burst, interrupts, participation, references
 from .intake.events import Intake
 from .knowledge import memory, sharing
 from .media import clips, image_index, speech, stickers, video, voice
@@ -45,6 +45,7 @@ class Application(Intake):
         root: Path,
         *,
         provider,
+        fast_provider=None,
         clock=clock_ms,
         renderer=image_bytes,
         context_hooks=DEFAULT_HOOKS,
@@ -89,7 +90,8 @@ class Application(Intake):
         self.runner = Runner(
             handlers,
             {"watch_event": signals.execute, "follow_up": follow_up.execute},
-            {"voice": speech.prime, "ambient": speech.prime},
+            {"voice": speech.prime, "ambient": speech.prime, "probe": interrupts.discard_probe,
+             "event": references.resolve, "follow": references.resolve},
             assemble,
         )
         super().__init__(Store(root), clock, merge_ms=merge_ms, resolve_reply=schedule_receipts.route,
@@ -97,9 +99,10 @@ class Application(Intake):
         if self.extension:
             self.extension.install(self.store)
         self.provider = provider
+        self.fast_provider = fast_provider
         self.renderer = renderer
         self.web = web
-        self.delivery = Delivery(self.store, clock)
+        self.delivery = Delivery(self.store, clock, notice=self._notice)
         self.clips = clips.Inbox(self.store, clock)
         self.media = media.Library(self.store, clock)
         self.files = FileLibrary(self.store, clock)
@@ -296,8 +299,13 @@ class Application(Intake):
         with self.store.write() as db:
             return jobs.register_due(db, self.clock())
 
-    def work_one(self, *, lane=None):
-        turn = Turn(
+    def _notice(self, s, device, packet, media=None):
+        if self.fast_provider is None:
+            return packet
+        return wording.prepare(self._turn(), s, device, packet, media)
+
+    def _turn(self):
+        return Turn(
             self.store,
             self.clock,
             self.provider,
@@ -313,5 +321,8 @@ class Application(Intake):
             self.extension,
             frozenset(s for s, _, fmt in self.verified_original_devices if fmt == "forward_bundle"),
             self.video_analyzer,
+            self.fast_provider,
         )
-        return self.runner.step(turn, lane=lane)
+
+    def work_one(self, *, lane=None):
+        return self.runner.step(self._turn(), lane=lane)

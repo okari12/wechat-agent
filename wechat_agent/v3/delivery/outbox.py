@@ -184,6 +184,11 @@ def _can_send(db, item, now):
     return True
 
 
+def _is_image_notice(row, reason):
+    # Ordinary image replies can contain private body text, unlike a presentation fallback.
+    return reason == "proof_unsupported" or bool(parse(row["requested"]).get("asset_ids"))
+
+
 def _transition(db, item, state, now, *, ready=None):
     db.execute("UPDATE outbox SET state=?,ready=coalesce(?,ready) WHERE s=? AND id=?",
                (state, ready, item["s"], item["id"]))
@@ -199,8 +204,8 @@ def _transition(db, item, state, now, *, ready=None):
 
 
 class Delivery:
-    def __init__(self, store, clock):
-        self.store, self.clock = store, clock
+    def __init__(self, store, clock, *, notice=None):
+        self.store, self.clock, self.notice = store, clock, notice
 
     @staticmethod
     def recover(db, s, now):
@@ -267,7 +272,10 @@ class Delivery:
                 db.execute("INSERT INTO attempt_leases VALUES(?,?,?)", (s, attempt, lease))
             trace(db, s, row["run"], "delivery", "leased", now, detail={"part": row["part"], "attempt": number})
             text, plan = addressing.issue(db, row, attempt) if native_address else (row["text"], None)
-            return Packet(attempt, row["id"], row["kind"], text, row["asset"], number, _parts(db,row), plan)
+            packet = Packet(attempt, row["id"], row["kind"], text, row["asset"], number, _parts(db,row), plan)
+        if self.notice and row["part"] == 0 and number == 1 and packet.kind == "text":
+            return self.notice(s, device, packet)
+        return packet
 
     def downgrade(self, scope, device, attempt, render_text, *, reason=""):
         """Replace a missing or unsupported artifact in the same unsubmitted attempt."""
@@ -290,7 +298,8 @@ class Delivery:
                 text = "当前设备无法核验原图内容和顺序，本次未发送原图。"
             elif reason == "asset_unavailable" and _parts(db, row):
                 text = "原图文件缺失或校验失败，本次未发送原图。"
-            if row["kind"] == "forward_bundle" and parse(row["actual"]).get("caption"):
+            caption = row["kind"] == "forward_bundle" and parse(row["actual"]).get("caption")
+            if caption:
                 text = row["text"][:1980] + "\n附件未能合并转发。"
             if row["kind"] == "voice":
                 text = "语音通道暂不可用，先发文字。\n" + text
@@ -304,7 +313,10 @@ class Delivery:
                 trace(db, s, row["run"], "delivery", reason, now)
             trace(db, s, row["run"], "delivery", row["kind"]+"_fallback", now,
                   detail=addressing.layout(dict(row, actual=actual, fallback_reason=reason)))
-            return Packet(attempt, row["id"], "text", text, "", row["attempts"])
+            packet = Packet(attempt, row["id"], "text", text, "", row["attempts"])
+        if not self.notice or packet.number != 1 or source or row["kind"] == "image" and not _is_image_notice(row, reason):
+            return packet
+        return self.notice(s, device, packet, (row["kind"], reason, caption))
 
     def video_asset(self, scope, device, attempt, lease):
         with self.store.read() as db:
