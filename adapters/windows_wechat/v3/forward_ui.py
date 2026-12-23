@@ -141,8 +141,6 @@ def _picker(transfer, handle, window):
 
     _require(handle and window and _live(window, transfer.gui.pid), "picker_live")
     _require(win32gui.GetForegroundWindow() == handle and window.NativeWindowHandle == handle, "picker_focus")
-    current = transfer.ui.current_chat()
-    _require(not current or transfer._target(current) == "ready", "picker_staging")
 
 
 def merge(transfer):
