@@ -250,8 +250,8 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
         return ParsedInbound(msg_type="forward", content=text, forward_paths=paths,
                              forward_images=len(paths) if items else body.count("[图片]"))
 
-    # Type 6: File attachment (文件)
-    if app_type == "6":
+    # Type 6 / 74: File attachment (文件；微信 4.x 先落 type=74 传输态再落 type=6)
+    if app_type in ("6", "74"):
         totallen = _xml_text(appmsg, "appattach/totallen") or _tag_fallback(fragment, "totallen")
         sz = _fmt_size(totallen)
         meta = f"（{sz}）" if sz else ""
@@ -360,7 +360,9 @@ def resolve_reference_in_scope(
 
     if str(row["msg_type"]) == "forward":
         media_id = media_path = media_mime = ""
-    if media_id:
+    if str(row["msg_type"]) == "file":
+        summary = f"{who}：{content[:300]}" if content else f"{who}：[文件 #{media_id}]"
+    elif media_id:
         desc = f": {media_summary}" if media_summary else ""
         summary = f"{who}：[图片 #{media_id}{desc}]"
         if content and content not in ("[图片]", "[用户发送了一张图片]"):

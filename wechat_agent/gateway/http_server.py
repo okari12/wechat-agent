@@ -34,7 +34,12 @@ from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.all import register_all_tools
 from wechat_agent.gateway.media_receipts import receive_media
-from wechat_agent.gateway.attachments import cached_forward, receive_images, receive_quoted_images
+from wechat_agent.gateway.attachments import (
+    cached_forward,
+    receive_documents,
+    receive_images,
+    receive_quoted_images,
+)
 from wechat_agent.types import InboundEvent, Scope
 
 
@@ -422,6 +427,9 @@ def make_http_server(
                     media_list = ()
                 else:
                     media_list = receive_images(body, runtime.config.media_dir)
+                doc_list = receive_documents(body, runtime.config.media_dir)
+                if doc_list:
+                    media_list = (*media_list, *doc_list)
 
                 raw_mentioned = body.get("mentionedUserIds")
                 mentioned_uids = (

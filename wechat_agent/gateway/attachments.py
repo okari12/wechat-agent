@@ -2,9 +2,50 @@
 import base64
 import uuid
 
+from wechat_agent.core.document_extract import MAX_DOC_BYTES, sanitize_doc_filename
 from wechat_agent.core.forward_media import MAX_BYTES, MAX_ARCHIVE_IMAGES, MAX_TOTAL, archived_forward, resolve_forward
 from wechat_agent.core.preprocess import MAX_RAW_PAYLOAD_CHARS, parse_wechat_appmsg_xml, preprocess_inbound
 from wechat_agent.types import MediaAttachment
+
+
+def receive_documents(body, folder) -> tuple[MediaAttachment, ...]:
+    """Accept bounded base64 document uploads (direct or quoted) into local `doc_*` handles."""
+    specs = (
+        ("fileBase64", "fileName", "file"),
+        ("quotedFileBase64", "quotedFileName", "quoted_file"),
+    )
+    out: list[MediaAttachment] = []
+    for b64_key, name_key, kind in specs:
+        payload = str(body.get(b64_key) or "").strip()
+        if not payload or len(payload) > 4 * ((MAX_DOC_BYTES + 2) // 3) + 16:
+            continue
+        meta = sanitize_doc_filename(str(body.get(name_key) or ""))
+        if not meta:
+            continue
+        safe_name, ext, mime = meta
+        try:
+            data = base64.b64decode(payload, validate=True)
+            if not data or len(data) > MAX_DOC_BYTES:
+                continue
+            if ext == ".pdf" and not data[:16].lstrip().startswith(b"%PDF-"):
+                continue
+            if ext == ".docx" and not data.startswith(b"PK"):
+                continue
+            folder.mkdir(parents=True, exist_ok=True)
+            key = "doc_" + uuid.uuid4().hex
+            path = folder / (key + ext)
+            with path.open("xb") as fh:
+                fh.write(data)
+            out.append(MediaAttachment(
+                kind=kind,
+                mime=mime,
+                local_path=str(path),
+                media_id=key,
+                caption=safe_name,
+            ))
+        except (ValueError, OSError):
+            continue
+    return tuple(out)
 
 
 def cached_forward(runtime, body):

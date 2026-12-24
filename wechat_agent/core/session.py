@@ -1111,12 +1111,12 @@ class SessionRuntime:
             is_truncated = len(raw_source) > MAX_RAW_PAYLOAD_CHARS
             raw_payload = raw_source[:MAX_RAW_PAYLOAD_CHARS]
             raw_msg_type = event.raw_msg_type or ("legacy_text" if not event.raw_payload else "")
-            first_att = event.media[0] if event.media else None
+            first_att = next((a for a in event.media if a.kind != "quoted_file"), None)
             parsed = preprocess_inbound(
                 fallback_text=event.text,
                 raw_msg_type=raw_msg_type,
                 raw_payload=raw_payload,
-                has_media=bool(first_att),
+                has_media=bool(first_att and first_att.kind in ("image", "sticker")),
                 media_kind=first_att.kind if first_att else "",
             )
             parse_status = "truncated" if is_truncated else parsed.parse_status
@@ -1147,13 +1147,29 @@ class SessionRuntime:
                                 learned_quote_alias = (str(ref_meta["sender_id"]), q_sender)
                 safe_ref_path = resolve_safe_media_path(self.config.media_dir, r_mpath)
                 if safe_ref_path is not None:
-                    refer_media_att = MediaAttachment(
-                        kind="image",
-                        mime=r_mmime or "image/jpeg",
-                        local_path=str(safe_ref_path),
-                        caption=f"(被引用的历史图片 #{r_mid})",
-                        media_id=r_mid,
+                    ref_ext = safe_ref_path.suffix.lower()
+                    is_ref_image = (
+                        (not r_mmime or r_mmime.startswith("image/"))
+                        and ref_ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
                     )
+                    if is_ref_image:
+                        refer_media_att = MediaAttachment(
+                            kind="image",
+                            mime=r_mmime or "image/jpeg",
+                            local_path=str(safe_ref_path),
+                            caption=f"(被引用的历史图片 #{r_mid})",
+                            media_id=r_mid,
+                        )
+                    elif not any(a.kind == "quoted_file" for a in event.media):
+                        raw_tail = (r_sum or "").partition("[文件]")[-1].strip()
+                        ref_doc_name = raw_tail.split("（", 1)[0].strip() or safe_ref_path.name
+                        refer_media_att = MediaAttachment(
+                            kind="quoted_file",
+                            mime=r_mmime or "application/octet-stream",
+                            local_path=str(safe_ref_path),
+                            caption=ref_doc_name,
+                            media_id=r_mid,
+                        )
             elif parsed.refer_fallback:
                 refer_summary = parsed.refer_fallback
 
@@ -1367,13 +1383,14 @@ class SessionRuntime:
                     )
                     for a in event.media
                 )
-                context = copy_context()
-                schedule = partial(
-                    self.media_jobs.ingest, scope_id=scope.scope_id, account_id=event.account_id or "",
-                    media_id=media_id, local_path=media_path, mime=media_mime,
-                    caption=self.config.auto_image_caption and first_att is not None and first_att.kind == "image",
-                )
-                self.db.after_commit(lambda: observe("media_jobs", context.run, schedule))
+                if first_att is not None and first_att.kind in ("image", "sticker") and media_path:
+                    context = copy_context()
+                    schedule = partial(
+                        self.media_jobs.ingest, scope_id=scope.scope_id, account_id=event.account_id or "",
+                        media_id=media_id, local_path=media_path, mime=media_mime,
+                        caption=self.config.auto_image_caption and first_att.kind == "image",
+                    )
+                    self.db.after_commit(lambda: observe("media_jobs", context.run, schedule))
 
             clean_text = (
                 self._strip_mention(

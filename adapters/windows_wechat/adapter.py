@@ -28,12 +28,14 @@ if __package__:
     from .managed import (CacheRetention, ForwardRecord, PhotoSource, PhotoWorker, RecordFiles, RecordReader, RecordSlot, RecordViewer,
                          attach_forward_images, lookup_forward, needs_record_images, parse_at_user_ids, record_check)
     from .voice import VoiceChat, attach_voice, send_clips
+    from .documents import attach_inbound_document
 else:
     from delivery import (DeliveryJournal, UpdateHandoff, allow_direct_fallback, attempt_fields, begin_delivery, build_id,
                            submit_direct_text, submit_group_text, system_free_mib, verified_forward_id, window_facts)
     from managed import (CacheRetention, ForwardRecord, PhotoSource, PhotoWorker, RecordFiles, RecordReader, RecordSlot, RecordViewer,
                          attach_forward_images, lookup_forward, needs_record_images, parse_at_user_ids, record_check)
     from voice import VoiceChat, attach_voice, send_clips
+    from documents import attach_inbound_document
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
 from wechatauto.guia import WeChatGUI
@@ -1710,6 +1712,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                             img_b64, img_mime = read_photo(payload, photo_msg)
                             media_kind = "image"
                     attach_voice(payload, msg, db, downloader, http_json)
+                    attach_inbound_document(payload, stripped_raw or raw_content, account=self_username)
                     if original:
                         deferred = defer_record(payload, g_name, original, msg)
                         if deferred:
@@ -1723,7 +1726,7 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                         "POST",
                         "/wechat/agent/events",
                         payload,
-                        timeout=25 if img_b64 or payload.get("forwardImages") else 12,
+                        timeout=25 if (img_b64 or payload.get("forwardImages") or payload.get("fileBase64") or payload.get("quotedFileBase64")) else 12,
                         attempts=4,
                     )
                     print(
@@ -1796,11 +1799,12 @@ def main(*, db=None, stop=None, ready=None, managed=None, report=None, heartbeat
                     dm_raw_payload = expanded_dm[:120000]
                     payload = {**dm_base, "rawPayload": dm_raw_payload, "text": text or f"[{msg_type}]"}
                     attach_voice(payload, msg, db, downloader, http_json)
+                    attach_inbound_document(payload, expanded_dm, account=self_username)
                     deferred = defer_record(payload, dm_base["senderName"], original, msg)
                     if deferred:
                         continue
                     result = retry_json("POST", "/wechat/agent/events", payload,
-                                        timeout=25 if payload.get("forwardImages") else 12, attempts=5)
+                                        timeout=25 if (payload.get("forwardImages") or payload.get("fileBase64") or payload.get("quotedFileBase64")) else 12, attempts=5)
                     print(
                         "[inbound:card]",
                         event_id,
