@@ -686,9 +686,10 @@ class HeartflowEngine:
             )
         if (
             signals.chime_enabled
-            and facts.repeater_senders >= 2
+            and facts.repeater_senders >= max(2, int(self.config.repeater_min_senders))
             and facts.repeater_score >= 0.55
             and not state.soft_repeater_triggered
+            and self._cooldown_ok(state, self._clock())
         ):
             state.soft_repeater_triggered = True
             return self._planner(
@@ -876,10 +877,8 @@ class HeartflowEngine:
         with self._lock:
             state = self._state(scope_id)
             now = self._clock()
-            if self.mode != "soft":
+            if self.mode != "soft" or trigger == "group_repeater":
                 return self._cooldown_ok(state, now)
-            if trigger == "group_repeater":
-                return True
             facts = self._facts_locked(scope_id, state, now, sender_id=sender_id)
             return self._ambient_ready(facts)
 

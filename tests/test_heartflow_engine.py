@@ -276,10 +276,12 @@ def test_soft_repeater_score_and_one_shot_per_wave() -> None:
     first = engine.observe("s7", _arrival("echo", sender="u1", clock=clock), signals)
     second = engine.observe("s7", _arrival("echo", sender="u2", clock=clock), signals)
     third = engine.observe("s7", _arrival("echo", sender="u3", clock=clock), signals)
+    fourth = engine.observe("s7", _arrival("echo", sender="u4", clock=clock), signals)
     assert first.session_action == "ambient"
-    assert second.trigger == "group_repeater"
-    assert second.facts.repeater_score >= 0.55
-    assert third.session_action == "ambient"
+    assert second.session_action == "ambient"
+    assert third.trigger == "group_repeater"
+    assert third.facts.repeater_score >= 0.55
+    assert fourth.session_action == "ambient"
 
 
 def test_debounce_legacy_formulas_and_soft_adaptive_window() -> None:
@@ -827,7 +829,7 @@ def test_rechecking_cooldowns_uses_monotonic_time_and_isolates_groups():
         assert engine.recent_reply("room", 180)
         assert not engine.recent_reply("other", 180)
         assert not engine.can_probe("room", "ambient_bubble", "bob")
-        assert engine.can_probe("room", "group_repeater", "bob") == (mode == "soft")
+        assert not engine.can_probe("room", "group_repeater", "bob")
         assert engine.can_probe("room", "alias_hit", "alice")
         clock.advance(30)
         assert not engine.empty_mention_on_cooldown("room")
@@ -863,10 +865,8 @@ def test_repeater_ignores_single_char_interjections_between_repeated_lines() -> 
         second = engine.observe("r1", _arrival("我也打到六点半", sender="u2", clock=clock), signals)
         engine.observe("r1", _arrival("唉", sender="u2", clock=clock), signals)
         third = engine.observe("r1", _arrival("我也打到六点半", sender="u3", clock=clock), signals)
-        if mode == "soft":
-            assert second.trigger == "group_repeater"
-        else:
-            assert third.trigger == "group_repeater"
+        assert second.session_action == "ambient"
+        assert third.trigger == "group_repeater"
 
         # A real multi-char different topic still resets the wave.
         engine.observe("r2", _arrival("一起吃饭", sender="u1", clock=clock), signals)
@@ -878,4 +878,5 @@ def test_repeater_ignores_single_char_interjections_between_repeated_lines() -> 
         engine.observe("r3", _arrival("草", sender="u1", clock=clock), signals)
         s2 = engine.observe("r3", _arrival("草", sender="u2", clock=clock), signals)
         s3 = engine.observe("r3", _arrival("草", sender="u3", clock=clock), signals)
-        assert (s2 if mode == "soft" else s3).trigger == "group_repeater"
+        assert s2.session_action == "ambient"
+        assert s3.trigger == "group_repeater"
