@@ -425,3 +425,48 @@ def test_photo_burst_uses_two_scoped_neighbours_when_only_one_picture_fits():
     assert locate_photo(lines(5, 4, 3), [], 1, anchors)[1] > 3
     assert locate_photo(lines(26, 25, 24), [], 1, anchors)[1] < 0
     assert locate_photo([image, image], [0, 1], 1, {})[0] == 0
+
+
+def test_leave_dismisses_late_owned_save_dialog_even_after_deadline(monkeypatch):
+    import sys
+
+    closed_order = []
+    visible = {100: True, 200: True, 300: True, 400: True}
+    enabled = {100: False, 200: True, 300: True, 400: True}
+    owners = {100: 0, 200: 100, 300: 999, 400: 100}
+    classes = {100: "Qt51514QWindowIcon", 200: "#32770", 300: "#32770", 400: "#32770"}
+    pids = {100: 42, 200: 42, 300: 42, 400: 99}  # 300: other owner; 400: other pid
+    fg = {"hwnd": 200}
+
+    def post_message(hwnd, msg, wparam, lparam):
+        if msg == 0x0010:
+            closed_order.append(hwnd)
+            visible[hwnd] = False
+            if hwnd == 200:
+                enabled[100] = True
+                fg["hwnd"] = 0  # foreground did not snap back to 100
+
+    fake_gui = SimpleNamespace(
+        EnumWindows=lambda cb, param: [cb(h, param) for h in list(visible)],
+        GetForegroundWindow=lambda: fg["hwnd"],
+        IsWindow=lambda h: h in visible,
+        IsWindowVisible=lambda h: visible.get(h, False),
+        IsWindowEnabled=lambda h: enabled.get(h, False),
+        GetClassName=lambda h: classes.get(h, ""),
+        GetWindow=lambda h, cmd: owners.get(h, 0),
+        PostMessage=post_message,
+    )
+    fake_proc = SimpleNamespace(GetWindowThreadProcessId=lambda h: (1, pids.get(h, 0)))
+    fake_con = SimpleNamespace(GW_OWNER=4, WM_CLOSE=0x0010)
+    monkeypatch.setitem(sys.modules, "win32gui", fake_gui)
+    monkeypatch.setitem(sys.modules, "win32process", fake_proc)
+    monkeypatch.setitem(sys.modules, "win32con", fake_con)
+
+    view = RecordViewer(SimpleNamespace(pid=42, main_hwnd=1), None, "Demo", True, threading.Event(), timeout=-1)
+    view._leave(100)
+
+    # Owned #32770 (200) is closed first, then preview (100); unrelated dialogs (300, 400) untouched.
+    assert closed_order == [200, 100]
+    assert visible[300] is True and visible[400] is True
+    assert view.stats.get("cleanup_save_dialog") == 1
+    assert view.stats.get("cleanup_preview") == 1

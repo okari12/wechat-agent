@@ -1173,12 +1173,103 @@ class RecordViewer:
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
             time.sleep(.16)
 
+    def _is_owned_save_dialog(self, preview, dialog):
+        """Identify a #32770 Save dialog owned by `preview` even after deadline/focus loss."""
+        if not preview or not dialog or dialog == preview:
+            return False
+        try:
+            import win32con
+            import win32gui
+            import win32process
+        except ImportError:
+            return False
+        try:
+            if not win32gui.IsWindow(dialog) or not win32gui.IsWindowVisible(dialog):
+                return False
+            if win32process.GetWindowThreadProcessId(dialog)[1] != self.gui.pid:
+                return False
+            if win32gui.GetClassName(dialog) != "#32770":
+                return False
+            gw_owner = getattr(win32con, "GW_OWNER", 4)
+            owner = dialog
+            for _ in range(4):
+                owner = win32gui.GetWindow(owner, gw_owner)
+                if owner == preview:
+                    return True
+                if not owner:
+                    break
+        except Exception:
+            return False
+        return False
+
+    def _dismiss_owned_dialogs(self, preview):
+        """Close any lingering #32770 Save dialog owned by `preview` so WeChat never stays blocked."""
+        if not preview:
+            return False
+        try:
+            import win32con
+            import win32gui
+        except ImportError:
+            return False
+        candidates = []
+        enum_windows = getattr(win32gui, "EnumWindows", None)
+        if callable(enum_windows):
+            try:
+                enum_windows(lambda h, _: candidates.append(h) or True, None)
+            except Exception:
+                pass
+        try:
+            fg = win32gui.GetForegroundWindow()
+            if fg and fg not in candidates:
+                candidates.append(fg)
+        except Exception:
+            pass
+        wm_close = getattr(win32con, "WM_CLOSE", 0x0010)
+        closed = False
+        for dialog in candidates:
+            if not self._is_owned_save_dialog(preview, dialog):
+                continue
+            try:
+                win32gui.PostMessage(dialog, wm_close, 0, 0)
+                self._note("cleanup_save_dialog")
+                closed = True
+                for _ in range(8):
+                    if not win32gui.IsWindow(dialog) or not win32gui.IsWindowVisible(dialog):
+                        break
+                    time.sleep(.08)
+            except Exception:
+                pass
+        return closed
+
     def _leave(self, hwnd):
         """Close only windows we opened. Qt may instead raise an existing viewer."""
         parent = self.reused.pop(hwnd, None)
         self.details.discard(hwnd)
+        # Always dismiss any late-arriving Save dialog owned by this preview first;
+        # otherwise the modal #32770 keeps both preview and mmui::MainWindow disabled.
+        dismissed = self._dismiss_owned_dialogs(hwnd)
         if parent is None:
             self._close(hwnd)
+            # If a modal dialog just closed (or popped up right as we timed out),
+            # foreground may not have snapped back to `hwnd` yet; ensure the preview
+            # we opened ourselves is actually closed without touching other apps.
+            try:
+                import win32con
+                import win32gui
+                import win32process
+                if (win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)
+                        and win32process.GetWindowThreadProcessId(hwnd)[1] == self.gui.pid):
+                    if self._dismiss_owned_dialogs(hwnd):
+                        dismissed = True
+                    if win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd) and win32gui.IsWindowEnabled(hwnd):
+                        win32gui.PostMessage(hwnd, getattr(win32con, "WM_CLOSE", 0x0010), 0, 0)
+                        self._note("cleanup_preview")
+                        time.sleep(.16)
+            except Exception:
+                pass
+            if not dismissed:
+                # Guard against a Save dialog that materializes a beat after clicking Save.
+                self._dismiss_owned_dialogs(hwnd)
             return
         import win32gui
         import win32process
