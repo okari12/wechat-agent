@@ -3,7 +3,29 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
+
+_SHARED_VENV_SITE_LOADED = False
+
+
+def _ensure_shared_doc_deps() -> None:
+    """Fallback to the shared `.venv-browser` site-packages when the release venv is pinned offline."""
+    global _SHARED_VENV_SITE_LOADED
+    if _SHARED_VENV_SITE_LOADED:
+        return
+    _SHARED_VENV_SITE_LOADED = True
+    roots = (
+        Path(__file__).resolve().parents[2] / ".venv-browser",
+        Path("/opt/wechat-agent-shared/.venv-browser"),
+    )
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for site in sorted(root.glob("lib/python*/site-packages")):
+            s = str(site)
+            if site.is_dir() and s not in sys.path:
+                sys.path.append(s)
 
 ALLOWED_DOC_EXTENSIONS = frozenset({
     ".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".log",
@@ -60,7 +82,11 @@ def _extract_pdf(path: Path, max_chars: int) -> str:
     try:
         from pypdf import PdfReader
     except ImportError:
-        return "[服务端未安装 PDF 解析组件，暂时无法提取 PDF 正文]"
+        _ensure_shared_doc_deps()
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            return "[服务端未安装 PDF 解析组件，暂时无法提取 PDF 正文]"
     try:
         reader = PdfReader(str(path))
         if getattr(reader, "is_encrypted", False):
@@ -96,7 +122,11 @@ def _extract_docx(path: Path, max_chars: int) -> str:
     try:
         import docx
     except ImportError:
-        return "[服务端未安装 Word 解析组件，暂时无法提取 DOCX 正文]"
+        _ensure_shared_doc_deps()
+        try:
+            import docx
+        except ImportError:
+            return "[服务端未安装 Word 解析组件，暂时无法提取 DOCX 正文]"
     try:
         doc = docx.Document(str(path))
         lines: list[str] = []
